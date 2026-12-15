@@ -57,6 +57,8 @@ export default function ChatView({ contact, group, preferredEndpointId, input, s
     contacts,
     sendMessage,
     sendGroupMessage,
+    sendFile,
+    importOfflineEncryptedFile,
     receivePaste,
     unlocked,
     relayStatus,
@@ -77,8 +79,13 @@ export default function ChatView({ contact, group, preferredEndpointId, input, s
   const title = contact ? contact.name : group?.name ?? "";
   const [sending, setSending] = useState(false);
   const [pasting, setPasting] = useState(false);
+  const [importingFile, setImportingFile] = useState(false);
+  const [dragging, setDragging] = useState(false);
   const [showDetail, setShowDetail] = useState(false);
   const scrollRef = useRef<HTMLDivElement>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const offlineInputRef = useRef<HTMLInputElement>(null);
+  const dragDepthRef = useRef(0);
   const followLatest = useRef(true);
   const [hasNewMessages, setHasNewMessages] = useState(false);
 
@@ -182,6 +189,97 @@ export default function ChatView({ contact, group, preferredEndpointId, input, s
     }
   }
 
+  async function sendSelectedFiles(files: File[]) {
+    if (!files.length || sending) return;
+    const offlineCipherFiles = files.filter((f) => f.name.toLowerCase().endsWith(".pigeon-file"));
+    const normalFiles = files.filter((f) => !f.name.toLowerCase().endsWith(".pigeon-file"));
+
+    if (offlineCipherFiles.length > 0 && unlocked) {
+      setImportingFile(true);
+      try {
+        for (const f of offlineCipherFiles) {
+          await importOfflineEncryptedFile(f, contact?.id ?? null);
+        }
+      } catch (e) {
+        toast(e instanceof Error ? e.message : String(e), "error");
+      } finally {
+        setImportingFile(false);
+      }
+    }
+
+    if (!normalFiles.length) return;
+    if (!canEncrypt) {
+      toast("当前会话尚未就绪，暂无法加密发送文件", "error");
+      return;
+    }
+
+    const captionDraft = input.trim();
+    if (captionDraft) setInput((draft) => (draft === input ? "" : draft));
+
+    setSending(true);
+    try {
+      for (let i = 0; i < normalFiles.length; i++) {
+        await sendFile(
+          { contact, group, preferredEndpointId: endpoint?.id },
+          normalFiles[i],
+          { caption: i === 0 && captionDraft ? captionDraft : undefined },
+        );
+      }
+    } catch (e) {
+      toast(String(e).replace(/^Error:\s*/, ""), "error");
+    } finally {
+      setSending(false);
+    }
+  }
+
+  function onPickFiles(e: React.ChangeEvent<HTMLInputElement>) {
+    const picked = Array.from(e.target.files ?? []);
+    e.target.value = "";
+    if (picked.length) void sendSelectedFiles(picked);
+  }
+
+  async function onPickOfflineFile(e: React.ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file || importingFile) return;
+    setImportingFile(true);
+    try {
+      await importOfflineEncryptedFile(file, contact?.id ?? null);
+    } catch (err) {
+      toast(err instanceof Error ? err.message : String(err), "error");
+    } finally {
+      setImportingFile(false);
+    }
+  }
+
+  function onDragEnter(e: React.DragEvent<HTMLDivElement>) {
+    if (!e.dataTransfer?.types?.includes("Files")) return;
+    e.preventDefault();
+    dragDepthRef.current += 1;
+    setDragging(true);
+  }
+
+  function onDragOver(e: React.DragEvent<HTMLDivElement>) {
+    if (!e.dataTransfer?.types?.includes("Files")) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = "copy";
+  }
+
+  function onDragLeave(e: React.DragEvent<HTMLDivElement>) {
+    if (!e.dataTransfer?.types?.includes("Files")) return;
+    e.preventDefault();
+    dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+    if (dragDepthRef.current === 0) setDragging(false);
+  }
+
+  function onDrop(e: React.DragEvent<HTMLDivElement>) {
+    e.preventDefault();
+    dragDepthRef.current = 0;
+    setDragging(false);
+    const dropped = Array.from(e.dataTransfer?.files ?? []);
+    if (dropped.length) void sendSelectedFiles(dropped);
+  }
+
   function onPasteArea(e: React.ClipboardEvent<HTMLTextAreaElement>) {
     const text = e.clipboardData.getData("text");
     if (text.includes("BEGIN PIGEON MESSAGE")) {
@@ -196,7 +294,22 @@ export default function ChatView({ contact, group, preferredEndpointId, input, s
   const showWarnings = endpoint && !roomOnline;
 
   return (
-    <div className="chat">
+    <div
+      className="chat"
+      onDragEnter={onDragEnter}
+      onDragOver={onDragOver}
+      onDragLeave={onDragLeave}
+      onDrop={onDrop}
+    >
+      {dragging && (
+        <div className="drop-overlay" aria-live="polite">
+          <div className="drop-overlay-card">
+            <Icon name="paperclip" size={26} className="text-clay" />
+            <p className="text-[16px] font-semibold text-ink">松开以端到端加密发送文件</p>
+            <p className="text-[13px] text-muted">支持任意图片或大文件（流式分片加密，无大小上限）；拖入 .pigeon-file 将自动解密导入</p>
+          </div>
+        </div>
+      )}
       <header className="page-heading">
         <BackButton />
         <button className="chat-title" onClick={() => setShowDetail(true)} title={group ? "群组信息" : "联系人详情"}>
@@ -319,12 +432,48 @@ export default function ChatView({ contact, group, preferredEndpointId, input, s
             }
           }}
         />
-        <div className="flex items-center justify-between gap-2">
-          <button className="quiet-action" onClick={() => void pasteCiphertext()} disabled={pasting || !unlocked} title="从剪贴板读取密文块">
-            <Icon name="paste" size={16} />{pasting ? "读取中…" : "粘贴密文"}
-          </button>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-1">
+            <button
+              type="button"
+              className="quiet-action"
+              onClick={() => fileInputRef.current?.click()}
+              disabled={!canEncrypt || sending}
+              title="选择文件或图片端到端加密发送（无大小上限）"
+            >
+              <Icon name="paperclip" size={16} />发送文件
+            </button>
+            <input
+              ref={fileInputRef}
+              type="file"
+              multiple
+              className="sr-only"
+              aria-label="选择要加密发送的文件"
+              onChange={onPickFiles}
+            />
+            <button className="quiet-action" onClick={() => void pasteCiphertext()} disabled={pasting || !unlocked} title="从剪贴板读取密文块">
+              <Icon name="paste" size={16} />{pasting ? "读取中…" : "粘贴密文"}
+            </button>
+            <button
+              type="button"
+              className="quiet-action"
+              onClick={() => offlineInputRef.current?.click()}
+              disabled={importingFile || !unlocked}
+              title="导入 .pigeon-file 离线加密文件"
+            >
+              <Icon name="upload" size={16} />{importingFile ? "导入中…" : "导入密文文件"}
+            </button>
+            <input
+              ref={offlineInputRef}
+              type="file"
+              accept=".pigeon-file,.json"
+              className="sr-only"
+              aria-label="导入离线密文文件"
+              onChange={onPickOfflineFile}
+            />
+          </div>
           {canEncrypt && <span className="composer-hint ml-auto mr-2 text-xs text-muted">Enter {sendAction} · Shift + Enter 换行</span>}
-          <button className="button primary" onClick={doSend} disabled={!canEncrypt || sending || !input.trim()}>
+          <button className="button primary ml-auto sm:ml-0" onClick={doSend} disabled={!canEncrypt || sending || !input.trim()}>
             <Icon name={onNetwork || group ? "send" : "lock"} size={16} />{sending ? "加密中…" : sendAction}
           </button>
         </div>

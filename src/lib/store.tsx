@@ -2537,12 +2537,22 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory }: StoreP
       identityRef.current = saved;
       setIdentity(saved);
       sessionPassRef.current = newPass;
-      if (!newPass && wipeVerifierRawRef.current) {
-        await tauri.settingsSet(WIPE_VERIFIER_KEY, "");
-        wipeVerifierRawRef.current = null;
-        const next = { ...wipeProtectionRef.current, hasWipePassphrase: false };
-      wipeProtectionRef.current = next;
-      setWipeProtection(next);
+      if (!newPass) {
+        if (wipeVerifierRawRef.current) {
+          await tauri.settingsSet(WIPE_VERIFIER_KEY, "");
+          wipeVerifierRawRef.current = null;
+        }
+        if (wipeProtectionRef.current.failedWipeLimit > 0) {
+          await tauri.settingsSet(FAILED_WIPE_LIMIT_KEY, "0");
+          await tauri.settingsSet(FAILED_UNLOCK_COUNT_KEY, "0");
+        }
+        const next: WipeProtectionStatus = {
+          hasWipePassphrase: false,
+          failedWipeLimit: 0,
+          failedUnlockCount: 0,
+        };
+        wipeProtectionRef.current = next;
+        setWipeProtection(next);
       }
       toast(newPass ? "访问口令已更新" : "已移除口令", "success");
     },

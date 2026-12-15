@@ -369,7 +369,42 @@
   .sidebar-actions button:hover, .relay-action:hover { background: var(--color-fold); }
 
   /* 读信与写信 */
-  .chat { display: flex; flex-direction: column; height: 100%; }
+  .chat { position: relative; display: flex; flex-direction: column; height: 100%; }
+  .drop-overlay {
+    position: absolute;
+    inset: 12px;
+    z-index: 30;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    border: 2px dashed var(--color-accent);
+    border-radius: 16px;
+    background: rgb(250 249 245 / 92%);
+    backdrop-filter: blur(4px);
+    pointer-events: none;
+  }
+  .drop-overlay-card {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 8px;
+    max-width: 360px;
+    padding: 24px 28px;
+    text-align: center;
+  }
+  .password-wrap { position: relative; display: flex; align-items: center; }
+  .password-toggle {
+    position: absolute;
+    right: 6px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 32px;
+    height: 32px;
+    border-radius: 6px;
+    color: var(--color-muted);
+  }
+  .password-toggle:hover { background: var(--color-linen); color: var(--color-ink); }
   .chat-title { display: flex; align-items: center; gap: 12px; min-width: 0; flex: 1; text-align: left; }
   .chat-channel { display: block; margin-top: 3px; color: var(--color-body); font-size: 13px; line-height: 1.6; }
   .chat-channel .dot { vertical-align: 1px; margin-right: 6px; }
@@ -429,6 +464,97 @@
     border-radius: 15px 15px 4px 15px;
     background: var(--color-peach);
     border-color: #f0d9ce;
+  }
+  .attachment-letter {
+    font-family: var(--font-sans);
+    font-size: 14px;
+    line-height: 1.5;
+    width: min(100%, 380px);
+    max-width: min(88%, 380px);
+    padding: 12px 14px;
+    white-space: normal;
+  }
+  .attachment-thumb-btn {
+    display: block;
+    width: 100%;
+    margin-bottom: 10px;
+    border-radius: 10px;
+    overflow: hidden;
+    background: var(--color-linen);
+    border: 1px solid var(--color-line);
+  }
+  .attachment-thumb {
+    display: block;
+    width: 100%;
+    max-height: 260px;
+    object-fit: cover;
+  }
+  .attachment-lightbox-img {
+    display: block;
+    max-width: 100%;
+    max-height: 68dvh;
+    border-radius: 10px;
+    object-fit: contain;
+    background: var(--color-linen);
+  }
+  .attachment-card {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    min-width: 0;
+  }
+  .attachment-icon {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex: none;
+    width: 38px;
+    height: 38px;
+    border-radius: 10px;
+    background: var(--color-linen);
+    color: var(--color-clay);
+  }
+  .message[data-direction="out"] .attachment-icon { background: rgb(255 255 255 / 72%); }
+  .attachment-meta { min-width: 0; flex: 1; }
+  .attachment-name {
+    font-weight: 500;
+    color: var(--color-ink);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .attachment-sub {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px;
+    margin-top: 2px;
+    font-size: 12px;
+    color: var(--color-muted);
+  }
+  .attachment-progress-wrap { margin-top: 10px; }
+  .attachment-progress {
+    height: 5px;
+    width: 100%;
+    border-radius: 999px;
+    background: rgb(20 20 19 / 10%);
+    overflow: hidden;
+  }
+  .attachment-progress-bar {
+    height: 100%;
+    border-radius: 999px;
+    background: var(--color-accent);
+    transition: width 160ms ease-out;
+  }
+  .attachment-caption {
+    margin-top: 10px;
+    padding-top: 8px;
+    border-top: 1px solid rgb(20 20 19 / 8%);
+    font-family: var(--font-serif);
+    font-size: 15px;
+    line-height: 1.75;
+    color: var(--color-ink);
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
   }
   .message-meta, .message-meta > span { display: flex; align-items: center; gap: 4px; }
   .message-meta { gap: 9px; margin-top: 6px; font-size: 12px; color: var(--color-muted); flex-wrap: wrap; }
@@ -537,6 +663,12 @@
   .settings-section + .settings-section { border-top: 1px solid var(--color-line); }
   .settings-section h2 { margin-bottom: 14px; font-size: 17px; }
   .settings-section:last-of-type h2 { color: var(--color-danger); }
+  .protection-card {
+    padding: 14px 16px;
+    border: 1px solid var(--color-line);
+    border-radius: 12px;
+    background: white;
+  }
 }
 
 @keyframes open-sheet {
@@ -563,6 +695,8 @@
   .chat-channel { font-size: 12px; }
   .invite-compact span { display: none; }
   .letter { max-width: 92%; padding: 11px 14px; }
+  .attachment-letter { max-width: 94%; width: 100%; }
+  .attachment-card { flex-wrap: wrap; }
   .message { margin-bottom: 16px; }
   .composer { padding: 10px; margin-bottom: max(10px, var(--safe-bottom)); }
   .composer textarea { min-height: 42px; }

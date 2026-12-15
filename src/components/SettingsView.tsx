@@ -1,9 +1,11 @@
-// 设置页：身份信息、公钥导出、私钥备份、口令管理、接收参数、危险区
-import React, { useState } from "react";
+// 设置页：身份信息、公钥导出、私钥备份、口令管理、锁定与数据保护、接收参数、危险区
+import React, { useEffect, useState } from "react";
 import { useStore } from "../lib/store";
 import { fingerprintGroups } from "../lib/types";
-import { Avatar, BackButton, ConfirmDialog, CopyButton, Field, Icon, inputCls, primaryBtnCls, secondaryBtnCls } from "./common";
+import { Avatar, BackButton, ConfirmDialog, CopyButton, Field, Icon, Modal, inputCls, primaryBtnCls, secondaryBtnCls } from "./common";
 import { saveTextFile } from "../lib/platform";
+
+const APP_VERSION = typeof __APP_VERSION__ !== "undefined" ? __APP_VERSION__ : "26.12.15";
 
 function Section({ title, children }: { title: string; children: React.ReactNode }) {
   return (
@@ -18,7 +20,9 @@ export default function SettingsView() {
   const {
     identity, settings, setSetting, changePass, wipeData, toast, lock, unlocked,
     pqFpr, pqAnchor, myOrg, rotateKeys, selfRevoke, revokeContact, createOrg, issueCertTo, contacts, exportFullBackup,
+    wipeProtection, setWipePassphrase, clearWipePassphrase, setFailedWipeLimit,
   } = useStore();
+  const protection = wipeProtection ?? { hasWipePassphrase: false, failedWipeLimit: 0, failedUnlockCount: 0 };
   const [oldPass, setOldPass] = useState("");
   const [newPass, setNewPass] = useState("");
   const [newPass2, setNewPass2] = useState("");
@@ -26,8 +30,26 @@ export default function SettingsView() {
   const [changingPass, setChangingPass] = useState(false);
   const [confirmRemovePass, setConfirmRemovePass] = useState(false);
   const [confirmWipe, setConfirmWipe] = useState(false);
+  const [editingWipePass, setEditingWipePass] = useState(false);
+  const [wipeMainPass, setWipeMainPass] = useState("");
+  const [wipeNewPass, setWipeNewPass] = useState("");
+  const [wipeNewPass2, setWipeNewPass2] = useState("");
+  const [wipePassError, setWipePassError] = useState("");
+  const [savingWipePass, setSavingWipePass] = useState(false);
+  const [confirmClearWipePass, setConfirmClearWipePass] = useState(false);
+  const [clearWipeMainPass, setClearWipeMainPass] = useState("");
+  const [clearWipeError, setClearWipeError] = useState("");
+  const [clearingWipePass, setClearingWipePass] = useState(false);
+  const [failLimitDraft, setFailLimitDraft] = useState(String(protection.failedWipeLimit));
+  const [failLimitMainPass, setFailLimitMainPass] = useState("");
+  const [failLimitError, setFailLimitError] = useState("");
+  const [savingFailLimit, setSavingFailLimit] = useState(false);
   const [blockSizeDraft, setBlockSizeDraft] = useState(String(settings.blockSize));
   const [savingBlockSize, setSavingBlockSize] = useState(false);
+
+  useEffect(() => {
+    setFailLimitDraft(String(protection.failedWipeLimit));
+  }, [protection.failedWipeLimit]);
   const [orgName, setOrgName] = useState("");
   const [certTarget, setCertTarget] = useState("");
   const [certRole, setCertRole] = useState<"admin" | "member">("member");
@@ -90,6 +112,56 @@ export default function SettingsView() {
       setPassError(String(e).replace(/^Error:\s*/, ""));
     } finally {
       setChangingPass(false);
+    }
+  }
+
+  async function submitWipePassphrase() {
+    setWipePassError("");
+    if (!wipeMainPass) return setWipePassError("请输入当前访问口令以确认身份");
+    if (wipeNewPass.length < 6) return setWipePassError("备用抹除口令至少需要 6 位字符");
+    if (wipeNewPass !== wipeNewPass2) return setWipePassError("两次输入的备用抹除口令不一致");
+    if (wipeNewPass === wipeMainPass) return setWipePassError("备用抹除口令不能与访问口令相同");
+    setSavingWipePass(true);
+    try {
+      await setWipePassphrase(wipeMainPass, wipeNewPass);
+      setEditingWipePass(false);
+      setWipeMainPass("");
+      setWipeNewPass("");
+      setWipeNewPass2("");
+    } catch (e) {
+      setWipePassError(String(e).replace(/^Error:\s*/, ""));
+    } finally {
+      setSavingWipePass(false);
+    }
+  }
+
+  async function submitClearWipePassphrase() {
+    setClearWipeError("");
+    if (!clearWipeMainPass) return setClearWipeError("请输入当前访问口令");
+    setClearingWipePass(true);
+    try {
+      await clearWipePassphrase(clearWipeMainPass);
+      setConfirmClearWipePass(false);
+      setClearWipeMainPass("");
+    } catch (e) {
+      setClearWipeError(String(e).replace(/^Error:\s*/, ""));
+    } finally {
+      setClearingWipePass(false);
+    }
+  }
+
+  async function submitFailedWipeLimit() {
+    setFailLimitError("");
+    const nextLimit = Number(failLimitDraft);
+    if (!failLimitMainPass) return setFailLimitError("请输入当前访问口令以保存此项更改");
+    setSavingFailLimit(true);
+    try {
+      await setFailedWipeLimit(failLimitMainPass, nextLimit);
+      setFailLimitMainPass("");
+    } catch (e) {
+      setFailLimitError(String(e).replace(/^Error:\s*/, ""));
+    } finally {
+      setSavingFailLimit(false);
     }
   }
 
@@ -212,12 +284,301 @@ export default function SettingsView() {
             {confirmRemovePass && (
               <ConfirmDialog
                 title="移除私钥口令？"
-                description="私钥将以明文保存在本机，启动密鸽时无需再输入口令。"
+                description="私钥将以明文保存在本机，启动密鸽时无需再输入口令，且已配置的备用抹除口令与错误次数保护会同步关闭。"
                 action="确认移除"
                 onConfirm={async () => { await changePass(oldPass, ""); setOldPass(""); }}
                 onClose={() => setConfirmRemovePass(false)}
               />
             )}
+          </Section>
+
+          {/* 锁定与数据保护 */}
+          <Section title="锁定与数据保护">
+            <div className="space-y-3">
+              {/* 备用抹除口令 */}
+              <div className="protection-card">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center gap-2">
+                      <span className="text-[14px] font-semibold text-ink">备用抹除口令</span>
+                      <span
+                        className={
+                          protection.hasWipePassphrase
+                            ? "rounded-full bg-sage px-2 py-0.5 text-[11px] font-medium text-safe"
+                            : "rounded-full bg-linen px-2 py-0.5 text-[11px] font-medium text-muted"
+                        }
+                      >
+                        {protection.hasWipePassphrase ? "已启用" : "未设置"}
+                      </span>
+                    </div>
+                    <p className="mt-1 text-[12px] leading-5 text-muted">
+                      在锁屏页输入此备用口令时，将立即不可逆地销毁本机私钥、全部消息、联系人与附件文件，且无法恢复。
+                    </p>
+                  </div>
+                  {identity.hasPassphrase && (
+                    <div className="flex flex-wrap gap-2">
+                      <button
+                        type="button"
+                        className={secondaryBtnCls}
+                        onClick={() => {
+                          setEditingWipePass((v) => !v);
+                          setWipePassError("");
+                          setWipeMainPass("");
+                          setWipeNewPass("");
+                          setWipeNewPass2("");
+                        }}
+                      >
+                        <Icon name="shield" size={14} />
+                        {protection.hasWipePassphrase ? "修改备用口令" : "设置备用口令"}
+                      </button>
+                      {protection.hasWipePassphrase && (
+                        <button
+                          type="button"
+                          className={secondaryBtnCls + " text-danger hover:bg-blush"}
+                          onClick={() => {
+                            setClearWipeMainPass("");
+                            setClearWipeError("");
+                            setConfirmClearWipePass(true);
+                          }}
+                        >
+                          关闭
+                        </button>
+                      )}
+                    </div>
+                  )}
+                </div>
+
+                {!identity.hasPassphrase && (
+                  <p className="mt-2.5 rounded-lg bg-peach px-3 py-2 text-[12px] text-clay">
+                    请先在上方设置访问口令，再启用备用抹除口令与连续输错自动抹掉数据保护。
+                  </p>
+                )}
+
+                {editingWipePass && identity.hasPassphrase && (
+                  <form
+                    className="mt-3 space-y-2.5 border-t border-line pt-3"
+                    onSubmit={(event) => {
+                      event.preventDefault();
+                      if (!savingWipePass) void submitWipePassphrase();
+                    }}
+                  >
+                    <Field label="当前访问口令">
+                      <input
+                        type="password"
+                        autoComplete="current-password"
+                        className={inputCls}
+                        readOnly={savingWipePass}
+                        value={wipeMainPass}
+                        onChange={(e) => {
+                          setWipeMainPass(e.target.value);
+                          setWipePassError("");
+                        }}
+                      />
+                    </Field>
+                    <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                      <Field label="备用抹除口令（至少 6 位）">
+                        <input
+                          type="password"
+                          autoComplete="off"
+                          className={inputCls}
+                          readOnly={savingWipePass}
+                          value={wipeNewPass}
+                          onChange={(e) => {
+                            setWipeNewPass(e.target.value);
+                            setWipePassError("");
+                          }}
+                          placeholder="请勿与访问口令相同"
+                        />
+                      </Field>
+                      <Field label="确认备用抹除口令">
+                        <input
+                          type="password"
+                          autoComplete="off"
+                          className={inputCls}
+                          readOnly={savingWipePass}
+                          value={wipeNewPass2}
+                          onChange={(e) => {
+                            setWipeNewPass2(e.target.value);
+                            setWipePassError("");
+                          }}
+                        />
+                      </Field>
+                    </div>
+                    {wipePassError && <p role="alert" className="error">{wipePassError}</p>}
+                    <div className="flex flex-wrap gap-2">
+                      <button type="submit" className={primaryBtnCls} disabled={savingWipePass || !wipeMainPass || wipeNewPass.length < 6}>
+                        {savingWipePass ? "保存中…" : "保存备用抹除口令"}
+                      </button>
+                      <button type="button" className={secondaryBtnCls} onClick={() => setEditingWipePass(false)}>
+                        取消
+                      </button>
+                    </div>
+                  </form>
+                )}
+
+                {confirmClearWipePass && (
+                  <Modal
+                    title="关闭备用抹除口令？"
+                    width={420}
+                    dismissible={!clearingWipePass}
+                    onClose={() => setConfirmClearWipePass(false)}
+                  >
+                    <form
+                      className="space-y-4"
+                      onSubmit={(event) => {
+                        event.preventDefault();
+                        if (!clearingWipePass) void submitClearWipePassphrase();
+                      }}
+                    >
+                      <p className="prose-copy text-[14px]">
+                        关闭后，锁屏页将不再响应原备用抹除口令。请输入当前访问口令确认。
+                      </p>
+                      <Field label="当前访问口令">
+                        <input
+                          type="password"
+                          autoComplete="current-password"
+                          className={inputCls}
+                          readOnly={clearingWipePass}
+                          value={clearWipeMainPass}
+                          onChange={(e) => {
+                            setClearWipeMainPass(e.target.value);
+                            setClearWipeError("");
+                          }}
+                        />
+                      </Field>
+                      {clearWipeError && <p role="alert" className="error">{clearWipeError}</p>}
+                      <div className="button-row">
+                        <button type="button" className={secondaryBtnCls} disabled={clearingWipePass} onClick={() => setConfirmClearWipePass(false)}>
+                          取消
+                        </button>
+                        <button type="submit" className="button destructive" disabled={clearingWipePass || !clearWipeMainPass}>
+                          {clearingWipePass ? "处理中…" : "确认关闭"}
+                        </button>
+                      </div>
+                    </form>
+                  </Modal>
+                )}
+              </div>
+
+              {/* 连续输错自动抹掉数据 */}
+              <div className="protection-card">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <div className="flex items-center gap-2">
+                      <span className="text-[14px] font-semibold text-ink">连续输错自动抹掉数据</span>
+                      <span
+                        className={
+                          protection.failedWipeLimit > 0
+                            ? "rounded-full bg-sage px-2 py-0.5 text-[11px] font-medium text-safe"
+                            : "rounded-full bg-linen px-2 py-0.5 text-[11px] font-medium text-muted"
+                        }
+                      >
+                        {protection.failedWipeLimit > 0 ? `连续 ${protection.failedWipeLimit} 次` : "关闭"}
+                      </span>
+                    </div>
+                    <p className="mt-1 text-[12px] leading-5 text-muted">
+                      连续输错访问口令达到设定次数后，自动销毁本机私钥、全部会话记录与附件文件。
+                    </p>
+                  </div>
+                </div>
+                {identity.hasPassphrase && (
+                  <form
+                    className="mt-3 flex flex-wrap items-end gap-2"
+                    onSubmit={(event) => {
+                      event.preventDefault();
+                      if (!savingFailLimit) void submitFailedWipeLimit();
+                    }}
+                  >
+                    <Field label="错误次数阈值">
+                      <select
+                        className={inputCls + " w-44"}
+                        value={failLimitDraft}
+                        disabled={savingFailLimit}
+                        onChange={(e) => {
+                          setFailLimitDraft(e.target.value);
+                          setFailLimitError("");
+                        }}
+                      >
+                        <option value="0">关闭</option>
+                        <option value="5">5 次</option>
+                        <option value="10">10 次（推荐）</option>
+                      </select>
+                    </Field>
+                    {Number(failLimitDraft) !== protection.failedWipeLimit && (
+                      <>
+                        <Field label="验证当前访问口令">
+                          <input
+                            type="password"
+                            autoComplete="current-password"
+                            className={inputCls + " w-48"}
+                            readOnly={savingFailLimit}
+                            value={failLimitMainPass}
+                            onChange={(e) => {
+                              setFailLimitMainPass(e.target.value);
+                              setFailLimitError("");
+                            }}
+                            placeholder="输入访问口令确认"
+                          />
+                        </Field>
+                        <button type="submit" className={primaryBtnCls} disabled={savingFailLimit || !failLimitMainPass}>
+                          {savingFailLimit ? "保存中…" : "保存"}
+                        </button>
+                      </>
+                    )}
+                  </form>
+                )}
+                {failLimitError && <p role="alert" className="error mt-2">{failLimitError}</p>}
+              </div>
+
+              {/* 自动锁定 */}
+              <div className="protection-card">
+                <div className="text-[14px] font-semibold text-ink">自动锁定</div>
+                <p className="mt-1 text-[12px] leading-5 text-muted">
+                  锁定后会立即清除内存中的解密密钥与会话视图，下次打开需重新输入访问口令。
+                </p>
+                <div className="mt-3 flex flex-wrap items-center gap-4">
+                  <Field label="无操作自动锁定">
+                    <select
+                      className={inputCls + " w-40"}
+                      value={String(settings.autoLockMins ?? 0)}
+                      disabled={!identity.hasPassphrase}
+                      onChange={async (e) => {
+                        const mins = Number(e.target.value);
+                        try {
+                          await setSetting("autoLockMins", mins);
+                          toast(mins > 0 ? `已设为闲置 ${mins} 分钟后自动锁定` : "已关闭无操作自动锁定", "success");
+                        } catch {
+                          toast("未能保存自动锁定设置，请重试", "error");
+                        }
+                      }}
+                    >
+                      <option value="0">关闭</option>
+                      <option value="1">1 分钟</option>
+                      <option value="5">5 分钟</option>
+                      <option value="15">15 分钟</option>
+                      <option value="30">30 分钟</option>
+                    </select>
+                  </Field>
+                  <label className="mt-5 flex cursor-pointer items-center gap-2 text-[13px] text-body">
+                    <input
+                      type="checkbox"
+                      disabled={!identity.hasPassphrase}
+                      checked={!!settings.lockOnBlur}
+                      onChange={async (e) => {
+                        const next = e.target.checked;
+                        try {
+                          await setSetting("lockOnBlur", next);
+                          toast(next ? "已开启切换后台立即锁定" : "已关闭切换后台自动锁定", "success");
+                        } catch {
+                          toast("未能保存自动锁定设置，请重试", "error");
+                        }
+                      }}
+                    />
+                    切换至后台或最小化时立即锁定
+                  </label>
+                </div>
+              </div>
+            </div>
           </Section>
 
           {/* 接收参数 */}
@@ -429,7 +790,7 @@ export default function SettingsView() {
           </Section>
 
           <div className="pb-4 text-center text-xs text-muted">
-            密鸽 Pigeon v0.1.0 · OpenPGP 椭圆曲线端到端加密 · 数据仅存本机
+            密鸽 Pigeon v{APP_VERSION} · OpenPGP + 抗量子端到端加密 · 数据仅存本机
           </div>
         </div>
       </div>

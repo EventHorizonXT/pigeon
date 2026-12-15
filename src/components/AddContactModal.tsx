@@ -1,5 +1,5 @@
 // 添加联系人：粘贴公钥 或 按指纹向服务器查找 → 解析展示指纹与安全码 → 确认
-import React, { useState } from "react";
+import React, { useRef, useState } from "react";
 import { useStore } from "../lib/store";
 import * as pgp from "../lib/pgp";
 import { inspectKeyMaterial } from "../lib/km";
@@ -20,13 +20,18 @@ export default function AddContactModal({ onClose, onAdded }: { onClose: () => v
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const [showServer, setShowServer] = useState(false);
+  const fileInputRef = useRef<HTMLInputElement>(null);
 
-  async function parse(fromClipboard = false) {
+  async function parse(fromClipboard = false, overrideText?: string) {
     if (busy || !identity) return;
     setBusy(true);
     setError("");
     try {
-      const text = fromClipboard ? (await pasteText())?.trim() : armored.trim();
+      const text = overrideText !== undefined
+        ? overrideText.trim()
+        : fromClipboard
+          ? (await pasteText())?.trim()
+          : armored.trim();
       if (!text) return setError("请手动粘贴对方的公钥或密钥束。");
       setInfo(null);
       const key = inspectKeyMaterial(text);
@@ -132,7 +137,37 @@ export default function AddContactModal({ onClose, onAdded }: { onClose: () => v
         ) : (
           <>
             <div>
-              <label className="field-label" htmlFor="contact-public-key">对方的公钥或密钥束</label>
+              <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2">
+                <label className="field-label mb-0" htmlFor="contact-public-key">对方的公钥或密钥束</label>
+                <button
+                  type="button"
+                  className="quiet-action text-xs"
+                  disabled={busy}
+                  onClick={() => fileInputRef.current?.click()}
+                >
+                  <Icon name="upload" size={14} />从文件导入
+                </button>
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  className="sr-only"
+                  aria-label="选择联系人公钥文件"
+                  accept=".asc,.json,.txt,.pub,.key,.pgp"
+                  onChange={async (e) => {
+                    const f = e.target.files?.[0];
+                    e.target.value = "";
+                    if (!f) return;
+                    try {
+                      const content = await f.text();
+                      setArmored(content);
+                      setInfo(null);
+                      await parse(false, content);
+                    } catch {
+                      setError("无法读取所选公钥文件");
+                    }
+                  }}
+                />
+              </div>
               <div className="flex gap-2">
                 <textarea
                   id="contact-public-key"
@@ -141,9 +176,10 @@ export default function AddContactModal({ onClose, onAdded }: { onClose: () => v
                   readOnly={busy}
                   spellCheck={false}
                   onChange={(e) => { setInfo(null); setError(""); setArmored(e.target.value); }}
-                  placeholder="粘贴对方发来的公钥…"
+                  placeholder="选择本地 .asc / .json 文件，或粘贴对方发来的公钥…"
                 />
                 <button
+                  type="button"
                   className="shrink-0 rounded-lg border border-line px-2.5 text-body hover:bg-linen"
                   title="从剪贴板粘贴"
                   aria-label="从剪贴板粘贴"
@@ -153,7 +189,7 @@ export default function AddContactModal({ onClose, onAdded }: { onClose: () => v
                   <Icon name="paste" size={16} />
                 </button>
               </div>
-              <p className="hint mt-1">支持 PGP 公钥和密鸽抗量子密钥束（JSON）。请勿粘贴私钥。</p>
+              <p className="hint mt-1">支持 PGP 公钥（.asc）和密鸽抗量子密钥束（JSON）。请勿粘贴私钥。</p>
             </div>
 
             {info && (

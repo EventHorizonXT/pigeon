@@ -2,6 +2,14 @@ import React, { useRef, useState } from "react";
 import { useStore, type View } from "../lib/store";
 import { Avatar, Icon, PigeonIcon, roomStatusLabel } from "./common";
 import { shortTime, type RoomEndpoint } from "../lib/types";
+import { isImageMime, parseAttachmentMessage } from "../lib/fileTransfer";
+
+function formatPreviewBody(body: string): string {
+  const att = parseAttachmentMessage(body);
+  if (!att) return body;
+  const tag = isImageMime(att.mime, att.name) ? "[图片]" : "[文件]";
+  return att.caption ? `${tag} ${att.name} · ${att.caption}` : `${tag} ${att.name}`;
+}
 
 interface SidebarProps {
   onAddContact: () => void;
@@ -56,7 +64,7 @@ export default function Sidebar({ onAddContact, onNewGroup, onServerSettings, on
       target: { type: "group", groupId: group.id },
       active: view?.type === "group" && view.groupId === group.id,
       createdAt: last?.createdAt ?? group.createdAt,
-      preview: last ? (sender ? sender + "：" : "") + last.body : `${group.members.length} 位成员`,
+      preview: last ? (sender ? sender + "：" : "") + formatPreviewBody(last.body) : `${group.members.length} 位成员`,
       endpoint: endpointForGroup(group.id),
       relay: !group.id.startsWith("sr_"),
     });
@@ -78,7 +86,7 @@ export default function Sidebar({ onAddContact, onNewGroup, onServerSettings, on
       active: view?.type === "chat" && view.contactId === contact.id,
       createdAt: last?.createdAt ?? contact.createdAt,
       preview: last
-        ? (last.direction === "out" ? "你：" : "") + last.body
+        ? (last.direction === "out" ? "你：" : "") + formatPreviewBody(last.body)
         : allDmEndpoints.length > 1
           ? `已绑定 ${allDmEndpoints.length} 条私聊线路`
           : "还没有消息",

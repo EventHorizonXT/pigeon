@@ -1,5 +1,5 @@
 # 密鸽 Pigeon 全平台客户端发行流水线
-# 触发方式：推送 v* 标签（如 v0.1.0）或在 Actions 页面手动点击 Run workflow
+# 触发方式：推送 v* 标签（如 v26.12.15 或安全补丁 v26.12.15-fix1）或在 Actions 页面手动点击 Run workflow
 # 自动产出并挂载到 GitHub Release：
 #   1. Windows x64 (.msi / .exe)
 #   2. Linux x64 (.deb / .rpm / .AppImage)
@@ -15,7 +15,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "可选发布标签（留空则自动读取 package.json 版本，如 v0.1.0）"
+        description: "可选发布标签（留空则自动读取 package.json 版本，如 v26.12.15）"
         required: false
         default: ""
       platforms:
@@ -62,6 +62,12 @@ jobs:
           ## 密鸽 Pigeon ${TAG}
 
           端到端抗量子加密聊天工具（**X25519 + ML-KEM-768 / Ed25519 + ML-DSA-65**）· 服务器不可信设计 · **一部署一房间**。
+
+          ### 核心能力
+          - **无限大小端到端加密文件与图片（PigeonFile v1）**：流式分片 XChaCha20-Poly1305 AEAD 加密、整文件 SHA-256 校验，在线逐片直投（支持取消与实时进度），离线自动导出/导入 \`.pigeon-file\` 密文文件
+          - **全屏零泄露锁屏门禁与本地数据保护**：强制访问口令、锁屏态零信息泄露、闲置/切后台自动锁定，支持备用抹除口令与连续输错自动抹掉数据（彻底清理私钥、SQLite/IndexedDB 与附件文件）
+          - **新版陶土橙信鸽视觉与全平台图标**：Anthropic 暖纸编辑部双栏/移动单栏设计，支持本地文件选择器导入密钥与备份
+          - **CalVer 日期版本号**：功能更新按日期发行（如 \`26.12.15\`，同日一次），紧急安全修复使用 \`-fixN\` 后缀即时发布
 
           ### 一键部署你自己的私聊 / 群聊节点
 

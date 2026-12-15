@@ -1,7 +1,8 @@
-// 首次启动引导：创建身份或导入已有私钥
-import React, { useState } from "react";
+// 首次启动引导：创建身份（强制访问口令 + 可选数据保护）或导入已有私钥/完整备份（支持选文件）
+import React, { useRef, useState } from "react";
 import { useStore } from "../lib/store";
-import { Field, PigeonIcon, inputCls, primaryBtnCls } from "./common";
+import { Field, Icon, PigeonIcon, inputCls, primaryBtnCls, secondaryBtnCls } from "./common";
+import { DEFAULT_FAILED_WIPE_LIMIT } from "../lib/wipeProtection";
 import type { CurveId } from "../lib/pgp";
 
 export default function Onboarding() {
@@ -14,18 +15,38 @@ export default function Onboarding() {
   const [name, setName] = useState("");
   const [email, setEmail] = useState("");
   const [passphrase, setPassphrase] = useState("");
+  const [passphrase2, setPassphrase2] = useState("");
   const [curve, setCurve] = useState<CurveId>("curve25519");
+  const [wipePass, setWipePass] = useState("");
+  const [wipePass2, setWipePass2] = useState("");
+  const [autoWipeOnFailures, setAutoWipeOnFailures] = useState(false);
 
   // 导入
   const [armored, setArmored] = useState("");
   const [importPass, setImportPass] = useState("");
+  const [importedFileName, setImportedFileName] = useState("");
+  const fileInputRef = useRef<HTMLInputElement>(null);
 
   async function submitCreate() {
     if (!name.trim()) return setError("请输入昵称");
+    if (passphrase.length < 6) return setError("访问口令至少需要 6 位字符");
+    if (passphrase !== passphrase2) return setError("两次输入的访问口令不一致");
+    if (wipePass) {
+      if (wipePass.length < 6) return setError("备用抹除口令至少需要 6 位字符");
+      if (wipePass !== wipePass2) return setError("两次输入的备用抹除口令不一致");
+      if (wipePass === passphrase) return setError("备用抹除口令不能与访问口令相同");
+    }
     setBusy(true);
     setError("");
     try {
-      await createIdentity({ name: name.trim(), email: email.trim(), passphrase, curve });
+      await createIdentity({
+        name: name.trim(),
+        email: email.trim(),
+        passphrase,
+        curve,
+        wipePassphrase: wipePass || undefined,
+        failedWipeLimit: autoWipeOnFailures ? DEFAULT_FAILED_WIPE_LIMIT : 0,
+      });
     } catch (e) {
       setError(String(e).replace(/^Error:\s*/, ""));
     } finally {
@@ -37,7 +58,7 @@ export default function Onboarding() {
     const trimmed = armored.trim();
     const isFullBackup = trimmed.startsWith("{") && trimmed.includes("pigeon-full-backup");
     if (!isFullBackup && !trimmed.includes("PRIVATE KEY")) {
-      return setError("请粘贴完整加密备份 JSON 或 PGP 私钥（BEGIN PGP PRIVATE KEY BLOCK）");
+      return setError("请选择或粘贴完整加密备份 JSON 或 PGP 私钥（BEGIN PGP PRIVATE KEY BLOCK）");
     }
     setBusy(true);
     setError("");
@@ -50,19 +71,34 @@ export default function Onboarding() {
     }
   }
 
+  async function onPickImportFile(event: React.ChangeEvent<HTMLInputElement>) {
+    const file = event.target.files?.[0];
+    event.target.value = "";
+    if (!file) return;
+    try {
+      const content = await file.text();
+      setArmored(content);
+      setImportedFileName(file.name);
+      setError("");
+    } catch {
+      setError("无法读取所选文件，请确认文件权限后重试");
+    }
+  }
+
   return (
     <main className="onboarding">
       <div className="onboarding-content">
         <header>
           <PigeonIcon />
           <h1>密鸽 Pigeon</h1>
-          <p className="prose-copy mt-3">加入加密房间，或离线交换密文。<br />私钥保存在这台设备上。</p>
+          <p className="prose-copy mt-3">加入加密房间，或离线交换密文。<br />私钥仅保存在这台设备上。</p>
         </header>
         <div className="min-w-0">
           <div className="tabs mb-5" role="group" aria-label="身份设置方式">
             {(["create", "import"] as const).map((m) => (
               <button
                 key={m}
+                type="button"
                 aria-pressed={mode === m}
                 disabled={busy}
                 onClick={() => {
@@ -92,36 +128,119 @@ export default function Onboarding() {
                   <Field label="邮箱（可选，仅用于标识密钥）">
                     <input type="email" autoComplete="email" className={inputCls} value={email} onChange={(e) => setEmail(e.target.value)} placeholder="you@example.com" />
                   </Field>
-                  <Field label="私钥口令（可选）" hint={passphrase ? "每次打开密鸽时需要输入此口令，请妥善保存。" : "留空时，私钥将以明文保存在本机。"}>
-                    <input
-                      type="password"
-                      autoComplete="new-password"
-                      className={inputCls}
-                      value={passphrase}
-                      onChange={(e) => setPassphrase(e.target.value)}
-                      placeholder="设置口令保护私钥"
-                    />
-                  </Field>
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                    <Field label="访问口令（至少 6 位）">
+                      <input
+                        required
+                        minLength={6}
+                        type="password"
+                        autoComplete="new-password"
+                        className={inputCls}
+                        value={passphrase}
+                        onChange={(e) => setPassphrase(e.target.value)}
+                        placeholder="设置解锁口令"
+                      />
+                    </Field>
+                    <Field label="确认访问口令">
+                      <input
+                        required
+                        minLength={6}
+                        type="password"
+                        autoComplete="new-password"
+                        className={inputCls}
+                        value={passphrase2}
+                        onChange={(e) => setPassphrase2(e.target.value)}
+                        placeholder="再次输入口令"
+                      />
+                    </Field>
+                  </div>
+                  <p className="hint -mt-2">每次打开密鸽都需要输入访问口令，解锁前不会加载本机记录与会话。</p>
                   <Field label="椭圆曲线">
                     <select className={inputCls} value={curve} onChange={(e) => setCurve(e.target.value as CurveId)}>
                       <option value="curve25519">Curve25519（推荐）</option>
                       <option value="p256">NIST P-256（兼容性更好）</option>
                     </select>
                   </Field>
+                  <details className="deploy-details rounded-xl border border-line bg-linen/60 px-3.5 py-2.5">
+                    <summary>更多数据保护（可选）</summary>
+                    <div className="mt-3 flex flex-col gap-3">
+                      <p className="hint">
+                        可额外设置一组备用抹除口令。在锁屏页输入此备用口令时，将立即不可逆地销毁本机私钥、全部消息、联系人与附件文件，且无法恢复。
+                      </p>
+                      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                        <Field label="备用抹除口令（可选）">
+                          <input
+                            type="password"
+                            autoComplete="off"
+                            className={inputCls}
+                            value={wipePass}
+                            onChange={(e) => setWipePass(e.target.value)}
+                            placeholder="至少 6 位，勿与主口令相同"
+                          />
+                        </Field>
+                        <Field label="确认备用抹除口令">
+                          <input
+                            type="password"
+                            autoComplete="off"
+                            className={inputCls}
+                            value={wipePass2}
+                            onChange={(e) => setWipePass2(e.target.value)}
+                            placeholder="再次输入备用口令"
+                          />
+                        </Field>
+                      </div>
+                      <label className="flex cursor-pointer items-center gap-2 text-[13px] text-body">
+                        <input
+                          type="checkbox"
+                          checked={autoWipeOnFailures}
+                          onChange={(e) => setAutoWipeOnFailures(e.target.checked)}
+                        />
+                        连续输错 {DEFAULT_FAILED_WIPE_LIMIT} 次访问口令时自动抹掉本机数据
+                      </label>
+                    </div>
+                  </details>
                 </>
               ) : (
                 <>
-                  <Field label="完整加密备份或 PGP 私钥" hint="密鸽的 JSON 备份包含抗量子密钥。仅导入 PGP 私钥时会生成新的抗量子密钥。">
+                  <div>
+                    <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2">
+                      <label className="field-label mb-0" htmlFor="onboarding-import-key">完整加密备份或 PGP 私钥</label>
+                      <button
+                        type="button"
+                        className={secondaryBtnCls + " min-h-8 px-2.5 py-1 text-xs"}
+                        onClick={() => fileInputRef.current?.click()}
+                      >
+                        <Icon name="upload" size={14} />选择本地文件
+                      </button>
+                      <input
+                        ref={fileInputRef}
+                        type="file"
+                        className="sr-only"
+                        aria-label="选择密钥或备份文件"
+                        accept=".json,.asc,.txt,.key,.pgp"
+                        onChange={onPickImportFile}
+                      />
+                    </div>
+                    {importedFileName && (
+                      <p className="mb-1.5 flex items-center gap-1.5 text-xs text-safe">
+                        <Icon name="check" size={13} />已载入文件：{importedFileName}
+                      </p>
+                    )}
                     <textarea
+                      id="onboarding-import-key"
                       required
                       autoComplete="off"
                       spellCheck={false}
                       className={inputCls + " h-32 resize-none font-mono text-xs"}
                       value={armored}
-                      onChange={(e) => setArmored(e.target.value)}
-                      placeholder="粘贴完整加密备份 JSON 或 PGP 私钥…"
+                      onChange={(e) => {
+                        setArmored(e.target.value);
+                        setImportedFileName("");
+                      }}
+                      placeholder="选择本地 .pigeon.json / .asc 文件，或直接粘贴内容…"
                     />
-                  </Field>
+                    <p className="hint mt-1.5">密鸽的 JSON 备份包含抗量子密钥。仅导入 PGP 私钥时会生成新的抗量子密钥。</p>
+                  </div>
                   <Field label="备份 / 私钥口令" hint="若导入无口令的 PGP 私钥且填写了口令，将为本机私钥与抗量子密钥统一设置该口令">
                     <input
                       type="password"

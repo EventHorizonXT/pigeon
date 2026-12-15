@@ -4,15 +4,26 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { ConfirmDialog, Modal, PigeonIcon } from "../components/common";
 import AddContactModal from "../components/AddContactModal";
+import ChatView from "../components/ChatView";
 import JoinRoomModal from "../components/JoinRoomModal";
 import MessageBubble from "../components/MessageBubble";
+import Onboarding from "../components/Onboarding";
+import SettingsView from "../components/SettingsView";
+import UnlockModal from "../components/UnlockModal";
 import { buildSignedBundle, createKeyring, pqIdentityAnchor, safetyNumberV2 } from "../lib/bundle";
+import { encodeAttachmentMessage } from "../lib/fileTransfer";
 import { generateIdentity, signDetachedWithPrivateKeyB64 } from "../lib/pgp";
-import { copyText } from "../lib/platform";
+import { copyText, loadAttachmentBlobUrl, saveBinaryAttachment } from "../lib/platform";
 import { useStore } from "../lib/store";
 
 vi.mock("../lib/store", () => ({ useStore: vi.fn() }));
-vi.mock("../lib/platform", () => ({ copyText: vi.fn() }));
+vi.mock("../lib/platform", () => ({
+  copyText: vi.fn(),
+  pasteText: vi.fn(),
+  saveTextFile: vi.fn(),
+  saveBinaryAttachment: vi.fn().mockResolvedValue("report.pdf"),
+  loadAttachmentBlobUrl: vi.fn().mockResolvedValue(null),
+}));
 
 function mockStore(fields: Record<string, unknown> = {}) {
   vi.mocked(useStore).mockReturnValue({ toasts: [], ...fields } as unknown as ReturnType<typeof useStore>);
@@ -111,5 +122,232 @@ describe("密鸽交互", () => {
     fireEvent.click(screen.getByText("确认清空"));
     expect((await screen.findByRole("alert")).textContent).toBe("操作失败");
     expect(close).toHaveBeenCalledOnce();
+  });
+
+  it("锁屏门禁页不暴露昵称、邮箱与指纹，并提交解锁口令", async () => {
+    const unlock = vi.fn().mockResolvedValue(undefined);
+    mockStore({
+      identity: {
+        name: "机密代号九号",
+        email: "secret9@example.com",
+        fingerprint: "deadbeef".repeat(5),
+        hasPassphrase: true,
+      },
+      unlock,
+    });
+    const { container } = render(<UnlockModal />);
+    expect(container.textContent).toContain("密鸽已锁定");
+    expect(container.textContent).not.toContain("机密代号九号");
+    expect(container.textContent).not.toContain("secret9@example.com");
+    expect(container.textContent).not.toContain("DEADBEEF");
+    const input = screen.getByLabelText("访问口令");
+    fireEvent.change(input, { target: { value: "my-secret-pass" } });
+    fireEvent.click(screen.getByRole("button", { name: "解锁" }));
+    await waitFor(() => expect(unlock).toHaveBeenCalledWith("my-secret-pass"));
+  });
+
+  it("首次创建身份强制至少 6 位访问口令，导入页支持本地文件选择", async () => {
+    const createIdentity = vi.fn().mockResolvedValue(undefined);
+    const importIdentityFlow = vi.fn().mockResolvedValue(undefined);
+    mockStore({ createIdentity, importIdentityFlow });
+    render(<Onboarding />);
+
+    fireEvent.change(screen.getByLabelText("昵称"), { target: { value: "林晓" } });
+    fireEvent.change(screen.getByLabelText("访问口令（至少 6 位）"), { target: { value: "12345" } });
+    fireEvent.change(screen.getByLabelText("确认访问口令"), { target: { value: "12345" } });
+    fireEvent.click(screen.getByRole("button", { name: "创建身份" }));
+    expect((await screen.findByRole("alert")).textContent).toContain("至少需要 6 位");
+    expect(createIdentity).not.toHaveBeenCalled();
+
+    fireEvent.change(screen.getByLabelText("访问口令（至少 6 位）"), { target: { value: "pass-123456" } });
+    fireEvent.change(screen.getByLabelText("确认访问口令"), { target: { value: "pass-123456" } });
+    fireEvent.click(screen.getByRole("button", { name: "创建身份" }));
+    await waitFor(() => expect(createIdentity).toHaveBeenCalledWith(expect.objectContaining({
+      name: "林晓",
+      passphrase: "pass-123456",
+    })));
+
+    fireEvent.click(screen.getByRole("button", { name: "导入已有身份" }));
+    const fileInput = screen.getByLabelText("选择密钥或备份文件") as HTMLInputElement;
+    const backupFile = new File(['{"kind":"pigeon-full-backup"}'], "backup.pigeon.json", { type: "application/json" });
+    Object.defineProperty(backupFile, "text", { value: () => Promise.resolve('{"kind":"pigeon-full-backup"}') });
+    fireEvent.change(fileInput, { target: { files: [backupFile] } });
+    expect(await screen.findByText(/已载入文件：backup\.pigeon\.json/)).toBeTruthy();
+  });
+
+  it("设置页展示锁定与数据保护且不含敏感字样，可保存备用抹除口令", async () => {
+    const setWipePassphrase = vi.fn().mockResolvedValue(undefined);
+    const setFailedWipeLimit = vi.fn().mockResolvedValue(undefined);
+    const setSetting = vi.fn().mockResolvedValue(undefined);
+    mockStore({
+      identity: {
+        name: "陈默",
+        email: "chenmo@example.com",
+        publicKey: "PUB",
+        privateKey: "PRIV",
+        fingerprint: "a".repeat(40),
+        curve: "curve25519",
+        hasPassphrase: true,
+        createdAt: 1,
+      },
+      settings: { blockSize: 1200, autoLockMins: 0, lockOnBlur: false },
+      wipeProtection: { hasWipePassphrase: false, failedWipeLimit: 0, failedUnlockCount: 0 },
+      unlocked: true,
+      contacts: [],
+      setWipePassphrase,
+      clearWipePassphrase: vi.fn(),
+      setFailedWipeLimit,
+      setSetting,
+      changePass: vi.fn(),
+      wipeData: vi.fn(),
+      toast: vi.fn(),
+      lock: vi.fn(),
+      setView: vi.fn(),
+      pqFpr: "p".repeat(64),
+      pqAnchor: "q".repeat(64),
+      myOrg: null,
+      rotateKeys: vi.fn(),
+      selfRevoke: vi.fn(),
+      revokeContact: vi.fn(),
+      createOrg: vi.fn(),
+      issueCertTo: vi.fn(),
+      exportFullBackup: vi.fn(),
+    });
+    const { container } = render(<SettingsView />);
+    expect(container.textContent).not.toMatch(/胁迫|duress/i);
+    expect(container.textContent).toContain("备用抹除口令");
+    expect(container.textContent).toContain("连续输错自动抹掉数据");
+    expect(container.textContent).toMatch(/v26\.12\.15/);
+
+    fireEvent.click(screen.getByRole("button", { name: "设置备用口令" }));
+    fireEvent.change(screen.getByLabelText("当前访问口令"), { target: { value: "main-pass-1" } });
+    fireEvent.change(screen.getByLabelText("备用抹除口令（至少 6 位）"), { target: { value: "erase-pass-9" } });
+    fireEvent.change(screen.getByLabelText("确认备用抹除口令"), { target: { value: "erase-pass-9" } });
+    fireEvent.click(screen.getByRole("button", { name: "保存备用抹除口令" }));
+    await waitFor(() => expect(setWipePassphrase).toHaveBeenCalledWith("main-pass-1", "erase-pass-9"));
+  });
+
+  it("附件消息渲染进度条、取消与保存按钮，绝不暴露内部前缀", async () => {
+    const cancelFileTransfer = vi.fn();
+    const toast = vi.fn();
+    const body = encodeAttachmentMessage({
+      fileId: "0123456789abcdef0123456789abcdef",
+      name: "季度报告.pdf",
+      mime: "application/pdf",
+      size: 2 * 1024 * 1024,
+      sha256: "abcdef0123456789".repeat(4),
+      totalChunks: 12,
+      caption: "请查收",
+    });
+
+    mockStore({
+      toast,
+      cancelFileTransfer,
+      fileTransfers: {
+        "0123456789abcdef0123456789abcdef": {
+          fileId: "0123456789abcdef0123456789abcdef",
+          name: "季度报告.pdf",
+          mime: "application/pdf",
+          size: 2 * 1024 * 1024,
+          direction: "out",
+          completedChunks: 6,
+          totalChunks: 12,
+          status: "sending",
+        },
+      },
+    });
+    const msg = {
+      id: 9,
+      status: "sending" as const,
+      direction: "out" as const,
+      body,
+      blocks: [],
+      contactId: 1,
+      groupId: null,
+      signatureOk: true,
+      createdAt: 1,
+      msgId: "msg-att",
+      senderFpr: null,
+    };
+    const { container, rerender } = render(<MessageBubble message={msg} />);
+    expect(container.textContent).toContain("季度报告.pdf");
+    expect(container.textContent).toContain("6/12 · 50%");
+    expect(container.textContent).toContain("请查收");
+    expect(container.textContent).not.toContain("__PIGEON_ATTACHMENT_V1__");
+    fireEvent.click(screen.getByRole("button", { name: "取消" }));
+    expect(cancelFileTransfer).toHaveBeenCalledWith("0123456789abcdef0123456789abcdef");
+
+    mockStore({
+      toast,
+      cancelFileTransfer,
+      fileTransfers: {
+        "0123456789abcdef0123456789abcdef": {
+          fileId: "0123456789abcdef0123456789abcdef",
+          name: "季度报告.pdf",
+          mime: "application/pdf",
+          size: 2 * 1024 * 1024,
+          direction: "out",
+          completedChunks: 12,
+          totalChunks: 12,
+          status: "ready",
+        },
+      },
+    });
+    rerender(<MessageBubble message={{ ...msg, status: "sent" }} />);
+    fireEvent.click(screen.getByRole("button", { name: "保存文件" }));
+    await waitFor(() =>
+      expect(saveBinaryAttachment).toHaveBeenCalledWith(
+        "0123456789abcdef0123456789abcdef",
+        "季度报告.pdf",
+        "application/pdf",
+      ),
+    );
+    expect(loadAttachmentBlobUrl).not.toHaveBeenCalled();
+  });
+
+  it("聊天页支持选择任意文件端到端加密发送", async () => {
+    const sendFile = vi.fn().mockResolvedValue({ fileId: "f1" });
+    const contact = {
+      id: 1,
+      name: "周明",
+      publicKey: "PUBKEY",
+      fingerprint: "a".repeat(40),
+      verified: true,
+      createdAt: 1,
+    };
+    mockStore({
+      messages: { "1": [] },
+      partials: [],
+      contacts: [contact],
+      sendMessage: vi.fn(),
+      sendGroupMessage: vi.fn(),
+      sendFile,
+      importOfflineEncryptedFile: vi.fn(),
+      receivePaste: vi.fn(),
+      unlocked: true,
+      relayStatus: "offline",
+      toast: vi.fn(),
+      identity: { fingerprint: "b".repeat(40), revokedAt: null },
+      pqFpr: "p".repeat(64),
+      onlineFprs: [],
+      roomRuntimes: {},
+      endpointForGroup: () => undefined,
+      endpointForContact: () => undefined,
+      endpointsForContact: () => [],
+      reconnectRoomEndpoint: vi.fn(),
+      contactSecurity: () => ({ pqFpr: null, pqAnchor: null, legacy: false, chain: null, revoked: null }),
+      setView: vi.fn(),
+    });
+    render(<ChatView contact={contact} input="附带说明" setInput={vi.fn()} />);
+    const picker = screen.getByLabelText("选择要加密发送的文件") as HTMLInputElement;
+    const f = new File([new Uint8Array([1, 2, 3])], "photo.png", { type: "image/png" });
+    fireEvent.change(picker, { target: { files: [f] } });
+    await waitFor(() =>
+      expect(sendFile).toHaveBeenCalledWith(
+        { contact, group: undefined, preferredEndpointId: undefined },
+        f,
+        { caption: "附带说明" },
+      ),
+    );
   });
 });
