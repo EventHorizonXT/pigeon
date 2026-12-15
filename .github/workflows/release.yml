@@ -18,6 +18,10 @@ on:
         description: "可选发布标签（留空则自动读取 package.json 版本，如 v0.1.0）"
         required: false
         default: ""
+      platforms:
+        description: "可选平台筛选（all 或逗号分隔，如 android,macos）"
+        required: false
+        default: "all"
 
 permissions:
   contents: write
@@ -27,6 +31,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       tag: ${{ steps.meta.outputs.tag }}
+      platforms: ${{ steps.meta.outputs.platforms }}
     steps:
       - uses: actions/checkout@v4
       - id: meta
@@ -39,10 +44,14 @@ jobs:
               VER="$(node -p "require('./package.json').version")"
               TAG="v${VER}"
             fi
+            PLATFORMS="${{ github.event.inputs.platforms }}"
+            [[ -z "$PLATFORMS" ]] && PLATFORMS="all"
           else
             TAG="${{ github.ref_name }}"
+            PLATFORMS="all"
           fi
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "platforms=${PLATFORMS}" >> "$GITHUB_OUTPUT"
 
       - name: 生成发布说明
         run: |
@@ -82,6 +91,7 @@ jobs:
 
   windows:
     needs: prepare-release
+    if: ${{ needs.prepare-release.outputs.platforms == 'all' || contains(format(',{0},', needs.prepare-release.outputs.platforms), ',windows,') }}
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -119,6 +129,7 @@ jobs:
 
   linux:
     needs: prepare-release
+    if: ${{ needs.prepare-release.outputs.platforms == 'all' || contains(format(',{0},', needs.prepare-release.outputs.platforms), ',linux,') }}
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
@@ -167,7 +178,8 @@ jobs:
 
   macos:
     needs: prepare-release
-    runs-on: macos-latest
+    if: ${{ needs.prepare-release.outputs.platforms == 'all' || contains(format(',{0},', needs.prepare-release.outputs.platforms), ',macos,') }}
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -214,20 +226,29 @@ jobs:
 
   android:
     needs: prepare-release
+    if: ${{ needs.prepare-release.outputs.platforms == 'all' || contains(format(',{0},', needs.prepare-release.outputs.platforms), ',android,') }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: 17
-      - uses: android-actions/setup-android@v3
-      - name: 安装 Android SDK 34 与 NDK 26
+      - name: 配置 Android SDK 34 与 NDK 26（使用 runner 内置 sdkmanager）
         run: |
-          yes | sdkmanager --licenses >/dev/null 2>&1 || true
-          sdkmanager "platform-tools" "platforms;android-34" "build-tools;34.0.0" "ndk;26.3.11579264"
-          echo "ANDROID_HOME=${ANDROID_SDK_ROOT}" >> "$GITHUB_ENV"
-          echo "NDK_HOME=${ANDROID_SDK_ROOT}/ndk/26.3.11579264" >> "$GITHUB_ENV"
+          SDK_DIR="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          SDKMANAGER="$(find "${SDK_DIR}/cmdline-tools" -maxdepth 3 -name sdkmanager -type f | sort -V | tail -n 1)"
+          if [[ -z "$SDKMANAGER" ]]; then
+            echo "未在 ${SDK_DIR}/cmdline-tools 找到 sdkmanager" >&2
+            exit 1
+          fi
+          echo "使用 sdkmanager: ${SDKMANAGER}"
+          yes | "$SDKMANAGER" --sdk_root="$SDK_DIR" --licenses >/dev/null 2>&1 || true
+          "$SDKMANAGER" --sdk_root="$SDK_DIR" "platform-tools" "platforms;android-34" "build-tools;34.0.0" "ndk;26.3.11579264"
+          echo "ANDROID_HOME=${SDK_DIR}" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=${SDK_DIR}" >> "$GITHUB_ENV"
+          echo "NDK_HOME=${SDK_DIR}/ndk/26.3.11579264" >> "$GITHUB_ENV"
+          echo "${SDK_DIR}/platform-tools" >> "$GITHUB_PATH"
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android,i686-linux-android
@@ -296,6 +317,7 @@ jobs:
 
   ios:
     needs: prepare-release
+    if: ${{ needs.prepare-release.outputs.platforms == 'all' || contains(format(',{0},', needs.prepare-release.outputs.platforms), ',ios,') }}
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
@@ -353,6 +375,7 @@ jobs:
 
   web-and-harmony:
     needs: prepare-release
+    if: ${{ needs.prepare-release.outputs.platforms == 'all' || contains(format(',{0},', needs.prepare-release.outputs.platforms), ',web-and-harmony,') }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
