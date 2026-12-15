@@ -176,4 +176,35 @@ describe("Web/PWA IndexedDB 持久化存储（P0-1 & P1-13）", () => {
     expect(await webDbInvoke("messages_list", { contactId: contact.id })).toEqual([]);
     expect(await webDbInvoke("settings_get", { key: "blockSize" })).toBeNull();
   });
+
+  it("支持 IndexedDB v2 二进制附件多分片存储、跨片切片读取与 secure_shred_all 彻底清空", async () => {
+    installMockIndexedDB();
+    const fid = "abcdef0123456789abcdef0123456789";
+    const p0 = new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8]);
+    const p1 = new Uint8Array([9, 10, 11, 12, 13]);
+    const enc = (arr: Uint8Array) => btoa(String.fromCharCode(...arr));
+
+    await webDbInvoke("attachment_put_chunk", { fileId: fid, index: 0, dataB64: enc(p0) });
+    await webDbInvoke("attachment_put_chunk", { fileId: fid, index: 1, dataB64: enc(p1) });
+    const size = await webDbInvoke<number>("attachment_assemble", { fileId: fid, totalChunks: 2 });
+    expect(size).toBe(13);
+
+    const info = await webDbInvoke<{ exists: boolean; size: number }>("attachment_info", { fileId: fid });
+    expect(info).toEqual({ exists: true, size: 13 });
+
+    // 跨分片边界读取（offset=6, length=5 -> [7, 8, 9, 10, 11]）
+    const slice = await webDbInvoke<{ dataB64: string; totalSize: number; eof: boolean }>("attachment_read_chunk", {
+      fileId: fid,
+      offset: 6,
+      length: 5,
+    });
+    expect(slice.totalSize).toBe(13);
+    expect(slice.eof).toBe(false);
+    const decoded = Uint8Array.from(atob(slice.dataB64), (c) => c.charCodeAt(0));
+    expect([...decoded]).toEqual([7, 8, 9, 10, 11]);
+
+    // secure_shred_all 彻底擦除附件
+    await webDbInvoke("secure_shred_all");
+    expect(await webDbInvoke("attachment_info", { fileId: fid })).toEqual({ exists: false, size: 0 });
+  });
 });

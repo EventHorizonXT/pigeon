@@ -613,6 +613,349 @@ pub fn write_text_file(path: &str, contents: &str) -> Result<(), String> {
     Ok(())
 }
 
+// ---------- 二进制附件流式存储与安全覆写销毁 ----------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AttachmentInfo {
+    pub exists: bool,
+    pub size: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AttachmentChunkResult {
+    pub data_b64: String,
+    pub total_size: u64,
+    pub eof: bool,
+}
+
+const MAX_IPC_READ_BYTES: u64 = 1_048_576; // 每次 IPC 切片读取上限 1 MiB
+const STREAM_BUF_BYTES: usize = 65_536;
+
+fn validate_file_id(file_id: &str) -> Result<&str, String> {
+    if file_id.len() < 16 || file_id.len() > 64 {
+        return Err("无效的附件 ID 长度".into());
+    }
+    if !file_id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return Err("附件 ID 仅允许小写十六进制字符".into());
+    }
+    Ok(file_id)
+}
+
+fn attachments_root(app_dir: &std::path::Path) -> std::path::PathBuf {
+    app_dir.join("attachments")
+}
+
+fn b64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(((input.len() + 2) / 3) * 4);
+    let mut i = 0;
+    while i + 3 <= input.len() {
+        let n = ((input[i] as u32) << 16) | ((input[i + 1] as u32) << 8) | (input[i + 2] as u32);
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        out.push(TABLE[((n >> 6) & 63) as usize] as char);
+        out.push(TABLE[(n & 63) as usize] as char);
+        i += 3;
+    }
+    let rem = input.len() - i;
+    if rem == 1 {
+        let n = (input[i] as u32) << 16;
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        out.push('=');
+        out.push('=');
+    } else if rem == 2 {
+        let n = ((input[i] as u32) << 16) | ((input[i + 1] as u32) << 8);
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        out.push(TABLE[((n >> 6) & 63) as usize] as char);
+        out.push('=');
+    }
+    out
+}
+
+fn b64_decode(input: &str) -> Result<Vec<u8>, String> {
+    let bytes: Vec<u8> = input
+        .bytes()
+        .filter(|b| !b.is_ascii_whitespace())
+        .collect();
+    if bytes.is_empty() {
+        return Ok(Vec::new());
+    }
+    if bytes.len() % 4 != 0 {
+        return Err("Base64 长度非法".into());
+    }
+    let val = |c: u8| -> Result<u8, String> {
+        match c {
+            b'A'..=b'Z' => Ok(c - b'A'),
+            b'a'..=b'z' => Ok(c - b'a' + 26),
+            b'0'..=b'9' => Ok(c - b'0' + 52),
+            b'+' | b'-' => Ok(62),
+            b'/' | b'_' => Ok(63),
+            _ => Err("Base64 包含非法字符".into()),
+        }
+    };
+    let mut out = Vec::with_capacity((bytes.len() / 4) * 3);
+    for chunk in bytes.chunks_exact(4) {
+        let a = val(chunk[0])?;
+        let b = val(chunk[1])?;
+        let pad2 = chunk[2] == b'=';
+        let pad3 = chunk[3] == b'=';
+        if pad2 && !pad3 {
+            return Err("Base64 填充位非法".into());
+        }
+        let c = if pad2 { 0 } else { val(chunk[2])? };
+        let d = if pad3 { 0 } else { val(chunk[3])? };
+        out.push((a << 2) | (b >> 4));
+        if !pad2 {
+            out.push((b << 4) | (c >> 2));
+        }
+        if !pad3 {
+            out.push((c << 6) | d);
+        }
+    }
+    Ok(out)
+}
+
+fn shred_file(path: &std::path::Path) -> Result<(), String> {
+    use std::io::{Seek, SeekFrom, Write};
+    if !path.is_file() {
+        return Ok(());
+    }
+    if let Ok(meta) = std::fs::metadata(path) {
+        let len = meta.len();
+        if len > 0 {
+            if let Ok(mut f) = std::fs::OpenOptions::new().write(true).open(path) {
+                let mut state: u64 = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos() as u64)
+                    .unwrap_or(0x9e37_79b9_7f4a_7c15)
+                    ^ len.wrapping_mul(0x517c_c1b7_2722_0a95);
+                if state == 0 {
+                    state = 0xa076_1d64_78bd_642f;
+                }
+                let mut buf = vec![0u8; STREAM_BUF_BYTES];
+                let _ = f.seek(SeekFrom::Start(0));
+                let mut rem = len;
+                while rem > 0 {
+                    let take = (rem as usize).min(buf.len());
+                    for byte in &mut buf[..take] {
+                        state ^= state << 13;
+                        state ^= state >> 7;
+                        state ^= state << 17;
+                        *byte = (state & 0xff) as u8;
+                    }
+                    if f.write_all(&buf[..take]).is_err() {
+                        break;
+                    }
+                    rem -= take as u64;
+                }
+                let _ = f.sync_all();
+            }
+        }
+    }
+    std::fs::remove_file(path).map_err(|e| format!("删除附件文件失败: {e}"))
+}
+
+fn shred_dir_recursive(dir: &std::path::Path) -> Result<(), String> {
+    if !dir.exists() {
+        return Ok(());
+    }
+    let entries = std::fs::read_dir(dir).map_err(|e| format!("遍历附件目录失败: {e}"))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("读取目录项失败: {e}"))?;
+        let path = entry.path();
+        if path.is_dir() {
+            shred_dir_recursive(&path)?;
+            let _ = std::fs::remove_dir(&path);
+        } else {
+            shred_file(&path)?;
+        }
+    }
+    Ok(())
+}
+
+pub fn attachment_put_chunk(
+    app_dir: &std::path::Path,
+    file_id: &str,
+    index: u32,
+    data_b64: &str,
+) -> Result<(), String> {
+    use std::io::Write;
+    let fid = validate_file_id(file_id)?;
+    let bytes = b64_decode(data_b64)?;
+    let tmp_dir = attachments_root(app_dir).join(format!(".tmp_{fid}"));
+    std::fs::create_dir_all(&tmp_dir).map_err(|e| format!("创建附件暂存目录失败: {e}"))?;
+    let part_path = tmp_dir.join(format!("{index}.part"));
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(&part_path)
+        .map_err(|e| format!("打开附件分片失败: {e}"))?;
+    f.write_all(&bytes).map_err(|e| format!("写入附件分片失败: {e}"))?;
+    f.sync_all().map_err(|e| format!("落盘附件分片失败: {e}"))?;
+    Ok(())
+}
+
+pub fn attachment_assemble(
+    app_dir: &std::path::Path,
+    file_id: &str,
+    total_chunks: u32,
+) -> Result<u64, String> {
+    use std::io::{Read, Write};
+    let fid = validate_file_id(file_id)?;
+    if total_chunks == 0 || total_chunks > 1_000_000 {
+        return Err("无效的附件分片总数".into());
+    }
+    let root = attachments_root(app_dir);
+    let tmp_dir = root.join(format!(".tmp_{fid}"));
+    let staging = root.join(format!("{fid}.bin.assembling"));
+    let final_path = root.join(format!("{fid}.bin"));
+
+    std::fs::create_dir_all(&root).map_err(|e| format!("创建附件目录失败: {e}"))?;
+    let mut out = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(&staging)
+        .map_err(|e| format!("创建合并文件失败: {e}"))?;
+    let mut buf = vec![0u8; STREAM_BUF_BYTES];
+    let mut total_bytes: u64 = 0;
+
+    for idx in 0..total_chunks {
+        let part_path = tmp_dir.join(format!("{idx}.part"));
+        let mut part = std::fs::File::open(&part_path).map_err(|_| {
+            let _ = std::fs::remove_file(&staging);
+            format!("缺少附件分片 #{idx}")
+        })?;
+        loop {
+            let n = part.read(&mut buf).map_err(|e| format!("读取分片 #{idx} 失败: {e}"))?;
+            if n == 0 {
+                break;
+            }
+            out.write_all(&buf[..n]).map_err(|e| format!("合并写入失败: {e}"))?;
+            total_bytes += n as u64;
+        }
+    }
+    out.sync_all().map_err(|e| format!("合并落盘失败: {e}"))?;
+    drop(out);
+
+    std::fs::rename(&staging, &final_path).map_err(|e| format!("重命名附件失败: {e}"))?;
+    let _ = shred_dir_recursive(&tmp_dir);
+    let _ = std::fs::remove_dir(&tmp_dir);
+    Ok(total_bytes)
+}
+
+pub fn attachment_info(app_dir: &std::path::Path, file_id: &str) -> Result<AttachmentInfo, String> {
+    let fid = validate_file_id(file_id)?;
+    let path = attachments_root(app_dir).join(format!("{fid}.bin"));
+    match std::fs::metadata(&path) {
+        Ok(m) if m.is_file() => Ok(AttachmentInfo { exists: true, size: m.len() }),
+        _ => Ok(AttachmentInfo { exists: false, size: 0 }),
+    }
+}
+
+pub fn attachment_read_chunk(
+    app_dir: &std::path::Path,
+    file_id: &str,
+    offset: u64,
+    length: u64,
+) -> Result<AttachmentChunkResult, String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let fid = validate_file_id(file_id)?;
+    let path = attachments_root(app_dir).join(format!("{fid}.bin"));
+    let mut file = std::fs::File::open(&path).map_err(|_| "附件文件不存在或已被清理".to_string())?;
+    let total_size = file.metadata().map_err(|e| format!("读取附件元信息失败: {e}"))?.len();
+    if offset >= total_size {
+        return Ok(AttachmentChunkResult {
+            data_b64: String::new(),
+            total_size,
+            eof: true,
+        });
+    }
+    let want = length.clamp(1, MAX_IPC_READ_BYTES).min(total_size - offset) as usize;
+    file.seek(SeekFrom::Start(offset)).map_err(|e| format!("定位附件偏移失败: {e}"))?;
+    let mut buf = vec![0u8; want];
+    file.read_exact(&mut buf).map_err(|e| format!("读取附件切片失败: {e}"))?;
+    let next_offset = offset + (buf.len() as u64);
+    Ok(AttachmentChunkResult {
+        data_b64: b64_encode(&buf),
+        total_size,
+        eof: next_offset >= total_size,
+    })
+}
+
+pub fn attachment_save_to_path(
+    app_dir: &std::path::Path,
+    file_id: &str,
+    dest_path: &str,
+) -> Result<u64, String> {
+    use std::io::{Read, Write};
+    let fid = validate_file_id(file_id)?;
+    let resolved = normalize_fs_path(dest_path);
+    if resolved.is_empty() {
+        return Err("导出文件路径为空".into());
+    }
+    let src_path = attachments_root(app_dir).join(format!("{fid}.bin"));
+    let mut src = std::fs::File::open(&src_path).map_err(|_| "本地附件文件不存在".to_string())?;
+    let expected = src.metadata().map_err(|e| format!("读取附件大小失败: {e}"))?.len();
+    let mut dst = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(&resolved)
+        .map_err(|e| format!("无法创建目标文件 ({resolved}): {e}"))?;
+    let mut buf = vec![0u8; STREAM_BUF_BYTES];
+    let mut written: u64 = 0;
+    loop {
+        let n = src.read(&mut buf).map_err(|e| format!("读取附件流失败: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        dst.write_all(&buf[..n]).map_err(|e| format!("写入导出文件失败: {e}"))?;
+        written += n as u64;
+    }
+    dst.sync_all().map_err(|e| format!("刷新导出文件失败: {e}"))?;
+    if written != expected {
+        return Err(format!("导出校验失败：预期 {expected} 字节，实际 {written} 字节"));
+    }
+    Ok(written)
+}
+
+pub fn attachment_delete(app_dir: &std::path::Path, file_id: &str) -> Result<(), String> {
+    let fid = validate_file_id(file_id)?;
+    let root = attachments_root(app_dir);
+    let bin = root.join(format!("{fid}.bin"));
+    let _ = shred_file(&bin);
+    let tmp_dir = root.join(format!(".tmp_{fid}"));
+    let _ = shred_dir_recursive(&tmp_dir);
+    let _ = std::fs::remove_dir(&tmp_dir);
+    Ok(())
+}
+
+/// 不可逆加密销毁：先覆盖敏感字段、删除全部记录、覆写并删空所有附件，最后执行 secure_delete + VACUUM
+pub fn secure_shred_all(conn: &Connection, app_dir: &std::path::Path) -> Result<(), String> {
+    let noise = "0".repeat(4096);
+    conn.execute_batch("PRAGMA secure_delete = ON;").map_err(|e| e.to_string())?;
+    conn.execute("UPDATE identity SET private_key = ?1, pq_keys = ?1, public_key = ''", params![noise])
+        .map_err(|e| e.to_string())?;
+    conn.execute("UPDATE messages SET body = '', blocks = '[]'", [])
+        .map_err(|e| e.to_string())?;
+    conn.execute("UPDATE partial_messages SET received = '{}'", [])
+        .map_err(|e| e.to_string())?;
+    conn.execute("UPDATE settings SET value = ''", [])
+        .map_err(|e| e.to_string())?;
+    wipe_all(conn)?;
+    conn.execute_batch("VACUUM;").map_err(|e| e.to_string())?;
+    let att_root = attachments_root(app_dir);
+    shred_dir_recursive(&att_root)?;
+    let _ = std::fs::remove_dir(&att_root);
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -809,5 +1152,78 @@ mod tests {
         write_text_file(&encoded, content).unwrap();
         assert_eq!(std::fs::read_to_string(&raw_path).unwrap(), content);
         let _ = std::fs::remove_file(&raw_path);
+    }
+
+    #[test]
+    fn attachment_streaming_and_secure_shred() {
+        let dir = std::env::temp_dir().join(format!(
+            "pigeon-att-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let conn = open(&dir.join("test.db")).unwrap();
+
+        // 拒绝路径穿越 ID
+        assert!(attachment_put_chunk(&dir, "../evil", 0, "AA==").is_err());
+        assert!(attachment_put_chunk(&dir, "short", 0, "AA==").is_err());
+
+        // 多分片流式组装与读取
+        let fid = "0123456789abcdef0123456789abcdef";
+        let part0 = vec![0x42u8; 3000];
+        let part1 = b"pigeon-tail-payload-2026".to_vec();
+        let mut expected = part0.clone();
+        expected.extend_from_slice(&part1);
+
+        attachment_put_chunk(&dir, fid, 0, &b64_encode(&part0)).unwrap();
+        attachment_put_chunk(&dir, fid, 1, &b64_encode(&part1)).unwrap();
+        let assembled_len = attachment_assemble(&dir, fid, 2).unwrap();
+        assert_eq!(assembled_len, expected.len() as u64);
+
+        let info = attachment_info(&dir, fid).unwrap();
+        assert!(info.exists);
+        assert_eq!(info.size, expected.len() as u64);
+
+        // 分段切片读取并还原
+        let c0 = attachment_read_chunk(&dir, fid, 0, 2000).unwrap();
+        assert!(!c0.eof);
+        let c1 = attachment_read_chunk(&dir, fid, 2000, 5000).unwrap();
+        assert!(c1.eof);
+        let mut reconstructed = b64_decode(&c0.data_b64).unwrap();
+        reconstructed.extend_from_slice(&b64_decode(&c1.data_b64).unwrap());
+        assert_eq!(reconstructed, expected);
+
+        // 流式保存到目标路径
+        let export_path = dir.join("exported.bin");
+        let saved_len = attachment_save_to_path(&dir, fid, &export_path.to_string_lossy()).unwrap();
+        assert_eq!(saved_len, expected.len() as u64);
+        assert_eq!(std::fs::read(&export_path).unwrap(), expected);
+
+        // 写入敏感身份后执行 secure_shred_all：库空 + 附件覆写删除
+        identity_save(
+            &conn,
+            &Identity {
+                name: "Secret".into(),
+                email: "".into(),
+                public_key: "PUB".into(),
+                private_key: "TOP-SECRET-PRIV-KEY-CONTENT".into(),
+                fingerprint: "a".repeat(40),
+                curve: "curve25519".into(),
+                has_passphrase: true,
+                pq_keys: Some("PQ-SECRET-KEYRING".into()),
+                revoked_at: None,
+                created_at: 1,
+            },
+        )
+        .unwrap();
+        secure_shred_all(&conn, &dir).unwrap();
+        assert!(identity_get(&conn).unwrap().is_none());
+        assert!(!attachment_info(&dir, fid).unwrap().exists);
+        let raw_db = std::fs::read(dir.join("test.db")).unwrap();
+        assert!(!raw_db.windows(16).any(|w| w == b"TOP-SECRET-PRIV-"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

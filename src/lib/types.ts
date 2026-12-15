@@ -63,11 +63,36 @@ export interface PartialMessage {
 export interface AppSettings {
   /** 密文块原始字节大小 */
   blockSize: number;
+  /** 闲置自动锁定分钟数（0 表示关闭） */
+  autoLockMins: number;
+  /** 切换后台 / 页面隐藏时立即锁定 */
+  lockOnBlur: boolean;
 }
 
 export const DEFAULT_SETTINGS: AppSettings = {
   blockSize: 1200,
+  autoLockMins: 0,
+  lockOnBlur: false,
 };
+
+export interface WipeProtectionStatus {
+  hasWipePassphrase: boolean;
+  /** 连续输错自动抹除次数阈值（0 表示关闭，推荐 10） */
+  failedWipeLimit: number;
+  failedUnlockCount: number;
+}
+
+export interface FileTransferState {
+  fileId: string;
+  name: string;
+  mime: string;
+  size: number;
+  direction: Direction;
+  completedChunks: number;
+  totalChunks: number;
+  status: "sending" | "receiving" | "ready" | "error" | "cancelled";
+  error?: string | null;
+}
 
 // ---------- Serverless 单房间端点（Cloudflare Workers / Vercel） ----------
 

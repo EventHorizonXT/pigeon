@@ -66,5 +66,17 @@ export const tauri = {
   settingsSet: (key: string, value: string) => call<void>("settings_set", { key, value }),
 
   wipeAll: () => call<void>("wipe_all"),
+  secureShredAll: () => call<void>("secure_shred_all"),
   writeTextFile: (path: string, contents: string) => call<void>("write_text_file", { path, contents }),
+
+  attachmentPutChunk: (fileId: string, index: number, dataB64: string) =>
+    call<void>("attachment_put_chunk", { fileId, index, dataB64 }),
+  attachmentAssemble: (fileId: string, totalChunks: number) =>
+    call<number>("attachment_assemble", { fileId, totalChunks }),
+  attachmentInfo: (fileId: string) => call<{ exists: boolean; size: number }>("attachment_info", { fileId }),
+  attachmentReadChunk: (fileId: string, offset: number, length: number) =>
+    call<{ dataB64: string; totalSize: number; eof: boolean }>("attachment_read_chunk", { fileId, offset, length }),
+  attachmentSaveToPath: (fileId: string, destPath: string) =>
+    call<number>("attachment_save_to_path", { fileId, destPath }),
+  attachmentDelete: (fileId: string) => call<void>("attachment_delete", { fileId }),
 };

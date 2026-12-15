@@ -3,13 +3,48 @@
 import type { Contact, Group, Identity, Message, PartialMessage } from "./types";
 
 const DB_NAME = "pigeon-secure-db-v1";
-const DB_VERSION = 1;
+const DB_VERSION = 2;
 
 const STORE_META = "meta";
 const STORE_CONTACTS = "contacts";
 const STORE_GROUPS = "groups";
 const STORE_MESSAGES = "messages";
 const STORE_PARTIALS = "partials";
+const STORE_ATTACHMENTS = "attachments";
+const STORE_ATTACHMENT_CHUNKS = "attachment_chunks";
+
+interface WebAttachmentMeta {
+  fileId: string;
+  totalChunks: number;
+  chunkSizes: number[];
+  size: number;
+  createdAt: number;
+}
+
+function validateFileId(raw: unknown): string {
+  const fid = String(raw ?? "");
+  if (!/^[0-9a-f]{16,64}$/.test(fid)) {
+    throw new Error("无效的附件 ID");
+  }
+  return fid;
+}
+
+function bytesToB64(bytes: Uint8Array): string {
+  let bin = "";
+  for (let i = 0; i < bytes.length; i += 0x8000) {
+    bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  }
+  return btoa(bin);
+}
+
+function b64ToBytes(raw: string): Uint8Array {
+  const clean = raw.replace(/\s+/g, "");
+  if (!clean) return new Uint8Array(0);
+  const bin = atob(clean);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
 
 let dbPromise: Promise<IDBDatabase> | null = null;
 
@@ -39,6 +74,12 @@ function openDb(): Promise<IDBDatabase> {
         }
         if (!db.objectStoreNames.contains(STORE_PARTIALS)) {
           db.createObjectStore(STORE_PARTIALS, { keyPath: "msgId" });
+        }
+        if (!db.objectStoreNames.contains(STORE_ATTACHMENTS)) {
+          db.createObjectStore(STORE_ATTACHMENTS, { keyPath: "fileId" });
+        }
+        if (!db.objectStoreNames.contains(STORE_ATTACHMENT_CHUNKS)) {
+          db.createObjectStore(STORE_ATTACHMENT_CHUNKS);
         }
       };
       req.onsuccess = () => resolve(req.result);
@@ -259,21 +300,147 @@ export async function webDbInvoke<T>(cmd: string, args: Record<string, unknown> 
       });
       return null as unknown as T;
     }
-    case "wipe_all": {
-      await runTx([STORE_META, STORE_CONTACTS, STORE_GROUPS, STORE_MESSAGES, STORE_PARTIALS], "readwrite", async (tx) => {
-        await Promise.all([
-          reqPromise(tx.objectStore(STORE_META).clear()),
-          reqPromise(tx.objectStore(STORE_CONTACTS).clear()),
-          reqPromise(tx.objectStore(STORE_GROUPS).clear()),
-          reqPromise(tx.objectStore(STORE_MESSAGES).clear()),
-          reqPromise(tx.objectStore(STORE_PARTIALS).clear()),
-        ]);
+    case "wipe_all":
+    case "secure_shred_all": {
+      await runTx(
+        [
+          STORE_META,
+          STORE_CONTACTS,
+          STORE_GROUPS,
+          STORE_MESSAGES,
+          STORE_PARTIALS,
+          STORE_ATTACHMENTS,
+          STORE_ATTACHMENT_CHUNKS,
+        ],
+        "readwrite",
+        async (tx) => {
+          await Promise.all([
+            reqPromise(tx.objectStore(STORE_META).clear()),
+            reqPromise(tx.objectStore(STORE_CONTACTS).clear()),
+            reqPromise(tx.objectStore(STORE_GROUPS).clear()),
+            reqPromise(tx.objectStore(STORE_MESSAGES).clear()),
+            reqPromise(tx.objectStore(STORE_PARTIALS).clear()),
+            reqPromise(tx.objectStore(STORE_ATTACHMENTS).clear()),
+            reqPromise(tx.objectStore(STORE_ATTACHMENT_CHUNKS).clear()),
+          ]);
+        },
+      );
+      return null as unknown as T;
+    }
+    case "attachment_put_chunk": {
+      const fid = validateFileId(args.fileId);
+      const index = Number(args.index);
+      if (!Number.isInteger(index) || index < 0) throw new Error("无效的分片序号");
+      const bytes = b64ToBytes(String(args.dataB64 ?? ""));
+      await runTx([STORE_ATTACHMENT_CHUNKS], "readwrite", async (tx) => {
+        await reqPromise(tx.objectStore(STORE_ATTACHMENT_CHUNKS).put(bytes, `${fid}:${index}`));
       });
       return null as unknown as T;
     }
+    case "attachment_assemble": {
+      const fid = validateFileId(args.fileId);
+      const totalChunks = Number(args.totalChunks);
+      if (!Number.isInteger(totalChunks) || totalChunks <= 0) throw new Error("无效的分片总数");
+      const totalSize = await runTx([STORE_ATTACHMENTS, STORE_ATTACHMENT_CHUNKS], "readwrite", async (tx) => {
+        const chunkStore = tx.objectStore(STORE_ATTACHMENT_CHUNKS);
+        const chunkSizes: number[] = [];
+        let sum = 0;
+        for (let i = 0; i < totalChunks; i++) {
+          const part = await reqPromise<Uint8Array | undefined>(chunkStore.get(`${fid}:${i}`));
+          if (!part) throw new Error(`缺少附件分片 #${i}`);
+          const len = part.byteLength;
+          chunkSizes.push(len);
+          sum += len;
+        }
+        const meta: WebAttachmentMeta = {
+          fileId: fid,
+          totalChunks,
+          chunkSizes,
+          size: sum,
+          createdAt: Date.now(),
+        };
+        await reqPromise(tx.objectStore(STORE_ATTACHMENTS).put(meta));
+        return sum;
+      });
+      return totalSize as unknown as T;
+    }
+    case "attachment_info": {
+      const fid = validateFileId(args.fileId);
+      const meta = await runTx([STORE_ATTACHMENTS], "readonly", (tx) =>
+        reqPromise<WebAttachmentMeta | undefined>(tx.objectStore(STORE_ATTACHMENTS).get(fid)),
+      );
+      return (meta ? { exists: true, size: meta.size } : { exists: false, size: 0 }) as unknown as T;
+    }
+    case "attachment_read_chunk": {
+      const fid = validateFileId(args.fileId);
+      const offset = Math.max(0, Number(args.offset ?? 0));
+      const length = Math.min(1_048_576, Math.max(1, Number(args.length ?? 262_144)));
+      const result = await runTx([STORE_ATTACHMENTS, STORE_ATTACHMENT_CHUNKS], "readonly", async (tx) => {
+        const meta = await reqPromise<WebAttachmentMeta | undefined>(tx.objectStore(STORE_ATTACHMENTS).get(fid));
+        if (!meta) throw new Error("附件文件不存在或已被清理");
+        if (offset >= meta.size) {
+          return { dataB64: "", totalSize: meta.size, eof: true };
+        }
+        const want = Math.min(length, meta.size - offset);
+        const out = new Uint8Array(want);
+        const chunkStore = tx.objectStore(STORE_ATTACHMENT_CHUNKS);
+        let cursor = 0;
+        let written = 0;
+        for (let i = 0; i < meta.totalChunks && written < want; i++) {
+          const sz = meta.chunkSizes[i] ?? 0;
+          const chunkEnd = cursor + sz;
+          if (chunkEnd > offset && cursor < offset + want) {
+            const part = await reqPromise<Uint8Array | undefined>(chunkStore.get(`${fid}:${i}`));
+            if (!part) throw new Error(`附件分片 #${i} 丢失`);
+            const startInChunk = Math.max(0, offset - cursor);
+            const endInChunk = Math.min(sz, offset + want - cursor);
+            out.set(part.subarray(startInChunk, endInChunk), written);
+            written += endInChunk - startInChunk;
+          }
+          cursor = chunkEnd;
+        }
+        return {
+          dataB64: bytesToB64(out.subarray(0, written)),
+          totalSize: meta.size,
+          eof: offset + written >= meta.size,
+        };
+      });
+      return result as unknown as T;
+    }
+    case "attachment_delete": {
+      const fid = validateFileId(args.fileId);
+      await runTx([STORE_ATTACHMENTS, STORE_ATTACHMENT_CHUNKS], "readwrite", async (tx) => {
+        const meta = await reqPromise<WebAttachmentMeta | undefined>(tx.objectStore(STORE_ATTACHMENTS).get(fid));
+        await reqPromise(tx.objectStore(STORE_ATTACHMENTS).delete(fid));
+        const chunkStore = tx.objectStore(STORE_ATTACHMENT_CHUNKS);
+        const count = meta?.totalChunks ?? 0;
+        for (let i = 0; i < count; i++) {
+          await reqPromise(chunkStore.delete(`${fid}:${i}`));
+        }
+      });
+      return null as unknown as T;
+    }
+    case "attachment_save_to_path":
     case "write_text_file":
       throw new Error("Web 环境请通过浏览器下载导出文件");
     default:
       throw new Error(`未知 Web 存储命令: ${cmd}`);
   }
+}
+
+/** 仅在 Web/PWA 环境按需构造附件 Blob（供预览与下载） */
+export async function getWebAttachmentBlob(fileId: string, mime = "application/octet-stream"): Promise<Blob | null> {
+  const fid = validateFileId(fileId);
+  return runTx([STORE_ATTACHMENTS, STORE_ATTACHMENT_CHUNKS], "readonly", async (tx) => {
+    const meta = await reqPromise<WebAttachmentMeta | undefined>(tx.objectStore(STORE_ATTACHMENTS).get(fid));
+    if (!meta) return null;
+    const chunkStore = tx.objectStore(STORE_ATTACHMENT_CHUNKS);
+    const parts: BlobPart[] = [];
+    for (let i = 0; i < meta.totalChunks; i++) {
+      const part = await reqPromise<Uint8Array | undefined>(chunkStore.get(`${fid}:${i}`));
+      if (!part) throw new Error(`附件分片 #${i} 丢失`);
+      parts.push(part as unknown as BlobPart);
+    }
+    return new Blob(parts, { type: mime || "application/octet-stream" });
+  });
 }

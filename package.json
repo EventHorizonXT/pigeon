@@ -1,7 +1,7 @@
 {
   "name": "pigeon",
   "private": true,
-  "version": "0.1.0",
+  "version": "26.12.15",
   "type": "module",
   "scripts": {
     "dev": "vite",
@@ -9,7 +9,9 @@
     "preview": "vite preview",
     "test": "vitest run",
     "typecheck": "tsc --noEmit",
-    "tauri": "tauri"
+    "tauri": "tauri",
+    "version:bump": "node scripts/bump-version.mjs",
+    "version:security": "node scripts/bump-version.mjs --security"
   },
   "dependencies": {
     "@noble/ciphers": "^2.4.0",

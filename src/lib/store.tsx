@@ -5,6 +5,7 @@ import {
   DEFAULT_SETTINGS,
   type AppSettings,
   type Contact,
+  type FileTransferState,
   type Group,
   type Identity,
   type Message,
@@ -12,8 +13,41 @@ import {
   type RoomEndpoint,
   type RoomEndpointRuntime,
   type RoomHealthInfo,
+  type WipeProtectionStatus,
 } from "./types";
+import { sha256 as nobleSha256 } from "@noble/hashes/sha2.js";
 import * as pgp from "./pgp";
+import {
+  FILE_CHUNK_SIZE,
+  NET_FILE_BLOCK_SIZE,
+  buildOfflineCipherFile,
+  decryptFileChunk,
+  encodeAttachmentMessage,
+  encryptFileChunk,
+  generateFileId,
+  generateFileKey,
+  hashSourceStreaming,
+  parseFileControlPayload,
+  parseOfflineCipherFile,
+  readSliceBytes,
+  sanitizeFileName,
+  sourceByteLength,
+  totalChunksForSize,
+  type FileChunkPayload,
+  type FileManifestPayload,
+} from "./fileTransfer";
+import {
+  FAILED_UNLOCK_COUNT_KEY,
+  FAILED_WIPE_LIMIT_KEY,
+  WIPE_VERIFIER_KEY,
+  createWipeVerifier,
+  parseFailedUnlockCount,
+  parseFailedWipeLimit,
+  parseWipeVerifier,
+  verifyWipePassphrase,
+} from "./wipeProtection";
+import { generateMundaneWorkspaceSeed } from "./decoyTemplates";
+import { saveBinaryBlob } from "./platform";
 import {
   assemble,
   base64ToBytes,
@@ -39,6 +73,7 @@ import {
   pqIdentityAnchor,
   protectKeyring,
   rotateKeyring,
+  toHex,
   unb64,
   unprotectKeyring,
   verifyBundleIntegrity,
@@ -171,11 +206,34 @@ interface StoreValue {
   toast: (text: string, kind?: Toast["kind"]) => void;
   refresh: () => Promise<void>;
 
-  createIdentity: (opts: { name: string; email: string; passphrase: string; curve: pgp.CurveId }) => Promise<void>;
+  createIdentity: (opts: {
+    name: string;
+    email: string;
+    passphrase: string;
+    curve: pgp.CurveId;
+    wipePassphrase?: string;
+    failedWipeLimit?: number;
+  }) => Promise<void>;
   importIdentityFlow: (armored: string, passphrase: string) => Promise<void>;
   unlock: (passphrase: string) => Promise<void>;
   lock: () => void;
   changePass: (oldPass: string, newPass: string) => Promise<void>;
+
+  /* 锁定与数据保护（抹除口令 + 连续输错自动抹除） */
+  wipeProtection: WipeProtectionStatus;
+  setWipePassphrase: (mainPassphrase: string, newWipePassphrase: string) => Promise<void>;
+  clearWipePassphrase: (mainPassphrase: string) => Promise<void>;
+  setFailedWipeLimit: (mainPassphrase: string, limit: number) => Promise<void>;
+
+  /* 无限大小分片端到端加密文件/图片传输（PigeonFile v1） */
+  fileTransfers: Record<string, FileTransferState>;
+  sendFile: (
+    target: { contact?: Contact; group?: Group; preferredEndpointId?: string },
+    file: File | { name: string; type?: string; data: Blob | Uint8Array },
+    opts?: { caption?: string; autoDownloadOffline?: boolean },
+  ) => Promise<{ fileId: string; offlineBlob?: Blob; offlineFileName?: string }>;
+  cancelFileTransfer: (fileId: string) => void;
+  importOfflineEncryptedFile: (rawOrFile: File | string, contextContactId: number | null) => Promise<void>;
 
   addContactFromKey: (
     armored: string,
@@ -200,7 +258,7 @@ interface StoreValue {
   addGroupMember: (groupId: string, contactId: number) => Promise<void>;
   leaveGroup: (groupId: string, opts?: RemoveRoomOptions) => Promise<void>;
 
-  setSetting: (key: keyof AppSettings, value: number | string) => Promise<void>;
+  setSetting: (key: keyof AppSettings, value: number | string | boolean) => Promise<void>;
   wipeData: () => Promise<void>;
 }
 
@@ -274,16 +332,55 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory }: StoreP
 
   const [roomEndpoints, setRoomEndpoints] = useState<RoomEndpoint[]>([]);
   const [roomRuntimes, setRoomRuntimes] = useState<Record<string, RoomEndpointRuntime>>({});
+  const [wipeProtection, setWipeProtection] = useState<WipeProtectionStatus>({
+    hasWipePassphrase: false,
+    failedWipeLimit: 0,
+    failedUnlockCount: 0,
+  });
+  const [fileTransfers, setFileTransfers] = useState<Record<string, FileTransferState>>({});
 
   const toastSeq = useRef(0);
   const relayClientRef = useRef<RelayClient | null>(null);
   const endpointManagerRef = useRef<EndpointManager | null>(null);
   const sentAcksRef = useRef<Map<string, PendingAck>>(new Map());
+  const packetAckWaitersRef = useRef<
+    Map<
+      string,
+      {
+        resolve: (status: Message["status"]) => void;
+        reject: (err: Error) => void;
+        timer: ReturnType<typeof setTimeout>;
+      }
+    >
+  >(new Map());
   const presenceTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const startupTimersRef = useRef<Array<ReturnType<typeof setTimeout>>>([]);
   const pqRef = useRef<PqKeyring | null>(null);
   const bundlePgpSigRef = useRef<{ cacheKey: string; sig: string } | null>(null);
   const sessionPassRef = useRef<string>("");
+  const wipeVerifierRawRef = useRef<string | null>(null);
+  const wipeProtectionRef = useRef<WipeProtectionStatus>({
+    hasWipePassphrase: false,
+    failedWipeLimit: 0,
+    failedUnlockCount: 0,
+  });
+  wipeProtectionRef.current = wipeProtection;
+  const fileAbortersRef = useRef<Map<string, AbortController>>(new Map());
+  const processedControlIdsRef = useRef<Set<string>>(new Set());
+  const incomingFilesRef = useRef<
+    Map<
+      string,
+      {
+        manifest: FileManifestPayload;
+        senderFpr: string;
+        receivedIndices: Set<number>;
+        msgId: number;
+        msgKey: string;
+        finalizing?: boolean;
+      }
+    >
+  >(new Map());
+  const incomingOutOfOrderRef = useRef<Map<string, FileChunkPayload[]>>(new Map());
   const pendingAddsRef = useRef<Map<string, Promise<Contact>>>(new Map());
   const [myCerts, setMyCerts] = useState<Cert[]>([]);
   const [myRevocations, setMyRevocations] = useState<Revocation[]>([]);
@@ -318,6 +415,11 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory }: StoreP
       clearTimeout(p.timer);
     }
     sentAcksRef.current.clear();
+    for (const w of packetAckWaitersRef.current.values()) {
+      clearTimeout(w.timer);
+      w.reject(new Error("连接已断开或锁定"));
+    }
+    packetAckWaitersRef.current.clear();
   }, []);
 
   const clearStartupTimers = useCallback(() => {
@@ -351,6 +453,16 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory }: StoreP
 
   const settlePendingAck = useCallback(
     (msgId: string, status: Message["status"]) => {
+      const waiter = packetAckWaitersRef.current.get(msgId);
+      if (waiter) {
+        clearTimeout(waiter.timer);
+        packetAckWaitersRef.current.delete(msgId);
+        if (status === "failed") {
+          waiter.reject(new Error("服务端拒绝或投递失败（可能是离线队列已满或网络中断）"));
+        } else {
+          waiter.resolve(status);
+        }
+      }
       const target = sentAcksRef.current.get(msgId);
       if (!target) return;
       clearTimeout(target.timer);
@@ -769,6 +881,90 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory }: StoreP
 
   // ---------- 接收与严格验签管线 ----------
 
+  const updateFileTransfer = useCallback((fileId: string, patch: Partial<FileTransferState> & { initial?: FileTransferState }) => {
+    setFileTransfers((prev) => {
+      const cur = prev[fileId] ?? patch.initial;
+      if (!cur) return prev;
+      const { initial: _drop, ...rest } = patch;
+      return { ...prev, [fileId]: { ...cur, ...rest } };
+    });
+  }, []);
+
+  const verifyAssembledFileSha = useCallback(async (fileId: string, expectedSha: string): Promise<boolean> => {
+    const info = await tauri.attachmentInfo(fileId);
+    if (!info.exists) return false;
+    const hasher = nobleSha256.create();
+    let offset = 0;
+    while (offset < info.size) {
+      const res = await tauri.attachmentReadChunk(fileId, offset, 512 * 1024);
+      const bytes = res.dataB64 ? unb64(res.dataB64) : new Uint8Array(0);
+      if (bytes.byteLength > 0) hasher.update(bytes);
+      offset += bytes.byteLength;
+      if (res.eof || bytes.byteLength === 0) break;
+    }
+    return toHex(hasher.digest()) === expectedSha.toLowerCase();
+  }, []);
+
+  const processIncomingFileChunk = useCallback(
+    async (
+      state: {
+        manifest: FileManifestPayload;
+        senderFpr: string;
+        receivedIndices: Set<number>;
+        msgId: number;
+        msgKey: string;
+        finalizing?: boolean;
+      },
+      chunk: FileChunkPayload,
+    ) => {
+      const { manifest } = state;
+      if (chunk.totalChunks !== manifest.totalChunks || chunk.idx < 0 || chunk.idx >= manifest.totalChunks) {
+        throw new Error("文件分片索引与清单不匹配");
+      }
+      if (state.receivedIndices.has(chunk.idx)) return;
+      const plain = decryptFileChunk({
+        fileKey: unb64(manifest.fileKeyB64),
+        fileId: manifest.fileId,
+        idx: chunk.idx,
+        totalChunks: manifest.totalChunks,
+        fileSha256: manifest.sha256,
+        nonceB64: chunk.nonceB64,
+        ctB64: chunk.ctB64,
+      });
+      await tauri.attachmentPutChunk(manifest.fileId, chunk.idx, bytesToBase64(plain));
+      state.receivedIndices.add(chunk.idx);
+      const doneCount = state.receivedIndices.size;
+
+      updateFileTransfer(manifest.fileId, {
+        completedChunks: doneCount,
+        status: doneCount >= manifest.totalChunks ? "receiving" : "receiving",
+      });
+
+      if (doneCount >= manifest.totalChunks && !state.finalizing) {
+        state.finalizing = true;
+        try {
+          await tauri.attachmentAssemble(manifest.fileId, manifest.totalChunks);
+          const shaOk = await verifyAssembledFileSha(manifest.fileId, manifest.sha256);
+          if (!shaOk) {
+            await tauri.attachmentDelete(manifest.fileId).catch(() => {});
+            updateFileTransfer(manifest.fileId, { status: "error", error: "文件完整性校验失败（SHA-256 不一致）" });
+            throw new Error("文件完整性校验失败（SHA-256 不一致）");
+          }
+          incomingFilesRef.current.delete(manifest.fileId);
+          updateFileTransfer(manifest.fileId, {
+            completedChunks: manifest.totalChunks,
+            status: "ready",
+            error: null,
+          });
+        } catch (err) {
+          state.finalizing = false;
+          throw err;
+        }
+      }
+    },
+    [updateFileTransfer, verifyAssembledFileSha],
+  );
+
   const receivePasteInternal = useCallback(
     async (
       text: string,
@@ -804,7 +1000,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory }: StoreP
       }
 
       for (const [msgId, group] of groupsMap) {
-        if (await tauri.messageExists(msgId)) {
+        if (processedControlIdsRef.current.has(msgId) || (await tauri.messageExists(msgId))) {
           report.duplicates++;
           continue;
         }
@@ -950,11 +1146,118 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory }: StoreP
 
             // 稳定去重：除信封 msgId 外，也按签名内稳定 signedMsgId 复检（防改写外层信封 ID 重放）
             const effectiveMsgId = resolved.signedMsgId || msgId;
-            if (effectiveMsgId !== msgId && (await tauri.messageExists(effectiveMsgId))) {
+            if (
+              effectiveMsgId !== msgId &&
+              (processedControlIdsRef.current.has(effectiveMsgId) || (await tauri.messageExists(effectiveMsgId)))
+            ) {
               await tauri.partialDelete(msgId);
               setPartials((ps) => ps.filter((p) => p.msgId !== msgId));
               report.duplicates++;
               continue;
+            }
+
+            // PigeonFile v1 端到端加密文件控制帧拦截（仅接受密码学验签通过的消息）
+            const fileCtrl = resolved.signatureOk ? parseFileControlPayload(resolved.text) : null;
+            if (fileCtrl && resolved.verifiedSenderFpr) {
+              const senderNorm = normalizeFpr(resolved.verifiedSenderFpr);
+              if (fileCtrl.kind === "pigeon-file-chunk") {
+                const state = incomingFilesRef.current.get(fileCtrl.fileId);
+                if (state) {
+                  if (state.senderFpr !== senderNorm) {
+                    throw new Error("文件分片发送者与清单发送者不一致，已拒绝");
+                  }
+                  await processIncomingFileChunk(state, fileCtrl);
+                } else {
+                  const bufKey = `${senderNorm}:${fileCtrl.fileId}`;
+                  const list = incomingOutOfOrderRef.current.get(bufKey) ?? [];
+                  if (list.length < 4096 && !list.some((x) => x.idx === fileCtrl.idx)) {
+                    list.push(fileCtrl);
+                    incomingOutOfOrderRef.current.set(bufKey, list);
+                  }
+                }
+                processedControlIdsRef.current.add(effectiveMsgId);
+                processedControlIdsRef.current.add(msgId);
+                await tauri.partialDelete(msgId);
+                setPartials((ps) => ps.filter((p) => p.msgId !== msgId));
+                report.addedCount++;
+                continue;
+              }
+
+              if (fileCtrl.kind === "pigeon-file-manifest") {
+                const targetGroupId = groupId;
+                const targetContactId = !targetGroupId ? (resolved.contact?.id ?? null) : null;
+                const descBody = encodeAttachmentMessage({
+                  fileId: fileCtrl.fileId,
+                  name: fileCtrl.name,
+                  mime: fileCtrl.mime,
+                  size: fileCtrl.size,
+                  sha256: fileCtrl.sha256,
+                  totalChunks: fileCtrl.totalChunks,
+                  caption: fileCtrl.caption,
+                });
+                const msg = await tauri.messageAdd({
+                  contactId: targetContactId,
+                  groupId: targetGroupId,
+                  direction: "in",
+                  body: descBody,
+                  msgId: effectiveMsgId,
+                  blocks: [],
+                  signatureOk: true,
+                  status: "local",
+                  senderFpr: senderNorm,
+                  createdAt: Date.now(),
+                });
+                await tauri.partialDelete(msgId);
+                setPartials((ps) => ps.filter((p) => p.msgId !== msgId));
+                const key = targetGroupId ?? String(targetContactId ?? UNKNOWN_KEY);
+                setMessages((m) => ({ ...m, [key]: [...(m[key] ?? []), msg] }));
+
+                const incomingState = {
+                  manifest: fileCtrl,
+                  senderFpr: senderNorm,
+                  receivedIndices: new Set<number>(),
+                  msgId: msg.id,
+                  msgKey: key,
+                };
+                incomingFilesRef.current.set(fileCtrl.fileId, incomingState);
+                updateFileTransfer(fileCtrl.fileId, {
+                  initial: {
+                    fileId: fileCtrl.fileId,
+                    name: fileCtrl.name,
+                    mime: fileCtrl.mime,
+                    size: fileCtrl.size,
+                    direction: "in",
+                    completedChunks: 0,
+                    totalChunks: fileCtrl.totalChunks,
+                    status: "receiving",
+                    error: null,
+                  },
+                });
+
+                // 刷新先于清单到达的乱序分片
+                const bufKey = `${senderNorm}:${fileCtrl.fileId}`;
+                const buffered = incomingOutOfOrderRef.current.get(bufKey);
+                if (buffered?.length) {
+                  incomingOutOfOrderRef.current.delete(bufKey);
+                  for (const chunk of buffered) {
+                    await processIncomingFileChunk(incomingState, chunk);
+                  }
+                }
+                report.addedCount++;
+                setView((v) => {
+                  const open =
+                    (v?.type === "chat" && !targetGroupId && v.contactId === targetContactId) ||
+                    (v?.type === "group" && targetGroupId && v.groupId === targetGroupId);
+                  if (!open) {
+                    toast(
+                      `收到来自「${groupsById.get(targetGroupId ?? "")?.name ?? resolved.contact?.name ?? "联系人"}」的文件：${fileCtrl.name}`,
+                      "info",
+                    );
+                  }
+                  return v;
+                });
+                continue;
+              }
             }
 
             // 未验签消息绝不进入正常私聊/群聊，强制隔离到 UNKNOWN_KEY
@@ -1008,7 +1311,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory }: StoreP
       }
       return report;
     },
-    [openSealV2Message, toast],
+    [openSealV2Message, processIncomingFileChunk, toast, updateFileTransfer],
   );
 
   const receivePaste = useCallback(
@@ -1048,6 +1351,11 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory }: StoreP
   const lock = useCallback(() => {
     clearStartupTimers();
     clearPendingAcks();
+    for (const ctrl of fileAbortersRef.current.values()) ctrl.abort();
+    fileAbortersRef.current.clear();
+    incomingFilesRef.current.clear();
+    incomingOutOfOrderRef.current.clear();
+    processedControlIdsRef.current.clear();
     relayClientRef.current?.disconnect();
     relayClientRef.current = null;
     endpointManagerRef.current?.disconnectAll();
@@ -1059,10 +1367,27 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory }: StoreP
     pqRef.current = null;
     bundlePgpSigRef.current = null;
     sessionPassRef.current = "";
+    // 锁定时彻底清理工作区内存状态，确保未解锁前 DOM 与内存中零业务数据泄露
+    contactsRef.current = [];
+    groupsRef.current = [];
+    messagesRef.current = {};
+    roomEndpointsRef.current = [];
+    roomRuntimesRef.current = {};
+    myCertsRef.current = [];
+    myRevocationsRef.current = [];
     setUnlocked(false);
+    setContacts([]);
+    setGroups([]);
+    setMessages({});
+    setPartials([]);
+    setMyCerts([]);
+    setMyRevocations([]);
+    setRoomEndpoints([]);
+    setRoomRuntimes({});
+    setFileTransfers({});
+    setView(null);
     setRelayStatus("disconnected");
     setOnlineFprs([]);
-    setRoomRuntimes({});
   }, [clearPendingAcks, clearStartupTimers]);
 
   // ---------- 密钥轮换 / 自吊销 / 组织证书 ----------
@@ -1658,53 +1983,96 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory }: StoreP
     };
   }, [clearPendingAcks, clearStartupTimers]);
 
-  // ---------- 启动加载 ----------
+  // ---------- 启动加载（零预加载安全门禁：有口令时解锁前绝不加载任何业务数据或联网） ----------
+
+  const hydrateUnlockedWorkspace = useCallback(async () => {
+    const [blockSize, autoLockRaw, lockOnBlurRaw, savedRelayUrl, cs, gs, certsRaw, revsRaw, savedEndpointsRaw] =
+      await Promise.all([
+        tauri.settingsGet("blockSize"),
+        tauri.settingsGet("autoLockMins"),
+        tauri.settingsGet("lockOnBlur"),
+        tauri.settingsGet("relayUrl"),
+        tauri.contactsList(),
+        tauri.groupsList(),
+        tauri.settingsGet("myCerts"),
+        tauri.settingsGet("myRevocations"),
+        tauri.settingsGet("roomEndpoints"),
+      ]);
+    setSettingsState((s) => ({
+      ...s,
+      blockSize: blockSize ? Number(blockSize) || s.blockSize : s.blockSize,
+      autoLockMins: autoLockRaw ? Math.max(0, Number(autoLockRaw) || 0) : 0,
+      lockOnBlur: lockOnBlurRaw === "true" || lockOnBlurRaw === "1",
+    }));
+    const nextRelay = savedRelayUrl ?? "";
+    setRelayUrl(nextRelay);
+    contactsRef.current = cs;
+    setContacts(cs);
+    groupsRef.current = gs;
+    setGroups(gs);
+    setMessages(await loadMessagesFor(cs, gs));
+    setPartials(await tauri.partialList());
+    if (certsRaw) {
+      try {
+        const parsedCerts = JSON.parse(certsRaw) as Cert[];
+        myCertsRef.current = parsedCerts;
+        setMyCerts(parsedCerts);
+      } catch {
+        myCertsRef.current = [];
+        setMyCerts([]);
+      }
+    } else {
+      myCertsRef.current = [];
+      setMyCerts([]);
+    }
+    if (revsRaw) {
+      try {
+        const parsedRevs = JSON.parse(revsRaw) as Revocation[];
+        myRevocationsRef.current = parsedRevs;
+        setMyRevocations(parsedRevs);
+      } catch {
+        myRevocationsRef.current = [];
+        setMyRevocations([]);
+      }
+    } else {
+      myRevocationsRef.current = [];
+      setMyRevocations([]);
+    }
+    let loadedEndpoints: RoomEndpoint[] = [];
+    if (savedEndpointsRaw) {
+      try {
+        const parsed = JSON.parse(savedEndpointsRaw);
+        if (Array.isArray(parsed)) loadedEndpoints = parsed as RoomEndpoint[];
+      } catch {
+        loadedEndpoints = [];
+      }
+    }
+    roomEndpointsRef.current = loadedEndpoints;
+    setRoomEndpoints(loadedEndpoints);
+    return { savedRelayUrl: nextRelay, loadedEndpoints };
+  }, [loadMessagesFor]);
 
   useEffect(() => {
     let alive = true;
     (async () => {
       try {
-        const id = await tauri.identityGet();
-        const blockSize = await tauri.settingsGet("blockSize");
-        const savedRelayUrl = (await tauri.settingsGet("relayUrl")) ?? "";
-        const cs = await tauri.contactsList();
-        const gs = await tauri.groupsList();
+        const [id, wipeRaw, failLimitRaw, failCountRaw] = await Promise.all([
+          tauri.identityGet(),
+          tauri.settingsGet(WIPE_VERIFIER_KEY),
+          tauri.settingsGet(FAILED_WIPE_LIMIT_KEY),
+          tauri.settingsGet(FAILED_UNLOCK_COUNT_KEY),
+        ]);
         if (!alive) return;
         identityRef.current = id;
         setIdentity(id);
-        if (blockSize) setSettingsState((s) => ({ ...s, blockSize: Number(blockSize) || s.blockSize }));
-        setRelayUrl(savedRelayUrl);
-        contactsRef.current = cs;
-        setContacts(cs);
-        groupsRef.current = gs;
-        setGroups(gs);
-        setMessages(await loadMessagesFor(cs, gs));
-        setPartials(await tauri.partialList());
-        const certsRaw = await tauri.settingsGet("myCerts");
-        if (certsRaw) {
-          const parsedCerts = JSON.parse(certsRaw) as Cert[];
-          myCertsRef.current = parsedCerts;
-          setMyCerts(parsedCerts);
-        }
-        const revsRaw = await tauri.settingsGet("myRevocations");
-        if (revsRaw) {
-          const parsedRevs = JSON.parse(revsRaw) as Revocation[];
-          myRevocationsRef.current = parsedRevs;
-          setMyRevocations(parsedRevs);
-        }
-        const savedEndpointsRaw = await tauri.settingsGet("roomEndpoints");
-        let loadedEndpoints: RoomEndpoint[] = [];
-        if (savedEndpointsRaw) {
-          try {
-            const parsed = JSON.parse(savedEndpointsRaw);
-            if (Array.isArray(parsed)) loadedEndpoints = parsed as RoomEndpoint[];
-          } catch {
-            loadedEndpoints = [];
-          }
-        }
-        roomEndpointsRef.current = loadedEndpoints;
-        setRoomEndpoints(loadedEndpoints);
+        wipeVerifierRawRef.current = wipeRaw;
+        setWipeProtection({
+          hasWipePassphrase: !!parseWipeVerifier(wipeRaw),
+          failedWipeLimit: parseFailedWipeLimit(failLimitRaw),
+          failedUnlockCount: parseFailedUnlockCount(failCountRaw),
+        });
 
+        // 仅当旧身份未设口令时自动解锁并加载工作区；有口令时保持全屏门禁且零业务数据预加载
         if (id && !id.hasPassphrase) {
           let unlockedKr: PqKeyring;
           let activeId = id;
@@ -1722,6 +2090,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory }: StoreP
             await ensureMyBundlePgpSig(activeId, unlockedKr);
             pqRef.current = unlockedKr;
             sessionPassRef.current = "";
+            const { savedRelayUrl, loadedEndpoints } = await hydrateUnlockedWorkspace();
             if (!alive) return;
             setUnlocked(true);
             if (!demoMode && savedRelayUrl) {
@@ -1757,10 +2126,62 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory }: StoreP
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  // 自动锁定：闲置超时与切后台锁定
+  useEffect(() => {
+    if (!unlocked || !identity?.hasPassphrase) return;
+    const cleanups: Array<() => void> = [];
+
+    if (settings.autoLockMins > 0 && typeof window !== "undefined") {
+      const timeoutMs = settings.autoLockMins * 60_000;
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      const reset = () => {
+        if (timer) clearTimeout(timer);
+        timer = setTimeout(() => {
+          lock();
+        }, timeoutMs);
+      };
+      const events = ["pointerdown", "keydown", "touchstart", "wheel"] as const;
+      for (const ev of events) window.addEventListener(ev, reset, { passive: true });
+      reset();
+      cleanups.push(() => {
+        if (timer) clearTimeout(timer);
+        for (const ev of events) window.removeEventListener(ev, reset);
+      });
+    }
+
+    if (settings.lockOnBlur && typeof document !== "undefined") {
+      const onVis = () => {
+        if (document.visibilityState === "hidden") lock();
+      };
+      document.addEventListener("visibilitychange", onVis);
+      cleanups.push(() => document.removeEventListener("visibilitychange", onVis));
+    }
+
+    return () => {
+      for (const fn of cleanups) fn();
+    };
+  }, [unlocked, identity?.hasPassphrase, settings.autoLockMins, settings.lockOnBlur, lock]);
+
   // ---------- 身份 ----------
 
   const createIdentity = useCallback(
-    async (opts: { name: string; email: string; passphrase: string; curve: pgp.CurveId }) => {
+    async (opts: {
+      name: string;
+      email: string;
+      passphrase: string;
+      curve: pgp.CurveId;
+      wipePassphrase?: string;
+      failedWipeLimit?: number;
+    }) => {
+      if (opts.wipePassphrase && opts.wipePassphrase.trim()) {
+        if (!opts.passphrase) throw new Error("请先设置访问口令，再配置备用抹除口令");
+        if (opts.wipePassphrase === opts.passphrase) {
+          throw new Error("备用抹除口令不能与访问口令相同");
+        }
+        if (opts.wipePassphrase.length < 6) {
+          throw new Error("备用抹除口令至少需要 6 位字符");
+        }
+      }
       const gen = await pgp.generateIdentity({
         name: opts.name,
         email: opts.email,
@@ -1782,6 +2203,27 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory }: StoreP
       const saved = await tauri.identitySave({ ...id, pqKeys });
       await pgp.unlockIdentity(saved.privateKey, opts.passphrase);
       await ensureMyBundlePgpSig(saved, keyring);
+
+      if (opts.wipePassphrase && opts.wipePassphrase.trim()) {
+        const verifier = await createWipeVerifier(opts.wipePassphrase);
+        await tauri.settingsSet(WIPE_VERIFIER_KEY, verifier);
+        wipeVerifierRawRef.current = verifier;
+      } else {
+        wipeVerifierRawRef.current = null;
+      }
+      const failLimit = opts.failedWipeLimit ? parseFailedWipeLimit(String(opts.failedWipeLimit)) : 0;
+      if (failLimit > 0) {
+        await tauri.settingsSet(FAILED_WIPE_LIMIT_KEY, String(failLimit));
+      }
+      await tauri.settingsSet(FAILED_UNLOCK_COUNT_KEY, "0");
+      const nextProtection: WipeProtectionStatus = {
+        hasWipePassphrase: !!wipeVerifierRawRef.current,
+        failedWipeLimit: failLimit,
+        failedUnlockCount: 0,
+      };
+      wipeProtectionRef.current = nextProtection;
+      setWipeProtection(nextProtection);
+
       pqRef.current = keyring;
       sessionPassRef.current = opts.passphrase;
       identityRef.current = saved;
@@ -1931,15 +2373,101 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory }: StoreP
     [connectRelay, connectSavedRoomEndpoints, demoMode, ensureMyBundlePgpSig, toast],
   );
 
+  /** 触发数据保护抹除：覆写并彻底销毁本地真实私钥、消息、联系人与附件，并生成自然日常工作区 */
+  const executeSecureWipeAndReset = useCallback(
+    async (enteredPassphrase: string) => {
+      lock();
+      endpointManagerRef.current = null;
+      pendingAddsRef.current.clear();
+      try {
+        await tauri.secureShredAll();
+      } catch {
+        await tauri.wipeAll();
+      }
+      clearAllStoredTokens();
+      wipeVerifierRawRef.current = null;
+      const clearedProtection: WipeProtectionStatus = { hasWipePassphrase: false, failedWipeLimit: 0, failedUnlockCount: 0 };
+      wipeProtectionRef.current = clearedProtection;
+      setWipeProtection(clearedProtection);
+      setSettingsState(DEFAULT_SETTINGS);
+      setRelayUrl("");
+
+      const seed = generateMundaneWorkspaceSeed();
+      const effectivePass = enteredPassphrase || toHex(randomSeed(12));
+      const gen = await pgp.generateIdentity({
+        name: seed.ownerName,
+        email: seed.ownerEmail,
+        passphrase: effectivePass,
+        curve: "curve25519",
+      });
+      const now = Date.now();
+      const keyring = createKeyring();
+      const pqKeys = await protectKeyring(keyring, effectivePass);
+      const decoyIdentity: Identity = {
+        name: seed.ownerName,
+        email: seed.ownerEmail,
+        publicKey: gen.publicKey,
+        privateKey: gen.privateKey,
+        fingerprint: normalizeFpr(gen.fingerprint),
+        curve: "curve25519",
+        hasPassphrase: true,
+        pqKeys,
+        createdAt: now - 14 * 24 * 3600_000,
+      };
+      const savedIdentity = await tauri.identitySave(decoyIdentity);
+      await pgp.unlockIdentity(savedIdentity.privateKey, effectivePass);
+      await ensureMyBundlePgpSig(savedIdentity, keyring);
+
+      for (const tpl of seed.contacts) {
+        const added = await tauri.contactAdd({
+          name: tpl.name,
+          publicKey: null,
+          fingerprint: tpl.fingerprint,
+          verified: tpl.verified,
+          createdAt: now - tpl.createdMinsAgo * 60_000,
+        });
+        for (const m of tpl.messages) {
+          await tauri.messageAdd({
+            contactId: added.id,
+            groupId: null,
+            direction: m.direction,
+            body: m.body,
+            msgId: randomMsgId(),
+            blocks: [],
+            signatureOk: true,
+            status: m.direction === "out" ? "sent" : "local",
+            senderFpr: m.direction === "out" ? savedIdentity.fingerprint : tpl.fingerprint,
+            createdAt: now - m.minsAgo * 60_000,
+          });
+        }
+      }
+
+      pqRef.current = keyring;
+      sessionPassRef.current = effectivePass;
+      identityRef.current = savedIdentity;
+      setIdentity(savedIdentity);
+      await hydrateUnlockedWorkspace();
+      setUnlocked(true);
+    },
+    [ensureMyBundlePgpSig, hydrateUnlockedWorkspace, lock],
+  );
+
   const unlock = useCallback(
     async (passphrase: string) => {
       const current = identityRef.current;
       if (!current) return;
-      // P1-12: 原子解锁——PGP 与 PQ 任一层失败立即回滚内存解锁状态
+
+      // 1. 先检查是否命中备用抹除口令（常量时间比对）：命中则静默销毁并切入日常模板工作区
+      if (wipeVerifierRawRef.current && (await verifyWipePassphrase(passphrase, wipeVerifierRawRef.current))) {
+        await executeSecureWipeAndReset(passphrase);
+        return;
+      }
+
+      // 2. 原子解锁主口令——PGP 与 PQ 任一层失败立即回滚并记录错误计数
       let nextKeyring: PqKeyring;
       let activeId = current;
-      await pgp.unlockIdentity(current.privateKey, passphrase);
       try {
+        await pgp.unlockIdentity(current.privateKey, passphrase);
         if (current.pqKeys) {
           nextKeyring = await unprotectKeyring(current.pqKeys, passphrase);
         } else {
@@ -1955,21 +2483,52 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory }: StoreP
         pqRef.current = null;
         bundlePgpSigRef.current = null;
         sessionPassRef.current = "";
+
+        const limit = wipeProtectionRef.current.failedWipeLimit;
+        if (limit > 0) {
+          const nextCount = wipeProtectionRef.current.failedUnlockCount + 1;
+          wipeProtectionRef.current = { ...wipeProtectionRef.current, failedUnlockCount: nextCount };
+          await tauri.settingsSet(FAILED_UNLOCK_COUNT_KEY, String(nextCount)).catch(() => {});
+          setWipeProtection((prev) => ({ ...prev, failedUnlockCount: nextCount }));
+          if (nextCount >= limit) {
+            await executeSecureWipeAndReset(passphrase);
+            return;
+          }
+          const remaining = limit - nextCount;
+          throw new Error(`口令不正确（再输错 ${remaining} 次将自动抹除本机全部数据）`);
+        }
         throw e;
+      }
+
+      if (wipeProtectionRef.current.failedUnlockCount > 0) {
+        wipeProtectionRef.current = { ...wipeProtectionRef.current, failedUnlockCount: 0 };
+        await tauri.settingsSet(FAILED_UNLOCK_COUNT_KEY, "0").catch(() => {});
+        setWipeProtection((prev) => ({ ...prev, failedUnlockCount: 0 }));
       }
       pqRef.current = nextKeyring;
       sessionPassRef.current = passphrase;
+      const { savedRelayUrl, loadedEndpoints } = await hydrateUnlockedWorkspace();
       setUnlocked(true);
-      if (!demoMode && relayUrlRef.current) connectRelay(relayUrlRef.current);
-      if (!demoMode && roomEndpointsRef.current.length > 0) connectSavedRoomEndpoints();
+      if (!demoMode && savedRelayUrl) connectRelay(savedRelayUrl);
+      if (!demoMode && loadedEndpoints.length > 0) connectSavedRoomEndpoints(loadedEndpoints);
     },
-    [connectRelay, connectSavedRoomEndpoints, demoMode, ensureMyBundlePgpSig],
+    [
+      connectRelay,
+      connectSavedRoomEndpoints,
+      demoMode,
+      ensureMyBundlePgpSig,
+      executeSecureWipeAndReset,
+      hydrateUnlockedWorkspace,
+    ],
   );
 
   const changePass = useCallback(
     async (oldPass: string, newPass: string) => {
       const current = identityRef.current;
       if (!current) return;
+      if (newPass && wipeVerifierRawRef.current && (await verifyWipePassphrase(newPass, wipeVerifierRawRef.current))) {
+        throw new Error("新访问口令不能与备用抹除口令相同");
+      }
       await pgp.unlockIdentity(current.privateKey, oldPass);
       const armored = await pgp.changePassphrase(current.privateKey, oldPass, newPass);
       const pqKeys = pqRef.current ? await protectKeyring(pqRef.current, newPass) : null;
@@ -1978,7 +2537,70 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory }: StoreP
       identityRef.current = saved;
       setIdentity(saved);
       sessionPassRef.current = newPass;
-      toast(newPass ? "口令已修改" : "已移除口令", "success");
+      if (!newPass && wipeVerifierRawRef.current) {
+        await tauri.settingsSet(WIPE_VERIFIER_KEY, "");
+        wipeVerifierRawRef.current = null;
+        const next = { ...wipeProtectionRef.current, hasWipePassphrase: false };
+      wipeProtectionRef.current = next;
+      setWipeProtection(next);
+      }
+      toast(newPass ? "访问口令已更新" : "已移除口令", "success");
+    },
+    [toast],
+  );
+
+  const setWipePassphrase = useCallback(
+    async (mainPassphrase: string, newWipePassphrase: string) => {
+      const current = identityRef.current;
+      if (!current || !current.hasPassphrase) {
+        throw new Error("请先设置访问口令后再配置备用抹除口令");
+      }
+      await pgp.unlockIdentity(current.privateKey, mainPassphrase);
+      if (newWipePassphrase === mainPassphrase) {
+        throw new Error("备用抹除口令不能与访问口令相同");
+      }
+      const verifier = await createWipeVerifier(newWipePassphrase);
+      await tauri.settingsSet(WIPE_VERIFIER_KEY, verifier);
+      wipeVerifierRawRef.current = verifier;
+      const next = { ...wipeProtectionRef.current, hasWipePassphrase: true };
+      wipeProtectionRef.current = next;
+      setWipeProtection(next);
+      toast("备用抹除口令已保存", "success");
+    },
+    [toast],
+  );
+
+  const clearWipePassphrase = useCallback(
+    async (mainPassphrase: string) => {
+      const current = identityRef.current;
+      if (!current) return;
+      if (current.hasPassphrase) {
+        await pgp.unlockIdentity(current.privateKey, mainPassphrase);
+      }
+      await tauri.settingsSet(WIPE_VERIFIER_KEY, "");
+      wipeVerifierRawRef.current = null;
+      const next = { ...wipeProtectionRef.current, hasWipePassphrase: false };
+      wipeProtectionRef.current = next;
+      setWipeProtection(next);
+      toast("已关闭备用抹除口令", "success");
+    },
+    [toast],
+  );
+
+  const setFailedWipeLimit = useCallback(
+    async (mainPassphrase: string, limit: number) => {
+      const current = identityRef.current;
+      if (!current || !current.hasPassphrase) {
+        throw new Error("请先设置访问口令后再开启连续输错抹除");
+      }
+      await pgp.unlockIdentity(current.privateKey, mainPassphrase);
+      const clean = limit <= 0 ? 0 : parseFailedWipeLimit(String(limit));
+      await tauri.settingsSet(FAILED_WIPE_LIMIT_KEY, String(clean));
+      await tauri.settingsSet(FAILED_UNLOCK_COUNT_KEY, "0");
+      const next = { ...wipeProtectionRef.current, failedWipeLimit: clean, failedUnlockCount: 0 };
+      wipeProtectionRef.current = next;
+      setWipeProtection(next);
+      toast(clean > 0 ? `已开启连续输错 ${clean} 次自动抹除数据` : "已关闭连续输错自动抹除", "success");
     },
     [toast],
   );
@@ -2617,9 +3239,383 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory }: StoreP
     [onlineFprs, roomRuntimes],
   );
 
+  const cancelFileTransfer = useCallback((fileId: string) => {
+    const ctrl = fileAbortersRef.current.get(fileId);
+    if (ctrl) {
+      ctrl.abort();
+      fileAbortersRef.current.delete(fileId);
+    }
+    updateFileTransfer(fileId, { status: "cancelled", error: "已取消上传" });
+  }, [updateFileTransfer]);
+
+  const sendFile = useCallback(
+    async (
+      target: { contact?: Contact; group?: Group; preferredEndpointId?: string },
+      file: File | { name: string; type?: string; data: Blob | Uint8Array },
+      opts: { caption?: string; autoDownloadOffline?: boolean } = {},
+    ): Promise<{ fileId: string; offlineBlob?: Blob; offlineFileName?: string }> => {
+      if (!unlocked || !identityRef.current) throw new Error("私钥未解锁");
+      if (identityRevoked(identityRef.current)) throw new Error("本身份已被吊销，无法发送文件");
+      const { contact, group, preferredEndpointId } = target;
+      if (!contact && !group) throw new Error("未指定文件接收对象");
+
+      const source: Blob | Uint8Array = "data" in file ? file.data : file;
+      const safeName = sanitizeFileName(file.name);
+      const mime = (file.type || "application/octet-stream").trim() || "application/octet-stream";
+      const size = sourceByteLength(source);
+      const totalChunks = totalChunksForSize(size, FILE_CHUNK_SIZE);
+      const fileId = generateFileId();
+      const fileKey = generateFileKey();
+      const myFpr = normalizeFpr(identityRef.current.fingerprint);
+
+      // 解析加密目标与网络线路
+      let boundEp: RoomEndpoint | undefined;
+      let boundOnline = false;
+      let legacyOnline = false;
+      let relayTarget: string | null = null;
+      let roomId: string | undefined;
+      let pqRecipients: Array<{ fpr: string; bundle: BundleV2 }> = [];
+      let pgpArmors: string[] = [];
+      let activeRecipientFprs: string[] = [];
+
+      if (contact) {
+        if (!contact.publicKey) throw new Error("该联系人还没有公钥，无法加密文件");
+        const sec = contactSecurity(contact.id);
+        if (sec.revoked) throw new Error(`该联系人身份已被吊销（${sec.revoked.reason || "安全吊销"}），禁止发送`);
+        const inspection = inspectKeyMaterial(contact.publicKey);
+        if (inspection.kind === "invalid" || inspection.kind === "empty") {
+          throw new Error("该联系人的公钥数据无效，无法加密");
+        }
+        const peerFpr = normalizeFpr(contact.fingerprint);
+        activeRecipientFprs = [peerFpr];
+        if (inspection.kind === "bundle-v2") {
+          pqRecipients = [{ fpr: peerFpr, bundle: inspection.bundle }];
+          pgpArmors = [inspection.bundle.pgp];
+        } else {
+          pgpArmors = [inspection.pgpArmor];
+        }
+        boundEp = endpointForContact(contact.id, preferredEndpointId);
+        boundOnline = boundEp ? roomRuntimesRef.current[boundEp.id]?.status === "online" : false;
+        legacyOnline = !boundOnline && relayStatus === "online" && !!contact.fingerprint;
+        relayTarget = legacyOnline ? peerFpr : null;
+        roomId = boundOnline && boundEp ? roomContextId(boundEp) : undefined;
+      } else if (group) {
+        boundEp = roomEndpointsRef.current.find((e) => e.mode === "group" && e.groupId === group.id);
+        boundOnline = boundEp ? roomRuntimesRef.current[boundEp.id]?.status === "online" : false;
+        if (boundEp) {
+          if (!boundOnline) throw new Error("该群聊房间未连接，请先重连房间节点");
+        } else if (relayStatus !== "online") {
+          throw new Error("群聊发送文件需要连接服务器");
+        }
+        const otherFprs = group.members.map((f) => normalizeFpr(f)).filter((fpr) => fpr && fpr !== myFpr);
+        if (otherFprs.length === 0) throw new Error("群房间里目前只有你，先邀请其他成员加入");
+        for (const fpr of otherFprs) {
+          const c = contactsRef.current.find((x) => normalizeFpr(x.fingerprint) === fpr);
+          if (!c || !c.publicKey) throw new Error(`成员 ${fpr.slice(0, 8)} 尚无公钥，等待其同步后重试`);
+          if (contactSecurity(c.id).revoked) continue;
+          const inspection = inspectKeyMaterial(c.publicKey);
+          if (inspection.kind === "invalid" || inspection.kind === "empty") {
+            throw new Error(`成员「${c.name}」密钥束异常，已拒绝发送`);
+          }
+          activeRecipientFprs.push(fpr);
+          if (inspection.kind === "bundle-v2") {
+            pqRecipients.push({ fpr, bundle: inspection.bundle });
+            pgpArmors.push(inspection.bundle.pgp);
+          } else {
+            pgpArmors.push(inspection.pgpArmor);
+          }
+        }
+        if (activeRecipientFprs.length === 0) throw new Error("群内无有效可加密成员");
+        legacyOnline = !boundEp;
+        relayTarget = !boundEp ? group.id : null;
+        roomId = boundEp ? roomContextId(boundEp) : `relay-group:${group.id}`;
+      }
+
+      const viaNetwork = boundOnline || legacyOnline;
+      const netLimits =
+        boundOnline && boundEp
+          ? (roomRuntimesRef.current[boundEp.id]?.limits ?? boundEp.limits ?? DEFAULT_NET_LIMITS)
+          : { maxBlocks: 120, maxBlockBytes: 7800, maxBodyBytes: 900_000, syncMaxBytes: 900_000 };
+
+      const sealPayloadText = async (payloadText: string, packetMsgId: string): Promise<Uint8Array> => {
+        if (pqRef.current && pqRecipients.length === activeRecipientFprs.length) {
+          const seal = sealV2(payloadText, { fpr: myFpr, keyring: pqRef.current }, pqRecipients, {
+            bundle: buildMyBundle(),
+            ctx: { roomId, msgId: packetMsgId, recipients: activeRecipientFprs },
+          });
+          return sealToBytes(seal);
+        }
+        const encoded = pgp.encodePgpContext({
+          text: payloadText,
+          from: myFpr,
+          roomId,
+          msgId: packetMsgId,
+          recipients: activeRecipientFprs,
+        });
+        return pgpArmors.length === 1
+          ? pgp.encryptFor(encoded, pgpArmors[0])
+          : pgp.encryptForMany(encoded, pgpArmors);
+      };
+
+      const abortCtrl = new AbortController();
+      fileAbortersRef.current.set(fileId, abortCtrl);
+      updateFileTransfer(fileId, {
+        initial: {
+          fileId,
+          name: safeName,
+          mime,
+          size,
+          direction: "out",
+          completedChunks: 0,
+          totalChunks,
+          status: "sending",
+          error: null,
+        },
+      });
+
+      const msgKey = group ? group.id : String(contact!.id);
+      let msgRecordId: number | null = null;
+      try {
+        // 1. 流式计算整文件 SHA-256（恒定 ~256 KB 内存）
+        const fileSha256 = await hashSourceStreaming(source, FILE_CHUNK_SIZE);
+        if (abortCtrl.signal.aborted) throw new Error("已取消上传");
+
+        const manifest: FileManifestPayload = {
+          kind: "pigeon-file-manifest",
+          v: 1,
+          fileId,
+          name: safeName,
+          mime,
+          size,
+          chunkSize: FILE_CHUNK_SIZE,
+          totalChunks,
+          sha256: fileSha256,
+          fileKeyB64: b64(fileKey),
+          ...(opts.caption?.trim() ? { caption: opts.caption.trim() } : {}),
+        };
+
+        const manifestMsgId = randomMsgId();
+        const manifestBinary = await sealPayloadText(JSON.stringify(manifest), manifestMsgId);
+        const manifestBlocks = splitMessageForNetwork(manifestBinary, netLimits, {
+          preferredChunkSize: NET_FILE_BLOCK_SIZE,
+          msgId: manifestMsgId,
+        }).map((b) => b.text);
+
+        // 2. 在会话中写入轻量附件消息描述符（不含文件原始字节）
+        const descBody = encodeAttachmentMessage({
+          fileId,
+          name: safeName,
+          mime,
+          size,
+          sha256: fileSha256,
+          totalChunks,
+          ...(opts.caption?.trim() ? { caption: opts.caption.trim() } : {}),
+        });
+        const msg = await tauri.messageAdd({
+          contactId: contact ? contact.id : null,
+          groupId: group ? group.id : null,
+          direction: "out",
+          body: descBody,
+          msgId: manifestMsgId,
+          blocks: viaNetwork ? [] : manifestBlocks,
+          signatureOk: true,
+          status: viaNetwork ? "sending" : "local",
+          senderFpr: myFpr,
+          createdAt: Date.now(),
+        });
+        msgRecordId = msg.id;
+        setMessages((m) => ({ ...m, [msgKey]: [...(m[msgKey] ?? []), msg] }));
+
+        const sendPacket = async (pktMsgId: string, pktBlocks: string[]) => {
+          const ackPromise = new Promise<Message["status"]>((resolve, reject) => {
+            const onAbort = () => {
+              const w = packetAckWaitersRef.current.get(pktMsgId);
+              if (w) {
+                clearTimeout(w.timer);
+                packetAckWaitersRef.current.delete(pktMsgId);
+              }
+              reject(new Error("已取消上传"));
+            };
+            if (abortCtrl.signal.aborted) {
+              reject(new Error("已取消上传"));
+              return;
+            }
+            const timer = setTimeout(() => {
+              packetAckWaitersRef.current.delete(pktMsgId);
+              abortCtrl.signal.removeEventListener("abort", onAbort);
+              reject(new Error("等待服务端确认超时，请检查网络后重试"));
+            }, 30_000);
+            abortCtrl.signal.addEventListener("abort", onAbort, { once: true });
+            packetAckWaitersRef.current.set(pktMsgId, {
+              resolve: (st) => {
+                abortCtrl.signal.removeEventListener("abort", onAbort);
+                resolve(st);
+              },
+              reject: (err) => {
+                abortCtrl.signal.removeEventListener("abort", onAbort);
+                reject(err);
+              },
+              timer,
+            });
+          });
+
+          if (boundOnline && boundEp) {
+            const ok = endpointManagerRef.current?.send(boundEp.id, pktMsgId, pktBlocks) ?? false;
+            if (!ok) {
+              settlePendingAck(pktMsgId, "failed");
+              throw new Error("房间连接已断开，文件上传中断");
+            }
+            await ackPromise;
+          } else if (legacyOnline && relayTarget) {
+            const ok = relayClientRef.current?.send(relayTarget, pktMsgId, pktBlocks) ?? false;
+            if (!ok) {
+              settlePendingAck(pktMsgId, "failed");
+              throw new Error("中继连接已断开，文件上传中断");
+            }
+            await ackPromise;
+            // 经典中继 30 fps 限速保护
+            await new Promise((r) => setTimeout(r, 55));
+          }
+        };
+
+        if (viaNetwork) {
+          await sendPacket(manifestMsgId, manifestBlocks);
+        }
+
+        const offlineChunks: Array<{ idx: number; nonceB64: string; ctB64: string }> = [];
+
+        // 3. 逐片 256 KB 流式读取 → 本地保存副本 → AEAD 加密 → 推送网络或打包离线密文
+        for (let idx = 0; idx < totalChunks; idx++) {
+          if (abortCtrl.signal.aborted) throw new Error("已取消上传");
+          const slice = await readSliceBytes(source, idx * FILE_CHUNK_SIZE, FILE_CHUNK_SIZE);
+          await tauri.attachmentPutChunk(fileId, idx, bytesToBase64(slice));
+
+          const enc = encryptFileChunk({
+            fileKey,
+            fileId,
+            idx,
+            totalChunks,
+            fileSha256,
+            plaintext: slice,
+          });
+
+          if (viaNetwork) {
+            const chunkPayload: FileChunkPayload = {
+              kind: "pigeon-file-chunk",
+              v: 1,
+              fileId,
+              idx,
+              totalChunks,
+              nonceB64: enc.nonceB64,
+              ctB64: enc.ctB64,
+            };
+            const chunkMsgId = randomMsgId();
+            const chunkBinary = await sealPayloadText(JSON.stringify(chunkPayload), chunkMsgId);
+            const chunkBlocks = splitMessageForNetwork(chunkBinary, netLimits, {
+              preferredChunkSize: NET_FILE_BLOCK_SIZE,
+              msgId: chunkMsgId,
+            }).map((b) => b.text);
+            await sendPacket(chunkMsgId, chunkBlocks);
+          } else {
+            offlineChunks.push({ idx, nonceB64: enc.nonceB64, ctB64: enc.ctB64 });
+          }
+
+          updateFileTransfer(fileId, { completedChunks: idx + 1, status: "sending" });
+        }
+
+        await tauri.attachmentAssemble(fileId, totalChunks);
+        updateFileTransfer(fileId, { completedChunks: totalChunks, status: "ready", error: null });
+
+        if (viaNetwork) {
+          setMessageStatusLocal(msgKey, msg.id, "sent");
+          return { fileId };
+        }
+
+        const offlineText = buildOfflineCipherFile(manifestBlocks, offlineChunks);
+        const offlineFileName = `${safeName}.pigeon-file`;
+        const offlineBlob = new Blob([offlineText], { type: "application/json;charset=utf-8" });
+        if (opts.autoDownloadOffline !== false) {
+          await saveBinaryBlob(offlineFileName, offlineText, "application/json;charset=utf-8").catch(() => {});
+          toast(`已生成加密文件「${offlineFileName}」，发送给对方即可离线解密`, "info");
+        }
+        return { fileId, offlineBlob, offlineFileName };
+      } catch (err) {
+        const cancelled = abortCtrl.signal.aborted;
+        const msgErr = cancelled ? "已取消上传" : err instanceof Error ? err.message : String(err);
+        updateFileTransfer(fileId, { status: cancelled ? "cancelled" : "error", error: msgErr });
+        if (msgRecordId !== null) setMessageStatusLocal(msgKey, msgRecordId, "failed");
+        await tauri.attachmentDelete(fileId).catch(() => {});
+        throw err;
+      } finally {
+        fileAbortersRef.current.delete(fileId);
+      }
+    },
+    [
+      buildMyBundle,
+      contactSecurity,
+      endpointForContact,
+      relayStatus,
+      setMessageStatusLocal,
+      settlePendingAck,
+      toast,
+      unlocked,
+      updateFileTransfer,
+    ],
+  );
+
+  const importOfflineEncryptedFile = useCallback(
+    async (rawOrFile: File | string, contextContactId: number | null) => {
+      if (!unlocked) throw new Error("请先解锁私钥再解密文件");
+      const rawText = typeof rawOrFile === "string" ? rawOrFile : await rawOrFile.text();
+      const envelope = parseOfflineCipherFile(rawText);
+
+      // 1. 先验签并解析加密清单
+      const report = await receivePasteInternal(envelope.manifestBlocks.join("\n\n"), contextContactId);
+      if (report.errors.length > 0) {
+        throw new Error(report.errors[0]);
+      }
+      if (report.addedCount === 0 && report.duplicates === 0) {
+        throw new Error("未能在加密文件中验证有效的清单签名");
+      }
+
+      // 定位刚入库的接收态文件（取最后一个匹配分片总数的清单）
+      let targetState: {
+        manifest: FileManifestPayload;
+        senderFpr: string;
+        receivedIndices: Set<number>;
+        msgId: number;
+        msgKey: string;
+        finalizing?: boolean;
+      } | null = null;
+      for (const st of incomingFilesRef.current.values()) {
+        if (st.manifest.totalChunks === envelope.chunks.length) {
+          targetState = st;
+        }
+      }
+      if (!targetState) {
+        toast("该加密文件此前已导入完成", "info");
+        return;
+      }
+
+      for (const c of envelope.chunks) {
+        await processIncomingFileChunk(targetState, {
+          kind: "pigeon-file-chunk",
+          v: 1,
+          fileId: targetState.manifest.fileId,
+          idx: c.idx,
+          totalChunks: targetState.manifest.totalChunks,
+          nonceB64: c.nonceB64,
+          ctB64: c.ctB64,
+        });
+      }
+      toast(`已解密并验证文件「${targetState.manifest.name}」`, "success");
+    },
+    [processIncomingFileChunk, receivePasteInternal, toast, unlocked],
+  );
+
   // ---------- 设置与彻底清空（P1-13） ----------
 
-  const setSetting = useCallback(async (key: keyof AppSettings, value: number | string) => {
+  const setSetting = useCallback(async (key: keyof AppSettings, value: number | string | boolean) => {
     await tauri.settingsSet(key, String(value));
     setSettingsState((s) => ({ ...s, [key]: value }) as AppSettings);
   }, []);
@@ -2628,32 +3624,19 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory }: StoreP
     lock();
     endpointManagerRef.current = null;
     pendingAddsRef.current.clear();
-    await tauri.wipeAll();
+    try {
+      await tauri.secureShredAll();
+    } catch {
+      await tauri.wipeAll();
+    }
     clearAllStoredTokens();
+    wipeVerifierRawRef.current = null;
     identityRef.current = null;
-    contactsRef.current = [];
-    groupsRef.current = [];
-    messagesRef.current = {};
-    roomEndpointsRef.current = [];
-    roomRuntimesRef.current = {};
-    myCertsRef.current = [];
-    myRevocationsRef.current = [];
     setIdentity(null);
-    setUnlocked(false);
-    setContacts([]);
-    setGroups([]);
-    setMessages({});
-    setPartials([]);
-    setMyCerts([]);
-    setMyRevocations([]);
+    setWipeProtection({ hasWipePassphrase: false, failedWipeLimit: 0, failedUnlockCount: 0 });
     setSettingsState(DEFAULT_SETTINGS);
-    setView(null);
-    setRelayStatus("disconnected");
-    setOnlineFprs([]);
     setRelayUrl("");
-    setRoomEndpoints([]);
-    setRoomRuntimes({});
-    toast("已彻底清空全部本地数据、密钥与会话令牌", "success");
+    toast("已彻底清空全部本地数据、密钥、附件与会话令牌", "success");
   }, [lock, toast]);
 
   const value: StoreValue = {
@@ -2708,6 +3691,14 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory }: StoreP
     unlock,
     lock,
     changePass,
+    wipeProtection,
+    setWipePassphrase,
+    clearWipePassphrase,
+    setFailedWipeLimit,
+    fileTransfers,
+    sendFile,
+    cancelFileTransfer,
+    importOfflineEncryptedFile,
     addContactFromKey,
     addContactByFingerprint,
     renameContact,

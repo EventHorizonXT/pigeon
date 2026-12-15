@@ -1,8 +1,11 @@
 mod db;
 
-use db::{Db, PartialMessage};
+use db::{AttachmentChunkResult, AttachmentInfo, Db, PartialMessage};
+use std::path::PathBuf;
 use std::sync::Mutex;
 use tauri::Manager;
+
+struct AppDataDir(PathBuf);
 
 type Conn<'a> = std::sync::MutexGuard<'a, rusqlite::Connection>;
 
@@ -107,13 +110,66 @@ fn settings_set(db: tauri::State<Db>, key: String, value: String) -> Result<(), 
 }
 
 #[tauri::command]
-fn wipe_all(db: tauri::State<Db>) -> Result<(), String> {
-    with_conn(&db, |c| db::wipe_all(c))
+fn wipe_all(db: tauri::State<Db>, app_dir: tauri::State<AppDataDir>) -> Result<(), String> {
+    with_conn(&db, |c| db::secure_shred_all(c, &app_dir.0))
+}
+
+#[tauri::command]
+fn secure_shred_all(db: tauri::State<Db>, app_dir: tauri::State<AppDataDir>) -> Result<(), String> {
+    with_conn(&db, |c| db::secure_shred_all(c, &app_dir.0))
 }
 
 #[tauri::command]
 fn write_text_file(path: String, contents: String) -> Result<(), String> {
     db::write_text_file(&path, &contents)
+}
+
+#[tauri::command]
+fn attachment_put_chunk(
+    app_dir: tauri::State<AppDataDir>,
+    file_id: String,
+    index: u32,
+    data_b64: String,
+) -> Result<(), String> {
+    db::attachment_put_chunk(&app_dir.0, &file_id, index, &data_b64)
+}
+
+#[tauri::command]
+fn attachment_assemble(
+    app_dir: tauri::State<AppDataDir>,
+    file_id: String,
+    total_chunks: u32,
+) -> Result<u64, String> {
+    db::attachment_assemble(&app_dir.0, &file_id, total_chunks)
+}
+
+#[tauri::command]
+fn attachment_info(app_dir: tauri::State<AppDataDir>, file_id: String) -> Result<AttachmentInfo, String> {
+    db::attachment_info(&app_dir.0, &file_id)
+}
+
+#[tauri::command]
+fn attachment_read_chunk(
+    app_dir: tauri::State<AppDataDir>,
+    file_id: String,
+    offset: u64,
+    length: u64,
+) -> Result<AttachmentChunkResult, String> {
+    db::attachment_read_chunk(&app_dir.0, &file_id, offset, length)
+}
+
+#[tauri::command]
+fn attachment_save_to_path(
+    app_dir: tauri::State<AppDataDir>,
+    file_id: String,
+    dest_path: String,
+) -> Result<u64, String> {
+    db::attachment_save_to_path(&app_dir.0, &file_id, &dest_path)
+}
+
+#[tauri::command]
+fn attachment_delete(app_dir: tauri::State<AppDataDir>, file_id: String) -> Result<(), String> {
+    db::attachment_delete(&app_dir.0, &file_id)
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -127,6 +183,7 @@ pub fn run() {
             std::fs::create_dir_all(&dir)?;
             let conn = db::open(&dir.join("pigeon.db"))?;
             app.manage(Db(Mutex::new(conn)));
+            app.manage(AppDataDir(dir));
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -150,7 +207,14 @@ pub fn run() {
             settings_get,
             settings_set,
             wipe_all,
+            secure_shred_all,
             write_text_file,
+            attachment_put_chunk,
+            attachment_assemble,
+            attachment_info,
+            attachment_read_chunk,
+            attachment_save_to_path,
+            attachment_delete,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
