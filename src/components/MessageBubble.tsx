@@ -12,7 +12,7 @@ function CiphertextPanel({ blocks, quickCopy }: { blocks: string[]; quickCopy: b
   return (
     <div className="cipher-panel" ref={panel}>
       <div className="flex flex-wrap items-center justify-end gap-2">
-        {quickCopy && <CopyButton text={() => blocks.join("\n\n")} label="复制密文" className="bg-peach text-clay" />}
+        {quickCopy && <CopyButton text={() => blocks.join("\n\n")} label="复制密文" className="quick-copy" />}
         <button className="cipher-toggle" aria-expanded={open} onClick={() => setOpen(!open)}>
           <Icon name="key" size={14} />
           密文块（{blocks.length}）

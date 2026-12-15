@@ -1,5 +1,7 @@
 # 密鸽 Pigeon
 
+<img src="public/icons/pigeon.svg" alt="从信封里探出头的小信鸽" align="right" width="96" />
+
 > 基于 OpenPGP 与抗量子混合密码（X25519 + ML-KEM-768 / Ed25519 + ML-DSA-65）的端到端加密聊天工具 —— **一个 Cloudflare Worker 或 Vercel 项目，就是一个属于你自己的加密私聊或群聊房间。**
 
 <p align="left">
@@ -98,6 +100,12 @@ cd ../pigeon-relay && cargo test --features testing
 npm run tauri dev
 npm run dev
 ```
+
+## 应用图标
+
+密鸽使用一枚陶土橙信鸽图标。首次启动、会话空白页和等候页共用[悬停动效](docs/assets/pigeon-hover.gif)，在系统开启「减少动态效果」时保持静止。动效定义见 [pigeon.js](src/icons/pigeon.js)，所用引擎按 [Kubai Icons License](src/icons/kubai/LICENSE) 授权。
+
+在仓库根目录运行 `node src-tauri/icons/gen-icon.mjs`，即可从[静态 SVG](public/icons/pigeon.svg) 重新生成 Tauri、PWA 和鸿蒙图标。
 
 ## 安全模型
 

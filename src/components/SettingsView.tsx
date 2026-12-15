@@ -23,8 +23,11 @@ export default function SettingsView() {
   const [newPass, setNewPass] = useState("");
   const [newPass2, setNewPass2] = useState("");
   const [passError, setPassError] = useState("");
+  const [changingPass, setChangingPass] = useState(false);
+  const [confirmRemovePass, setConfirmRemovePass] = useState(false);
   const [confirmWipe, setConfirmWipe] = useState(false);
   const [blockSizeDraft, setBlockSizeDraft] = useState(String(settings.blockSize));
+  const [savingBlockSize, setSavingBlockSize] = useState(false);
   const [orgName, setOrgName] = useState("");
   const [certTarget, setCertTarget] = useState("");
   const [certRole, setCertRole] = useState<"admin" | "member">("member");
@@ -76,6 +79,8 @@ export default function SettingsView() {
   async function submitChangePass() {
     setPassError("");
     if (newPass !== newPass2) return setPassError("两次输入的新口令不一致");
+    if (!newPass) return setConfirmRemovePass(true);
+    setChangingPass(true);
     try {
       await changePass(oldPass, newPass);
       setOldPass("");
@@ -83,8 +88,15 @@ export default function SettingsView() {
       setNewPass2("");
     } catch (e) {
       setPassError(String(e).replace(/^Error:\s*/, ""));
+    } finally {
+      setChangingPass(false);
     }
   }
+
+  const removePass = identity.hasPassphrase && !newPass && !newPass2;
+  const canChangePass = !changingPass && (identity.hasPassphrase ? !!oldPass : !!newPass);
+  const blockSize = Number(blockSizeDraft);
+  const validSize = Number.isInteger(blockSize) && blockSize >= 64 && blockSize <= 8000;
 
   return (
     <div className="flex h-full flex-col">
@@ -135,7 +147,7 @@ export default function SettingsView() {
                 <Icon name="download" size={15} />
                 导出公钥
               </button>
-              <button className={primaryBtnCls} onClick={() => { setBackingUp(!backingUp); setBackupError(""); }} disabled={!unlocked}>
+              <button className={primaryBtnCls} aria-expanded={backingUp} onClick={() => { setBackingUp(!backingUp); setBackupPass(""); setBackupError(""); }} disabled={!unlocked}>
                 <Icon name="shield" size={15} />
                 导出完整加密备份
               </button>
@@ -172,48 +184,72 @@ export default function SettingsView() {
 
           {/* 口令 */}
           <Section title="口令">
-            <div className="flex flex-col gap-3 sm:flex-row sm:items-end">
+            <form className="flex flex-col gap-3 sm:flex-row sm:items-end" onChange={() => setPassError("")}
+              onSubmit={(event) => { event.preventDefault(); if (canChangePass) void submitChangePass(); }}>
               <div className="flex-1 space-y-2">
-                <Field label="当前口令（未设口令则留空）">
-                  <input type="password" className={inputCls} value={oldPass} onChange={(e) => setOldPass(e.target.value)} />
-                </Field>
+                {identity.hasPassphrase && (
+                  <Field label="当前口令">
+                    <input type="password" autoComplete="current-password" readOnly={changingPass} className={inputCls} value={oldPass} onChange={(e) => setOldPass(e.target.value)} />
+                  </Field>
+                )}
                 <div className="flex gap-2">
                   <Field label="新口令">
-                    <input type="password" className={inputCls} value={newPass} onChange={(e) => setNewPass(e.target.value)} />
+                    <input type="password" autoComplete="new-password" readOnly={changingPass} className={inputCls} value={newPass} onChange={(e) => setNewPass(e.target.value)} />
                   </Field>
                   <Field label="确认新口令">
-                    <input type="password" className={inputCls} value={newPass2} onChange={(e) => setNewPass2(e.target.value)} />
+                    <input type="password" autoComplete="new-password" readOnly={changingPass} className={inputCls} value={newPass2} onChange={(e) => setNewPass2(e.target.value)} />
                   </Field>
                 </div>
               </div>
-              <button className={primaryBtnCls} onClick={submitChangePass}>
-                修改口令
+              <button type="submit" className={removePass ? "button secondary text-danger" : primaryBtnCls} disabled={!canChangePass}>
+                {changingPass ? "保存中…" : removePass ? "移除口令" : identity.hasPassphrase ? "修改口令" : "设置口令"}
               </button>
-            </div>
-            {passError && <p className="mt-2 text-sm text-danger">{passError}</p>}
-            <p className="mt-2 text-[12px] text-muted">留空新口令表示移除口令保护。修改口令只影响本地私钥存储。</p>
+            </form>
+            {passError && <p role="alert" className="error mt-2">{passError}</p>}
+            <p className="mt-2 text-[12px] text-muted">
+              {identity.hasPassphrase && "如需移除保护，只填写当前口令。"}口令仅用于保护本机私钥。
+            </p>
+            {confirmRemovePass && (
+              <ConfirmDialog
+                title="移除私钥口令？"
+                description="私钥将以明文保存在本机，启动密鸽时无需再输入口令。"
+                action="确认移除"
+                onConfirm={async () => { await changePass(oldPass, ""); setOldPass(""); }}
+                onClose={() => setConfirmRemovePass(false)}
+              />
+            )}
           </Section>
 
           {/* 接收参数 */}
           <Section title="传输参数">
             <div className="flex flex-wrap items-center gap-3">
-              <Field label="密文块大小（字节）" hint="块越小，抗丢损能力越强，但块数越多；64 – 8000">
+              <Field label="密文块大小（字节）" hint="可设置 64 到 8000 字节。块越小，需要传递的块数越多。">
                 <input
                   className={inputCls + " w-32"}
+                  inputMode="numeric"
+                  readOnly={savingBlockSize}
+                  aria-invalid={!validSize}
                   value={blockSizeDraft}
                   onChange={(e) => setBlockSizeDraft(e.target.value.replace(/\D/g, ""))}
                 />
               </Field>
               <button
                 className={secondaryBtnCls}
-                onClick={() => {
-                  const v = Math.min(8000, Math.max(64, Number(blockSizeDraft) || 1200));
-                  setSetting("blockSize", v);
-                  setBlockSizeDraft(String(v));
-                  toast(`密文块大小已设为 ${v} 字节`, "success");
+                disabled={savingBlockSize || !validSize || blockSize === settings.blockSize}
+                onClick={async () => {
+                  setSavingBlockSize(true);
+                  try {
+                    await setSetting("blockSize", blockSize);
+                    setBlockSizeDraft(String(blockSize));
+                    toast(`密文块大小已设为 ${blockSize} 字节`, "success");
+                  } catch {
+                    toast("未能保存密文块大小，请重试", "error");
+                  } finally {
+                    setSavingBlockSize(false);
+                  }
                 }}
               >
-                保存
+                {savingBlockSize ? "保存中…" : "保存"}
               </button>
             </div>
           </Section>

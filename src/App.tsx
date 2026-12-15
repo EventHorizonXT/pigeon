@@ -41,11 +41,17 @@ function MainArea({ onJoin, onAddContact }: { onJoin: () => void; onAddContact: 
   }
   if (view?.type === "chat") {
     const contact = contacts.find((c) => c.id === view.contactId);
-    if (contact) return <ChatView key={`c${contact.id}`} contact={contact} preferredEndpointId={view.endpointId} {...draftFor(`c:${contact.id}:${contact.createdAt}`)} />;
+    if (contact) {
+      const key = `c:${contact.id}:${contact.createdAt}`;
+      return <ChatView key={key} contact={contact} preferredEndpointId={view.endpointId} {...draftFor(key)} />;
+    }
   }
   if (view?.type === "group") {
     const group = groups.find((g) => g.id === view.groupId);
-    if (group) return <ChatView key={group.id} group={group} {...draftFor(`g:${group.id}:${group.createdAt}`)} />;
+    if (group) {
+      const key = `g:${group.id}:${group.createdAt}`;
+      return <ChatView key={key} group={group} {...draftFor(key)} />;
+    }
   }
   return (
     <div className="landing">

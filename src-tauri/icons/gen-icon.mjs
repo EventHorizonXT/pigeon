@@ -34,7 +34,9 @@ try {
   const generated = join(tmp, "native");
   render(source, generated);
   cpSync(generated, native, { recursive: true });
-  render(source, tmp, [192, 1024]);
+  // 显式渲染 hdpi 的 48dp 图标，和圆形版本保持相同的 1.5 倍像素密度。
+  render(source, tmp, [72, 192, 1024]);
+  copyFileSync(raster(72), join(native, "android/mipmap-hdpi/ic_launcher.png"));
   copyFileSync(raster(1024), join(native, "source-icon.png"));
   copyFileSync(raster(192), join(web, "icon-192.png"));
   copyFileSync(join(native, "icon.png"), join(web, "icon-512.png"));

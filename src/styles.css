@@ -434,6 +434,7 @@
   .message-meta { gap: 9px; margin-top: 6px; font-size: 12px; color: var(--color-muted); flex-wrap: wrap; }
   .message[data-direction="in"] .message-meta { flex-direction: row-reverse; }
   .cipher-panel { display: flex; flex-direction: column; align-items: flex-end; width: min(100%, 540px); margin-top: 4px; scroll-margin: 14px; }
+  .quick-copy[data-copied="false"] { background: var(--color-peach); color: var(--color-clay); }
   .cipher-toggle {
     display: inline-flex;
     gap: 4px;
@@ -570,6 +571,7 @@
   .sheet-heading { padding: 10px 12px 10px 16px; min-height: 56px; }
   .sheet-footer { padding-inline: 16px; }
   .input, .search-field input { font-size: 16px; }
+  .sheet-body textarea.input, .onboarding textarea.input { font-size: 16px; }
   .settings-section { padding: 20px 0; }
   .button { padding-inline: 12px; }
   .tabs { font-size: 13px; }
