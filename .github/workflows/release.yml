@@ -179,7 +179,7 @@ jobs:
   macos:
     needs: prepare-release
     if: ${{ needs.prepare-release.outputs.platforms == 'all' || contains(format(',{0},', needs.prepare-release.outputs.platforms), ',macos,') }}
-    runs-on: macos-15
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -305,6 +305,7 @@ jobs:
             rm -f /tmp/pigeon-test.keystore
           fi
           "${BT}/apksigner" verify --print-certs "$OUT_APK"
+          rm -f release-out/*.idsig
           ls -lh release-out
       - uses: softprops/action-gh-release@v2
         with:
