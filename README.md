@@ -1,0 +1,108 @@
+# 密鸽 Pigeon
+
+> 基于 OpenPGP 与抗量子混合密码（X25519 + ML-KEM-768 / Ed25519 + ML-DSA-65）的端到端加密聊天工具 —— **一个 Cloudflare Worker 或 Vercel 项目，就是一个属于你自己的加密私聊或群聊房间。**
+
+<p align="left">
+  <a href="https://deploy.workers.cloudflare.com/?url=https://github.com/EventHorizonXT/pigeon/tree/main/pigeon-room/cloudflare">
+    <img src="https://deploy.workers.cloudflare.com/button" alt="Deploy to Cloudflare" />
+  </a>
+  &nbsp;
+  <a href="https://vercel.com/new/clone?repository-url=https%3A%2F%2Fgithub.com%2FEventHorizonXT%2Fpigeon%2Ftree%2Fmain%2Fpigeon-room%2Fvercel&project-name=pigeon-room&repository-name=pigeon-room&env=ROOM_MODE,ROOM_NAME,ROOM_SECRET,UPSTASH_REDIS_REST_URL,UPSTASH_REDIS_REST_TOKEN,REDIS_KEY_PREFIX&envDescription=%E9%85%8D%E7%BD%AE%E6%88%BF%E9%97%B4%E7%B1%BB%E5%9E%8B%EF%BC%88dm%20%E6%88%96%20group%EF%BC%89%E3%80%81%E5%90%8D%E7%A7%B0%E3%80%81%E9%AB%98%E7%86%B5%E5%8A%A0%E5%85%A5%E5%8F%A3%E4%BB%A4%E4%BB%A5%E5%8F%8A%20Upstash%20Redis%20REST%20%E5%87%AD%E8%AF%81&envLink=https%3A%2F%2Fgithub.com%2FEventHorizonXT%2Fpigeon%2Fblob%2Fmain%2Fpigeon-room%2Fvercel%2FREADME.md">
+    <img src="https://vercel.com/button" alt="Deploy with Vercel" />
+  </a>
+</p>
+
+**核心原则：加密在本地完成，服务器不可信。** 消息在发送端完成端到端加密与抗量子双签后，可自动切分为带消息 ID 与 CRC32 校验的密文块——既可零服务器通过邮件/微信/网盘等任意信道收发，也可接入你自己 1 分钟部署在 Cloudflare Workers / Vercel 上的专属单房间节点，或者自建 Rust 经典多房间中继。服务器只按指纹转发密文块，永远看不到明文内容。
+
+---
+
+## 一键部署你自己的私聊 / 群聊节点
+
+每个部署实例即为一个独立加密房间（`ROOM_MODE=dm` 满 2 人自动锁房；`ROOM_MODE=group` 支持最多 128 人加密群聊）。两个平台子目录均已独立自包含核心协议，可直接一键克隆部署：
+
+| 平台 | 特点 | 一键部署 |
+| --- | --- | --- |
+| **Cloudflare Workers**（推荐） | 零外部数据库（内置 Durable Objects SQLite）、WebSocket Hibernation 毫秒级实时推送 + HTTP 自动降级、支持 Workers 免费计划 | [![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/EventHorizonXT/pigeon/tree/main/pigeon-room/cloudflare) |
+| **Vercel** | 单入口 Serverless Function + Upstash Redis / Vercel KV、HTTP 自适应同步（客户端自动识别） | [![Deploy with Vercel](https://vercel.com/button)](https://vercel.com/new/clone?repository-url=https%3A%2F%2Fgithub.com%2FEventHorizonXT%2Fpigeon%2Ftree%2Fmain%2Fpigeon-room%2Fvercel&project-name=pigeon-room&repository-name=pigeon-room&env=ROOM_MODE,ROOM_NAME,ROOM_SECRET,UPSTASH_REDIS_REST_URL,UPSTASH_REDIS_REST_TOKEN,REDIS_KEY_PREFIX&envDescription=%E9%85%8D%E7%BD%AE%E6%88%BF%E9%97%B4%E7%B1%BB%E5%9E%8B%EF%BC%88dm%20%E6%88%96%20group%EF%BC%89%E3%80%81%E5%90%8D%E7%A7%B0%E3%80%81%E9%AB%98%E7%86%B5%E5%8A%A0%E5%85%A5%E5%8F%A3%E4%BB%A4%E4%BB%A5%E5%8F%8A%20Upstash%20Redis%20REST%20%E5%87%AD%E8%AF%81&envLink=https%3A%2F%2Fgithub.com%2FEventHorizonXT%2Fpigeon%2Fblob%2Fmain%2Fpigeon-room%2Fvercel%2FREADME.md) |
+
+> **使用步骤**：
+> 1. 在本仓库右上角点个 **Star** ⭐ 收藏，方便后续给新的好友或群聊快速开房间；
+> 2. 在密鸽 App 侧栏点击「**部署节点**」，生成你的高熵 `ROOM_SECRET` 并选择 `dm`（私聊）或 `group`（群聊）；
+> 3. 点击上方 **Deploy to Cloudflare**（部署后在 Worker 的 *Settings → Variables and Secrets* 添加 `ROOM_MODE`、`ROOM_NAME` 与加密变量 `ROOM_SECRET`）或 **Deploy with Vercel**（在弹窗中直接填入房间变量与 Upstash Redis 凭证）；
+> 4. 复制部署好的域名，在 App 内点击「**加入房间**」粘贴地址与口令，自动完成抗量子密钥束交换并开始加密通信。
+
+详细配置与本地 CLI 部署参见 [pigeon-room/cloudflare/README.md](pigeon-room/cloudflare/README.md) 与 [pigeon-room/vercel/README.md](pigeon-room/vercel/README.md)。
+
+---
+
+## 全平台客户端下载
+
+前往 **[GitHub Releases 最新版本](https://github.com/EventHorizonXT/pigeon/releases/latest)** 获取全部 6 大平台客户端：
+
+| 平台 | 架构 / 产物格式 | 说明 |
+| --- | --- | --- |
+| **Windows** | `x86_64` `.msi` / `.exe` (NSIS) | Windows 10/11 原生 Tauri 2 桌面客户端 |
+| **Linux** | `x86_64` `.deb` / `.rpm` / `.AppImage` | Ubuntu / Debian / Fedora / 通用 Linux 桌面客户端 |
+| **macOS** | Universal (`Apple Silicon + Intel`) & `arm64` `.dmg` | macOS 13.0+，原生应用包（当前测试版未公证，详见 [RELEASE.md](RELEASE.md)） |
+| **Android** | `arm64-v8a` `.apk` | Android 原生客户端（Tauri 2 Mobile） |
+| **iOS** | `arm64` 未签名 `.ipa` & `.xcarchive` | iOS 16.4+，可用 AltStore / Sideloadly / Xcode 个人证书重签安装 |
+| **鸿蒙 HarmonyOS / Web PWA** | `harmony_project.zip`（含最新 `rawfile/dist`）& `web_pwa.zip` | 鸿蒙 ArkWeb 工程（DevEco Studio 一键签出 `.hap`）及离线 PWA（IndexedDB 持久化） |
+
+---
+
+## 仓库结构
+
+```text
+pigeon/                 全平台客户端（Tauri 2 + React + openpgp.js + 抗量子 PigeonSeal v2）
+pigeon-room/            Serverless 单房间中继（一部署 = 一私聊或一群聊）
+  ├── core/             平台无关 TypeScript 协议核心（源码唯一真源，npm run sync:core 同步到双端）
+  ├── cloudflare/       独立可一键部署：Cloudflare Workers + Durable Objects SQLite + WS Hibernation
+  └── vercel/           独立可一键部署：Vercel Serverless Function + Upstash Redis / Vercel KV
+pigeon-relay/           传统多房间自部署中继服务端（Rust 单二进制，MIT，Docker 可部署）
+harmony/                鸿蒙 HarmonyOS NEXT（API 12+）ArkTS + ArkWeb 容器工程
+```
+
+## 核心特性
+
+**加密与密钥**
+- **经典层**：Ed25519（签名）+ X25519（加密）ECC 密钥，可选 NIST P-256；口令保护（s2k + AES-256 / 24 字节 XChaCha20-Poly1305）；标准 `.asc` 导入导出
+- **抗量子层（PigeonPQ v1 / PigeonSeal v2）**：混合加密 **X25519 + ML-KEM-768**（FIPS 203）→ XChaCha20-Poly1305；签名 **Ed25519 + ML-DSA-65**（FIPS 204）双签 AND 组合——经典与抗量子两类算法任一存活即安全
+- **密钥滚动与吊销**：封装预钥一键滚动（14 天旧钥解密宽限期），自吊销与上级吊销双签广播
+- **组织信任链与防中间人**：root → admin → member 证书链、稳定身份锚 `pqFpr`（SHA3-256）、60 位安全码 v2 核验、房间绑定 `room_scope` + `bundleHash` 防重放 v2 挑战签名
+
+**零服务器分块传输 & Serverless 单房间 & 传统中继**
+- **无服务器密文块**：自动分块、序号与 CRC32 校验，乱序/重复/缺块可检测与补发
+- **Serverless 单房间**：`ROOM_MODE=dm` 满 2 人自动锁房、`ROOM_MODE=group` 群聊、`ROOM_SECRET` 常量时间校验、`ALLOWED_FPRS` 指纹白名单、显式 `ack` 防丢消息与字节分页同步
+- **经典多房间中继（`pigeon-relay`）**：Rust 单二进制，支持 WebSocket 实时直投、离线 7 天队列与群聊
+
+## 本地开发与验证
+
+```bash
+# 1. 前端与客户端测试（含密码学、密钥束、房间客户端、IndexedDB 与 UI 测试）
+npm install
+npm run typecheck
+npm test
+
+# 2. Serverless 单房间（校验 core 同步 + CF SQLite DO + Vercel Upstash Redis + CF dry-run）
+cd pigeon-room && npm install
+npm run check:sync
+npm run typecheck
+npm test
+npm run dry-run:cloudflare
+
+# 3. Rust 后端（Tauri 本地库 + 经典中继服务端）
+cd src-tauri && cargo test
+cd ../pigeon-relay && cargo test --features testing
+
+# 4. 本地启动桌面客户端或 Web/PWA 预览（真实 IndexedDB 持久化与真实加解密）
+npm run tauri dev
+npm run dev
+```
+
+## 安全模型
+
+- 服务器不可信：仅转发客户端加密好的密文块；身份指纹从公钥派生；挑战签名绑定 `room_scope` 与 `bundleHash`；会话令牌只存 SHA-256 哈希
+- 群消息对每位成员独立封装加密；群成员列表是服务端唯一可见的元数据
+- 解锁后的私钥仅驻内存；客户端桌面/移动端用本地 SQLite 存储，Web/PWA 用 IndexedDB 持久化（无内置演示私钥，设置页可一键清空）
+
+详见 [RELEASE.md](RELEASE.md) 了解各平台安装包签名说明与自建编译步骤。

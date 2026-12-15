@@ -1,0 +1,320 @@
+// SQLite 存储层：账号、群组、离线队列、会话令牌
+use rusqlite::{params, Connection, OptionalExtension};
+use std::path::Path;
+
+pub struct Store(pub Connection);
+
+pub fn open(path: &Path) -> Result<Store, String> {
+    let conn = Connection::open(path).map_err(|e| e.to_string())?;
+    conn.execute_batch(
+        r#"
+        PRAGMA journal_mode = WAL;
+        PRAGMA synchronous = NORMAL;
+
+        CREATE TABLE IF NOT EXISTS accounts (
+            fingerprint TEXT PRIMARY KEY,
+            public_key TEXT NOT NULL,
+            bundle TEXT,
+            created_at INTEGER NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS groups (
+            id TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            creator TEXT NOT NULL,
+            created_at INTEGER NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS group_members (
+            group_id TEXT NOT NULL,
+            fingerprint TEXT NOT NULL,
+            PRIMARY KEY (group_id, fingerprint)
+        );
+        CREATE INDEX IF NOT EXISTS idx_group_members_fpr ON group_members(fingerprint);
+
+        CREATE TABLE IF NOT EXISTS queue (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            to_fpr TEXT NOT NULL,
+            from_fpr TEXT NOT NULL,
+            group_id TEXT,
+            msg_id TEXT NOT NULL,
+            blocks TEXT NOT NULL,
+            created_at INTEGER NOT NULL,
+            expires_at INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_queue_to ON queue(to_fpr);
+
+        CREATE TABLE IF NOT EXISTS sessions (
+            token_hash TEXT PRIMARY KEY,
+            fingerprint TEXT NOT NULL,
+            created_at INTEGER NOT NULL
+        );
+        "#,
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(Store(conn))
+}
+
+pub fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+/// 归一化指纹：去空白、小写
+pub fn normalize_fpr(fpr: &str) -> String {
+    fpr.chars().filter(|c| c.is_ascii_hexdigit()).collect::<String>().to_lowercase()
+}
+
+impl Store {
+    // ---------- 账号 ----------
+
+    pub fn account_get(&self, fpr: &str) -> Result<Option<String>, String> {
+        self.0
+            .query_row(
+                "SELECT public_key FROM accounts WHERE fingerprint = ?1",
+                params![fpr],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())
+    }
+
+    /// 返回 (public_key, bundle)
+    pub fn account_get_full(&self, fpr: &str) -> Result<Option<(String, Option<String>)>, String> {
+        self.0
+            .query_row(
+                "SELECT public_key, bundle FROM accounts WHERE fingerprint = ?1",
+                params![fpr],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn account_upsert(&self, fpr: &str, public_key: &str, bundle: Option<&str>) -> Result<(), String> {
+        self.0
+            .execute(
+                "INSERT INTO accounts (fingerprint, public_key, bundle, created_at) VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(fingerprint) DO UPDATE SET public_key = ?2, bundle = ?3",
+                params![fpr, public_key, bundle, now_ms()],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    // ---------- 群组 ----------
+
+    pub fn group_create(&self, id: &str, name: &str, creator: &str, members: &[String]) -> Result<(), String> {
+        let tx = self.0.unchecked_transaction().map_err(|e| e.to_string())?;
+        tx.execute(
+            "INSERT INTO groups (id, name, creator, created_at) VALUES (?1, ?2, ?3, ?4)",
+            params![id, name, creator, now_ms()],
+        )
+        .map_err(|e| e.to_string())?;
+        for m in members {
+            tx.execute(
+                "INSERT OR IGNORE INTO group_members (group_id, fingerprint) VALUES (?1, ?2)",
+                params![id, m],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        tx.commit().map_err(|e| e.to_string())
+    }
+
+    pub fn group_get(&self, id: &str) -> Result<Option<(String, String)>, String> {
+        self.0
+            .query_row(
+                "SELECT name, creator FROM groups WHERE id = ?1",
+                params![id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn group_members(&self, id: &str) -> Result<Vec<String>, String> {
+        let mut stmt = self
+            .0
+            .prepare("SELECT fingerprint FROM group_members WHERE group_id = ?1")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![id], |r| r.get::<_, String>(0))
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| e.to_string())?);
+        }
+        Ok(out)
+    }
+
+    pub fn group_member_add(&self, id: &str, fpr: &str) -> Result<(), String> {
+        self.0
+            .execute(
+                "INSERT OR IGNORE INTO group_members (group_id, fingerprint) VALUES (?1, ?2)",
+                params![id, fpr],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn group_member_remove(&self, id: &str, fpr: &str) -> Result<(), String> {
+        self.0
+            .execute(
+                "DELETE FROM group_members WHERE group_id = ?1 AND fingerprint = ?2",
+                params![id, fpr],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    // ---------- 离线队列 ----------
+
+    pub fn queue_count(&self, fpr: &str) -> Result<i64, String> {
+        self.0
+            .query_row(
+                "SELECT COUNT(*) FROM queue WHERE to_fpr = ?1 AND expires_at >= ?2",
+                params![fpr, now_ms()],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn queue_push(
+        &self,
+        to_fpr: &str,
+        from_fpr: &str,
+        group_id: Option<&str>,
+        msg_id: &str,
+        blocks_json: &str,
+        ttl_secs: i64,
+    ) -> Result<(), String> {
+        let now = now_ms();
+        // 惰性清理过期
+        self.0
+            .execute("DELETE FROM queue WHERE expires_at < ?1", params![now])
+            .map_err(|e| e.to_string())?;
+        self.0
+            .execute(
+                "INSERT INTO queue (to_fpr, from_fpr, group_id, msg_id, blocks, created_at, expires_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![to_fpr, from_fpr, group_id, msg_id, blocks_json, now, now + ttl_secs * 1000],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    /// 取出并删除某用户全部离线消息（按时间序）
+    pub fn queue_drain(&self, fpr: &str) -> Result<Vec<(String, Option<String>, String, String)>, String> {
+        let mut stmt = self
+            .0
+            .prepare("SELECT id, from_fpr, group_id, msg_id, blocks FROM queue WHERE to_fpr = ?1 AND expires_at >= ?2 ORDER BY id")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![fpr, now_ms()], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?, r.get::<_, String>(3)?, r.get::<_, String>(4)?))
+            })
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for r in rows {
+            let (id, from, group, msg_id, blocks) = r.map_err(|e| e.to_string())?;
+            out.push((from, group, msg_id, blocks));
+            let _ = id;
+        }
+        self.0
+            .execute("DELETE FROM queue WHERE to_fpr = ?1", params![fpr])
+            .map_err(|e| e.to_string())?;
+        Ok(out)
+    }
+
+    // ---------- 会话令牌 ----------
+
+    pub fn session_put(&self, token_hash: &str, fpr: &str) -> Result<(), String> {
+        self.0
+            .execute(
+                "INSERT OR REPLACE INTO sessions (token_hash, fingerprint, created_at) VALUES (?1, ?2, ?3)",
+                params![token_hash, fpr, now_ms()],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn session_fpr(&self, token_hash: &str) -> Result<Option<String>, String> {
+        self.0
+            .query_row(
+                "SELECT fingerprint FROM sessions WHERE token_hash = ?1",
+                params![token_hash],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?
+            .map_or(Ok(None), |fpr| Ok(Some(fpr)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mem_store() -> Store {
+        open(Path::new(":memory:")).unwrap()
+    }
+
+    #[test]
+    fn account_roundtrip() {
+        let s = mem_store();
+        assert!(s.account_get("ab").unwrap().is_none());
+        s.account_upsert("ab", "PUB", Some("BUNDLE1")).unwrap();
+        s.account_upsert("ab", "PUB2", None).unwrap(); // 覆盖
+        assert_eq!(s.account_get("ab").unwrap().unwrap(), "PUB2");
+        let (pk, bundle) = s.account_get_full("ab").unwrap().unwrap();
+        assert_eq!(pk, "PUB2");
+        assert_eq!(bundle, None);
+        s.account_upsert("ab", "PUB2", Some("BUNDLE2")).unwrap();
+        assert_eq!(s.account_get_full("ab").unwrap().unwrap().1.unwrap(), "BUNDLE2");
+    }
+
+    #[test]
+    fn normalize_fingerprint() {
+        assert_eq!(normalize_fpr(" AB12 cd34 "), "ab12cd34");
+        assert_eq!(normalize_fpr("ABCD EF12"), "abcdef12");
+    }
+
+    #[test]
+    fn group_lifecycle() {
+        let s = mem_store();
+        s.group_create("g_1", "项目群", "aa", &["aa".into(), "bb".into()]).unwrap();
+        let (name, creator) = s.group_get("g_1").unwrap().unwrap();
+        assert_eq!((name.as_str(), creator.as_str()), ("项目群", "aa"));
+        assert_eq!(s.group_members("g_1").unwrap(), vec!["aa", "bb"]);
+        s.group_member_add("g_1", "cc").unwrap();
+        s.group_member_remove("g_1", "bb").unwrap();
+        assert_eq!(s.group_members("g_1").unwrap(), vec!["aa", "cc"]);
+    }
+
+    #[test]
+    fn queue_push_and_drain() {
+        let s = mem_store();
+        s.queue_push("bb", "aa", None, "M1", r#"["b1"]"#, 86400).unwrap();
+        s.queue_push("bb", "aa", Some("g_1"), "M2", r#"["b2","b3"]"#, 86400).unwrap();
+        assert_eq!(s.queue_count("bb").unwrap(), 2);
+        let drained = s.queue_drain("bb").unwrap();
+        assert_eq!(drained.len(), 2);
+        assert_eq!(drained[0].1, None); // group_id
+        assert_eq!(drained[1].1, Some("g_1".into()));
+        assert_eq!(s.queue_count("bb").unwrap(), 0);
+
+        // TTL 过期即被清理
+        s.queue_push("bb", "aa", None, "M3", "[]", -1).unwrap();
+        assert_eq!(s.queue_count("bb").unwrap(), 0);
+    }
+
+    #[test]
+    fn sessions() {
+        let s = mem_store();
+        s.session_put("hash1", "aa").unwrap();
+        assert_eq!(s.session_fpr("hash1").unwrap().unwrap(), "aa");
+        assert!(s.session_fpr("nope").unwrap().is_none());
+    }
+}

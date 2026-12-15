@@ -1,0 +1,15 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "rewrites": [
+    { "source": "/", "destination": "/api/room?r=health" },
+    { "source": "/health", "destination": "/api/room?r=health" },
+    { "source": "/api/health", "destination": "/api/room?r=health" },
+    { "source": "/api/challenge", "destination": "/api/room?r=challenge" },
+    { "source": "/api/join", "destination": "/api/room?r=join" },
+    { "source": "/api/auth", "destination": "/api/room?r=auth" },
+    { "source": "/api/send", "destination": "/api/room?r=send" },
+    { "source": "/api/sync", "destination": "/api/room?r=sync" },
+    { "source": "/api/ack", "destination": "/api/room?r=ack" },
+    { "source": "/api/leave", "destination": "/api/room?r=leave" }
+  ]
+}

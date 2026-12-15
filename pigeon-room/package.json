@@ -1,0 +1,19 @@
+{
+  "name": "pigeon-room-workspace",
+  "version": "0.1.0",
+  "private": true,
+  "workspaces": [
+    "core",
+    "cloudflare",
+    "vercel"
+  ],
+  "scripts": {
+    "sync:core": "node scripts/sync-core.mjs",
+    "check:sync": "node scripts/sync-core.mjs --check",
+    "build:core": "npm --workspace @pigeon/room-core run build",
+    "typecheck": "npm run check:sync && npm --workspace @pigeon/room-core run build && npm --workspaces run typecheck",
+    "test": "npm run check:sync && npm --workspace @pigeon/room-core run build && npm --workspaces run test",
+    "dry-run:cloudflare": "npm run check:sync && npm --workspace pigeon-room-cloudflare run dry-run",
+    "deploy:cloudflare": "npm run check:sync && npm --workspace pigeon-room-cloudflare run deploy"
+  }
+}

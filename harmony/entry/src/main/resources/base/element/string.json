@@ -1,0 +1,6 @@
+{
+  "string": [
+    { "name": "module_desc", "value": "密鸽主模块" },
+    { "name": "ability_desc", "value": "密鸽 Web 壳" }
+  ]
+}

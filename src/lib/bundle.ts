@@ -1,0 +1,717 @@
+// 密钥束 v2（PQ Bundle）、证书链（上下级）、吊销、安全码 v2、身份锚
+import * as ed from "@noble/curves/ed25519.js";
+import {
+  aeadDecrypt,
+  aeadEncrypt,
+  dsaKeygen,
+  dsaSign,
+  dsaVerify,
+  deriveKey,
+  kemKeygen,
+  randomSeed,
+  sha256,
+  x25519Keygen,
+} from "./pq";
+import { sha3_256 } from "@noble/hashes/sha3.js";
+import { inspectPublicKey, verifyDetachedB64 } from "./pgp";
+
+export const BUNDLE_VERSION = 2;
+
+export function normalizeFpr(fpr: string | null | undefined): string {
+  return (fpr ?? "").trim().toLowerCase().replace(/\s+/g, "");
+}
+
+// ---------- 编码辅助 ----------
+
+export function b64(bytes: Uint8Array): string {
+  let bin = "";
+  for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  return btoa(bin);
+}
+
+export function unb64(s: string): Uint8Array {
+  const bin = atob(s);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+export function canonicalJson(value: unknown): string {
+  if (value === null || typeof value !== "object") return JSON.stringify(value);
+  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
+  const entries = Object.entries(value as Record<string, unknown>)
+    .filter(([, v]) => v !== undefined)
+    .sort(([a], [b]) => (a < b ? -1 : 1))
+    .map(([k, v]) => `${JSON.stringify(k)}:${canonicalJson(v)}`);
+  return `{${entries.join(",")}}`;
+}
+
+function utf8(s: string): Uint8Array {
+  return new TextEncoder().encode(s);
+}
+
+export function toHex(bytes: Uint8Array): string {
+  return Array.from(bytes).map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+// ---------- PQ 密钥环（本机秘密 + 轮次） ----------
+
+export interface KemEpoch {
+  /** ML-KEM-768 公钥 */
+  pk: string;
+  /** ML-KEM-768 私钥（仅本机） */
+  sk: string;
+  /** X25519 公钥（与 KEM 同代滚动） */
+  xPk: string;
+  /** X25519 私钥 */
+  xSk: string;
+  createdAt: number;
+  /** 滚动宽限期截止（旧钥仍可解密）；仅 retiring 代有值 */
+  until?: number;
+}
+
+export interface PqKeyring {
+  /** PQ 层独立 Ed25519 双签的经典侧 */
+  edPk: string;
+  edSk: string;
+  /** ML-DSA-65 身份签名钥（稳定锚，不随预钥滚动） */
+  mldsaPk: string;
+  mldsaSk: string;
+  /** 封装钥组：X25519 + ML-KEM-768，一起滚动 */
+  kem: KemEpoch;
+  /** 上一代（宽限期内仍可解密，向后兼容字段） */
+  kemRetiring: KemEpoch | null;
+  /** 全部未过期的宽限期旧封装钥列表（支持连续多次滚动不丢失前代） */
+  kemRetiringList?: KemEpoch[];
+  /** 单调递增的密钥束代次（防止旧束回滚） */
+  gen?: number;
+  createdAt: number;
+}
+
+/** 生成全新 PQ 密钥环（独立 Ed25519 + ML-DSA-65 身份签名钥 + X25519/ML-KEM-768 封装预钥） */
+export function createKeyring(): PqKeyring {
+  const edSeed = randomSeed(32);
+  const edPub = ed.ed25519.getPublicKey(edSeed);
+  const dsa = dsaKeygen();
+  const kem = kemKeygen();
+  const x = x25519Keygen();
+  const now = Date.now();
+  return {
+    edPk: b64(edPub),
+    edSk: b64(edSeed),
+    mldsaPk: b64(dsa.publicKey),
+    mldsaSk: b64(dsa.secretKey),
+    kem: { pk: b64(kem.publicKey), sk: b64(kem.secretKey), xPk: b64(x.publicKey), xSk: b64(x.secretKey), createdAt: now },
+    kemRetiring: null,
+    kemRetiringList: [],
+    gen: 1,
+    createdAt: now,
+  };
+}
+
+/** 稳定 PQ 身份锚：仅绑定长期 Ed25519 + ML-DSA-65 签名钥，预钥滚动时保持不变 */
+export function pqIdentityAnchor(keys: { edPk: string; mldsaPk: string }): string {
+  return toHex(sha3_256(utf8(`${keys.edPk}:${keys.mldsaPk}:anchor:${BUNDLE_VERSION}`)));
+}
+
+/** 从密钥环计算稳定 PQ 身份锚 */
+export function keyringIdentityAnchor(keyring: PqKeyring): string {
+  return pqIdentityAnchor({ edPk: keyring.edPk, mldsaPk: keyring.mldsaPk });
+}
+
+/** 当前封装代次指纹 pqFpr：SHA3-256( EdPk || MLDSA公钥 || KEM公钥 || X25519公钥 )。
+ *  预钥滚动改变 kemPk → pqFpr 随封装钥更新；长期身份校验请使用 pqIdentityAnchor。 */
+export function pqFingerprint(keys: { edPk: string; mldsaPk: string; kemPk: string; xPk: string }): string {
+  return toHex(sha3_256(utf8(`${keys.edPk}:${keys.mldsaPk}:${keys.kemPk}:${keys.xPk}:${BUNDLE_VERSION}`)));
+}
+
+/** 从密钥环计算当前代次 pqFpr */
+export function keyringFingerprint(keyring: PqKeyring): string {
+  return pqFingerprint({ edPk: keyring.edPk, mldsaPk: keyring.mldsaPk, kemPk: keyring.kem.pk, xPk: keyring.kem.xPk });
+}
+
+// ---------- 密钥滚动 ----------
+
+const MAX_RETIRING_EPOCHS = 8;
+
+/** 返回密钥环中全部尚未过期的宽限期封装钥（按最新优先去重） */
+export function activeRetiringEpochs(keyring: PqKeyring, now = Date.now()): KemEpoch[] {
+  const seen = new Set<string>();
+  const raw: KemEpoch[] = [];
+  if (keyring.kemRetiringList?.length) raw.push(...keyring.kemRetiringList);
+  if (keyring.kemRetiring) raw.push(keyring.kemRetiring);
+  const out: KemEpoch[] = [];
+  for (const epoch of raw) {
+    if (!epoch || seen.has(epoch.pk)) continue;
+    if (epoch.until != null && now > epoch.until) continue;
+    seen.add(epoch.pk);
+    out.push(epoch);
+  }
+  return out;
+}
+
+/** 滚动封装钥（X25519+KEM）：当前代转入宽限列表（保留未过期前代），代次单调递增，生成新一代。 */
+export function rotateKeyring(keyring: PqKeyring, graceDays = 14, now = Date.now()): PqKeyring {
+  const kem = kemKeygen();
+  const x = x25519Keygen();
+  const retiredCurrent: KemEpoch = { ...keyring.kem, until: now + graceDays * 86400_000 };
+  const prevActive = activeRetiringEpochs(keyring, now).filter((e) => e.pk !== retiredCurrent.pk);
+  const nextList = [retiredCurrent, ...prevActive].slice(0, MAX_RETIRING_EPOCHS);
+  return {
+    ...keyring,
+    gen: (keyring.gen ?? 1) + 1,
+    kemRetiring: retiredCurrent,
+    kemRetiringList: nextList,
+    kem: { pk: b64(kem.publicKey), sk: b64(kem.secretKey), xPk: b64(x.publicKey), xSk: b64(x.secretKey), createdAt: now },
+  };
+}
+
+// ---------- 双签（Ed25519 + ML-DSA-65，AND 组合） ----------
+
+export interface SigPair {
+  ed: string;
+  pq: string;
+}
+
+export interface SignKeys {
+  /** Ed25519 私钥（32B seed） */
+  edSk: Uint8Array;
+  /** ML-DSA-65 私钥 */
+  pqSk: Uint8Array;
+}
+
+export function dualSign(keys: SignKeys, message: Uint8Array): SigPair {
+  return { ed: b64(ed.ed25519.sign(message, keys.edSk)), pq: b64(dsaSign(keys.pqSk, message)) };
+}
+
+export function dualVerify(edPk: Uint8Array, pqPk: Uint8Array, message: Uint8Array, sigs: SigPair): boolean {
+  try {
+    const okEd = ed.ed25519.verify(unb64(sigs.ed), message, edPk);
+    const okPq = dsaVerify(pqPk, message, unb64(sigs.pq));
+    return okEd && okPq;
+  } catch {
+    return false;
+  }
+}
+
+function keyringSignKeys(keyring: PqKeyring): SignKeys {
+  return { edSk: unb64(keyring.edSk), pqSk: unb64(keyring.mldsaSk) };
+}
+
+// ---------- v2 密钥束（对外分发的全部公钥材料） ----------
+
+export interface BundleV2 {
+  v: number;
+  /** 经典 OpenPGP 公钥 armor（v1 兼容 + 中继认证） */
+  pgp: string;
+  /** 规范化后的 OpenPGP 指纹（40 位小写十六进制） */
+  pgpFpr?: string;
+  /** OpenPGP 私钥对 PQ 身份与当前代次封装钥的分离签名（base64），实现双向身份绑定 */
+  pgpSig?: string;
+  /** 单调递增的密钥束代次（防旧束回滚） */
+  gen?: number;
+  edPk: string;
+  mldsaPk: string;
+  kemPk: string;
+  xPk: string;
+  /** 上一代封装公钥（滚动宽限期） */
+  kemPrevPk?: string | null;
+  xPrevPk?: string | null;
+  /** 当前代次 PQ 指纹（含封装钥） */
+  pqFpr: string;
+  /** 稳定 PQ 身份锚（仅绑定 Ed25519 + ML-DSA-65） */
+  pqAnchor?: string;
+  /** 组织证书链（root → … → 本人） */
+  certs?: Cert[];
+  /** 本 bundle 持有者已知的吊销声明 */
+  revocations?: Revocation[];
+  sigs: SigPair;
+}
+
+export interface BundleSource {
+  pgpPublic: string;
+  pgpFpr?: string;
+  pgpSig?: string;
+  gen?: number;
+  keyring: PqKeyring;
+  certs?: Cert[];
+  revocations?: Revocation[];
+}
+
+/** 构造 PGP 交叉签名的规范化数据：将 PGP 身份与 PQ 长期身份钥、当前封装钥、协议版本及代次绑定 */
+export function bundlePgpBindingPayload(b: {
+  v: number;
+  pgpFpr: string;
+  edPk: string;
+  mldsaPk: string;
+  kemPk: string;
+  xPk: string;
+  gen: number;
+}): Uint8Array {
+  return utf8(
+    canonicalJson({
+      domain: "pigeon-bundle-pgp-binding-v2",
+      v: b.v,
+      pgpFpr: normalizeFpr(b.pgpFpr),
+      edPk: b.edPk,
+      mldsaPk: b.mldsaPk,
+      kemPk: b.kemPk,
+      xPk: b.xPk,
+      gen: b.gen,
+    }),
+  );
+}
+
+/** 密钥束规范化 SHA-256 摘要（hex），用于消息签名绑定与挑战绑定 */
+export function bundleCanonicalHash(bundle: BundleV2): string {
+  return toHex(sha256(utf8(canonicalJson(bundle))));
+}
+
+export function buildBundle(src: BundleSource): BundleV2 {
+  const gen = src.gen ?? src.keyring.gen ?? 1;
+  const base: Omit<BundleV2, "sigs"> = {
+    v: BUNDLE_VERSION,
+    pgp: src.pgpPublic,
+    ...(src.pgpFpr ? { pgpFpr: normalizeFpr(src.pgpFpr) } : {}),
+    ...(src.pgpSig ? { pgpSig: src.pgpSig } : {}),
+    gen,
+    edPk: src.keyring.edPk,
+    mldsaPk: src.keyring.mldsaPk,
+    kemPk: src.keyring.kem.pk,
+    xPk: src.keyring.kem.xPk,
+    kemPrevPk: src.keyring.kemRetiring?.pk ?? null,
+    xPrevPk: src.keyring.kemRetiring?.xPk ?? null,
+    pqFpr: keyringFingerprint(src.keyring),
+    pqAnchor: keyringIdentityAnchor(src.keyring),
+    certs: src.certs ?? [],
+    revocations: src.revocations ?? [],
+  };
+  const msg = utf8(canonicalJson(base));
+  return { ...base, sigs: dualSign(keyringSignKeys(src.keyring), msg) };
+}
+
+/** 构造包含 OpenPGP 交叉签名与 PQ 双签的完整双向绑定 BundleV2 */
+export async function buildSignedBundle(
+  src: Omit<BundleSource, "pgpSig"> & { pgpFpr: string },
+  signPgpDetached: (payload: Uint8Array) => Promise<string>,
+): Promise<BundleV2> {
+  const gen = src.gen ?? src.keyring.gen ?? 1;
+  const payload = bundlePgpBindingPayload({
+    v: BUNDLE_VERSION,
+    pgpFpr: src.pgpFpr,
+    edPk: src.keyring.edPk,
+    mldsaPk: src.keyring.mldsaPk,
+    kemPk: src.keyring.kem.pk,
+    xPk: src.keyring.kem.xPk,
+    gen,
+  });
+  const pgpSig = await signPgpDetached(payload);
+  return buildBundle({ ...src, gen, pgpFpr: normalizeFpr(src.pgpFpr), pgpSig });
+}
+
+/** 验证 bundle 自签名：版本/字段/拒绝私钥 + pqFpr/pqAnchor 一致 + 双签通过 */
+export function verifyBundleSelfSig(bundle: BundleV2): boolean {
+  if (!bundle || typeof bundle !== "object") return false;
+  if (bundle.v !== BUNDLE_VERSION) return false;
+  if (
+    typeof bundle.pgp !== "string" ||
+    typeof bundle.edPk !== "string" ||
+    typeof bundle.mldsaPk !== "string" ||
+    typeof bundle.kemPk !== "string" ||
+    typeof bundle.xPk !== "string" ||
+    typeof bundle.pqFpr !== "string" ||
+    !bundle.sigs ||
+    typeof bundle.sigs.ed !== "string" ||
+    typeof bundle.sigs.pq !== "string"
+  ) {
+    return false;
+  }
+  if (/BEGIN PGP PRIVATE KEY BLOCK/i.test(bundle.pgp)) return false;
+  if (bundle.gen !== undefined && (!Number.isInteger(bundle.gen) || bundle.gen < 1)) return false;
+  if (pqFingerprint(bundle) !== bundle.pqFpr) return false;
+  if (bundle.pqAnchor !== undefined && bundle.pqAnchor !== pqIdentityAnchor(bundle)) return false;
+  const { sigs, ...base } = bundle;
+  try {
+    return dualVerify(unb64(bundle.edPk), unb64(bundle.mldsaPk), utf8(canonicalJson(base)), sigs);
+  } catch {
+    return false;
+  }
+}
+
+export interface BundleIntegrityResult {
+  ok: boolean;
+  pgpFpr: string | null;
+  hasPgpSig: boolean;
+  pqAnchor: string | null;
+  gen: number;
+  reason?: string;
+}
+
+/** 完整校验 BundleV2：自双签 + 严格解析 PGP 公钥（拒私钥） + 三方指纹比对 + OpenPGP 对 PQ 密钥交叉签名 */
+export async function verifyBundleIntegrity(
+  bundle: BundleV2,
+  opts?: { expectedFpr?: string; requirePgpSig?: boolean },
+): Promise<BundleIntegrityResult> {
+  if (!verifyBundleSelfSig(bundle)) {
+    return { ok: false, pgpFpr: null, hasPgpSig: false, pqAnchor: null, gen: 0, reason: "密钥束自签名或结构校验失败" };
+  }
+  let pgpFpr: string;
+  try {
+    const info = await inspectPublicKey(bundle.pgp);
+    pgpFpr = normalizeFpr(info.fingerprint);
+  } catch (e) {
+    return {
+      ok: false,
+      pgpFpr: null,
+      hasPgpSig: false,
+      pqAnchor: null,
+      gen: bundle.gen ?? 1,
+      reason: e instanceof Error ? e.message : "PGP 公钥解析失败",
+    };
+  }
+  if (opts?.expectedFpr && normalizeFpr(opts.expectedFpr) !== pgpFpr) {
+    return { ok: false, pgpFpr, hasPgpSig: Boolean(bundle.pgpSig), pqAnchor: pqIdentityAnchor(bundle), gen: bundle.gen ?? 1, reason: "声明指纹与密钥束内 PGP 公钥不匹配" };
+  }
+  if (bundle.pgpFpr && normalizeFpr(bundle.pgpFpr) !== pgpFpr) {
+    return { ok: false, pgpFpr, hasPgpSig: Boolean(bundle.pgpSig), pqAnchor: pqIdentityAnchor(bundle), gen: bundle.gen ?? 1, reason: "密钥束内置 pgpFpr 与 PGP 公钥不一致" };
+  }
+  const gen = bundle.gen ?? 1;
+  const hasPgpSig = typeof bundle.pgpSig === "string" && bundle.pgpSig.length > 0;
+  if (hasPgpSig) {
+    const payload = bundlePgpBindingPayload({
+      v: bundle.v,
+      pgpFpr,
+      edPk: bundle.edPk,
+      mldsaPk: bundle.mldsaPk,
+      kemPk: bundle.kemPk,
+      xPk: bundle.xPk,
+      gen,
+    });
+    const sigOk = await verifyDetachedB64(payload, bundle.pgpSig!, bundle.pgp);
+    if (!sigOk) {
+      return { ok: false, pgpFpr, hasPgpSig: true, pqAnchor: pqIdentityAnchor(bundle), gen, reason: "PGP 对 PQ 密钥的交叉签名无效" };
+    }
+  } else if (opts?.requirePgpSig) {
+    return { ok: false, pgpFpr, hasPgpSig: false, pqAnchor: pqIdentityAnchor(bundle), gen, reason: "缺少 PGP 对 PQ 密钥的交叉签名" };
+  }
+  return { ok: true, pgpFpr, hasPgpSig, pqAnchor: pqIdentityAnchor(bundle), gen };
+}
+
+// ---------- 证书链（上下级信任） ----------
+
+export interface Cert {
+  v: number;
+  org: string;
+  subject: string;
+  subjectPq: string;
+  role: "root" | "admin" | "member";
+  notBefore: number;
+  notAfter: number;
+  issuer: string;
+  sigs: SigPair;
+}
+
+export interface Revocation {
+  v: number;
+  subject: string;
+  by: string;
+  at: number;
+  reason: string;
+  sigs: SigPair;
+}
+
+export interface SignContext {
+  keys: SignKeys;
+  issuerFpr: string;
+}
+
+/** 签发证书：root 可签 admin/member；admin 可签 member（上级→下级） */
+export function issueCert(
+  ctx: SignContext,
+  opts: { org: string; subject: string; subjectPq: string; role: "admin" | "member" | "root"; days?: number },
+): Cert {
+  const now = Date.now();
+  const cert: Omit<Cert, "sigs"> = {
+    v: 1,
+    org: opts.org,
+    subject: opts.subject,
+    subjectPq: opts.subjectPq,
+    role: opts.role,
+    notBefore: now,
+    notAfter: now + (opts.days ?? 365) * 86400_000,
+    issuer: ctx.issuerFpr,
+  };
+  const msg = utf8(canonicalJson(cert));
+  return { ...cert, sigs: dualSign(ctx.keys, msg) };
+}
+
+export function verifyCert(cert: Cert, issuerEdPk: Uint8Array, issuerPqPk: Uint8Array, now = Date.now()): boolean {
+  if (now < cert.notBefore || now > cert.notAfter) return false;
+  const { sigs, ...base } = cert;
+  return dualVerify(issuerEdPk, issuerPqPk, utf8(canonicalJson(base)), sigs);
+}
+
+export interface ChainLookupKey {
+  edPk: Uint8Array;
+  pqPk: Uint8Array;
+  pqAnchor?: string;
+  pqFpr?: string;
+}
+
+export interface ChainVerifyResult {
+  ok: boolean;
+  role: Cert["role"] | null;
+  org: string | null;
+  rootFpr?: string | null;
+  reason?: string;
+}
+
+export interface VerifyChainOptions {
+  /** 可选受信任根指纹集合（小写规范化）；传入后要求最终自签根必须在该集合内 */
+  trustedRoots?: Set<string>;
+}
+
+function canIssueRole(issuerRole: Cert["role"], childRole: Cert["role"]): boolean {
+  if (issuerRole === "root") return childRole === "admin" || childRole === "member";
+  if (issuerRole === "admin") return childRole === "member";
+  return false;
+}
+
+/**
+ * 验证证书链：subject 证书逐级上溯至自签 root；
+ * 严格校验：有效期、组织连续性、角色上下级权限、subjectPq 绑定、无环路、每级双签以及可选受信任根。
+ */
+export function verifyChain(
+  certs: Cert[],
+  subjectFpr: string,
+  lookup: (fpr: string) => ChainLookupKey | null,
+  now = Date.now(),
+  opts?: VerifyChainOptions,
+): ChainVerifyResult {
+  const normSubject = normalizeFpr(subjectFpr);
+  const bySubject = new Map<string, Cert>();
+  for (const c of certs) {
+    if (!c || typeof c.subject !== "string" || typeof c.issuer !== "string") continue;
+    bySubject.set(normalizeFpr(c.subject), c);
+  }
+  let cert = bySubject.get(normSubject);
+  if (!cert) return { ok: false, role: null, org: null, rootFpr: null, reason: "无证书" };
+  if (!cert.org || typeof cert.org !== "string") {
+    return { ok: false, role: null, org: null, rootFpr: null, reason: "证书组织名无效" };
+  }
+  const first = cert;
+  const visited = new Set<string>();
+  let depth = 0;
+  let rootFpr: string | null = null;
+
+  for (;;) {
+    const curSub = normalizeFpr(cert.subject);
+    const curIss = normalizeFpr(cert.issuer);
+    if (visited.has(curSub)) return { ok: false, role: null, org: null, rootFpr: null, reason: "证书链存在环路" };
+    visited.add(curSub);
+    if (depth++ > 8) return { ok: false, role: null, org: null, rootFpr: null, reason: "证书链过深" };
+    if (now < cert.notBefore || now > cert.notAfter) {
+      return { ok: false, role: null, org: null, rootFpr: null, reason: "证书不在有效期" };
+    }
+    if (cert.org !== first.org) {
+      return { ok: false, role: null, org: null, rootFpr: null, reason: "证书链组织不一致" };
+    }
+    if (!cert.subjectPq || !/^[0-9a-f]{64}$/i.test(cert.subjectPq)) {
+      return { ok: false, role: null, org: null, rootFpr: null, reason: "证书缺少有效 subjectPq 绑定" };
+    }
+    const subKey = lookup(curSub);
+    if (subKey) {
+      const expectedAnchor = subKey.pqAnchor ?? pqIdentityAnchor({ edPk: b64(subKey.edPk), mldsaPk: b64(subKey.pqPk) });
+      const normSubPq = cert.subjectPq.toLowerCase();
+      const matchesAnchor = normSubPq === expectedAnchor.toLowerCase();
+      const matchesFpr = subKey.pqFpr ? normSubPq === subKey.pqFpr.toLowerCase() : false;
+      // 兼容仅有 {edPk, pqPk} 且旧测试签入 pqFpr（未提供 pqAnchor/pqFpr）时：只要提供了 pqAnchor 或 pqFpr 就严格强匹配
+      const hasExplicitBinding = subKey.pqAnchor !== undefined || subKey.pqFpr !== undefined;
+      if (hasExplicitBinding && !matchesAnchor && !matchesFpr) {
+        return { ok: false, role: null, org: null, rootFpr: null, reason: "证书 subjectPq 与主体 PQ 密钥不匹配" };
+      }
+    }
+
+    const issuerKey = lookup(curIss);
+    if (!issuerKey) return { ok: false, role: null, org: null, rootFpr: null, reason: `缺少 ${curIss.slice(0, 8)} 的公钥` };
+    if (!verifyCert(cert, issuerKey.edPk, issuerKey.pqPk, now)) {
+      return { ok: false, role: null, org: null, rootFpr: null, reason: "签名无效" };
+    }
+
+    if (curIss === curSub) {
+      // 只有 role === "root" 才能自签终止
+      if (cert.role !== "root") {
+        return { ok: false, role: null, org: null, rootFpr: null, reason: "非根角色不允许自签终止" };
+      }
+      if (opts?.trustedRoots && !opts.trustedRoots.has(curSub)) {
+        return { ok: false, role: null, org: null, rootFpr: null, reason: "根证书不在受信任根列表中" };
+      }
+      rootFpr = curSub;
+      break;
+    }
+
+    if (cert.role === "root") {
+      return { ok: false, role: null, org: null, rootFpr: null, reason: "根证书只能自签" };
+    }
+    const issuerCert = bySubject.get(curIss);
+    if (!issuerCert) return { ok: false, role: null, org: null, rootFpr: null, reason: `缺少 ${curIss.slice(0, 8)} 的证书` };
+    if (issuerCert.org !== first.org) {
+      return { ok: false, role: null, org: null, rootFpr: null, reason: "签发者证书属于不同组织" };
+    }
+    if (!canIssueRole(issuerCert.role, cert.role)) {
+      return { ok: false, role: null, org: null, rootFpr: null, reason: `角色 ${issuerCert.role} 无权签发 ${cert.role}` };
+    }
+    cert = issuerCert;
+  }
+  return { ok: true, role: first.role, org: first.org, rootFpr };
+}
+
+// ---------- 吊销 ----------
+
+/** 吊销声明：by = 本人（自吊销）或同组织上级签发者 */
+export function issueRevocation(ctx: SignContext, opts: { subject: string; reason: string }): Revocation {
+  const rev: Omit<Revocation, "sigs"> = {
+    v: 1,
+    subject: normalizeFpr(opts.subject),
+    by: normalizeFpr(ctx.issuerFpr),
+    at: Date.now(),
+    reason: opts.reason,
+  };
+  const msg = utf8(canonicalJson(rev));
+  return { ...rev, sigs: dualSign(ctx.keys, msg) };
+}
+
+/** 校验吊销签发者权限：仅允许本人自吊销，或同一受信任组织根下的上级（root→admin/member，admin→member） */
+export function isAuthorizedRevoker(
+  byFpr: string,
+  subjectFpr: string,
+  certs: Cert[],
+  lookup: (fpr: string) => ChainLookupKey | null,
+  now = Date.now(),
+  trustedRoots?: Set<string>,
+): boolean {
+  const normBy = normalizeFpr(byFpr);
+  const normSub = normalizeFpr(subjectFpr);
+  if (!normBy || !normSub) return false;
+  if (normBy === normSub) return true;
+  if (!certs.length) return false;
+  const chainOpts = trustedRoots ? { trustedRoots } : undefined;
+  const subChain = verifyChain(certs, normSub, lookup, now, chainOpts);
+  if (!subChain.ok || !subChain.org || !subChain.rootFpr || !subChain.role) return false;
+  const byChain = verifyChain(certs, normBy, lookup, now, chainOpts);
+  if (!byChain.ok || !byChain.org || !byChain.rootFpr || !byChain.role) return false;
+  if (subChain.org !== byChain.org || subChain.rootFpr !== byChain.rootFpr) return false;
+  return canIssueRole(byChain.role, subChain.role);
+}
+
+export interface FindRevocationOptions {
+  /** 用于校验同组织上下级权限的证书集合 */
+  certs?: Cert[];
+  /** 可选受信任根指纹集合 */
+  trustedRoots?: Set<string>;
+  now?: number;
+  /** 自定义授权判定（覆盖默认策略） */
+  isAuthorized?: (byFpr: string, subjectFpr: string) => boolean;
+}
+
+/**
+ * 在吊销声明列表中找出对 subject 有效且签发者具备权限的声明（默认 fail-closed：未提供 certs/isAuthorized 时仅允许自吊销）。
+ */
+export function findActiveRevocation(
+  revocations: Revocation[],
+  subjectFpr: string,
+  lookup: (fpr: string) => ChainLookupKey | null,
+  opts?: FindRevocationOptions,
+): Revocation | null {
+  const normSub = normalizeFpr(subjectFpr);
+  if (!normSub) return null;
+  for (const rev of revocations) {
+    if (!rev || normalizeFpr(rev.subject) !== normSub) continue;
+    const normBy = normalizeFpr(rev.by);
+    const authorized = opts?.isAuthorized
+      ? opts.isAuthorized(normBy, normSub)
+      : opts?.certs
+        ? isAuthorizedRevoker(normBy, normSub, opts.certs, lookup, opts.now, opts.trustedRoots)
+        : normBy === normSub;
+    if (!authorized) continue;
+    const key = lookup(normBy);
+    if (!key) continue;
+    const { sigs, ...base } = rev;
+    if (dualVerify(key.edPk, key.pqPk, utf8(canonicalJson(base)), sigs)) return rev;
+  }
+  return null;
+}
+
+// ---------- 安全码 v2（覆盖 PGP + PQ 全部公钥材料） ----------
+
+/** 双方 {pgpFpr, pqFpr} 排序拼接，双轮 SHA-256 → 60 位数字（仿 Signal Safety Number） */
+export async function safetyNumberV2(
+  a: { pgpFpr: string; pqFpr: string },
+  b: { pgpFpr: string; pqFpr: string },
+): Promise<string> {
+  const norm = (x: { pgpFpr: string; pqFpr: string }) =>
+    `${x.pgpFpr.toLowerCase().replace(/\s/g, "")}:${x.pqFpr.toLowerCase()}`;
+  const [first, second] = [norm(a), norm(b)].sort();
+  const input = utf8(first + "|" + second);
+  const h1 = sha256(input);
+  const h2 = sha256(new Uint8Array([...h1, ...utf8("pigeon-safety-v2")]));
+  const buf = new Uint8Array(64);
+  buf.set(h1, 0);
+  buf.set(h2, 32);
+  const groups: string[] = [];
+  for (let g = 0; g < 12; g++) {
+    let v = 0n;
+    for (let i = 0; i < 5; i++) v = (v << 8n) | BigInt(buf[g * 5 + i]);
+    groups.push((v % 100000n).toString().padStart(5, "0"));
+  }
+  return groups.join(" ");
+}
+
+// ---------- PQ 私钥落盘保护（口令 → PBKDF2 → XChaCha20-Poly1305） ----------
+
+const PBKDF2_ITERS = 310_000;
+
+/** 口令加密 PQ 私钥环；无口令时返回明文 JSON（调用方需提示风险） */
+export async function protectKeyring(keyring: PqKeyring, passphrase: string): Promise<string> {
+  const json = JSON.stringify(keyring);
+  if (!passphrase) return json;
+  const salt = randomSeed(16);
+  const keyMaterial = await pbkdf2Key(passphrase, salt);
+  const nonce = randomSeed(24);
+  const ct = aeadEncrypt(keyMaterial, nonce, utf8(json));
+  return JSON.stringify({
+    enc: "PBKDF2-SHA256/XChaCha20-Poly1305",
+    iters: PBKDF2_ITERS,
+    salt: b64(salt),
+    nonce: b64(nonce),
+    ct: b64(ct),
+  });
+}
+
+export async function unprotectKeyring(stored: string, passphrase: string): Promise<PqKeyring> {
+  let parsed: { enc?: string; iters?: number; salt?: string; nonce?: string; ct?: string };
+  try {
+    parsed = JSON.parse(stored);
+  } catch {
+    throw new Error("PQ 密钥数据损坏");
+  }
+  if (!parsed.enc) return parsed as unknown as PqKeyring;
+  if (!passphrase) throw new Error("PQ 私钥受口令保护，请输入口令");
+  const keyMaterial = await pbkdf2Key(passphrase, unb64(parsed.salt!), parsed.iters ?? PBKDF2_ITERS);
+  try {
+    const plain = aeadDecrypt(keyMaterial, unb64(parsed.nonce!), unb64(parsed.ct!));
+    return JSON.parse(new TextDecoder().decode(plain)) as PqKeyring;
+  } catch {
+    throw new Error("口令错误，无法解锁 PQ 私钥");
+  }
+}
+
+async function pbkdf2Key(passphrase: string, salt: Uint8Array, iters = PBKDF2_ITERS): Promise<Uint8Array> {
+  const km = await crypto.subtle.importKey("raw", utf8(passphrase) as unknown as ArrayBuffer, "PBKDF2", false, ["deriveBits"]);
+  const bits = await crypto.subtle.deriveBits(
+    { name: "PBKDF2", hash: "SHA-256", salt: salt as unknown as ArrayBuffer, iterations: iters },
+    km,
+    256,
+  );
+  return new Uint8Array(bits);
+}

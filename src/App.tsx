@@ -1,0 +1,117 @@
+// 根组件：引导页 / 主布局 / 解锁弹窗
+import React, { useState } from "react";
+import { StoreProvider, useStore } from "./lib/store";
+import Onboarding from "./components/Onboarding";
+import Sidebar from "./components/Sidebar";
+import ChatView from "./components/ChatView";
+import SettingsView from "./components/SettingsView";
+import UnknownView from "./components/UnknownView";
+import AddContactModal from "./components/AddContactModal";
+import UnlockModal from "./components/UnlockModal";
+import ServerModal from "./components/ServerModal";
+import NewGroupModal from "./components/NewGroupModal";
+import JoinRoomModal from "./components/JoinRoomModal";
+import DeployRoomModal from "./components/DeployRoomModal";
+import RoomWaitingView from "./components/RoomWaitingView";
+import { BackButton, Icon, PigeonIcon, Toasts } from "./components/common";
+import type { ParsedRoomInvite } from "./lib/roomInvite";
+
+function MainArea({ onJoin, onAddContact }: { onJoin: () => void; onAddContact: () => void }) {
+  const { view, contacts, groups, roomEndpoints } = useStore();
+  // 仅保存在解锁期间的组件内存中。发送完成时只清空原会话中未被继续编辑的内容。
+  const [drafts, setDrafts] = useState<Record<string, string>>({});
+  function draftFor(key: string) {
+    return {
+      input: drafts[key] ?? "",
+      setInput(value: React.SetStateAction<string>) {
+        setDrafts((current) => {
+          const next = typeof value === "function" ? value(current[key] ?? "") : value;
+          if (next) return { ...current, [key]: next };
+          const { [key]: removed, ...remaining } = current;
+          return remaining;
+        });
+      },
+    };
+  }
+  if (view?.type === "settings") return <SettingsView />;
+  if (view?.type === "unknown") return <UnknownView onAddContact={onAddContact} />;
+  if (view?.type === "room") {
+    const endpoint = roomEndpoints.find((room) => room.id === view.endpointId);
+    if (endpoint) return <RoomWaitingView key={endpoint.id} endpoint={endpoint} />;
+  }
+  if (view?.type === "chat") {
+    const contact = contacts.find((c) => c.id === view.contactId);
+    if (contact) return <ChatView key={`c${contact.id}`} contact={contact} preferredEndpointId={view.endpointId} {...draftFor(`c:${contact.id}:${contact.createdAt}`)} />;
+  }
+  if (view?.type === "group") {
+    const group = groups.find((g) => g.id === view.groupId);
+    if (group) return <ChatView key={group.id} group={group} {...draftFor(`g:${group.id}:${group.createdAt}`)} />;
+  }
+  return (
+    <div className="landing">
+      {view && <BackButton always />}
+      <div className="mx-auto my-auto max-w-md text-center">
+        <PigeonIcon />
+        <h1>密鸽 Pigeon</h1>
+        <p className="prose-copy">
+          {contacts.length || groups.length || roomEndpoints.length
+            ? "选择一段会话，继续你们的加密通信。"
+            : "加入加密房间，或与联系人交换公钥开始通信。"}
+        </p>
+        <div className="mt-6 flex flex-wrap justify-center gap-3">
+          <button className="button primary" onClick={onJoin}><Icon name="link" size={16} />加入加密房间</button>
+          <button className="button secondary" onClick={onAddContact}><Icon name="userPlus" size={16} />添加联系人</button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+type Panel = "add" | "group" | "server" | "deploy" | { join: Partial<ParsedRoomInvite> } | null;
+
+function AppInner() {
+  const { ready, identity, unlocked, view, setView } = useStore();
+  const [panel, setPanel] = useState<Panel>(null);
+  const close = () => setPanel(null);
+  const join = () => setPanel({ join: {} });
+  const add = () => setPanel("add");
+  const server = () => setPanel("server");
+
+  if (!ready) return <div className="landing items-center justify-center text-muted" role="status">正在打开密鸽…</div>;
+  if (!identity) return <Onboarding />;
+  if (!unlocked) return <UnlockModal />;
+
+  return (
+    <div className="workspace" data-selected={!!view}>
+      <Sidebar
+        onAddContact={add}
+        onNewGroup={() => setPanel("group")}
+        onServerSettings={server}
+        onJoin={join}
+        onDeploy={() => setPanel("deploy")}
+      />
+      <main className="main-pane">
+        <MainArea onJoin={join} onAddContact={add} />
+      </main>
+      {panel === "add" && (
+        <AddContactModal onClose={close} onAdded={(contact) => { close(); setView({ type: "chat", contactId: contact.id }); }} />
+      )}
+      {panel === "group" && <NewGroupModal onClose={close} />}
+      {panel === "server" && <ServerModal onClose={close} />}
+      {panel === "deploy" && <DeployRoomModal onClose={close} onJoin={(invite) => setPanel({ join: invite })} />}
+      {panel && typeof panel === "object" && <JoinRoomModal initial={panel.join} onClose={close} />}
+      <Toasts />
+    </div>
+  );
+}
+
+// RoomClient 以实例方法调用请求函数。浏览器的原生 fetch 需要 Window 上下文。
+const roomFetch: typeof fetch = (input, init) => window.fetch(input, init);
+
+export default function App() {
+  return (
+    <StoreProvider roomFetch={roomFetch}>
+      <AppInner />
+    </StoreProvider>
+  );
+}

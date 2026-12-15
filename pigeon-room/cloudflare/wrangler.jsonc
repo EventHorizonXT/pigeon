@@ -1,0 +1,32 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "pigeon-room",
+  "main": "src/index.ts",
+  "compatibility_date": "2025-09-01",
+  "compatibility_flags": ["nodejs_compat"],
+  "observability": {
+    "enabled": true
+  },
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "ROOM",
+        "class_name": "PigeonRoomDO"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["PigeonRoomDO"]
+    }
+  ],
+  "vars": {
+    // dm = 双人私聊（满 2 人自动锁房），group = 加密群聊（上限 MAX_MEMBERS）
+    "ROOM_MODE": "dm",
+    "ROOM_NAME": "密鸽加密房间",
+    // 可选：逗号分隔的 PGP 指纹白名单；留空则凭 ROOM_SECRET 加入
+    "ALLOWED_FPRS": ""
+    // ROOM_SECRET 请勿写死在配置文件里！请运行：npx wrangler secret put ROOM_SECRET
+  }
+}

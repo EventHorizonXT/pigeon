@@ -1,0 +1,28 @@
+# Dependencies
+node_modules/
+
+# Build outputs
+dist/
+release/
+src-tauri/target/
+src-tauri/gen/
+pigeon-relay/target/
+pigeon-room/core/dist/
+pigeon-room/vercel/dist/
+harmony/entry/src/main/resources/rawfile/dist/
+harmony/build/
+harmony/entry/build/
+harmony/.hvigor/
+
+# Local tooling / secrets / screenshots
+.wrangler/
+.vercel/
+.dev.vars
+.env
+.env.local
+.env.*.local
+shots/
+shots2/
+shots3/
+*.log
+.DS_Store

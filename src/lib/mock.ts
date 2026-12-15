@@ -1,0 +1,275 @@
+// 浏览器开发预览用的内存版存储 + 演示数据。
+// 仅在非 Tauri 环境（npm run dev 直接开浏览器）时由 db.ts 调用；桌面应用中不会加载。
+import { DEMO } from "./demoData.gen";
+import type { Contact, Group, Identity, Message, PartialMessage } from "./types";
+
+function bytesToBase64(bytes: Uint8Array): string {
+  let bin = "";
+  for (let i = 0; i < bytes.length; i += 0x8000) {
+    bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  }
+  return btoa(bin);
+}
+
+function b64ToBytes(b64: string): Uint8Array {
+  const bin = atob(b64);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+/** 把二进制密文切成演示信封块（与 lib/envelope 同格式） */
+function envelopeBlocks(binary: Uint8Array, msgId: string, chunkSize = 1000): string[] {
+  const total = Math.max(1, Math.ceil(binary.length / chunkSize));
+  // 简易 CRC32
+  const table = new Uint32Array(256);
+  for (let n = 0; n < 256; n++) {
+    let c = n;
+    for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    table[n] = c >>> 0;
+  }
+  const crc = (b: Uint8Array) => {
+    let c = 0xffffffff;
+    for (const x of b) c = table[(c ^ x) & 0xff] ^ (c >>> 8);
+    return ((c ^ 0xffffffff) >>> 0).toString(16).toUpperCase().padStart(8, "0");
+  };
+  const blocks: string[] = [];
+  for (let i = 0; i < total; i++) {
+    const chunk = binary.subarray(i * chunkSize, Math.min((i + 1) * chunkSize, binary.length));
+    const b64 = bytesToBase64(chunk).replace(/(.{76})/g, "$1\n");
+    blocks.push(
+      `-----BEGIN PIGEON MESSAGE-----\nID: ${msgId}\nBLOCK: ${i + 1}/${total}\nCRC: ${crc(chunk)}\n\n${b64}\n-----END PIGEON MESSAGE-----`,
+    );
+  }
+  return blocks;
+}
+
+const HOUR = 3600_000;
+const now = Date.now();
+
+interface State {
+  identity: Identity | null;
+  contacts: Contact[];
+  groups: Group[];
+  messages: Message[];
+  partials: PartialMessage[];
+  settings: Map<string, string>;
+}
+
+function initState(): State {
+  const identity: Identity = {
+    name: "林川",
+    email: "linchuan@example.com",
+    publicKey: DEMO.alice.pub,
+    privateKey: DEMO.alice.priv,
+    fingerprint: DEMO.alice.fpr,
+    curve: "curve25519",
+    hasPassphrase: false,
+    createdAt: now - 72 * HOUR,
+  };
+  const contacts: Contact[] = [
+    { id: 1, name: "苏映雪", publicKey: DEMO.bob.pub, fingerprint: DEMO.bob.fpr, verified: true, createdAt: now - 48 * HOUR },
+    { id: 2, name: "陈默", publicKey: DEMO.chen.pub, fingerprint: DEMO.chen.fpr, verified: false, createdAt: now - 30 * HOUR },
+  ];
+  const groups: Group[] = [
+    {
+      id: "g_demo00001",
+      name: "项目协作群",
+      creator: DEMO.bob.fpr,
+      members: [DEMO.alice.fpr, DEMO.bob.fpr, DEMO.chen.fpr],
+      createdAt: now - 24 * HOUR,
+    },
+  ];
+  const sentBlocks = envelopeBlocks(b64ToBytes(DEMO.ctAliceSentB64), "DEMOSEND1");
+  const messages: Message[] = [
+    {
+      id: 1,
+      contactId: 1,
+      groupId: null,
+      direction: "out",
+      body: "苏老师好，密钥已导入。以后项目文档都用密鸽传输，块可以拆开发，不怕丢。",
+      msgId: "DEMOSEND1",
+      blocks: sentBlocks,
+      signatureOk: true,
+      status: "sent",
+      senderFpr: null,
+      createdAt: now - 20 * HOUR,
+    },
+    {
+      id: 2,
+      contactId: 1,
+      groupId: null,
+      direction: "in",
+      body: "收到！明天上午十点老地方碰头，记得带上加密 U 盘。协议里第 3 块如果丢了我再补发。",
+      msgId: "DEMORECV1",
+      blocks: [],
+      signatureOk: true,
+      status: "local",
+      senderFpr: DEMO.bob.fpr,
+      createdAt: now - 19 * HOUR,
+    },
+    {
+      id: 3,
+      contactId: null,
+      groupId: "g_demo00001",
+      direction: "in",
+      body: "大家在群里同步一下：新版协议文档已经放到共享目录，块编号规则有更新。",
+      msgId: "DEMOGRP1",
+      blocks: [],
+      signatureOk: true,
+      status: "local",
+      senderFpr: DEMO.chen.fpr,
+      createdAt: now - 5 * HOUR,
+    },
+  ];
+  const partials: PartialMessage[] = [
+    {
+      msgId: "DEMOPART1",
+      total: 3,
+      received: JSON.stringify({ 1: "AAAA", 3: "CCCC" }),
+      contextContactId: 1,
+      createdAt: now - 2 * HOUR,
+    },
+  ];
+  return { identity, contacts, groups, messages, partials, settings: new Map([["blockSize", "1200"]]) };
+}
+
+const LS_KEY = "pigeon-mock-state-v1"; // sessionStorage：每标签页独立，扛 reload 不共享
+let state: State | null = null;
+
+function serialize(s: State): string {
+  return JSON.stringify({
+    identity: s.identity,
+    contacts: s.contacts,
+    groups: s.groups,
+    messages: s.messages,
+    partials: s.partials,
+    settings: [...s.settings.entries()],
+  });
+}
+
+function deserialize(raw: string): State {
+  const d = JSON.parse(raw);
+  return {
+    identity: d.identity,
+    contacts: d.contacts ?? [],
+    groups: d.groups ?? [],
+    messages: d.messages ?? [],
+    partials: d.partials ?? [],
+    settings: new Map(d.settings ?? []),
+  };
+}
+
+function persist() {
+  try {
+    if (!state) return;
+    sessionStorage.setItem(LS_KEY, serialize(state));
+  } catch { /* 忽略 */ }
+}
+
+function db(): State {
+  if (!state) {
+    try {
+      const raw = sessionStorage.getItem(LS_KEY);
+      state = raw ? deserialize(raw) : initState();
+    } catch {
+      state = initState();
+    }
+  }
+  return state;
+}
+
+export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> = {}): Promise<T> {
+  const s = db();
+  // 变更在 switch 内同步完成后落盘
+  setTimeout(() => { try { persist(); } catch { /* 忽略 */ } }, 0);
+  const delay = <X,>(v: X): Promise<X> => new Promise((r) => setTimeout(() => r(v), 60));
+  switch (cmd) {
+    case "identity_get":
+      return delay(s.identity as unknown as T);
+    case "identity_save":
+      s.identity = { ...(args.identity as unknown as Identity) };
+      return delay(s.identity as unknown as T);
+    case "contacts_list":
+      return delay(s.contacts.map((c) => ({ ...c })) as unknown as T);
+    case "contact_add": {
+      const c = { ...(args.contact as unknown as Contact), id: Math.max(0, ...s.contacts.map((x) => x.id)) + 1 };
+      s.contacts.push(c);
+      return delay({ ...c } as unknown as T);
+    }
+    case "contact_update": {
+      const c = args.contact as unknown as Contact;
+      const i = s.contacts.findIndex((x) => x.id === c.id);
+      s.contacts[i] = { ...c };
+      return delay({ ...c } as unknown as T);
+    }
+    case "contact_delete":
+      s.contacts = s.contacts.filter((c) => c.id !== args.id);
+      s.messages = s.messages.filter((m) => m.contactId !== args.id);
+      return delay(null as unknown as T);
+    case "messages_list":
+      return delay(
+        s.messages
+          .filter((m) => (args.contactId == null ? m.contactId == null : m.contactId === args.contactId))
+          .map((m) => ({ ...m })) as unknown as T,
+      );
+    case "messages_list_by_group":
+      return delay(
+        s.messages.filter((m) => m.groupId === args.groupId).map((m) => ({ ...m })) as unknown as T,
+      );
+    case "message_add": {
+      const m = { ...(args.message as unknown as Message), id: Math.max(0, ...s.messages.map((x) => x.id)) + 1 };
+      s.messages.push(m);
+      return delay({ ...m } as unknown as T);
+    }
+    case "message_set_status": {
+      const target = s.messages.find((x) => x.id === args.id);
+      if (target) target.status = args.status as Message["status"];
+      return delay(null as unknown as T);
+    }
+    case "groups_list":
+      return delay(s.groups.map((g) => ({ ...g })) as unknown as T);
+    case "group_upsert": {
+      const g = args.group as unknown as Group;
+      const i = s.groups.findIndex((x) => x.id === g.id);
+      if (i >= 0) s.groups[i] = { ...g };
+      else s.groups.push({ ...g });
+      return delay({ ...g } as unknown as T);
+    }
+    case "group_delete":
+      s.groups = s.groups.filter((g) => g.id !== args.id);
+      s.messages = s.messages.filter((m) => m.groupId !== args.id);
+      return delay(null as unknown as T);
+    case "message_exists_by_msg_id":
+      return delay(s.messages.some((m) => m.msgId === args.msgId) as unknown as T);
+    case "partial_list":
+      return delay(s.partials.map((p) => ({ ...p })) as unknown as T);
+    case "partial_upsert": {
+      const p = args.partial as unknown as PartialMessage;
+      const i = s.partials.findIndex((x) => x.msgId === p.msgId);
+      if (i >= 0) s.partials[i] = { ...p };
+      else s.partials.push({ ...p });
+      return delay(null as unknown as T);
+    }
+    case "partial_delete":
+      s.partials = s.partials.filter((p) => p.msgId !== args.msgId);
+      return delay(null as unknown as T);
+    case "settings_get":
+      return delay((s.settings.get(args.key as string) ?? null) as unknown as T);
+    case "settings_set":
+      s.settings.set(args.key as string, args.value as string);
+      return delay(null as unknown as T);
+    case "wipe_all":
+      s.identity = null;
+      s.contacts = [];
+      s.groups = [];
+      s.messages = [];
+      s.partials = [];
+      s.settings.clear();
+      return delay(null as unknown as T);
+    case "write_text_file":
+      return delay(null as unknown as T);
+    default:
+      return delay(null as unknown as T);
+  }
+}

@@ -1,0 +1,1254 @@
+// 单个 Serverless 房间端点客户端：自动探测并适配 WebSocket（Cloudflare Workers）与 HTTP 同步（Vercel）
+// 支持 v2 作用域挑战签名、auth 优先重连、WS 握手/心跳超时与连续失败自动降级 HTTP、
+// 连接代次隔离 + AbortController 取消、顺序状态/消息交付、分页同步、显式 ACK 与确认式离房。
+import { signDetachedB64 } from "./pgp";
+import { toHex } from "./bundle";
+import { sha256 } from "./pq";
+import { normalizeRoomHttpUrl, toRoomWsUrl } from "./roomInvite";
+import type { RelayIdentitySource, WebSocketLike } from "./relay";
+import type {
+  RoomHealthInfo,
+  RoomLimitsInfo,
+  RoomMemberInfo,
+  RoomMode,
+  RoomStatus,
+  RoomTransport,
+} from "./types";
+
+export interface RoomStateEvent {
+  mode: RoomMode;
+  roomName: string;
+  maxMembers: number;
+  members: RoomMemberInfo[];
+  online: string[];
+}
+
+export interface RoomSendFailureRecipient {
+  fpr: string;
+  code: string;
+}
+
+export interface RoomClientHandlers {
+  onStatus?: (
+    status: RoomStatus,
+    info?: {
+      transport?: RoomTransport;
+      error?: string | null;
+      roomName?: string;
+      mode?: RoomMode;
+      limits?: RoomLimitsInfo;
+      roomScope?: string | null;
+    },
+  ) => void;
+  onRoomState?: (state: RoomStateEvent) => void | Promise<void>;
+  onMessage?: (
+    from: string,
+    msgId: string,
+    blocks: string[],
+    createdAt: number,
+    queueId?: string,
+  ) => void | Promise<void>;
+  onSentAck?: (
+    msgId: string,
+    delivered: number,
+    queued: number,
+    failedRecipients?: RoomSendFailureRecipient[],
+  ) => void;
+  onSendError?: (msgId: string, code: string, message: string) => void;
+  onError?: (code: string, message: string, fatal: boolean) => void;
+}
+
+export interface RoomClientOptions {
+  url: string;
+  secret?: string;
+  preferredTransport?: RoomTransport;
+  identity: RelayIdentitySource;
+  handlers: RoomClientHandlers;
+  getToken: () => string | null;
+  setToken: (token: string) => void;
+  fetchImpl?: typeof fetch;
+  socketFactory?: (url: string) => WebSocketLike;
+  pollIntervalMs?: number;
+  backgroundPollIntervalMs?: number;
+  requestTimeoutMs?: number;
+  wsHandshakeTimeoutMs?: number;
+  wsPongTimeoutMs?: number;
+}
+
+interface RawMember {
+  fingerprint: string;
+  public_key: string;
+  bundle?: string | null;
+  joined_at?: number;
+  online?: boolean;
+}
+
+interface RawRoom {
+  mode: RoomMode;
+  name: string;
+  max_members?: number;
+  members: RawMember[];
+}
+
+interface RawWireMessage {
+  queue_id?: string;
+  from: string;
+  msg_id: string;
+  blocks: string[];
+  created_at: number;
+}
+
+function mapRoomState(rawRoom: RawRoom, online: string[]): RoomStateEvent {
+  const onlineSet = new Set(online);
+  return {
+    mode: rawRoom.mode === "dm" ? "dm" : "group",
+    roomName: rawRoom.name ?? "",
+    maxMembers: rawRoom.max_members ?? (rawRoom.mode === "dm" ? 2 : 128),
+    members: (rawRoom.members ?? []).map((m) => ({
+      fingerprint: m.fingerprint,
+      publicKey: m.public_key,
+      bundle: m.bundle ?? null,
+      joinedAt: m.joined_at ?? Date.now(),
+      online: m.online ?? onlineSet.has(m.fingerprint),
+    })),
+    online,
+  };
+}
+
+function parseLimits(raw: unknown): RoomLimitsInfo | undefined {
+  if (!raw || typeof raw !== "object") return undefined;
+  const r = raw as Record<string, unknown>;
+  const maxBlocks = Number(r.max_blocks);
+  const maxBlockBytes = Number(r.max_block_bytes);
+  const maxBodyBytes = Number(r.max_body_bytes);
+  const syncMaxBytes = Number(r.sync_max_bytes);
+  if (!Number.isFinite(maxBlocks) || !Number.isFinite(maxBlockBytes)) return undefined;
+  return {
+    maxBlocks: Math.max(1, maxBlocks),
+    maxBlockBytes: Math.max(256, maxBlockBytes),
+    maxBodyBytes: Number.isFinite(maxBodyBytes) ? Math.max(65536, maxBodyBytes) : 2 * 1024 * 1024,
+    syncMaxBytes: Number.isFinite(syncMaxBytes) ? Math.max(65536, syncMaxBytes) : 1_500_000,
+  };
+}
+
+function parseJsonResponseStrict(res: Response, text: string): Record<string, unknown> {
+  const ct = (res.headers.get("content-type") ?? "").toLowerCase();
+  if (ct && !ct.includes("application/json") && !ct.includes("+json")) {
+    throw Object.assign(new Error(`服务端返回了非 JSON 响应（${ct || "未知类型"}），可能被离线缓存或代理拦截`), {
+      code: "invalid_response",
+    });
+  }
+  const trimmed = text.trim();
+  if (!trimmed || trimmed.startsWith("<")) {
+    throw Object.assign(new Error("服务端返回了无效的空内容或 HTML 页面"), { code: "invalid_response" });
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch {
+    throw Object.assign(new Error("服务端返回的 JSON 无法解析"), { code: "invalid_response" });
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw Object.assign(new Error("服务端返回的 JSON 结构异常"), { code: "invalid_response" });
+  }
+  return parsed as Record<string, unknown>;
+}
+
+function buildAuthV2Payload(opts: {
+  kind: "pigeon-room-join" | "pigeon-room-auth";
+  scope: string;
+  fpr: string;
+  nonce: string;
+  bundle: string | null;
+}): Uint8Array {
+  const enc = new TextEncoder();
+  const scope = opts.scope.trim().replace(/\/+$/, "").toLowerCase();
+  const bHash = opts.bundle ? toHex(sha256(enc.encode(opts.bundle))) : "-";
+  return enc.encode(`${opts.kind}:v2:${scope}:${opts.fpr.toLowerCase()}:${opts.nonce}:${bHash}`);
+}
+
+const FATAL_CODES = new Set(["bad_secret", "not_allowed", "room_full", "bad_config", "storage_not_configured"]);
+
+const defaultFetch: typeof fetch = (input, init) => globalThis.fetch(input, init);
+
+/** 探测指定 URL 是否为有效的密鸽 Serverless 单房间节点 */
+export async function probeRoomEndpoint(
+  urlInput: string,
+  fetchImpl: typeof fetch = defaultFetch,
+): Promise<RoomHealthInfo> {
+  const base = normalizeRoomHttpUrl(urlInput);
+  const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+  const timer = controller ? setTimeout(() => controller.abort(), 8000) : null;
+  try {
+    const res = await fetchImpl(`${base}/health`, {
+      method: "GET",
+      headers: { Accept: "application/json" },
+      signal: controller?.signal,
+    });
+    const text = await res.text();
+    if (!res.ok) {
+      let msg = `节点探针返回 HTTP ${res.status}`;
+      try {
+        const errJson = JSON.parse(text) as { error?: { message?: string } };
+        if (errJson?.error?.message) msg = errJson.error.message;
+      } catch {
+        // 忽略非 JSON 错误体
+      }
+      throw new Error(msg);
+    }
+    const data = parseJsonResponseStrict(res, text);
+    if (data.ok !== true || data.kind !== "pigeon-room") {
+      throw new Error("该地址不是有效的密鸽单房间服务（缺少 pigeon-room 标识）");
+    }
+    const transports = Array.isArray(data.transport)
+      ? data.transport.filter((t): t is RoomTransport => t === "ws" || t === "http")
+      : ["http" as RoomTransport];
+    const originScope = (() => {
+      try {
+        return new URL(base).origin.toLowerCase();
+      } catch {
+        return base.toLowerCase();
+      }
+    })();
+    return {
+      ok: true,
+      kind: "pigeon-room",
+      protocol: Number(data.protocol ?? 2),
+      mode: data.mode === "dm" ? "dm" : "group",
+      roomName: typeof data.room_name === "string" && data.room_name ? data.room_name : "密鸽加密房间",
+      requiresSecret: Boolean(data.requires_secret),
+      transports: transports.length > 0 ? transports : ["http"],
+      limits: parseLimits(data.limits),
+      roomScope: typeof data.room_scope === "string" && data.room_scope ? data.room_scope : originScope,
+      storageReady: typeof data.storage_ready === "boolean" ? data.storage_ready : undefined,
+    };
+  } catch (e) {
+    if (e instanceof Error && e.name === "AbortError") {
+      throw new Error("连接房间节点超时，请检查地址或网络");
+    }
+    throw e instanceof Error ? e : new Error(String(e));
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+export class RoomClient {
+  readonly baseUrl: string;
+  private secret: string;
+  private readonly identity: RelayIdentitySource;
+  private readonly handlers: RoomClientHandlers;
+  private readonly getToken: () => string | null;
+  private readonly setToken: (token: string) => void;
+  private readonly fetchImpl: typeof fetch;
+  private readonly socketFactory: (url: string) => WebSocketLike;
+  private readonly pollIntervalMs: number;
+  private readonly backgroundPollIntervalMs: number;
+  private readonly requestTimeoutMs: number;
+  private readonly wsHandshakeTimeoutMs: number;
+  private readonly wsPongTimeoutMs: number;
+
+  status: RoomStatus = "disconnected";
+  transport: RoomTransport;
+  mode: RoomMode = "group";
+  roomName = "";
+  limits: RoomLimitsInfo | undefined;
+  roomScope: string;
+
+  private supportedTransports: RoomTransport[] = ["http"];
+  private ws: WebSocketLike | null = null;
+  private nonce = "";
+  private closedByUser = false;
+  private fatalStopped = false;
+  private connGen = 0;
+  private reconnectAttempt = 0;
+  private wsConsecutiveFailures = 0;
+  private wsAuthRetries = 0;
+  private lastWsAuthKind: "auth" | "join" = "join";
+  private everOnline = false;
+
+  private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private pingTimer: ReturnType<typeof setInterval> | null = null;
+  private pongTimer: ReturnType<typeof setTimeout> | null = null;
+  private helloTimer: ReturnType<typeof setTimeout> | null = null;
+  private authTimer: ReturnType<typeof setTimeout> | null = null;
+  private pollTimer: ReturnType<typeof setTimeout> | null = null;
+  private visibilityCleanup: (() => void) | null = null;
+  private httpSyncInFlight = false;
+  private activeControllers = new Set<AbortController>();
+  private deliveryChain: Promise<void> = Promise.resolve();
+  private pendingLeave: { resolve: () => void; reject: (err: Error) => void; timer: ReturnType<typeof setTimeout> } | null =
+    null;
+
+  constructor(opts: RoomClientOptions) {
+    this.baseUrl = normalizeRoomHttpUrl(opts.url);
+    this.secret = opts.secret?.trim() ?? "";
+    this.transport = opts.preferredTransport ?? "http";
+    this.identity = opts.identity;
+    this.handlers = opts.handlers;
+    this.getToken = opts.getToken;
+    this.setToken = opts.setToken;
+    this.fetchImpl = opts.fetchImpl ?? defaultFetch;
+    this.socketFactory = opts.socketFactory ?? ((u) => new WebSocket(u) as unknown as WebSocketLike);
+    this.pollIntervalMs = opts.pollIntervalMs ?? 1800;
+    this.backgroundPollIntervalMs = opts.backgroundPollIntervalMs ?? 8000;
+    this.requestTimeoutMs = opts.requestTimeoutMs ?? 12_000;
+    this.wsHandshakeTimeoutMs = opts.wsHandshakeTimeoutMs ?? 8_000;
+    this.wsPongTimeoutMs = opts.wsPongTimeoutMs ?? 10_000;
+    this.roomScope = (() => {
+      try {
+        return new URL(this.baseUrl).origin.toLowerCase();
+      } catch {
+        return this.baseUrl.toLowerCase();
+      }
+    })();
+  }
+
+  private isStale(gen: number): boolean {
+    return gen !== this.connGen || this.closedByUser;
+  }
+
+  private enqueueDelivery(gen: number, task: () => void | Promise<void>): Promise<void> {
+    this.deliveryChain = this.deliveryChain
+      .then(async () => {
+        if (this.isStale(gen)) return;
+        await task();
+      })
+      .catch(() => {
+        // 单个交付异常不阻断后续队列
+      });
+    return this.deliveryChain;
+  }
+
+  private updateStatus(status: RoomStatus, error: string | null = null) {
+    this.status = status;
+    this.handlers.onStatus?.(status, {
+      transport: this.transport,
+      error,
+      roomName: this.roomName || undefined,
+      mode: this.mode,
+      limits: this.limits,
+      roomScope: this.roomScope,
+    });
+  }
+
+  setSecret(secret: string) {
+    this.secret = secret.trim();
+  }
+
+  /** 启动连接：先探测 /health 再进入 WS 或 HTTP 自适应同步 */
+  connect() {
+    this.connGen += 1;
+    const gen = this.connGen;
+    this.abortAllRequests();
+    this.stopTimers();
+    this.closeSocketInternal();
+    this.closedByUser = false;
+    this.fatalStopped = false;
+    this.wsConsecutiveFailures = 0;
+
+    if (!this.identity.getFingerprint() || !this.identity.canSign()) {
+      this.failFatal("locked", "私钥未解锁，无法连接加密房间");
+      return;
+    }
+
+    this.updateStatus("connecting");
+    void this.bootstrap(gen);
+  }
+
+  private async bootstrap(gen: number) {
+    try {
+      const health = await probeRoomEndpoint(this.baseUrl, this.fetchImpl);
+      if (this.isStale(gen)) return;
+      if (health.storageReady === false) {
+        this.failFatal("storage_not_configured", "该房间服务端尚未完成持久化存储配置（如 Upstash Redis）");
+        return;
+      }
+      this.mode = health.mode;
+      this.roomName = health.roomName;
+      this.supportedTransports = health.transports;
+      if (health.limits) this.limits = health.limits;
+      if (health.roomScope) this.roomScope = health.roomScope;
+      // 连续 2 次 WS 握手/断连失败且节点支持 HTTP 时，自动切至 HTTP
+      const preferWs = health.transports.includes("ws") && this.wsConsecutiveFailures < 2;
+      this.transport = preferWs ? "ws" : "http";
+      this.updateStatus("connecting");
+
+      if (this.transport === "ws") {
+        this.openWebSocket(gen);
+      } else {
+        await this.startHttpSession(gen);
+      }
+    } catch (e) {
+      if (this.isStale(gen)) return;
+      const msg = e instanceof Error ? e.message : String(e);
+      this.handlers.onError?.("network", msg, false);
+      this.scheduleReconnect(gen);
+    }
+  }
+
+  disconnect() {
+    this.connGen += 1;
+    this.closedByUser = true;
+    this.abortAllRequests();
+    this.stopTimers();
+    this.closeSocketInternal();
+    this.rejectPendingLeave(new Error("连接已断开"));
+    this.reconnectAttempt = 0;
+    this.wsConsecutiveFailures = 0;
+    if (this.status !== "disconnected") {
+      this.updateStatus("disconnected");
+    }
+  }
+
+  private abortAllRequests() {
+    for (const c of this.activeControllers) {
+      try {
+        c.abort();
+      } catch {
+        // 忽略
+      }
+    }
+    this.activeControllers.clear();
+  }
+
+  private clearWsPhaseTimers() {
+    if (this.helloTimer) {
+      clearTimeout(this.helloTimer);
+      this.helloTimer = null;
+    }
+    if (this.authTimer) {
+      clearTimeout(this.authTimer);
+      this.authTimer = null;
+    }
+    if (this.pongTimer) {
+      clearTimeout(this.pongTimer);
+      this.pongTimer = null;
+    }
+  }
+
+  private stopTimers() {
+    this.clearWsPhaseTimers();
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    if (this.pingTimer) {
+      clearInterval(this.pingTimer);
+      this.pingTimer = null;
+    }
+    if (this.pollTimer) {
+      clearTimeout(this.pollTimer);
+      this.pollTimer = null;
+    }
+    if (this.visibilityCleanup) {
+      this.visibilityCleanup();
+      this.visibilityCleanup = null;
+    }
+  }
+
+  private closeSocketInternal() {
+    this.clearWsPhaseTimers();
+    if (this.ws) {
+      const w = this.ws;
+      this.ws = null;
+      w.onclose = null;
+      w.onerror = null;
+      w.onmessage = null;
+      w.onopen = null;
+      try {
+        w.close();
+      } catch {
+        // 忽略关闭异常
+      }
+    }
+  }
+
+  private failFatal(code: string, message: string) {
+    this.fatalStopped = true;
+    this.abortAllRequests();
+    this.stopTimers();
+    this.closeSocketInternal();
+    this.updateStatus("error", message);
+    this.handlers.onError?.(code, message, true);
+  }
+
+  private scheduleReconnect(gen: number) {
+    if (this.isStale(gen) || this.fatalStopped) return;
+    this.updateStatus("connecting");
+    if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
+    const delay = Math.min(30_000, 1000 * 2 ** Math.min(this.reconnectAttempt, 5));
+    this.reconnectAttempt += 1;
+    this.reconnectTimer = setTimeout(() => {
+      if (!this.isStale(gen) && !this.fatalStopped) {
+        void this.bootstrap(gen);
+      }
+    }, delay);
+  }
+
+  private rejectPendingLeave(err: Error) {
+    if (this.pendingLeave) {
+      const p = this.pendingLeave;
+      this.pendingLeave = null;
+      clearTimeout(p.timer);
+      p.reject(err);
+    }
+  }
+
+  // ---------- WebSocket 传输（Cloudflare Workers Durable Object） ----------
+
+  private openWebSocket(gen: number) {
+    this.closeSocketInternal();
+    this.wsAuthRetries = 0;
+    let reachedOnline = false;
+    try {
+      this.ws = this.socketFactory(toRoomWsUrl(this.baseUrl));
+    } catch {
+      this.wsConsecutiveFailures += 1;
+      if (this.supportedTransports.includes("http")) {
+        this.transport = "http";
+        void this.startHttpSession(gen);
+      } else {
+        this.scheduleReconnect(gen);
+      }
+      return;
+    }
+    const ws = this.ws;
+
+    const triggerWsFallbackOrReconnect = () => {
+      if (this.isStale(gen) || this.fatalStopped) return;
+      if (!reachedOnline) {
+        this.wsConsecutiveFailures += 1;
+      }
+      if (!reachedOnline && this.wsConsecutiveFailures >= 2 && this.supportedTransports.includes("http")) {
+        this.transport = "http";
+        this.updateStatus("connecting");
+        void this.startHttpSession(gen);
+        return;
+      }
+      this.scheduleReconnect(gen);
+    };
+
+    // hello 握手超时保护（P1-7）
+    this.helloTimer = setTimeout(() => {
+      if (this.isStale(gen) || this.ws !== ws) return;
+      this.closeSocketInternal();
+      triggerWsFallbackOrReconnect();
+    }, this.wsHandshakeTimeoutMs);
+
+    ws.onopen = () => {
+      /* 等待 hello 帧 */
+    };
+    ws.onmessage = (ev) => {
+      if (this.isStale(gen) || this.ws !== ws) return;
+      if (this.pongTimer) {
+        clearTimeout(this.pongTimer);
+        this.pongTimer = null;
+      }
+      try {
+        const frame = JSON.parse(String(ev.data)) as Record<string, unknown>;
+        if (frame.type === "join_ok" || frame.type === "auth_ok") {
+          reachedOnline = true;
+          this.wsConsecutiveFailures = 0;
+          this.everOnline = true;
+        }
+        this.handleWsFrame(gen, frame);
+      } catch {
+        // 忽略非法 JSON
+      }
+    };
+    ws.onclose = () => {
+      if (this.ws === ws) this.ws = null;
+      this.clearWsPhaseTimers();
+      if (this.pingTimer) {
+        clearInterval(this.pingTimer);
+        this.pingTimer = null;
+      }
+      this.rejectPendingLeave(new Error("WebSocket 在离房确认前关闭"));
+      triggerWsFallbackOrReconnect();
+    };
+    ws.onerror = () => {};
+  }
+
+  private armWsAuthTimeout(gen: number) {
+    if (this.authTimer) clearTimeout(this.authTimer);
+    this.authTimer = setTimeout(() => {
+      if (this.isStale(gen) || this.status === "online") return;
+      this.wsConsecutiveFailures += 1;
+      this.closeSocketInternal();
+      if (this.wsConsecutiveFailures >= 2 && this.supportedTransports.includes("http")) {
+        this.transport = "http";
+        void this.startHttpSession(gen);
+      } else {
+        this.scheduleReconnect(gen);
+      }
+    }, this.wsHandshakeTimeoutMs);
+  }
+
+  private handleWsFrame(gen: number, frame: Record<string, unknown>) {
+    if (this.isStale(gen)) return;
+    const type = String(frame.type ?? "");
+    switch (type) {
+      case "hello": {
+        if (this.helloTimer) {
+          clearTimeout(this.helloTimer);
+          this.helloTimer = null;
+        }
+        this.nonce = String(frame.nonce ?? "");
+        if (typeof frame.room_name === "string" && frame.room_name) this.roomName = frame.room_name;
+        if (frame.mode === "dm" || frame.mode === "group") this.mode = frame.mode;
+        if (typeof frame.room_scope === "string" && frame.room_scope) this.roomScope = frame.room_scope;
+        const parsedLimits = parseLimits(frame.limits);
+        if (parsedLimits) this.limits = parsedLimits;
+        this.tryWsAuth(gen);
+        break;
+      }
+      case "join_ok":
+      case "auth_ok": {
+        if (this.authTimer) {
+          clearTimeout(this.authTimer);
+          this.authTimer = null;
+        }
+        this.wsAuthRetries = 0;
+        this.reconnectAttempt = 0;
+        const token = typeof frame.token === "string" ? frame.token : "";
+        if (token) this.setToken(token);
+        this.startWsPing(gen);
+        this.updateStatus("online");
+        if (frame.room) {
+          const roomState = mapRoomState(
+            frame.room as RawRoom,
+            Array.isArray(frame.online) ? (frame.online as string[]) : [],
+          );
+          void this.enqueueDelivery(gen, () => this.handlers.onRoomState?.(roomState));
+        }
+        if (frame.has_more === true) {
+          void this.enqueueDelivery(gen, () => {
+            if (!this.isStale(gen) && this.ws && this.status === "online") {
+              this.ws.send(JSON.stringify({ type: "sync" }));
+            }
+          });
+        }
+        break;
+      }
+      case "room_state": {
+        if (frame.room) {
+          const roomState = mapRoomState(
+            frame.room as RawRoom,
+            Array.isArray(frame.online) ? (frame.online as string[]) : [],
+          );
+          void this.enqueueDelivery(gen, () => this.handlers.onRoomState?.(roomState));
+        }
+        if (frame.has_more === true) {
+          void this.enqueueDelivery(gen, () => {
+            if (!this.isStale(gen) && this.ws && this.status === "online") {
+              this.ws.send(JSON.stringify({ type: "sync" }));
+            }
+          });
+        }
+        break;
+      }
+      case "message": {
+        const from = String(frame.from ?? "");
+        const msgId = String(frame.msg_id ?? "");
+        const blocks = Array.isArray(frame.blocks) ? (frame.blocks as string[]) : [];
+        const createdAt = Number(frame.created_at ?? Date.now());
+        const queueId = typeof frame.queue_id === "string" && frame.queue_id ? frame.queue_id : undefined;
+        void this.enqueueDelivery(gen, () => this.handlers.onMessage?.(from, msgId, blocks, createdAt, queueId));
+        break;
+      }
+      case "sent_ack": {
+        const failed = Array.isArray(frame.failed_recipients)
+          ? (frame.failed_recipients as RoomSendFailureRecipient[])
+          : undefined;
+        this.handlers.onSentAck?.(
+          String(frame.msg_id ?? ""),
+          Number(frame.delivered ?? 0),
+          Number(frame.queued ?? 0),
+          failed,
+        );
+        break;
+      }
+      case "left": {
+        if (this.pendingLeave) {
+          const p = this.pendingLeave;
+          this.pendingLeave = null;
+          clearTimeout(p.timer);
+          p.resolve();
+        }
+        break;
+      }
+      case "ack_ok":
+      case "pong":
+        break;
+      case "error": {
+        const code = String(frame.code ?? "error");
+        const message = String(frame.message ?? "连接出错");
+        const errMsgId = typeof frame.msg_id === "string" ? frame.msg_id : null;
+        if (typeof frame.nonce === "string" && frame.nonce) {
+          this.nonce = frame.nonce;
+        }
+        if (errMsgId) {
+          this.handlers.onSendError?.(errMsgId, code, message);
+          return;
+        }
+        if (code === "bad_token") {
+          // 令牌失效先尝试已加入成员的签名 auth（兼容房间口令轮换），收到 unknown_member 再走 join（P1-2）
+          this.setToken("");
+          if (this.wsAuthRetries < 3 && this.nonce) {
+            this.wsAuthRetries += 1;
+            void this.sendWsAuth(gen);
+            return;
+          }
+        }
+        if (code === "unknown_member") {
+          this.setToken("");
+          if (this.wsAuthRetries < 3 && this.nonce) {
+            this.wsAuthRetries += 1;
+            void this.sendWsJoin(gen);
+            return;
+          }
+        }
+        if ((code === "bad_nonce" || code === "bad_sig") && this.status !== "online") {
+          if (this.wsAuthRetries < 3 && this.nonce) {
+            this.wsAuthRetries += 1;
+            if (this.lastWsAuthKind === "auth") {
+              void this.sendWsAuth(gen);
+            } else {
+              void this.sendWsJoin(gen);
+            }
+            return;
+          }
+        }
+        if (FATAL_CODES.has(code)) {
+          this.failFatal(code, message);
+          return;
+        }
+        this.handlers.onError?.(code, message, false);
+        break;
+      }
+      default:
+        break;
+    }
+  }
+
+  private tryWsAuth(gen: number) {
+    if (this.isStale(gen)) return;
+    if (!this.identity.getFingerprint() || !this.identity.canSign()) {
+      this.failFatal("locked", "私钥未解锁，无法连接加密房间");
+      return;
+    }
+    this.armWsAuthTimeout(gen);
+    const token = this.getToken();
+    if (token) {
+      this.ws?.send(JSON.stringify({ type: "resume", token }));
+      return;
+    }
+    if (this.everOnline) {
+      void this.sendWsAuth(gen);
+    } else {
+      void this.sendWsJoin(gen);
+    }
+  }
+
+  private async sendWsAuth(gen: number) {
+    const fpr = this.identity.getFingerprint();
+    if (!fpr || !this.identity.canSign()) return;
+    this.lastWsAuthKind = "auth";
+    const nonce = this.nonce;
+    const bundle = this.identity.getBundle();
+    try {
+      const payload = buildAuthV2Payload({
+        kind: "pigeon-room-auth",
+        scope: this.roomScope,
+        fpr,
+        nonce,
+        bundle,
+      });
+      const sig = await signDetachedB64(payload);
+      if (this.isStale(gen) || !this.ws) return;
+      this.armWsAuthTimeout(gen);
+      this.ws.send(
+        JSON.stringify({
+          type: "auth",
+          fingerprint: fpr,
+          bundle,
+          sig_b64: sig,
+          auth_v: 2,
+          room_scope: this.roomScope,
+        }),
+      );
+    } catch (e) {
+      if (!this.isStale(gen)) {
+        this.failFatal("internal", e instanceof Error ? e.message : String(e));
+      }
+    }
+  }
+
+  private async sendWsJoin(gen: number) {
+    const fpr = this.identity.getFingerprint();
+    const pub = this.identity.getPgpPublicKey();
+    if (!fpr || !pub || !this.identity.canSign()) return;
+    this.lastWsAuthKind = "join";
+    const nonce = this.nonce;
+    const bundle = this.identity.getBundle();
+    try {
+      const payload = buildAuthV2Payload({
+        kind: "pigeon-room-join",
+        scope: this.roomScope,
+        fpr,
+        nonce,
+        bundle,
+      });
+      const sig = await signDetachedB64(payload);
+      if (this.isStale(gen) || !this.ws) return;
+      this.armWsAuthTimeout(gen);
+      this.ws.send(
+        JSON.stringify({
+          type: "join",
+          fingerprint: fpr,
+          public_key: pub,
+          bundle,
+          sig_b64: sig,
+          secret: this.secret || undefined,
+          auth_v: 2,
+          room_scope: this.roomScope,
+        }),
+      );
+    } catch (e) {
+      if (!this.isStale(gen)) {
+        this.failFatal("internal", e instanceof Error ? e.message : String(e));
+      }
+    }
+  }
+
+  private startWsPing(gen: number) {
+    if (this.pingTimer) clearInterval(this.pingTimer);
+    this.pingTimer = setInterval(() => {
+      if (this.isStale(gen) || !this.ws || this.status !== "online") return;
+      try {
+        this.ws.send(JSON.stringify({ type: "ping" }));
+        if (this.pongTimer) clearTimeout(this.pongTimer);
+        this.pongTimer = setTimeout(() => {
+          if (this.isStale(gen)) return;
+          // 心跳无响应：主动关闭触发重连（P1-7）
+          this.closeSocketInternal();
+          this.scheduleReconnect(gen);
+        }, this.wsPongTimeoutMs);
+      } catch {
+        this.closeSocketInternal();
+        this.scheduleReconnect(gen);
+      }
+    }, 25_000);
+  }
+
+  // ---------- HTTP 自适应同步传输（Vercel Serverless Functions） ----------
+
+  private async httpPost<T>(path: string, body: unknown, token?: string, timeoutMs = this.requestTimeoutMs): Promise<T> {
+    const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+    if (controller) this.activeControllers.add(controller);
+    const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
+    try {
+      const res = await this.fetchImpl(`${this.baseUrl}${path}`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Accept: "application/json",
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
+        body: JSON.stringify(body),
+        signal: controller?.signal,
+      });
+      const text = await res.text();
+      if (!res.ok) {
+        let code = `http_${res.status}`;
+        let message = `请求失败 (${res.status})`;
+        try {
+          const parsed = JSON.parse(text) as { error?: { code?: string; message?: string } };
+          if (typeof parsed?.error?.code === "string") code = parsed.error.code;
+          if (typeof parsed?.error?.message === "string") message = parsed.error.message;
+        } catch {
+          // 保留 HTTP 状态码
+        }
+        const err = new Error(message) as Error & { code?: string };
+        err.code = code;
+        throw err;
+      }
+      return parseJsonResponseStrict(res, text) as T;
+    } catch (e) {
+      if (e instanceof Error && e.name === "AbortError") {
+        throw Object.assign(new Error("请求超时或连接已中止"), { code: "timeout" });
+      }
+      throw e;
+    } finally {
+      if (timer) clearTimeout(timer);
+      if (controller) this.activeControllers.delete(controller);
+    }
+  }
+
+  private async startHttpSession(gen: number) {
+    if (this.isStale(gen) || this.fatalStopped) return;
+    const existingToken = this.getToken();
+    let hadToken = false;
+    if (existingToken) {
+      hadToken = true;
+      try {
+        await this.runHttpSyncOnce(gen, existingToken);
+        if (this.isStale(gen)) return;
+        this.reconnectAttempt = 0;
+        this.everOnline = true;
+        this.updateStatus("online");
+        this.installHttpPollLoop(gen);
+        return;
+      } catch (e) {
+        if (this.isStale(gen)) return;
+        const code = (e as { code?: string }).code ?? "";
+        if (code === "bad_token" || code === "not_member") {
+          this.setToken("");
+        } else if (FATAL_CODES.has(code)) {
+          this.failFatal(code, e instanceof Error ? e.message : String(e));
+          return;
+        } else {
+          this.scheduleReconnect(gen);
+          return;
+        }
+      }
+    }
+
+    const fpr = this.identity.getFingerprint();
+    const pub = this.identity.getPgpPublicKey();
+    if (!fpr || !pub || !this.identity.canSign()) {
+      this.failFatal("locked", "私钥未解锁，无法连接加密房间");
+      return;
+    }
+
+    // 令牌失效或曾上线过时，先尝试签名 auth（兼容房间口令轮换），仅 unknown_member 回退 join（P1-2）
+    if (hadToken || this.everOnline) {
+      try {
+        const ch = await this.httpPost<{ nonce: string }>("/api/challenge", {});
+        if (this.isStale(gen)) return;
+        const bundle = this.identity.getBundle();
+        const payload = buildAuthV2Payload({
+          kind: "pigeon-room-auth",
+          scope: this.roomScope,
+          fpr,
+          nonce: ch.nonce,
+          bundle,
+        });
+        const sig = await signDetachedB64(payload);
+        if (this.isStale(gen)) return;
+        const authed = await this.httpPost<{
+          token: string;
+          room: RawRoom;
+          online: string[];
+          messages?: RawWireMessage[];
+          has_more?: boolean;
+        }>("/api/auth", {
+          fingerprint: fpr,
+          bundle,
+          sig_b64: sig,
+          nonce: ch.nonce,
+          auth_v: 2,
+          room_scope: this.roomScope,
+        });
+        if (this.isStale(gen)) return;
+        await this.finishHttpLogin(gen, authed);
+        return;
+      } catch (e) {
+        if (this.isStale(gen)) return;
+        const code = (e as { code?: string }).code ?? "network";
+        if (code !== "unknown_member") {
+          const message = e instanceof Error ? e.message : String(e);
+          if (FATAL_CODES.has(code)) {
+            this.failFatal(code, message);
+          } else {
+            this.handlers.onError?.(code, message, false);
+            this.scheduleReconnect(gen);
+          }
+          return;
+        }
+        // unknown_member → 走下方 join
+      }
+    }
+
+    try {
+      const ch = await this.httpPost<{ nonce: string }>("/api/challenge", {});
+      if (this.isStale(gen)) return;
+      const bundle = this.identity.getBundle();
+      const payload = buildAuthV2Payload({
+        kind: "pigeon-room-join",
+        scope: this.roomScope,
+        fpr,
+        nonce: ch.nonce,
+        bundle,
+      });
+      const sig = await signDetachedB64(payload);
+      if (this.isStale(gen)) return;
+      const joined = await this.httpPost<{
+        token: string;
+        room: RawRoom;
+        online: string[];
+        messages?: RawWireMessage[];
+        has_more?: boolean;
+      }>("/api/join", {
+        fingerprint: fpr,
+        public_key: pub,
+        bundle,
+        sig_b64: sig,
+        nonce: ch.nonce,
+        secret: this.secret || undefined,
+        auth_v: 2,
+        room_scope: this.roomScope,
+      });
+      if (this.isStale(gen)) return;
+      await this.finishHttpLogin(gen, joined);
+    } catch (e) {
+      if (this.isStale(gen)) return;
+      const code = (e as { code?: string }).code ?? "network";
+      const message = e instanceof Error ? e.message : String(e);
+      if (FATAL_CODES.has(code)) {
+        this.failFatal(code, message);
+      } else {
+        this.handlers.onError?.(code, message, false);
+        this.scheduleReconnect(gen);
+      }
+    }
+  }
+
+  private async finishHttpLogin(
+    gen: number,
+    res: {
+      token: string;
+      room: RawRoom;
+      online: string[];
+      messages?: RawWireMessage[];
+      has_more?: boolean;
+    },
+  ) {
+    this.setToken(res.token);
+    this.reconnectAttempt = 0;
+    this.everOnline = true;
+    this.updateStatus("online");
+    await this.deliverBatchSequential(gen, res.room, res.online ?? [], res.messages ?? []);
+    if (this.isStale(gen)) return;
+    if (res.has_more) {
+      await this.drainAdditionalHttpPages(gen, res.token);
+    }
+    if (this.isStale(gen)) return;
+    this.installHttpPollLoop(gen);
+  }
+
+  private async deliverBatchSequential(
+    gen: number,
+    rawRoom: RawRoom,
+    online: string[],
+    msgs: RawWireMessage[],
+  ): Promise<void> {
+    const roomState = mapRoomState(rawRoom, online);
+    await this.enqueueDelivery(gen, () => this.handlers.onRoomState?.(roomState));
+    for (const m of msgs) {
+      await this.enqueueDelivery(gen, () =>
+        this.handlers.onMessage?.(m.from, m.msg_id, m.blocks, m.created_at, m.queue_id),
+      );
+    }
+  }
+
+  private async drainAdditionalHttpPages(gen: number, token: string): Promise<void> {
+    for (let page = 0; page < 16; page++) {
+      if (this.isStale(gen)) return;
+      const synced = await this.httpPost<{
+        room: RawRoom;
+        online: string[];
+        messages: RawWireMessage[];
+        has_more?: boolean;
+      }>("/api/sync", {}, token);
+      if (this.isStale(gen)) return;
+      await this.deliverBatchSequential(gen, synced.room, synced.online ?? [], synced.messages ?? []);
+      if (!synced.has_more || !synced.messages?.length) break;
+    }
+  }
+
+  private async runHttpSyncOnce(gen: number, tokenOverride?: string): Promise<void> {
+    if (this.httpSyncInFlight || this.isStale(gen)) return;
+    const token = tokenOverride ?? this.getToken();
+    if (!token) throw Object.assign(new Error("缺少令牌"), { code: "bad_token" });
+    this.httpSyncInFlight = true;
+    try {
+      const synced = await this.httpPost<{
+        room: RawRoom;
+        online: string[];
+        messages: RawWireMessage[];
+        has_more?: boolean;
+      }>("/api/sync", { bundle: this.identity.getBundle() }, token);
+      if (this.isStale(gen)) return;
+      await this.deliverBatchSequential(gen, synced.room, synced.online ?? [], synced.messages ?? []);
+      if (synced.has_more && !this.isStale(gen)) {
+        await this.drainAdditionalHttpPages(gen, token);
+      }
+    } finally {
+      this.httpSyncInFlight = false;
+    }
+  }
+
+  private installHttpPollLoop(gen: number) {
+    if (this.isStale(gen) || this.fatalStopped || this.transport !== "http") return;
+    if (this.pollTimer) clearTimeout(this.pollTimer);
+    const scheduleNext = () => {
+      if (this.isStale(gen) || this.fatalStopped || this.transport !== "http") return;
+      const hidden = typeof document !== "undefined" && document.visibilityState === "hidden";
+      const interval = hidden ? this.backgroundPollIntervalMs : this.pollIntervalMs;
+      this.pollTimer = setTimeout(async () => {
+        if (this.isStale(gen) || this.fatalStopped) return;
+        try {
+          await this.runHttpSyncOnce(gen);
+          if (this.isStale(gen)) return;
+          if (this.status !== "online") this.updateStatus("online");
+          scheduleNext();
+        } catch (e) {
+          if (this.isStale(gen)) return;
+          const code = (e as { code?: string }).code ?? "";
+          if (code === "bad_token" || code === "not_member") {
+            this.setToken("");
+            void this.startHttpSession(gen);
+            return;
+          }
+          if (FATAL_CODES.has(code)) {
+            this.failFatal(code, e instanceof Error ? e.message : String(e));
+            return;
+          }
+          this.scheduleReconnect(gen);
+        }
+      }, interval);
+    };
+
+    if (typeof window !== "undefined" && !this.visibilityCleanup) {
+      const onFocus = () => {
+        if (!this.isStale(gen) && this.status === "online" && this.transport === "http") {
+          void this.runHttpSyncOnce(gen).catch(() => {});
+        }
+      };
+      window.addEventListener("focus", onFocus);
+      const onVis = () => {
+        if (typeof document !== "undefined" && document.visibilityState === "visible") onFocus();
+      };
+      document.addEventListener("visibilitychange", onVis);
+      this.visibilityCleanup = () => {
+        window.removeEventListener("focus", onFocus);
+        document.removeEventListener("visibilitychange", onVis);
+      };
+    }
+
+    scheduleNext();
+  }
+
+  // ---------- 业务发送、显式队列 ACK、主动同步与确认离房 ----------
+
+  /** 主动向服务端同步最新密钥束（如密钥轮换或自吊销后立即发布） */
+  async pushBundleNow(): Promise<boolean> {
+    if (this.status !== "online") return false;
+    const bundle = this.identity.getBundle();
+    if (!bundle) return false;
+    if (this.transport === "ws" && this.ws) {
+      this.ws.send(JSON.stringify({ type: "sync", bundle }));
+      return true;
+    }
+    const token = this.getToken();
+    if (!token) return false;
+    await this.httpPost("/api/sync", { bundle }, token);
+    return true;
+  }
+
+  /** 客户端本地可靠落库后显式幂等 ACK 删除服务端待收消息（P0-5） */
+  async ack(queueIds: string[]): Promise<void> {
+    const clean = [...new Set(queueIds.filter((id) => typeof id === "string" && id.trim().length > 0))];
+    if (clean.length === 0) return;
+    if (this.transport === "ws" && this.ws && this.status === "online") {
+      try {
+        this.ws.send(JSON.stringify({ type: "ack", queue_ids: clean }));
+      } catch {
+        // 下次重连重拉并幂等去重
+      }
+      return;
+    }
+    const token = this.getToken();
+    if (!token) return;
+    await this.httpPost("/api/ack", { queue_ids: clean }, token);
+  }
+
+  /** 发送密文块（WS 同步提交，HTTP 异步提交并触发 onSentAck / onSendError） */
+  send(msgId: string, blocks: string[]): boolean {
+    if (this.status !== "online") return false;
+    const gen = this.connGen;
+    if (this.transport === "ws") {
+      if (!this.ws) return false;
+      try {
+        this.ws.send(JSON.stringify({ type: "send", msg_id: msgId, blocks }));
+        return true;
+      } catch (e) {
+        this.handlers.onSendError?.(msgId, "ws_send_failed", e instanceof Error ? e.message : String(e));
+        return false;
+      }
+    }
+    const token = this.getToken();
+    if (!token) return false;
+    void (async () => {
+      try {
+        const ack = await this.httpPost<{
+          msg_id: string;
+          delivered: number;
+          queued: number;
+          failed_recipients?: RoomSendFailureRecipient[];
+        }>("/api/send", { msg_id: msgId, blocks }, token);
+        if (this.isStale(gen)) return;
+        this.handlers.onSentAck?.(ack.msg_id, ack.delivered, ack.queued, ack.failed_recipients);
+        void this.runHttpSyncOnce(gen, token).catch(() => {});
+      } catch (e) {
+        if (this.isStale(gen)) return;
+        const code = (e as { code?: string }).code ?? "send_failed";
+        const msg = e instanceof Error ? e.message : String(e);
+        this.handlers.onSendError?.(msgId, code, msg);
+        this.handlers.onError?.(code, msg, false);
+      }
+    })();
+    return true;
+  }
+
+  /** 主动退出服务端房间：必须等待服务端确认（left 或 HTTP 200），失败抛出错误不静默删除本地数据（P1-9） */
+  async leave(timeoutMs = 8000): Promise<void> {
+    const token = this.getToken();
+    if (this.transport === "ws" && this.ws && this.status === "online") {
+      await new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(() => {
+          this.pendingLeave = null;
+          reject(new Error("等待服务端退房确认超时"));
+        }, timeoutMs);
+        this.pendingLeave = { resolve, reject, timer };
+        try {
+          this.ws!.send(JSON.stringify({ type: "leave" }));
+        } catch (e) {
+          clearTimeout(timer);
+          this.pendingLeave = null;
+          reject(e instanceof Error ? e : new Error(String(e)));
+        }
+      });
+      this.setToken("");
+      this.disconnect();
+      return;
+    }
+
+    if (!token) {
+      throw new Error("当前未连接到房间节点，无法确认服务端退出；可选择「仅移除本机」");
+    }
+
+    try {
+      await this.httpPost("/api/leave", {}, token, timeoutMs);
+    } catch (e) {
+      const code = (e as { code?: string }).code ?? "";
+      // bad_token / not_member 说明服务端已无该成员记录，可视为已退出
+      if (code !== "bad_token" && code !== "not_member") {
+        throw e instanceof Error ? e : new Error(String(e));
+      }
+    }
+    this.setToken("");
+    this.disconnect();
+  }
+}

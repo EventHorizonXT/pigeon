@@ -1,0 +1,718 @@
+// 密鸽中继服务端核心：协议处理、路由、群组、离线队列
+//
+// 安全模型：服务端不可信。所有消息负载都是端到端加密的 OpenPGP 密文块，
+// 服务端只按指纹路由，无法读取任何消息内容；群组成员列表对服务端可见（元数据）。
+mod auth;
+pub mod store;
+
+use rand::RngCore;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use tokio::sync::mpsc;
+
+// ---------- 配置 ----------
+
+#[derive(Clone, Debug)]
+pub struct Config {
+    pub server_name: String,
+    pub data_dir: PathBuf,
+    /// 离线消息保留时长（秒）
+    pub queue_ttl_secs: i64,
+    /// 单用户离线队列上限（条）
+    pub queue_max: i64,
+    /// 单条消息密文块上限
+    pub max_blocks: usize,
+    /// 单个密文块文本上限（字节）
+    pub max_block_bytes: usize,
+    /// 群成员上限
+    pub max_group_members: usize,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Config {
+            server_name: "pigeon-relay".into(),
+            data_dir: PathBuf::from("./pigeon-relay-data"),
+            queue_ttl_secs: 7 * 24 * 3600,
+            queue_max: 500,
+            max_blocks: 128,
+            max_block_bytes: 8192,
+            max_group_members: 128,
+        }
+    }
+}
+
+// ---------- 协议帧 ----------
+
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ClientFrame {
+    /// 首次注册：证明持有公钥对应私钥
+    Register { fingerprint: String, public_key: String, #[serde(default)] bundle: Option<String>, sig_b64: String },
+    /// 已注册用户登录
+    Auth { fingerprint: String, sig_b64: String },
+    /// 断线重连（令牌会话）
+    Resume { token: String },
+    /// 发送消息（to = 指纹 或 g_ 群 ID）
+    Send { to: String, msg_id: String, blocks: Vec<String> },
+    /// 建群（members 含创建者，全部必须是已注册账号）
+    GroupCreate { name: String, members: Vec<String> },
+    GroupAdd { group_id: String, fpr: String },
+    GroupLeave { group_id: String },
+    /// 在线状态查询
+    Presence { fprs: Vec<String> },
+    KeyLookup { fingerprint: String },
+}
+
+#[derive(Serialize, Clone, Debug)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ServerFrame {
+    Hello { server_name: String, nonce: String },
+    RegisterOk { token: String },
+    AuthOk { token: String, queued: usize },
+    Error { code: String, message: String },
+    SentAck { msg_id: String, to: String, queued: bool },
+    Message { from: String, group_id: Option<String>, msg_id: String, blocks: Vec<String> },
+    GroupState { group_id: String, name: String, creator: String, members: Vec<String> },
+    Presence { online: Vec<String> },
+    Key { fingerprint: String, public_key: Option<String>, #[serde(skip_serializing_if = "Option::is_none")] bundle: Option<String> },
+}
+
+/// 测试用验证器旁路（仅在 testing feature 下存在，生产恒为 Pgp）
+#[derive(Clone, Copy, PartialEq)]
+pub enum Verifier {
+    Pgp,
+    #[cfg(feature = "testing")]
+    AcceptAll,
+}
+
+// ---------- 会话路由 ----------
+
+type Sink = mpsc::UnboundedSender<Outbound>;
+
+#[derive(Debug, Clone)]
+pub enum Outbound {
+    Frame(ServerFrame),
+    Ping,
+    Pong(Vec<u8>),
+}
+
+struct AppStateInner {
+    db: Mutex<store::Store>,
+    sessions: Mutex<HashMap<String, Vec<Sink>>>,
+    config: Config,
+    verifier: Verifier,
+    nonce_counter: AtomicU64,
+}
+
+#[derive(Clone)]
+pub struct AppState(Arc<AppStateInner>);
+
+impl AppState {
+    pub fn new(config: Config, verifier: Verifier) -> Result<Self, String> {
+        std::fs::create_dir_all(&config.data_dir).map_err(|e| e.to_string())?;
+        let db = store::open(&config.data_dir.join("relay.db"))?;
+        Ok(AppState(Arc::new(AppStateInner {
+            db: Mutex::new(db),
+            sessions: Mutex::new(HashMap::new()),
+            config,
+            verifier,
+            nonce_counter: AtomicU64::new(0),
+        })))
+    }
+
+    pub fn new_nonce(&self) -> String {
+        let mut buf = [0u8; 16];
+        rand::thread_rng().fill_bytes(&mut buf);
+        let n = self.0.nonce_counter.fetch_add(1, Ordering::Relaxed);
+        hex::encode(buf) + &format!("{n:04x}")
+    }
+
+    fn route(&self, fpr: &str, out: Outbound) -> bool {
+        let sessions = self.0.sessions.lock().unwrap();
+        if let Some(sinks) = sessions.get(fpr) {
+            let mut delivered = false;
+            for s in sinks {
+                if s.send(out.clone()).is_ok() {
+                    delivered = true;
+                }
+            }
+            delivered
+        } else {
+            false
+        }
+    }
+
+    fn broadcast_group(&self, members: &[String], except: Option<&str>, frame: ServerFrame) {
+        for m in members {
+            if Some(m.as_str()) == except {
+                continue;
+            }
+            self.route(m, Outbound::Frame(frame.clone()));
+        }
+    }
+}
+
+fn err(code: &str, message: impl Into<String>) -> ServerFrame {
+    ServerFrame::Error { code: code.into(), message: message.into() }
+}
+
+// ---------- 帧处理 ----------
+
+pub struct ConnCtx {
+    pub nonce: String,
+    pub authed_fpr: Option<String>,
+    pub frames_this_sec: u32,
+    pub frames_window_started: std::time::Instant,
+}
+
+pub enum FrameOutcome {
+    Reply(ServerFrame),
+    /// 认证成功后的附加动作已在内部完成
+    ReplyWithFlush(ServerFrame),
+    None,
+}
+
+const RATE_LIMIT: u32 = 30;
+
+/// 处理一个客户端帧（同步、无 IO 阻塞；路由通过 state 完成）
+pub fn handle_frame(state: &AppState, ctx: &mut ConnCtx, raw: &str, sink: &Sink) -> FrameOutcome {
+    // 限速
+    if ctx.frames_window_started.elapsed().as_secs() >= 1 {
+        ctx.frames_window_started = std::time::Instant::now();
+        ctx.frames_this_sec = 0;
+    }
+    ctx.frames_this_sec += 1;
+    if ctx.frames_this_sec > RATE_LIMIT {
+        return FrameOutcome::Reply(err("rate_limited", "发送过于频繁"));
+    }
+
+    let frame: ClientFrame = match serde_json::from_str(raw) {
+        Ok(f) => f,
+        Err(e) => return FrameOutcome::Reply(err("bad_frame", format!("无法解析: {e}"))),
+    };
+
+    match frame {
+        ClientFrame::Register { fingerprint, public_key, bundle, sig_b64 } => {
+            // Pgp 模式：从公钥派生指纹（永不信任自报）；testing 旁路：直接使用自报指纹
+            let (fpr, normalized_key) = if state.0.verifier == Verifier::Pgp {
+                match auth::parse_public_key(&public_key) {
+                    Ok(v) => v,
+                    Err(e) => return FrameOutcome::Reply(err("bad_key", e)),
+                }
+            } else {
+                (store::normalize_fpr(&fingerprint), public_key)
+            };
+            if fpr != store::normalize_fpr(&fingerprint) {
+                return FrameOutcome::Reply(err("fpr_mismatch", "指纹与公钥不符"));
+            }
+            let sig = match decode_b64(&sig_b64) {
+                Ok(s) => s,
+                Err(e) => return FrameOutcome::Reply(err("bad_sig", e)),
+            };
+            if state.0.verifier == Verifier::Pgp {
+                let data = auth::auth_payload("pigeon-register", &fpr, &ctx.nonce);
+                if let Err(e) = auth::verify_detached(&normalized_key, &sig, &data) {
+                    return FrameOutcome::Reply(err("bad_sig", e));
+                }
+            }
+            let token = match issue_token(state, &fpr) {
+                Ok(t) => t,
+                Err(e) => return FrameOutcome::Reply(err("internal", e)),
+            };
+            {
+                let db = state.0.db.lock().unwrap();
+                if let Err(e) = db.account_upsert(&fpr, &normalized_key, bundle.as_deref()) {
+                    return FrameOutcome::Reply(err("internal", e));
+                }
+            }
+            mark_authed(state, ctx, &fpr, sink);
+            FrameOutcome::Reply(ServerFrame::RegisterOk { token })
+        }
+        ClientFrame::Auth { fingerprint, sig_b64 } => {
+            let fpr = store::normalize_fpr(&fingerprint);
+            let stored_key = {
+                let db = state.0.db.lock().unwrap();
+                db.account_get(&fpr)
+            };
+            let stored_key = match stored_key {
+                Ok(Some(k)) => k,
+                Ok(None) => return FrameOutcome::Reply(err("unknown_account", "账号不存在，请先注册")),
+                Err(e) => return FrameOutcome::Reply(err("internal", e)),
+            };
+            let sig = match decode_b64(&sig_b64) {
+                Ok(s) => s,
+                Err(e) => return FrameOutcome::Reply(err("bad_sig", e)),
+            };
+            if state.0.verifier == Verifier::Pgp {
+                let data = auth::auth_payload("pigeon-auth", &fpr, &ctx.nonce);
+                if let Err(e) = auth::verify_detached(&stored_key, &sig, &data) {
+                    return FrameOutcome::Reply(err("bad_sig", e));
+                }
+            }
+            let token = match issue_token(state, &fpr) {
+                Ok(t) => t,
+                Err(e) => return FrameOutcome::Reply(err("internal", e)),
+            };
+            let queued = mark_authed(state, ctx, &fpr, sink);
+            FrameOutcome::ReplyWithFlush(ServerFrame::AuthOk { token, queued })
+        }
+        ClientFrame::Resume { token } => {
+            let fpr = {
+                let db = state.0.db.lock().unwrap();
+                db.session_fpr(&sha256_hex(token.as_bytes()))
+            };
+            match fpr {
+                Ok(Some(fpr)) => {
+                    let queued = mark_authed(state, ctx, &fpr, sink);
+                    FrameOutcome::ReplyWithFlush(ServerFrame::AuthOk { token, queued })
+                }
+                _ => FrameOutcome::Reply(err("bad_token", "会话已失效，请重新认证")),
+            }
+        }
+        ClientFrame::Send { to, msg_id, blocks } => {
+            let Some(from) = ctx.authed_fpr.clone() else {
+                return FrameOutcome::Reply(err("not_authed", "请先认证"));
+            };
+            if blocks.is_empty() || blocks.len() > state.0.config.max_blocks {
+                return FrameOutcome::Reply(err("bad_blocks", format!("密文块数量须在 1–{} 之间", state.0.config.max_blocks)));
+            }
+            if blocks.iter().any(|b| b.len() > state.0.config.max_block_bytes) {
+                return FrameOutcome::Reply(err("bad_blocks", "单个密文块过大"));
+            }
+            let to_raw = to.trim().to_lowercase();
+            let is_group = to_raw.starts_with("g_");
+            let to_norm = if is_group {
+                to_raw.clone()
+            } else {
+                store::normalize_fpr(&to_raw)
+            };
+            if !is_group && to_norm.len() != 40 && to_norm.len() != 64 {
+                return FrameOutcome::Reply(err("bad_target", "目标指纹格式错误"));
+            }
+
+            let group_members: Option<Vec<String>> = if is_group {
+                let db = state.0.db.lock().unwrap();
+                match db.group_get(&to_norm) {
+                    Ok(Some((_, _))) => match db.group_members(&to_norm) {
+                        Ok(m) if m.contains(&from) => Some(m),
+                        Ok(_) => return FrameOutcome::Reply(err("not_member", "你不是群成员")),
+                        Err(e) => return FrameOutcome::Reply(err("internal", e)),
+                    },
+                    Ok(None) => return FrameOutcome::Reply(err("unknown_group", "群组不存在")),
+                    Err(e) => return FrameOutcome::Reply(err("internal", e)),
+                }
+            } else {
+                None
+            };
+
+            // 校验目标账号存在（DM）
+            if !is_group {
+                let exists = {
+                    let db = state.0.db.lock().unwrap();
+                    db.account_get(&to_norm)
+                };
+                match exists {
+                    Ok(Some(_)) => {}
+                    Ok(None) => return FrameOutcome::Reply(err("unknown_account", "对方未在此服务器注册")),
+                    Err(e) => return FrameOutcome::Reply(err("internal", e)),
+                }
+            }
+
+            let recipients: Vec<String> = match &group_members {
+                Some(members) => members.iter().filter(|m| *m != &from).cloned().collect(),
+                None => vec![to_norm.clone()],
+            };
+
+            let mut any_queued = false;
+            for recipient in &recipients {
+                let msg = ServerFrame::Message {
+                    from: from.clone(),
+                    group_id: group_members.as_ref().map(|_| to_norm.clone()),
+                    msg_id: msg_id.clone(),
+                    blocks: blocks.clone(),
+                };
+                if !state.route(recipient, Outbound::Frame(msg)) {
+                    // 离线 → 入队
+                    let cap_ok = {
+                        let db = state.0.db.lock().unwrap();
+                        let count = db.queue_count(recipient).unwrap_or(i64::MAX);
+                        if count >= state.0.config.queue_max {
+                            false
+                        } else {
+                            let blocks_json = serde_json::to_string(&blocks).unwrap_or_default();
+                            db.queue_push(recipient, &from, group_members.as_ref().map(|_| to_norm.as_str()), &msg_id, &blocks_json, state.0.config.queue_ttl_secs)
+                                .is_ok()
+                        }
+                    };
+                    if !cap_ok {
+                        return FrameOutcome::Reply(err("queue_full", "对方离线消息队列已满"));
+                    }
+                    any_queued = true;
+                }
+            }
+            FrameOutcome::Reply(ServerFrame::SentAck {
+                msg_id,
+                to: to_norm,
+                queued: any_queued,
+            })
+        }
+        ClientFrame::GroupCreate { name, members } => {
+            let Some(from) = ctx.authed_fpr.clone() else {
+                return FrameOutcome::Reply(err("not_authed", "请先认证"));
+            };
+            let name = name.trim().to_string();
+            if name.is_empty() || name.chars().count() > 64 {
+                return FrameOutcome::Reply(err("bad_name", "群名长度须为 1–64"));
+            }
+            if members.len() + 1 > state.0.config.max_group_members {
+                return FrameOutcome::Reply(err("too_many_members", "成员数量超出上限"));
+            }
+            let mut all: Vec<String> = std::iter::once(from.clone())
+                .chain(members.iter().map(|f| store::normalize_fpr(f)))
+                .collect();
+            all.sort();
+            all.dedup();
+            // 全部成员必须已注册
+            {
+                let db = state.0.db.lock().unwrap();
+                for m in &all {
+                    if matches!(db.account_get(m), Ok(None) | Err(_)) {
+                        return FrameOutcome::Reply(err("unknown_account", format!("{m} 未在此服务器注册")));
+                    }
+                }
+            }
+            let group_id = format!("g_{}", hex::encode({
+                let mut buf = [0u8; 6];
+                rand::thread_rng().fill_bytes(&mut buf);
+                buf
+            }));
+            {
+                let db = state.0.db.lock().unwrap();
+                if let Err(e) = db.group_create(&group_id, &name, &from, &all) {
+                    return FrameOutcome::Reply(err("internal", e));
+                }
+            }
+            let frame = ServerFrame::GroupState {
+                group_id: group_id.clone(),
+                name,
+                creator: from.clone(),
+                members: all.clone(),
+            };
+            state.broadcast_group(&all, None, frame.clone());
+            FrameOutcome::None
+        }
+        ClientFrame::GroupAdd { group_id, fpr } => {
+            let Some(from) = ctx.authed_fpr.clone() else {
+                return FrameOutcome::Reply(err("not_authed", "请先认证"));
+            };
+            let group_id = group_id.trim().to_lowercase();
+            let new_member = store::normalize_fpr(&fpr);
+            let (name, creator, members) = {
+                let db = state.0.db.lock().unwrap();
+                match db.group_get(&group_id) {
+                    Ok(Some((name, creator))) => match db.group_members(&group_id) {
+                        Ok(members) if members.contains(&from) => (name, creator, members),
+                        Ok(_) => return FrameOutcome::Reply(err("not_member", "你不是群成员")),
+                        Err(e) => return FrameOutcome::Reply(err("internal", e)),
+                    },
+                    Ok(None) => return FrameOutcome::Reply(err("unknown_group", "群组不存在")),
+                    Err(e) => return FrameOutcome::Reply(err("internal", e)),
+                }
+            };
+            let registered = {
+                let db = state.0.db.lock().unwrap();
+                db.account_get(&new_member)
+            };
+            match registered {
+                Ok(Some(_)) => {}
+                _ => return FrameOutcome::Reply(err("unknown_account", "对方未在此服务器注册")),
+            }
+            {
+                let db = state.0.db.lock().unwrap();
+                if let Err(e) = db.group_member_add(&group_id, &new_member) {
+                    return FrameOutcome::Reply(err("internal", e));
+                }
+            }
+            let mut members = members;
+            members.push(new_member.clone());
+            members.sort();
+            let frame = ServerFrame::GroupState { group_id, name, creator, members: members.clone() };
+            state.broadcast_group(&members, None, frame);
+            FrameOutcome::None
+        }
+        ClientFrame::GroupLeave { group_id } => {
+            let Some(from) = ctx.authed_fpr.clone() else {
+                return FrameOutcome::Reply(err("not_authed", "请先认证"));
+            };
+            let group_id = group_id.trim().to_lowercase();
+            let (name, creator, mut members) = {
+                let db = state.0.db.lock().unwrap();
+                match db.group_get(&group_id) {
+                    Ok(Some((name, creator))) => match db.group_members(&group_id) {
+                        Ok(members) if members.contains(&from) => (name, creator, members),
+                        Ok(_) => return FrameOutcome::Reply(err("not_member", "你不是群成员")),
+                        Err(e) => return FrameOutcome::Reply(err("internal", e)),
+                    },
+                    Ok(None) => return FrameOutcome::Reply(err("unknown_group", "群组不存在")),
+                    Err(e) => return FrameOutcome::Reply(err("internal", e)),
+                }
+            };
+            {
+                let db = state.0.db.lock().unwrap();
+                if let Err(e) = db.group_member_remove(&group_id, &from) {
+                    return FrameOutcome::Reply(err("internal", e));
+                }
+            }
+            members.retain(|m| m != &from);
+            let frame = ServerFrame::GroupState { group_id, name, creator, members: members.clone() };
+            // 离开者也会收到最终状态（前端据此关闭会话）
+            state.broadcast_group(&members, None, frame.clone());
+            state.route(&from, Outbound::Frame(frame));
+            FrameOutcome::None
+        }
+        ClientFrame::Presence { fprs } => {
+            let Some(_) = ctx.authed_fpr.clone() else {
+                return FrameOutcome::Reply(err("not_authed", "请先认证"));
+            };
+            let online: Vec<String> = {
+                let sessions = state.0.sessions.lock().unwrap();
+                fprs.iter()
+                    .map(|f| store::normalize_fpr(f))
+                    .filter(|f| sessions.contains_key(f))
+                    .collect()
+            };
+            FrameOutcome::Reply(ServerFrame::Presence { online })
+        }
+        ClientFrame::KeyLookup { fingerprint } => {
+            let fpr = store::normalize_fpr(&fingerprint);
+            let key = {
+                let db = state.0.db.lock().unwrap();
+                db.account_get_full(&fpr)
+            };
+            match key {
+                Ok(Some((public_key, bundle))) => FrameOutcome::Reply(ServerFrame::Key { fingerprint: fpr, public_key: Some(public_key), bundle }),
+                Ok(None) => FrameOutcome::Reply(ServerFrame::Key { fingerprint: fpr, public_key: None, bundle: None }),
+                Err(e) => FrameOutcome::Reply(err("internal", e)),
+            }
+        }
+    }
+}
+
+fn decode_b64(s: &str) -> Result<Vec<u8>, String> {
+    use base64::Engine;
+    base64::engine::general_purpose::STANDARD
+        .decode(s.trim())
+        .map_err(|e| format!("签名 base64 无效: {e}"))
+}
+
+fn sha256_hex(data: &[u8]) -> String {
+    let mut h = Sha256::new();
+    h.update(data);
+    hex::encode(h.finalize())
+}
+
+fn issue_token(state: &AppState, fpr: &str) -> Result<String, String> {
+    let mut buf = [0u8; 32];
+    rand::thread_rng().fill_bytes(&mut buf);
+    let token = hex::encode(buf);
+    let db = state.0.db.lock().unwrap();
+    db.session_put(&sha256_hex(token.as_bytes()), fpr)?;
+    Ok(token)
+}
+
+/// 登记会话路由并返回待投递的离线消息数
+fn mark_authed(state: &AppState, ctx: &mut ConnCtx, fpr: &str, sink: &Sink) -> usize {
+    ctx.authed_fpr = Some(fpr.to_string());
+    {
+        let mut sessions = state.0.sessions.lock().unwrap();
+        sessions.entry(fpr.to_string()).or_default().push(sink.clone());
+    }
+    let queued = {
+        let db = state.0.db.lock().unwrap();
+        db.queue_count(fpr).unwrap_or(0) as usize
+    };
+    queued
+}
+
+/// 认证完成后冲刷离线队列（在发送 AuthOk 之后调用）
+pub fn flush_queue(state: &AppState, fpr: &str, sink: &Sink) {
+    let drained = {
+        let db = state.0.db.lock().unwrap();
+        db.queue_drain(fpr)
+    };
+    if let Ok(messages) = drained {
+        for (from, group_id, msg_id, blocks_json) in messages {
+            let blocks: Vec<String> = serde_json::from_str(&blocks_json).unwrap_or_default();
+            let frame = ServerFrame::Message {
+                from: from.clone(),
+                group_id,
+                msg_id,
+                blocks,
+            };
+            let _ = sink.send(Outbound::Frame(frame));
+        }
+    }
+}
+
+// ---------- HTTP/WS 服务 ----------
+
+pub struct ServerHandle {
+    pub port: u16,
+    pub shutdown: tokio::sync::watch::Sender<bool>,
+}
+
+/// 启动服务（供 main 与集成测试使用；port = 0 表示随机端口）
+pub async fn serve(state: AppState, port: u16) -> Result<ServerHandle, String> {
+    use axum::extract::ws::WebSocketUpgrade;
+    use axum::extract::{Path as AxPath, State};
+    use axum::routing::get;
+    use axum::Json as AxJson;
+
+    async fn health(State(state): State<AppState>) -> AxJson<serde_json::Value> {
+        AxJson(json!({ "ok": true, "server": state.0.config.server_name, "protocol": 1 }))
+    }
+
+    async fn key_http(State(state): State<AppState>, AxPath(fpr): AxPath<String>) -> AxJson<serde_json::Value> {
+        let fpr = store::normalize_fpr(&fpr);
+        let key = {
+            let db = state.0.db.lock().unwrap();
+            db.account_get_full(&fpr)
+        };
+        match key {
+            Ok(Some((public_key, bundle))) => AxJson(json!({ "fingerprint": fpr, "publicKey": public_key, "bundle": bundle })),
+            _ => AxJson(json!({ "fingerprint": fpr, "publicKey": null, "bundle": null })),
+        }
+    }
+
+    async fn ws_handler(
+        ws: WebSocketUpgrade,
+        State(state): State<AppState>,
+    ) -> axum::response::Response {
+        ws.on_upgrade(move |socket| handle_socket(socket, state))
+    }
+
+    let app = axum::Router::new()
+        .route("/ws", get(ws_handler))
+        .route("/health", get(health))
+        .route("/keys/{fpr}", get(key_http))
+        .with_state(state.clone());
+
+    let listener = tokio::net::TcpListener::bind(("0.0.0.0", port))
+        .await
+        .map_err(|e| e.to_string())?;
+    let port = listener.local_addr().map_err(|e| e.to_string())?.port();
+
+    let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
+    tokio::spawn(async move {
+        axum::serve(listener, app)
+            .with_graceful_shutdown(async move {
+                let _ = shutdown_rx.changed().await;
+            })
+            .await
+            .ok();
+    });
+
+    Ok(ServerHandle { port, shutdown: shutdown_tx })
+}
+
+async fn handle_socket(
+    socket: axum::extract::ws::WebSocket,
+    state: AppState,
+) {
+    use axum::extract::ws::Message;
+    use futures_util::{SinkExt, StreamExt};
+
+    let (mut sink, mut stream) = socket.split();
+    let (tx, mut rx) = mpsc::unbounded_channel::<Outbound>();
+
+    let nonce = state.new_nonce();
+    let mut ctx = ConnCtx {
+        nonce: nonce.clone(),
+        authed_fpr: None,
+        frames_this_sec: 0,
+        frames_window_started: std::time::Instant::now(),
+    };
+    let hello = ServerFrame::Hello {
+        server_name: state.0.config.server_name.clone(),
+        nonce,
+    };
+    let _ = tx.send(Outbound::Frame(hello));
+
+    // 写任务
+    let writer = tokio::spawn(async move {
+        while let Some(out) = rx.recv().await {
+            let msg = match out {
+                Outbound::Frame(f) => match serde_json::to_string(&f) {
+                    Ok(s) => Message::Text(s.into()),
+                    Err(_) => continue,
+                },
+                Outbound::Ping => Message::Ping(vec![].into()),
+                Outbound::Pong(p) => Message::Pong(p.into()),
+            };
+            if sink.send(msg).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    // 保活：30s 一次 ping
+    let keepalive_tx = tx.clone();
+    let keepalive = tokio::spawn(async move {
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(30));
+        tick.tick().await; // 首个立即返回，跳过
+        loop {
+            tick.tick().await;
+            if keepalive_tx.send(Outbound::Ping).is_err() {
+                break;
+            }
+        }
+    });
+
+    // 读循环
+    while let Some(Ok(msg)) = stream.next().await {
+        match msg {
+            Message::Text(text) => {
+                match handle_frame(&state, &mut ctx, text.as_str(), &tx) {
+                    FrameOutcome::Reply(f) => {
+                        let _ = tx.send(Outbound::Frame(f));
+                    }
+                    FrameOutcome::ReplyWithFlush(f) => {
+                        let fpr = ctx.authed_fpr.clone();
+                        let _ = tx.send(Outbound::Frame(f));
+                        if let Some(fpr) = fpr {
+                            flush_queue(&state, &fpr, &tx);
+                        }
+                    }
+                    FrameOutcome::None => {}
+                }
+            }
+            Message::Ping(payload) => {
+                let _ = tx.send(Outbound::Pong(payload.to_vec()));
+            }
+            Message::Binary(_) => {
+                let _ = tx.send(Outbound::Frame(err("bad_frame", "仅支持 JSON 文本帧")));
+            }
+            Message::Close(_) => break,
+            _ => {}
+        }
+    }
+
+    // 清理会话路由
+    if let Some(fpr) = &ctx.authed_fpr {
+        let mut sessions = state.0.sessions.lock().unwrap();
+        if let Some(list) = sessions.get_mut(fpr) {
+            list.retain(|s| !s.same_channel(&tx));
+            if list.is_empty() {
+                sessions.remove(fpr);
+            }
+        }
+    }
+    keepalive.abort();
+    writer.abort();
+}

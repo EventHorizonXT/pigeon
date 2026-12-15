@@ -1,0 +1,401 @@
+# 密鸽 Pigeon 全平台客户端发行流水线
+# 触发方式：推送 v* 标签（如 v0.1.0）或在 Actions 页面手动点击 Run workflow
+# 自动产出并挂载到 GitHub Release：
+#   1. Windows x64 (.msi / .exe)
+#   2. Linux x64 (.deb / .rpm / .AppImage)
+#   3. macOS (Universal + arm64 .dmg)
+#   4. Android arm64 (已签名可直接安装 .apk)
+#   5. iOS arm64 (未签名 .ipa + .xcarchive.tar.gz)
+#   6. 鸿蒙 HarmonyOS 工程包 (.zip，含最新 rawfile/dist，支持可选 HARMONY_CLI_URL 自动出 .hap) + Web PWA (.zip)
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "可选发布标签（留空则自动读取 package.json 版本，如 v0.1.0）"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  prepare-release:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: meta
+        run: |
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            INPUT_TAG="${{ github.event.inputs.tag }}"
+            if [[ -n "$INPUT_TAG" ]]; then
+              TAG="$INPUT_TAG"
+            else
+              VER="$(node -p "require('./package.json').version")"
+              TAG="v${VER}"
+            fi
+          else
+            TAG="${{ github.ref_name }}"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: 生成发布说明
+        run: |
+          TAG="${{ steps.meta.outputs.tag }}"
+          REPO="${{ github.repository }}"
+          REPO_ENC="${REPO//\//%2F}"
+          cat > release-notes.md <<EOF
+          ## 密鸽 Pigeon ${TAG}
+
+          端到端抗量子加密聊天工具（**X25519 + ML-KEM-768 / Ed25519 + ML-DSA-65**）· 服务器不可信设计 · **一部署一房间**。
+
+          ### 一键部署你自己的私聊 / 群聊节点
+
+          [![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/${REPO}/tree/main/pigeon-room/cloudflare)
+          [![Deploy with Vercel](https://vercel.com/button)](https://vercel.com/new/clone?repository-url=https%3A%2F%2Fgithub.com%2F${REPO_ENC}%2Ftree%2Fmain%2Fpigeon-room%2Fvercel&project-name=pigeon-room&repository-name=pigeon-room&env=ROOM_MODE,ROOM_NAME,ROOM_SECRET,UPSTASH_REDIS_REST_URL,UPSTASH_REDIS_REST_TOKEN,REDIS_KEY_PREFIX)
+
+          ### 6 平台客户端说明
+
+          | 平台 | 文件 | 说明 |
+          | --- | --- | --- |
+          | **Windows** | \`Pigeon_${TAG}_windows_x64.msi\` / \`_setup.exe\` | Windows 10/11 x64 安装包 |
+          | **Linux** | \`Pigeon_${TAG}_linux_x64.deb\` / \`.rpm\` / \`.AppImage\` | Ubuntu / Debian / Fedora / 通用 Linux |
+          | **macOS** | \`Pigeon_${TAG}_macos_universal.dmg\` / \`_arm64.dmg\` | macOS 13.0+（当前测试版未公证，首次运行右键「打开」） |
+          | **Android** | \`Pigeon_${TAG}_android_arm64.apk\` | Android arm64 安装包（已签名可直接安装） |
+          | **iOS** | \`Pigeon_${TAG}_ios_arm64_unsigned.ipa\` | iOS 16.4+ 未签名测试包（可用 AltStore / Sideloadly / Xcode 个人证书重签安装） |
+          | **鸿蒙 HarmonyOS & Web PWA** | \`Pigeon_${TAG}_harmony_project.zip\` & \`Pigeon_${TAG}_web_pwa.zip\` | 鸿蒙工程已内置最新 \`rawfile/dist\`，DevEco Studio 打开即可签出 \`.hap\`；Web PWA 支持离线与 IndexedDB 持久化 |
+          EOF
+
+      - name: 创建或更新 GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: "密鸽 Pigeon ${{ steps.meta.outputs.tag }}"
+          body_path: release-notes.md
+          draft: false
+          prerelease: false
+
+  windows:
+    needs: prepare-release
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: 构建 Windows 安装包 (.msi + .exe)
+        run: npm run tauri -- build --target x86_64-pc-windows-msvc
+      - name: 整理发行产物
+        shell: pwsh
+        run: |
+          $tag = "${{ needs.prepare-release.outputs.tag }}"
+          New-Item -ItemType Directory -Force -Path release-out | Out-Null
+          $msi = Get-ChildItem -Path src-tauri/target/x86_64-pc-windows-msvc/release/bundle/msi -Filter *.msi | Select-Object -First 1
+          if ($msi) { Copy-Item $msi.FullName "release-out/Pigeon_${tag}_windows_x64.msi" }
+          $exe = Get-ChildItem -Path src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis -Filter *.exe | Select-Object -First 1
+          if ($exe) { Copy-Item $exe.FullName "release-out/Pigeon_${tag}_windows_x64_setup.exe" }
+          Get-ChildItem release-out
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.prepare-release.outputs.tag }}
+          files: release-out/*
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pigeon-windows-x64
+          path: release-out/*
+
+  linux:
+    needs: prepare-release
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-gnu
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - name: 安装 Linux GTK / WebKit2GTK 与打包依赖
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev \
+            librsvg2-dev patchelf libssl-dev build-essential curl wget file \
+            rpm libfuse2 xdg-utils
+      - run: npm ci
+      - name: 构建 Linux 安装包 (.deb / .rpm / .AppImage)
+        env:
+          APPIMAGE_EXTRACT_AND_RUN: "1"
+          NO_STRIP: "true"
+        run: npm run tauri -- build --target x86_64-unknown-linux-gnu
+      - name: 整理发行产物
+        run: |
+          TAG="${{ needs.prepare-release.outputs.tag }}"
+          mkdir -p release-out
+          DEB=$(find src-tauri/target/x86_64-unknown-linux-gnu/release/bundle/deb -name "*.deb" | head -n 1 || true)
+          RPM=$(find src-tauri/target/x86_64-unknown-linux-gnu/release/bundle/rpm -name "*.rpm" | head -n 1 || true)
+          APPIMG=$(find src-tauri/target/x86_64-unknown-linux-gnu/release/bundle/appimage -name "*.AppImage" | head -n 1 || true)
+          [[ -n "$DEB" ]] && cp "$DEB" "release-out/Pigeon_${TAG}_linux_x64.deb"
+          [[ -n "$RPM" ]] && cp "$RPM" "release-out/Pigeon_${TAG}_linux_x64.rpm"
+          [[ -n "$APPIMG" ]] && cp "$APPIMG" "release-out/Pigeon_${TAG}_linux_x64.AppImage"
+          ls -lh release-out
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.prepare-release.outputs.tag }}
+          files: release-out/*
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pigeon-linux-x64
+          path: release-out/*
+
+  macos:
+    needs: prepare-release
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: 构建 macOS Universal 与 arm64 .app（跳过 AppleScript bundle_dmg.sh 防挂起）
+        run: |
+          npm run tauri -- build --bundles app --target universal-apple-darwin
+          npm run tauri -- build --bundles app --target aarch64-apple-darwin
+      - name: 使用 hdiutil 打包并校验 DMG
+        run: |
+          TAG="${{ needs.prepare-release.outputs.tag }}"
+          mkdir -p release-out
+          make_dmg() {
+            local APP_PATH="$1"
+            local OUT_DMG="$2"
+            local STAGE
+            STAGE="$(mktemp -d)"
+            cp -R "$APP_PATH" "$STAGE/Pigeon.app"
+            ln -s /Applications "$STAGE/Applications"
+            hdiutil create -volname "Pigeon" -srcfolder "$STAGE" -ov -format UDZO "$OUT_DMG"
+            hdiutil verify "$OUT_DMG"
+            rm -rf "$STAGE"
+          }
+          make_dmg "src-tauri/target/universal-apple-darwin/release/bundle/macos/Pigeon.app" "release-out/Pigeon_${TAG}_macos_universal.dmg"
+          make_dmg "src-tauri/target/aarch64-apple-darwin/release/bundle/macos/Pigeon.app" "release-out/Pigeon_${TAG}_macos_arm64.dmg"
+          ls -lh release-out
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.prepare-release.outputs.tag }}
+          files: release-out/*
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pigeon-macos-dmg
+          path: release-out/*
+
+  android:
+    needs: prepare-release
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: android-actions/setup-android@v3
+      - name: 安装 Android SDK 34 与 NDK 26
+        run: |
+          yes | sdkmanager --licenses >/dev/null 2>&1 || true
+          sdkmanager "platform-tools" "platforms;android-34" "build-tools;34.0.0" "ndk;26.3.11579264"
+          echo "ANDROID_HOME=${ANDROID_SDK_ROOT}" >> "$GITHUB_ENV"
+          echo "NDK_HOME=${ANDROID_SDK_ROOT}/ndk/26.3.11579264" >> "$GITHUB_ENV"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android,i686-linux-android
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: 初始化并构建 Android arm64 APK
+        run: |
+          npm run tauri -- android init --ci
+          npm run tauri -- android build --apk --target aarch64 --ci
+      - name: 对齐并签名 APK（优先使用正式签名 Secret，未配置时用测试密钥签名确保可直接安装）
+        env:
+          ANDROID_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+          ANDROID_KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASS }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASS: ${{ secrets.ANDROID_KEY_PASS }}
+        run: |
+          TAG="${{ needs.prepare-release.outputs.tag }}"
+          mkdir -p release-out
+          RAW_APK=$(find src-tauri/gen/android/app/build/outputs/apk -name "*.apk" | head -n 1)
+          if [[ -z "$RAW_APK" ]]; then
+            echo "未找到构建出的 APK 文件" >&2
+            exit 1
+          fi
+          BT="${ANDROID_HOME}/build-tools/34.0.0"
+          ALIGNED="/tmp/pigeon-aligned.apk"
+          OUT_APK="release-out/Pigeon_${TAG}_android_arm64.apk"
+          "${BT}/zipalign" -f -p 4 "$RAW_APK" "$ALIGNED"
+          if [[ -n "${ANDROID_KEYSTORE_B64}" ]]; then
+            echo "${ANDROID_KEYSTORE_B64}" | base64 -d > /tmp/release.keystore
+            "${BT}/apksigner" sign \
+              --ks /tmp/release.keystore \
+              --ks-pass "pass:${ANDROID_KEYSTORE_PASS}" \
+              --ks-key-alias "${ANDROID_KEY_ALIAS}" \
+              --key-pass "pass:${ANDROID_KEY_PASS:-$ANDROID_KEYSTORE_PASS}" \
+              --out "$OUT_APK" "$ALIGNED"
+            rm -f /tmp/release.keystore
+          else
+            keytool -genkeypair -v -keystore /tmp/pigeon-test.keystore \
+              -storepass pigeon-test-pass -alias pigeon -keypass pigeon-test-pass \
+              -keyalg RSA -keysize 2048 -validity 3650 \
+              -dname "CN=Pigeon Test, OU=OpenSource, O=Pigeon, L=Internet, S=NA, C=US"
+            "${BT}/apksigner" sign \
+              --ks /tmp/pigeon-test.keystore \
+              --ks-pass "pass:pigeon-test-pass" \
+              --ks-key-alias pigeon \
+              --key-pass "pass:pigeon-test-pass" \
+              --out "$OUT_APK" "$ALIGNED"
+            rm -f /tmp/pigeon-test.keystore
+          fi
+          "${BT}/apksigner" verify --print-certs "$OUT_APK"
+          ls -lh release-out
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.prepare-release.outputs.tag }}
+          files: release-out/*
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pigeon-android-apk
+          path: release-out/*
+
+  ios:
+    needs: prepare-release
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+          components: llvm-tools
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - name: 检查 CocoaPods 与 Xcode 工具链
+        run: |
+          command -v pod >/dev/null 2>&1 || brew install cocoapods
+          xcodebuild -version
+      - run: npm ci
+      - name: 初始化并归档 iOS arm64（iOS 16.4+ 未签名）
+        env:
+          IPHONEOS_DEPLOYMENT_TARGET: "16.4"
+        run: |
+          npm run tauri -- ios init --ci
+          npm run tauri -- ios build --target aarch64 --no-sign --archive-only --ci
+      - name: 打包未签名 .ipa 与 .xcarchive.tar.gz
+        run: |
+          TAG="${{ needs.prepare-release.outputs.tag }}"
+          mkdir -p release-out
+          XCARCHIVE=$(find src-tauri/gen/apple/build -maxdepth 4 -name "*.xcarchive" | head -n 1)
+          if [[ -z "$XCARCHIVE" ]]; then
+            echo "未找到 iOS .xcarchive 归档" >&2
+            exit 1
+          fi
+          APP_DIR=$(find "$XCARCHIVE/Products/Applications" -maxdepth 2 -name "*.app" | head -n 1)
+          if [[ -z "$APP_DIR" ]]; then
+            echo "未在 xcarchive 内找到 .app" >&2
+            exit 1
+          fi
+          STAGE="$(mktemp -d)"
+          mkdir -p "$STAGE/Payload"
+          cp -R "$APP_DIR" "$STAGE/Payload/Pigeon.app"
+          (cd "$STAGE" && zip -qr "$GITHUB_WORKSPACE/release-out/Pigeon_${TAG}_ios_arm64_unsigned.ipa" Payload)
+          rm -rf "$STAGE"
+          tar -czf "release-out/Pigeon_${TAG}_ios_arm64_unsigned.xcarchive.tar.gz" -C "$(dirname "$XCARCHIVE")" "$(basename "$XCARCHIVE")"
+          ls -lh release-out
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.prepare-release.outputs.tag }}
+          files: release-out/*
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pigeon-ios-unsigned
+          path: release-out/*
+
+  web-and-harmony:
+    needs: prepare-release
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci && npm run build
+      - name: 打包 Web PWA 与鸿蒙 HarmonyOS 工程（含最新 rawfile/dist）
+        run: |
+          TAG="${{ needs.prepare-release.outputs.tag }}"
+          mkdir -p release-out
+          (cd dist && zip -qr "$GITHUB_WORKSPACE/release-out/Pigeon_${TAG}_web_pwa.zip" .)
+
+          rm -rf harmony/entry/src/main/resources/rawfile/dist
+          mkdir -p harmony/entry/src/main/resources/rawfile/dist
+          cp -R dist/. harmony/entry/src/main/resources/rawfile/dist/
+          find harmony -name ".DS_Store" -delete || true
+          zip -qr "release-out/Pigeon_${TAG}_harmony_project.zip" harmony
+          ls -lh release-out
+
+      - name: 可选：若配置了 HARMONY_CLI_URL，自动编译未签名 .hap
+        if: ${{ secrets.HARMONY_CLI_URL != '' }}
+        env:
+          HARMONY_CLI_URL: ${{ secrets.HARMONY_CLI_URL }}
+        run: |
+          TAG="${{ needs.prepare-release.outputs.tag }}"
+          mkdir -p /tmp/harmony-cli
+          curl -fSL "$HARMONY_CLI_URL" -o /tmp/harmony-cli/tools.zip
+          unzip -q /tmp/harmony-cli/tools.zip -d /tmp/harmony-cli
+          HVIGOR=$(find /tmp/harmony-cli -name "hvigorw" -type f | head -n 1)
+          if [[ -n "$HVIGOR" ]]; then
+            chmod +x "$HVIGOR"
+            (cd harmony && "$HVIGOR" assembleHap --no-daemon)
+            HAP=$(find harmony -name "*.hap" | head -n 1 || true)
+            [[ -n "$HAP" ]] && cp "$HAP" "release-out/Pigeon_${TAG}_harmony_unsigned.hap"
+          fi
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.prepare-release.outputs.tag }}
+          files: release-out/*
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pigeon-web-and-harmony
+          path: release-out/*

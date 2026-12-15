@@ -1,0 +1,209 @@
+// Serverless 房间邀请链接、口令生成与一键部署配置辅助工具
+import { sha256 } from "./pq";
+import { toHex } from "./bundle";
+import type { RoomMode } from "./types";
+
+export const PIGEON_GITHUB_OWNER = "EventHorizonXT";
+export const PIGEON_GITHUB_REPO_NAME = "pigeon";
+export const PIGEON_GITHUB_REPO = `https://github.com/${PIGEON_GITHUB_OWNER}/${PIGEON_GITHUB_REPO_NAME}`;
+export const PIGEON_RELEASES_URL = `${PIGEON_GITHUB_REPO}/releases/latest`;
+export const PIGEON_CLOUDFLARE_TEMPLATE_URL = `${PIGEON_GITHUB_REPO}/tree/main/pigeon-room/cloudflare`;
+export const PIGEON_VERCEL_TEMPLATE_URL = `${PIGEON_GITHUB_REPO}/tree/main/pigeon-room/vercel`;
+
+/** 官方 Cloudflare Workers 一键部署链接（克隆独立的 pigeon-room/cloudflare 子目录） */
+export function buildCloudflareDeployUrl(): string {
+  return `https://deploy.workers.cloudflare.com/?url=${PIGEON_CLOUDFLARE_TEMPLATE_URL}`;
+}
+
+/** 官方 Vercel 一键部署链接（克隆独立的 pigeon-room/vercel 子目录并预填所需环境变量清单） */
+export function buildVercelDeployUrl(opts: { projectName?: string } = {}): string {
+  const project =
+    (opts.projectName ?? "pigeon-room")
+      .toLowerCase()
+      .replace(/[^a-z0-9-]+/g, "-")
+      .replace(/^-+|-+$/g, "")
+      .slice(0, 48) || "pigeon-room";
+  const params = new URLSearchParams({
+    "repository-url": PIGEON_VERCEL_TEMPLATE_URL,
+    "project-name": project,
+    "repository-name": project,
+    env: "ROOM_MODE,ROOM_NAME,ROOM_SECRET,UPSTASH_REDIS_REST_URL,UPSTASH_REDIS_REST_TOKEN,REDIS_KEY_PREFIX",
+    envDescription: "配置房间类型（dm 或 group）、名称、高熵加入口令，以及 Upstash Redis REST 凭证",
+    envLink: `${PIGEON_GITHUB_REPO}/blob/main/pigeon-room/vercel/README.md`,
+  });
+  return `https://vercel.com/new/clone?${params.toString()}`;
+}
+
+export interface ParsedRoomInvite {
+  url: string;
+  secret: string;
+  name: string;
+  /** 可选：预期对端指纹（防中继在首次加入时篡改 DM 对端） */
+  peer?: string;
+}
+
+/** 由标准化房间 URL 派生稳定的本地群组 ID（重加同一房间自动衔接历史记录，不孤立归档） */
+export function stableGroupIdForRoomUrl(url: string): string {
+  const normalized = normalizeRoomHttpUrl(url).toLowerCase();
+  const hash = toHex(sha256(new TextEncoder().encode(`pigeon-room-group:${normalized}`))).slice(0, 16);
+  return `sr_${hash}`;
+}
+
+/** 标准化 Serverless 房间基础 HTTP(S) URL */
+export function normalizeRoomHttpUrl(input: string): string {
+  let s = input.trim();
+  if (!s) throw new Error("请输入房间地址");
+  if (/^wss:\/\//i.test(s)) s = "https://" + s.slice(6);
+  else if (/^ws:\/\//i.test(s)) s = "http://" + s.slice(5);
+  else if (!/^https?:\/\//i.test(s)) {
+    const isLocal = /^(localhost|127\.0\.0\.1|\[::1\])(?::|\/|$)/i.test(s);
+    s = (isLocal ? "http://" : "https://") + s;
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(s);
+  } catch {
+    throw new Error("房间地址格式无效");
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new Error("房间地址必须为 http(s) 或 ws(s)");
+  }
+  let pathname = parsed.pathname.replace(/\/+$/, "");
+  pathname = pathname.replace(/\/(ws|health|api\/health|api\/room)$/i, "");
+  return `${parsed.origin}${pathname}`;
+}
+
+/** 将 HTTP(S) 房间地址转为 WebSocket /ws 地址 */
+export function toRoomWsUrl(httpBaseUrl: string): string {
+  const base = normalizeRoomHttpUrl(httpBaseUrl);
+  if (base.startsWith("https://")) return "wss://" + base.slice(8) + "/ws";
+  return "ws://" + base.slice(7) + "/ws";
+}
+
+/** 生成可复制分享的密鸽房间邀请链接 */
+export function buildRoomInvite(opts: { url: string; secret?: string; name?: string; peer?: string }): string {
+  const base = normalizeRoomHttpUrl(opts.url);
+  const params = new URLSearchParams();
+  params.set("url", base);
+  if (opts.secret && opts.secret.trim()) params.set("secret", opts.secret.trim());
+  if (opts.name && opts.name.trim()) params.set("name", opts.name.trim());
+  if (opts.peer && opts.peer.trim()) params.set("peer", opts.peer.trim().replace(/\s+/g, "").toLowerCase());
+  return `pigeon://room?${params.toString()}`;
+}
+
+/** 解析邀请链接（支持 pigeon://room?... 或直接粘贴 URL） */
+export function parseRoomInvite(raw: string): ParsedRoomInvite {
+  const text = raw.trim();
+  if (!text) throw new Error("请输入房间地址或邀请链接");
+
+  if (/^pigeon:\/\/room\b/i.test(text)) {
+    const qIdx = text.indexOf("?");
+    const params = new URLSearchParams(qIdx >= 0 ? text.slice(qIdx + 1) : "");
+    const rawUrl = params.get("url");
+    if (!rawUrl) throw new Error("邀请链接缺少房间地址（url）");
+    const peer = (params.get("peer") ?? "").trim().replace(/\s+/g, "").toLowerCase();
+    return {
+      url: normalizeRoomHttpUrl(rawUrl),
+      secret: (params.get("secret") ?? "").trim(),
+      name: (params.get("name") ?? "").trim(),
+      ...(peer ? { peer } : {}),
+    };
+  }
+
+  return {
+    url: normalizeRoomHttpUrl(text),
+    secret: "",
+    name: "",
+  };
+}
+
+/** 生成高熵 URL-safe 房间加入口令（默认 18 字节 -> 24 位字符） */
+export function generateRoomSecret(byteLength = 18): string {
+  const buf = new Uint8Array(byteLength);
+  crypto.getRandomValues(buf);
+  let bin = "";
+  for (let i = 0; i < buf.length; i++) bin += String.fromCharCode(buf[i]);
+  return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+}
+
+/** 根据房间名生成合法的 Cloudflare Worker 名称 */
+export function sanitizeWorkerName(name: string, mode: RoomMode): string {
+  const ascii = name
+    .toLowerCase()
+    .replace(/[^a-z0-9-]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 32);
+  return ascii ? `pigeon-${mode}-${ascii}` : `pigeon-${mode}-room`;
+}
+
+export interface DeployConfigInput {
+  mode: RoomMode;
+  roomName: string;
+  secret: string;
+  allowedFprs?: string[];
+  workerName?: string;
+}
+
+export interface EnvPair {
+  key: string;
+  value: string;
+  secret?: boolean;
+  note: string;
+}
+
+export function buildRoomEnvPairs(input: DeployConfigInput): EnvPair[] {
+  const fprs = (input.allowedFprs ?? []).map((f) => f.trim().toLowerCase()).filter(Boolean);
+  const pairs: EnvPair[] = [
+    {
+      key: "ROOM_MODE",
+      value: input.mode,
+      note: input.mode === "dm" ? "双人私聊（满 2 人自动锁房）" : "多人群聊（上限 128 人）",
+    },
+    {
+      key: "ROOM_NAME",
+      value: input.roomName.trim() || (input.mode === "dm" ? "密鸽私聊" : "密鸽群聊"),
+      note: "连接后在客户端显示的房间名",
+    },
+  ];
+  if (input.secret.trim()) {
+    pairs.push({
+      key: "ROOM_SECRET",
+      value: input.secret.trim(),
+      secret: true,
+      note: "首次加入口令（建议作为加密 Secret 保存）",
+    });
+  }
+  if (fprs.length > 0) {
+    pairs.push({
+      key: "ALLOWED_FPRS",
+      value: fprs.join(","),
+      note: "可选严格白名单：仅允许列表内 PGP 指纹接入",
+    });
+  }
+  return pairs;
+}
+
+export function buildCloudflareCommands(input: DeployConfigInput): string {
+  const workerName = (input.workerName?.trim() || sanitizeWorkerName(input.roomName, input.mode)).replace(/[^a-z0-9-]/gi, "-");
+  const roomName = (input.roomName.trim() || (input.mode === "dm" ? "密鸽私聊" : "密鸽群聊")).replace(/"/g, '\\"');
+  const allowed = (input.allowedFprs ?? []).map((f) => f.trim().toLowerCase()).filter(Boolean).join(",");
+
+  const lines = [
+    "cd pigeon-room/cloudflare",
+    "npm install",
+    `npx wrangler deploy --name ${workerName} --var ROOM_MODE:${input.mode} --var "ROOM_NAME:${roomName}"${allowed ? ` --var ALLOWED_FPRS:${allowed}` : ""}`,
+  ];
+  if (input.secret.trim()) {
+    lines.push(
+      `# 设置房间加入口令（按提示粘贴：${input.secret.trim()}）`,
+      `npx wrangler secret put ROOM_SECRET --name ${workerName}`,
+    );
+  }
+  return lines.join("\n");
+}
+
+export function buildVercelEnvBlock(input: DeployConfigInput): string {
+  return buildRoomEnvPairs(input)
+    .map((p) => `${p.key}=${p.value}`)
+    .join("\n");
+}

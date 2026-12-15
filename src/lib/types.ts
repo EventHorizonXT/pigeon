@@ -1,0 +1,174 @@
+export type Direction = "out" | "in";
+
+export interface Identity {
+  name: string;
+  email: string;
+  publicKey: string;
+  privateKey: string;
+  fingerprint: string;
+  curve: string;
+  hasPassphrase: boolean;
+  /** v2 抗量子密钥环（口令保护的 JSON；null = v1 旧身份，解锁时懒迁移） */
+  pqKeys?: string | null;
+  /** 自吊销时间戳（ms；null = 未吊销） */
+  revokedAt?: number | null;
+  createdAt: number;
+}
+
+export interface Contact {
+  id: number;
+  name: string;
+  publicKey: string | null;
+  fingerprint: string | null;
+  verified: boolean;
+  createdAt: number;
+}
+
+export interface Message {
+  id: number;
+  contactId: number | null;
+  /** 群消息时的群 ID */
+  groupId: string | null;
+  direction: Direction;
+  body: string;
+  msgId: string;
+  blocks: string[];
+  signatureOk: boolean;
+  /** local（仅本地）| sending（待确认）| sent（已网络投递）| queued（服务端排队）| partial（部分送达）| failed（发送失败） */
+  status: "local" | "sending" | "sent" | "queued" | "partial" | "failed";
+  /** 网络消息的发送者指纹 */
+  senderFpr: string | null;
+  createdAt: number;
+}
+
+export interface Group {
+  id: string;
+  name: string;
+  creator: string;
+  /** 成员指纹列表 */
+  members: string[];
+  createdAt: number;
+}
+
+export interface PartialMessage {
+  msgId: string;
+  total: number;
+  /** JSON: { "1": "base64...", "3": "..." } */
+  received: string;
+  /** 接收时所处的会话（用于进度展示归属） */
+  contextContactId: number | null;
+  createdAt: number;
+}
+
+export interface AppSettings {
+  /** 密文块原始字节大小 */
+  blockSize: number;
+}
+
+export const DEFAULT_SETTINGS: AppSettings = {
+  blockSize: 1200,
+};
+
+// ---------- Serverless 单房间端点（Cloudflare Workers / Vercel） ----------
+
+export type RoomMode = "dm" | "group";
+export type RoomTransport = "ws" | "http";
+export type RoomStatus = "disconnected" | "connecting" | "online" | "error";
+
+export interface RoomLimitsInfo {
+  maxBlocks: number;
+  maxBlockBytes: number;
+  maxBodyBytes: number;
+  syncMaxBytes: number;
+}
+
+export interface RoomHealthInfo {
+  ok: true;
+  kind: "pigeon-room";
+  protocol: number;
+  mode: RoomMode;
+  roomName: string;
+  requiresSecret: boolean;
+  transports: RoomTransport[];
+  limits?: RoomLimitsInfo;
+  roomScope?: string;
+  storageReady?: boolean;
+}
+
+export interface RoomMemberInfo {
+  fingerprint: string;
+  publicKey: string;
+  bundle: string | null;
+  joinedAt: number;
+  online: boolean;
+}
+
+export interface RoomEndpoint {
+  id: string;
+  url: string;
+  secret: string;
+  mode: RoomMode;
+  name: string;
+  transport: RoomTransport;
+  /** DM 房间绑定到的本地联系人 ID（等待对方加入时为 null） */
+  contactId: number | null;
+  /** 群聊房间绑定到的本地群组 ID（格式：sr_<hash(url)>，重加同房间自动衔接历史） */
+  groupId: string | null;
+  /** 可选：邀请链接或手动固定的预期对端指纹（防中继改写 DM 对端） */
+  expectedPeerFpr?: string | null;
+  /** 最近一次已知的房间容量限制 */
+  limits?: RoomLimitsInfo;
+  createdAt: number;
+}
+
+export interface RoomEndpointRuntime {
+  endpointId: string;
+  status: RoomStatus;
+  transport: RoomTransport;
+  mode: RoomMode;
+  roomName: string;
+  maxMembers: number;
+  members: RoomMemberInfo[];
+  onlineFprs: string[];
+  limits?: RoomLimitsInfo;
+  roomScope?: string | null;
+  lastError: string | null;
+  lastSyncAt: number | null;
+}
+
+/** 头像背景色（按字符串哈希取色，保证同一名字稳定） */
+export function avatarColor(seed: string): string {
+  const palette = [
+    "#3a76f0", "#7c5cd6", "#0e8a6a", "#c7702b",
+    "#c7546f", "#2b7ac7", "#8a6d3b", "#5b8c2b",
+  ];
+  let h = 0;
+  for (let i = 0; i < seed.length; i++) h = (h * 31 + seed.charCodeAt(i)) >>> 0;
+  return palette[h % palette.length];
+}
+
+export function fingerprintGroups(fpr: string | null | undefined): string {
+  if (!fpr) return "—";
+  return fpr.toUpperCase().replace(/(.{4})/g, "$1 ").trim();
+}
+
+export function formatTime(ms: number): string {
+  return new Date(ms).toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" });
+}
+
+export function formatDate(ms: number): string {
+  const d = new Date(ms);
+  const today = new Date();
+  const isSameDay = d.toDateString() === today.toDateString();
+  if (isSameDay) return "今天";
+  const yesterday = new Date(today.getTime() - 86400000);
+  if (d.toDateString() === yesterday.toDateString()) return "昨天";
+  return d.toLocaleDateString("zh-CN", { year: "numeric", month: "long", day: "numeric" });
+}
+
+export function shortTime(ms: number): string {
+  const d = new Date(ms);
+  const today = new Date();
+  if (d.toDateString() === today.toDateString()) return formatTime(ms);
+  return d.toLocaleDateString("zh-CN", { month: "numeric", day: "numeric" });
+}

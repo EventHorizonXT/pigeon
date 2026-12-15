@@ -1,0 +1,22 @@
+# 密鸽中继 + Linux 客户端构建容器
+# 用途：在本机（如 macOS）上交叉构建 Linux 版客户端（deb/rpm/appimage），免去配置 Linux 依赖
+#
+# 构建客户端 Linux 包：
+#   docker build -f Dockerfile.linux-build -t pigeon-linux-build .
+#   docker run --rm -v "$PWD/../../dist-linux:/out" pigeon-linux-build
+# 构建中继服务端：
+#   cd pigeon-relay && docker build -t pigeon-relay . && docker run -p 7347:7347 pigeon-relay
+
+FROM rust:1-bookworm AS client-build
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev \
+    patchelf libssl-dev build-essential curl wget file nodejs npm \
+  && rm -rf /var/lib/apt/lists/*
+WORKDIR /work
+COPY . .
+RUN npm ci || npm install
+RUN npm run tauri -- build --target x86_64-unknown-linux-gnu
+RUN mkdir -p /out && cp -r src-tauri/target/x86_64-unknown-linux-gnu/release/bundle/* /out/
+
+FROM scratch AS artifacts
+COPY --from=client-build /out/ /out/

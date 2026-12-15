@@ -1,0 +1,27 @@
+[package]
+name = "pigeon"
+version = "0.1.0"
+description = "密鸽 — OpenPGP 椭圆曲线端到端密钥管理与可靠传输工具"
+authors = ["you"]
+edition = "2021"
+
+[lib]
+name = "pigeon_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+tauri-plugin-clipboard-manager = "2"
+tauri-plugin-dialog = "2"
+tauri-plugin-opener = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rusqlite = { version = "0.32", features = ["bundled"] }
+
+[profile.release]
+strip = true
+lto = true
+codegen-units = 1

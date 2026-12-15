@@ -1,0 +1,393 @@
+// Cloudflare Durable Object SQLite 存储适配（实现 @pigeon/room-core 的 RoomStore）
+// 所有多步读写均在单次同步 JS 执行帧内完成，杜绝 await 间隙引发的并发竞态。
+import type {
+  MemberJoinResult,
+  MemberUpdateResult,
+  QueuedMessage,
+  QueuePeekResult,
+  QueuePushResult,
+  RoomStore,
+  StoredMember,
+  WireMessage,
+} from "./core/index.js";
+
+export type SqlStorageValueLike = ArrayBuffer | string | number | null;
+
+export interface SqlCursorLike<T extends Record<string, SqlStorageValueLike> = Record<string, SqlStorageValueLike>> {
+  toArray(): T[];
+  one(): T;
+}
+
+export interface SqlStorageLike {
+  exec<T extends Record<string, SqlStorageValueLike> = Record<string, SqlStorageValueLike>>(
+    query: string,
+    ...bindings: unknown[]
+  ): SqlCursorLike<T>;
+}
+
+const encoder = new TextEncoder();
+
+/** 初始化与版本化迁移（DO SQLite 不支持 PRAGMA user_version，使用 _sql_schema_migrations） */
+export function migrateRoomSchema(sql: SqlStorageLike): void {
+  sql.exec(`
+    CREATE TABLE IF NOT EXISTS _sql_schema_migrations (
+      id INTEGER PRIMARY KEY,
+      applied_at INTEGER NOT NULL
+    )
+  `);
+
+  const row = sql
+    .exec<{ version: number }>("SELECT COALESCE(MAX(id), 0) AS version FROM _sql_schema_migrations")
+    .one();
+  const currentVersion = Number(row?.version ?? 0);
+
+  if (currentVersion < 1) {
+    sql.exec(`
+      CREATE TABLE IF NOT EXISTS nonces (
+        nonce TEXT PRIMARY KEY,
+        expires_at INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS members (
+        fingerprint TEXT PRIMARY KEY,
+        public_key TEXT NOT NULL,
+        bundle TEXT,
+        joined_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        gen INTEGER NOT NULL DEFAULT 1
+      );
+      CREATE TABLE IF NOT EXISTS sessions (
+        token_hash TEXT PRIMARY KEY,
+        fingerprint TEXT NOT NULL,
+        created_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_sessions_fpr ON sessions(fingerprint);
+      CREATE TABLE IF NOT EXISTS presence (
+        fingerprint TEXT PRIMARY KEY,
+        expires_at INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS queue (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        to_fpr TEXT NOT NULL,
+        from_fpr TEXT NOT NULL,
+        msg_id TEXT NOT NULL,
+        blocks TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        expires_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_queue_to ON queue(to_fpr, id);
+      CREATE INDEX IF NOT EXISTS idx_queue_exp ON queue(expires_at);
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_queue_dedup ON queue(to_fpr, from_fpr, msg_id);
+    `);
+    sql.exec("INSERT INTO _sql_schema_migrations (id, applied_at) VALUES (2, ?)", Date.now());
+  } else if (currentVersion < 2) {
+    sql.exec("ALTER TABLE members ADD COLUMN gen INTEGER NOT NULL DEFAULT 1");
+    sql.exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_queue_dedup ON queue(to_fpr, from_fpr, msg_id)");
+    sql.exec("INSERT INTO _sql_schema_migrations (id, applied_at) VALUES (2, ?)", Date.now());
+  }
+}
+
+export class DurableObjectSqliteStore implements RoomStore {
+  constructor(private readonly sql: SqlStorageLike) {}
+
+  private memberGetSync(fpr: string): StoredMember | null {
+    const rows = this.sql
+      .exec<{
+        fingerprint: string;
+        public_key: string;
+        bundle: string | null;
+        joined_at: number;
+        updated_at: number;
+        gen: number;
+      }>("SELECT fingerprint, public_key, bundle, joined_at, updated_at, gen FROM members WHERE fingerprint = ?", fpr)
+      .toArray();
+    if (rows.length === 0) return null;
+    const r = rows[0];
+    return {
+      fingerprint: r.fingerprint,
+      publicKey: r.public_key,
+      bundle: r.bundle ?? null,
+      joinedAt: Number(r.joined_at),
+      updatedAt: Number(r.updated_at),
+      gen: Number(r.gen ?? 1),
+    };
+  }
+
+  async noncePut(nonce: string, expiresAt: number): Promise<void> {
+    this.sql.exec("INSERT OR REPLACE INTO nonces (nonce, expires_at) VALUES (?, ?)", nonce, expiresAt);
+  }
+
+  async nonceConsume(nonce: string, now: number): Promise<boolean> {
+    const rows = this.sql
+      .exec<{ expires_at: number }>("SELECT expires_at FROM nonces WHERE nonce = ?", nonce)
+      .toArray();
+    if (rows.length === 0) return false;
+    this.sql.exec("DELETE FROM nonces WHERE nonce = ?", nonce);
+    return Number(rows[0].expires_at) >= now;
+  }
+
+  async memberGet(fpr: string): Promise<StoredMember | null> {
+    return this.memberGetSync(fpr);
+  }
+
+  async memberList(): Promise<StoredMember[]> {
+    const rows = this.sql
+      .exec<{
+        fingerprint: string;
+        public_key: string;
+        bundle: string | null;
+        joined_at: number;
+        updated_at: number;
+        gen: number;
+      }>("SELECT fingerprint, public_key, bundle, joined_at, updated_at, gen FROM members ORDER BY joined_at ASC")
+      .toArray();
+    return rows.map((r) => ({
+      fingerprint: r.fingerprint,
+      publicKey: r.public_key,
+      bundle: r.bundle ?? null,
+      joinedAt: Number(r.joined_at),
+      updatedAt: Number(r.updated_at),
+      gen: Number(r.gen ?? 1),
+    }));
+  }
+
+  async memberJoinAtomic(member: Omit<StoredMember, "gen">, maxMembers: number): Promise<MemberJoinResult> {
+    const existing = this.memberGetSync(member.fingerprint);
+    if (existing) {
+      const nextGen = existing.gen + 1;
+      const nextBundle = member.bundle ?? existing.bundle;
+      this.sql.exec(
+        "UPDATE members SET public_key = ?, bundle = ?, updated_at = ?, gen = ? WHERE fingerprint = ?",
+        member.publicKey,
+        nextBundle,
+        member.updatedAt,
+        nextGen,
+        member.fingerprint,
+      );
+      return {
+        status: "updated",
+        member: {
+          ...existing,
+          publicKey: member.publicKey,
+          bundle: nextBundle,
+          updatedAt: member.updatedAt,
+          gen: nextGen,
+        },
+      };
+    }
+    const countRow = this.sql.exec<{ cnt: number }>("SELECT COUNT(*) AS cnt FROM members").one();
+    if (Number(countRow?.cnt ?? 0) >= maxMembers) {
+      return { status: "room_full" };
+    }
+    this.sql.exec(
+      "INSERT INTO members (fingerprint, public_key, bundle, joined_at, updated_at, gen) VALUES (?, ?, ?, ?, ?, 1)",
+      member.fingerprint,
+      member.publicKey,
+      member.bundle,
+      member.joinedAt,
+      member.updatedAt,
+    );
+    return { status: "inserted", member: { ...member, gen: 1 } };
+  }
+
+  async memberUpdateIfExists(
+    fpr: string,
+    patch: { publicKey?: string; bundle?: string | null; updatedAt: number },
+    expectedGen?: number,
+  ): Promise<MemberUpdateResult> {
+    const existing = this.memberGetSync(fpr);
+    if (!existing) return { status: "not_found" };
+    if (expectedGen !== undefined && existing.gen !== expectedGen) {
+      return { status: "conflict", member: existing };
+    }
+    const nextGen = existing.gen + 1;
+    const nextPub = patch.publicKey ?? existing.publicKey;
+    const nextBundle = patch.bundle !== undefined ? patch.bundle : existing.bundle;
+    this.sql.exec(
+      "UPDATE members SET public_key = ?, bundle = ?, updated_at = ?, gen = ? WHERE fingerprint = ?",
+      nextPub,
+      nextBundle,
+      patch.updatedAt,
+      nextGen,
+      fpr,
+    );
+    return {
+      status: "updated",
+      member: {
+        ...existing,
+        publicKey: nextPub,
+        bundle: nextBundle,
+        updatedAt: patch.updatedAt,
+        gen: nextGen,
+      },
+    };
+  }
+
+  async memberDelete(fpr: string): Promise<void> {
+    this.sql.exec("DELETE FROM members WHERE fingerprint = ?", fpr);
+    this.sql.exec("DELETE FROM sessions WHERE fingerprint = ?", fpr);
+    this.sql.exec("DELETE FROM presence WHERE fingerprint = ?", fpr);
+    this.sql.exec("DELETE FROM queue WHERE to_fpr = ?", fpr);
+  }
+
+  async sessionPutIfMember(tokenHash: string, fpr: string, expectedGen: number, now: number): Promise<boolean> {
+    const existing = this.memberGetSync(fpr);
+    if (!existing || existing.gen !== expectedGen) return false;
+    this.sql.exec(
+      "INSERT OR REPLACE INTO sessions (token_hash, fingerprint, created_at) VALUES (?, ?, ?)",
+      tokenHash,
+      fpr,
+      now,
+    );
+    return true;
+  }
+
+  async sessionGetFpr(tokenHash: string): Promise<string | null> {
+    const rows = this.sql
+      .exec<{ fingerprint: string }>("SELECT fingerprint FROM sessions WHERE token_hash = ?", tokenHash)
+      .toArray();
+    return rows.length > 0 ? rows[0].fingerprint : null;
+  }
+
+  async presenceTouch(fpr: string, expiresAt: number): Promise<void> {
+    this.sql.exec("INSERT OR REPLACE INTO presence (fingerprint, expires_at) VALUES (?, ?)", fpr, expiresAt);
+  }
+
+  async presenceList(now: number): Promise<string[]> {
+    this.sql.exec("DELETE FROM presence WHERE expires_at < ?", now);
+    const rows = this.sql
+      .exec<{ fingerprint: string }>("SELECT fingerprint FROM presence WHERE expires_at >= ?", now)
+      .toArray();
+    return rows.map((r) => r.fingerprint);
+  }
+
+  async queueCount(toFpr: string, now: number): Promise<number> {
+    const row = this.sql
+      .exec<{ cnt: number }>(
+        "SELECT COUNT(*) AS cnt FROM queue WHERE to_fpr = ? AND expires_at >= ?",
+        toFpr,
+        now,
+      )
+      .one();
+    return Number(row?.cnt ?? 0);
+  }
+
+  async queuePush(msg: Omit<QueuedMessage, "id">, maxQueue: number, now: number): Promise<QueuePushResult> {
+    // 单次同步帧完成：清理过期 → 幂等去重 → 容量检查 → 插入，中间无 await
+    this.sql.exec("DELETE FROM queue WHERE expires_at < ?", now);
+    const dupRows = this.sql
+      .exec<{ id: number }>(
+        "SELECT id FROM queue WHERE to_fpr = ? AND from_fpr = ? AND msg_id = ?",
+        msg.toFpr,
+        msg.fromFpr,
+        msg.msgId,
+      )
+      .toArray();
+    if (dupRows.length > 0) {
+      return { ok: true, id: String(dupRows[0].id), duplicate: true };
+    }
+    const cntRow = this.sql
+      .exec<{ cnt: number }>(
+        "SELECT COUNT(*) AS cnt FROM queue WHERE to_fpr = ? AND expires_at >= ?",
+        msg.toFpr,
+        now,
+      )
+      .one();
+    if (Number(cntRow?.cnt ?? 0) >= maxQueue) return { ok: false };
+    this.sql.exec(
+      "INSERT INTO queue (to_fpr, from_fpr, msg_id, blocks, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?)",
+      msg.toFpr,
+      msg.fromFpr,
+      msg.msgId,
+      JSON.stringify(msg.blocks),
+      msg.createdAt,
+      msg.expiresAt,
+    );
+    const inserted = this.sql
+      .exec<{ id: number }>(
+        "SELECT id FROM queue WHERE to_fpr = ? AND from_fpr = ? AND msg_id = ?",
+        msg.toFpr,
+        msg.fromFpr,
+        msg.msgId,
+      )
+      .one();
+    return { ok: true, id: String(inserted.id) };
+  }
+
+  async queuePeek(toFpr: string, maxBytes: number, now: number): Promise<QueuePeekResult> {
+    this.sql.exec("DELETE FROM queue WHERE expires_at < ?", now);
+    const rows = this.sql
+      .exec<{
+        id: number;
+        from_fpr: string;
+        msg_id: string;
+        blocks: string;
+        created_at: number;
+      }>(
+        "SELECT id, from_fpr, msg_id, blocks, created_at FROM queue WHERE to_fpr = ? AND expires_at >= ? ORDER BY id ASC",
+        toFpr,
+        now,
+      )
+      .toArray();
+    const messages: WireMessage[] = [];
+    let usedBytes = 0;
+    let hasMore = false;
+    for (const r of rows) {
+      const wire: WireMessage = {
+        queue_id: String(r.id),
+        from: r.from_fpr,
+        msg_id: r.msg_id,
+        blocks: safeParseBlocks(r.blocks),
+        created_at: Number(r.created_at),
+      };
+      const sz = encoder.encode(JSON.stringify(wire)).byteLength;
+      if (messages.length > 0 && usedBytes + sz > maxBytes) {
+        hasMore = true;
+        break;
+      }
+      messages.push(wire);
+      usedBytes += sz;
+    }
+    return { messages, hasMore };
+  }
+
+  async queueAck(toFpr: string, queueIds: string[]): Promise<number> {
+    let removed = 0;
+    for (const rawId of queueIds) {
+      const numId = Number.parseInt(rawId, 10);
+      if (!Number.isFinite(numId) || numId <= 0) continue;
+      const exists = this.sql
+        .exec<{ id: number }>("SELECT id FROM queue WHERE to_fpr = ? AND id = ?", toFpr, numId)
+        .toArray();
+      if (exists.length > 0) {
+        this.sql.exec("DELETE FROM queue WHERE to_fpr = ? AND id = ?", toFpr, numId);
+        removed += 1;
+      }
+    }
+    return removed;
+  }
+
+  async purgeExpired(now: number): Promise<void> {
+    this.sql.exec("DELETE FROM nonces WHERE expires_at < ?", now);
+    this.sql.exec("DELETE FROM presence WHERE expires_at < ?", now);
+    this.sql.exec("DELETE FROM queue WHERE expires_at < ?", now);
+  }
+
+  /** 是否仍有带 TTL 的未过期记录（用于 alarm 自动续期清理） */
+  hasExpiringRecords(): boolean {
+    const q = this.sql.exec<{ cnt: number }>("SELECT COUNT(*) AS cnt FROM queue").one();
+    if (Number(q?.cnt ?? 0) > 0) return true;
+    const n = this.sql.exec<{ cnt: number }>("SELECT COUNT(*) AS cnt FROM nonces").one();
+    if (Number(n?.cnt ?? 0) > 0) return true;
+    const p = this.sql.exec<{ cnt: number }>("SELECT COUNT(*) AS cnt FROM presence").one();
+    return Number(p?.cnt ?? 0) > 0;
+  }
+}
+
+function safeParseBlocks(raw: string): string[] {
+  try {
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === "string") : [];
+  } catch {
+    return [];
+  }
+}

@@ -1,0 +1,70 @@
+// 存储抽象层：
+// - Tauri 桌面/移动应用：直接走 Rust SQLite（invoke）
+// - Web / PWA / 鸿蒙浏览器：默认走持久化 IndexedDB（webDb），首次启动空白走创建/导入身份
+// - 演示数据 mock.ts 仅允许在开发模式显式带 ?demo=1 访问，生产包完全 tree-shake 移除，绝不包含共享演示私钥
+import { invoke } from "@tauri-apps/api/core";
+import { webDbInvoke } from "./webDb";
+import type { Contact, Group, Identity, Message, PartialMessage } from "./types";
+
+export function inTauri(): boolean {
+  return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+}
+
+/** 仅本地开发且 URL 显式带 ?demo=1 时进入隔离演示模式；生产构建恒为 false */
+export function isDemoMode(): boolean {
+  if (!import.meta.env.DEV) return false;
+  if (typeof window === "undefined") return false;
+  try {
+    return new URLSearchParams(window.location.search).get("demo") === "1";
+  } catch {
+    return false;
+  }
+}
+
+async function call<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
+  if (inTauri()) return invoke<T>(cmd, args);
+  if (import.meta.env.DEV && isDemoMode()) {
+    const { mockInvoke } = await import("./mock");
+    return mockInvoke<T>(cmd, args);
+  }
+  try {
+    // Vitest（vi.mock("@tauri-apps/api/core")）或测试替身环境直接走 invoke
+    return await invoke<T>(cmd, args);
+  } catch (err) {
+    // 非 Tauri 浏览器 / PWA / 鸿蒙 WebView：使用持久化 IndexedDB
+    if (typeof indexedDB !== "undefined") {
+      return webDbInvoke<T>(cmd, args);
+    }
+    throw err;
+  }
+}
+
+export const tauri = {
+  identityGet: () => call<Identity | null>("identity_get"),
+  identitySave: (identity: Identity) => call<Identity>("identity_save", { identity }),
+
+  contactsList: () => call<Contact[]>("contacts_list"),
+  contactAdd: (contact: Omit<Contact, "id">) => call<Contact>("contact_add", { contact: { id: 0, ...contact } }),
+  contactUpdate: (contact: Contact) => call<Contact>("contact_update", { contact }),
+  contactDelete: (id: number) => call<void>("contact_delete", { id }),
+
+  messagesList: (contactId: number | null) => call<Message[]>("messages_list", { contactId }),
+  messagesListByGroup: (groupId: string) => call<Message[]>("messages_list_by_group", { groupId }),
+  messageAdd: (message: Omit<Message, "id">) => call<Message>("message_add", { message: { id: 0, ...message } }),
+  messageSetStatus: (id: number, status: Message["status"]) => call<void>("message_set_status", { id, status }),
+  messageExists: (msgId: string) => call<boolean>("message_exists_by_msg_id", { msgId }),
+
+  groupsList: () => call<Group[]>("groups_list"),
+  groupUpsert: (group: Group) => call<Group>("group_upsert", { group }),
+  groupDelete: (id: string) => call<void>("group_delete", { id }),
+
+  partialList: () => call<PartialMessage[]>("partial_list"),
+  partialUpsert: (partial: PartialMessage) => call<void>("partial_upsert", { partial }),
+  partialDelete: (msgId: string) => call<void>("partial_delete", { msgId }),
+
+  settingsGet: (key: string) => call<string | null>("settings_get", { key }),
+  settingsSet: (key: string, value: string) => call<void>("settings_set", { key, value }),
+
+  wipeAll: () => call<void>("wipe_all"),
+  writeTextFile: (path: string, contents: string) => call<void>("write_text_file", { path, contents }),
+};

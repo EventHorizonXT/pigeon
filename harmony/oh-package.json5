@@ -1,0 +1,13 @@
+{
+  "modelVersion": "5.0.0",
+  "name": "pigeon-harmony",
+  "version": "1.0.0",
+  "description": "密鸽 Pigeon 鸿蒙壳工程（Web 封装）",
+  "main": "",
+  "author": "",
+  "license": "MIT",
+  "dependencies": {},
+  "devDependencies": {
+    "@ohos/hypium": "1.0.19"
+  }
+}
