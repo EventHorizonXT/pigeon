@@ -375,10 +375,13 @@ jobs:
           ls -lh release-out
 
       - name: 可选：若配置了 HARMONY_CLI_URL，自动编译未签名 .hap
-        if: ${{ secrets.HARMONY_CLI_URL != '' }}
         env:
           HARMONY_CLI_URL: ${{ secrets.HARMONY_CLI_URL }}
         run: |
+          if [[ -z "${HARMONY_CLI_URL}" ]]; then
+            echo "未配置 HARMONY_CLI_URL Secret，已跳过无头 .hap 编译（工程包 Pigeon_${{ needs.prepare-release.outputs.tag }}_harmony_project.zip 已包含最新 rawfile/dist）"
+            exit 0
+          fi
           TAG="${{ needs.prepare-release.outputs.tag }}"
           mkdir -p /tmp/harmony-cli
           curl -fSL "$HARMONY_CLI_URL" -o /tmp/harmony-cli/tools.zip
