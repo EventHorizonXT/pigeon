@@ -43,6 +43,11 @@ function createMockUpstashFetch(opts?: {
     zsets: Map<string, Map<string, number>>;
     counters: Map<string, number>;
   }) => void;
+  stats?: {
+    peekEvalCalls: number;
+    peekDataBodyReads: number;
+    peekJsonDecodes: number;
+  };
 }): typeof fetch {
   const strings = new Map<string, string>();
   const hashes = new Map<string, Map<string, string>>();
@@ -218,6 +223,23 @@ function createMockUpstashFetch(opts?: {
           sets.get(keys[2])!.add(argv[2]);
           return 1;
         }
+        const parseMetaValue = (
+          mval: string | undefined,
+        ): { sz: number | null; dedup: string | null; createdAt: number | null } => {
+          if (!mval) return { sz: null, dedup: null, createdAt: null };
+          const sep1 = mval.indexOf("|");
+          if (sep1 < 0) return { sz: null, dedup: null, createdAt: null };
+          const sz = Number(mval.slice(0, sep1));
+          const rest = mval.slice(sep1 + 1);
+          const sep2 = rest.indexOf("|");
+          if (sep2 >= 0) {
+            const maybeCreated = Number(rest.slice(0, sep2));
+            if (Number.isFinite(maybeCreated) && rest.slice(0, sep2) !== "") {
+              return { sz: Number.isFinite(sz) ? sz : null, dedup: rest.slice(sep2 + 1), createdAt: maybeCreated };
+            }
+          }
+          return { sz: Number.isFinite(sz) ? sz : null, dedup: rest, createdAt: null };
+        };
         const ensureRowIndexed = (
           lid: string,
           ord: Map<string, number>,
@@ -239,7 +261,12 @@ function createMockUpstashFetch(opts?: {
             return { lexp: null, curBytes, ok: false };
           }
           try {
-            const parsed = JSON.parse(lraw) as { expiresAt?: number; from?: string; msg_id?: string };
+            const parsed = JSON.parse(lraw) as {
+              expiresAt?: number;
+              from?: string;
+              msg_id?: string;
+              created_at?: number;
+            };
             const lexp = Number(parsed.expiresAt ?? 0) || 0;
             if (now !== null && lexp < now) {
               ord.delete(lid);
@@ -248,11 +275,12 @@ function createMockUpstashFetch(opts?: {
               return { lexp: null, curBytes, ok: false };
             }
             const lsz = Buffer.byteLength(lraw, "utf8");
+            const lcreated = Number(parsed.created_at ?? 0) || 0;
             const ldedup = `${parsed.from ?? ""}:${parsed.msg_id ?? ""}`;
             exp.set(lid, lexp);
             if (ldedup !== ":") dedup.set(ldedup, lid);
             if (!meta.has(lid)) curBytes += lsz;
-            meta.set(lid, `${lsz}|${ldedup}`);
+            meta.set(lid, `${lsz}|${lcreated}|${ldedup}`);
             return { lexp, curBytes, ok: true };
           } catch {
             ord.delete(lid);
@@ -305,14 +333,8 @@ function createMockUpstashFetch(opts?: {
           }
           for (const mk of [...meta.keys()]) {
             if (mk !== "__bytes" && mk !== "__v" && !ord.has(mk)) {
-              const mval = meta.get(mk);
-              if (mval) {
-                const sep = mval.indexOf("|");
-                if (sep >= 0) {
-                  const ededup = mval.slice(sep + 1);
-                  if (ededup && dedup.get(ededup) === mk) dedup.delete(ededup);
-                }
-              }
+              const { dedup: ededup } = parseMetaValue(meta.get(mk));
+              if (ededup && dedup.get(ededup) === mk) dedup.delete(ededup);
               meta.delete(mk);
             }
           }
@@ -355,13 +377,9 @@ function createMockUpstashFetch(opts?: {
           data.delete(eid);
           const mval = meta.get(eid);
           if (mval) {
-            const sep = mval.indexOf("|");
-            if (sep >= 0) {
-              const esz = Number(mval.slice(0, sep)) || 0;
-              const ededup = mval.slice(sep + 1);
-              curBytes = Math.max(0, curBytes - esz);
-              if (ededup && dedup.get(ededup) === eid) dedup.delete(ededup);
-            }
+            const { sz: esz, dedup: ededup } = parseMetaValue(mval);
+            curBytes = Math.max(0, curBytes - (esz ?? 0));
+            if (ededup && dedup.get(ededup) === eid) dedup.delete(ededup);
             meta.delete(eid);
           }
           return curBytes;
@@ -401,6 +419,7 @@ function createMockUpstashFetch(opts?: {
           const expiresAt = Number(argv[5]);
           const byteSize = Number(argv[6]);
           const maxQueueBytes = Number(argv[7]);
+          const createdAt = Number(argv[8] ?? 0) || 0;
 
           migrateV1IfNeeded(ord, data, exp, dedup, meta, now);
           let curBytes = Number(meta.get("__bytes") ?? "0") || 0;
@@ -432,12 +451,13 @@ function createMockUpstashFetch(opts?: {
           exp.set(id, expiresAt);
           data.set(id, payloadRaw);
           dedup.set(dedupField, id);
-          meta.set(id, `${byteSize}|${dedupField}`);
+          meta.set(id, `${byteSize}|${createdAt}|${dedupField}`);
           meta.set("__bytes", String(curBytes));
           meta.set("__v", "2");
           return ["ok", id];
         }
         if (script.includes("TAG:QUEUE_PEEK")) {
+          if (opts?.stats) opts.stats.peekEvalCalls += 1;
           const ord = getZset(keys[0]);
           const data = getHash(keys[1]);
           const exp = getZset(keys[2]);
@@ -464,20 +484,59 @@ function createMockUpstashFetch(opts?: {
             if (ids.length === 0) break;
             let hitLimit = false;
             for (const id of ids) {
-              const raw = data.get(id);
-              if (!raw) {
-                curBytes = removeQueueId(id, ord, data, exp, dedup, meta, curBytes);
-                continue;
-              }
               const idxRes = ensureRowIndexed(id, ord, data, exp, dedup, meta, now, curBytes);
               curBytes = idxRes.curBytes;
               if (!idxRes.ok || idxRes.lexp === null || idxRes.lexp < now) {
                 curBytes = removeQueueId(id, ord, data, exp, dedup, meta, curBytes);
                 continue;
               }
-              const sz = Buffer.byteLength(raw, "utf8") + id.length + 32;
+              const { sz: msz, dedup: mdedup, createdAt: mcreated } = parseMetaValue(meta.get(id));
+              const estWireSz = msz !== null ? Math.max(0, msz + id.length - 16) : null;
+              if (estWireSz !== null && usedBytes + estWireSz > maxBytes) {
+                if (included === 0 && tombstoneOversized) {
+                  let tFrom = "";
+                  let tMsgId = "";
+                  if (mdedup) {
+                    const col = mdedup.indexOf(":");
+                    if (col >= 0) {
+                      tFrom = mdedup.slice(0, col);
+                      tMsgId = mdedup.slice(col + 1);
+                    }
+                  }
+                  if (tFrom && tMsgId) {
+                    out.push(
+                      id,
+                      JSON.stringify({
+                        from: tFrom,
+                        msg_id: tMsgId,
+                        blocks: [],
+                        created_at: mcreated ?? 0,
+                        expiresAt: idxRes.lexp,
+                        oversized: true,
+                        byte_size: msz,
+                      }),
+                    );
+                    included = 1;
+                    offset += 1;
+                    hitLimit = true;
+                    break;
+                  }
+                } else {
+                  hasMore = "1";
+                  hitLimit = true;
+                  break;
+                }
+              }
+              if (opts?.stats) opts.stats.peekDataBodyReads += 1;
+              const raw = data.get(id);
+              if (!raw) {
+                curBytes = removeQueueId(id, ord, data, exp, dedup, meta, curBytes);
+                continue;
+              }
+              const sz = Math.max(0, Buffer.byteLength(raw, "utf8") + id.length - 16);
               if (usedBytes + sz > maxBytes) {
                 if (included === 0 && tombstoneOversized) {
+                  if (opts?.stats) opts.stats.peekJsonDecodes += 1;
                   const parsed = JSON.parse(raw) as { from?: string; msg_id?: string; created_at?: number };
                   out.push(
                     id,
@@ -488,7 +547,7 @@ function createMockUpstashFetch(opts?: {
                       created_at: parsed.created_at ?? 0,
                       expiresAt: idxRes.lexp,
                       oversized: true,
-                      byte_size: sz,
+                      byte_size: Buffer.byteLength(raw, "utf8"),
                     }),
                   );
                   included = 1;
@@ -1046,5 +1105,76 @@ describe("Vercel Serverless Room Handler + UpstashRedisStore", () => {
         expect(page.messages[0].blocks).toEqual([]);
       }
     }
+  });
+
+  it("NEW6-P1-01: 1,536,000 B 远超限遗留行在 Redis 65,536 / 1,499,999 / 1,500,000 B 同步全程零 dataKey 正文读取、零 JSON 解码且至多 2 次 peek", async () => {
+    const fixedNow = 1_797_400_000_000;
+    const stats = { peekEvalCalls: 0, peekDataBodyReads: 0, peekJsonDecodes: 0 };
+    const store = new UpstashRedisStore({
+      restUrl: "https://redis.huge.local",
+      restToken: "huge-token",
+      keyPrefix: "huge_1536k:",
+      fetchImpl: createMockUpstashFetch({ stats }),
+    });
+    const engine = new RoomEngine({
+      config: parseRoomConfig({
+        ROOM_MODE: "group",
+        ROOM_NAME: "密鸽房间",
+        MAX_MEMBERS: "2",
+        ROOM_SECRET: "rd-huge",
+        SYNC_MAX_BYTES: "1500000",
+      }),
+      store,
+      transports: ["http"],
+      now: () => fixedNow,
+    });
+    for (const u of [alice, bob]) {
+      const ch = await engine.issueChallenge();
+      await engine.join({
+        fingerprint: u.fpr,
+        public_key: u.pub,
+        sig_b64: await sign(u, "pigeon-room-join", ch.nonce),
+        nonce: ch.nonce,
+        secret: "rd-huge",
+      });
+    }
+    const hugeBlocks = Array.from({ length: 96 }, () => "Z".repeat(16_000));
+    const pushed = await store.queuePush(
+      {
+        toFpr: bob.fpr,
+        fromFpr: alice.fpr,
+        msgId: "RD_HUGE_1536K",
+        blocks: hugeBlocks,
+        createdAt: fixedNow,
+        expiresAt: fixedNow + 60_000,
+      },
+      100,
+      fixedNow,
+    );
+    expect(pushed.ok).toBe(true);
+
+    for (const budget of [65_536, 1_499_999]) {
+      stats.peekEvalCalls = 0;
+      stats.peekDataBodyReads = 0;
+      stats.peekJsonDecodes = 0;
+      const page = await engine.sync(bob.fpr, { omitMembers: true, maxBytes: budget });
+      expect(page.messages).toHaveLength(0);
+      expect(page.has_more).toBe(true);
+      expect(stats.peekDataBodyReads).toBe(0);
+      expect(stats.peekJsonDecodes).toBe(0);
+      expect(stats.peekEvalCalls).toBeLessThanOrEqual(2);
+    }
+
+    stats.peekEvalCalls = 0;
+    stats.peekDataBodyReads = 0;
+    stats.peekJsonDecodes = 0;
+    const tombPage = await engine.sync(bob.fpr, { omitMembers: true, maxBytes: 1_500_000 });
+    expect(tombPage.messages).toHaveLength(1);
+    expect(tombPage.messages[0].oversized).toBe(true);
+    expect(tombPage.messages[0].blocks).toEqual([]);
+    expect(tombPage.messages[0].msg_id).toBe("RD_HUGE_1536K");
+    expect(stats.peekDataBodyReads).toBe(0);
+    expect(stats.peekJsonDecodes).toBe(0);
+    expect(stats.peekEvalCalls).toBeLessThanOrEqual(2);
   });
 });

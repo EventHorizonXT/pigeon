@@ -152,29 +152,44 @@ local function cleanupIfEmpty()
   return false
 end
 
+local function parseMetaValue(mval)
+  if not mval then return nil, nil, nil end
+  local sep1 = string.find(mval, '|', 1, true)
+  if not sep1 then return nil, nil, nil end
+  local sz = tonumber(string.sub(mval, 1, sep1 - 1))
+  local rest = string.sub(mval, sep1 + 1)
+  local sep2 = string.find(rest, '|', 1, true)
+  if sep2 then
+    local maybeCreated = tonumber(string.sub(rest, 1, sep2 - 1))
+    if maybeCreated then
+      return sz, string.sub(rest, sep2 + 1), maybeCreated
+    end
+  end
+  return sz, rest, nil
+end
+
 local function removeQueueId(eid, curBytes)
   redis.call('ZREM', ordKey, eid)
   redis.call('ZREM', expKey, eid)
-  local rawBefore = redis.call('HGET', dataKey, eid)
-  redis.call('HDEL', dataKey, eid)
   local mval = redis.call('HGET', metaKey, eid)
   if mval then
-    local sep = string.find(mval, '|', 1, true)
-    if sep then
-      local esz = tonumber(string.sub(mval, 1, sep - 1)) or 0
-      local ededup = string.sub(mval, sep + 1)
-      curBytes = math.max(0, curBytes - esz)
-      if ededup ~= '' and redis.call('HGET', dedupKey, ededup) == eid then
-        redis.call('HDEL', dedupKey, ededup)
-      end
+    local esz, ededup = parseMetaValue(mval)
+    curBytes = math.max(0, curBytes - (esz or 0))
+    if ededup and ededup ~= '' and redis.call('HGET', dedupKey, ededup) == eid then
+      redis.call('HDEL', dedupKey, ededup)
     end
     redis.call('HDEL', metaKey, eid)
-  elseif rawBefore then
-    local okDec, parsed = pcall(cjson.decode, rawBefore)
-    if okDec and type(parsed) == 'table' then
-      local ededup = tostring(parsed.from or '') .. ':' .. tostring(parsed.msg_id or '')
-      if ededup ~= ':' and redis.call('HGET', dedupKey, ededup) == eid then
-        redis.call('HDEL', dedupKey, ededup)
+    redis.call('HDEL', dataKey, eid)
+  else
+    local rawBefore = redis.call('HGET', dataKey, eid)
+    redis.call('HDEL', dataKey, eid)
+    if rawBefore then
+      local okDec, parsed = pcall(cjson.decode, rawBefore)
+      if okDec and type(parsed) == 'table' then
+        local ededup = tostring(parsed.from or '') .. ':' .. tostring(parsed.msg_id or '')
+        if ededup ~= ':' and redis.call('HGET', dedupKey, ededup) == eid then
+          redis.call('HDEL', dedupKey, ededup)
+        end
       end
     end
   end
@@ -207,6 +222,7 @@ local function ensureRowIndexed(lid, nowOrNil, curBytes)
     return nil, curBytes, false
   end
   local lsz = #lraw
+  local lcreated = tonumber(parsed.created_at) or 0
   local ldedup = tostring(parsed.from or '') .. ':' .. tostring(parsed.msg_id or '')
   redis.call('ZADD', expKey, lexp, lid)
   if ldedup ~= ':' then
@@ -215,7 +231,7 @@ local function ensureRowIndexed(lid, nowOrNil, curBytes)
   if redis.call('HEXISTS', metaKey, lid) == 0 then
     curBytes = curBytes + lsz
   end
-  redis.call('HSET', metaKey, lid, tostring(lsz) .. '|' .. ldedup)
+  redis.call('HSET', metaKey, lid, tostring(lsz) .. '|' .. tostring(lcreated) .. '|' .. ldedup)
   return lexp, curBytes, true
 end
 
@@ -270,12 +286,9 @@ local function reconcileQueue(nowOrNil)
     if mk ~= '__bytes' and mk ~= '__v' and (not redis.call('ZSCORE', ordKey, mk)) then
       local mval = redis.call('HGET', metaKey, mk)
       if mval then
-        local sep = string.find(mval, '|', 1, true)
-        if sep then
-          local ededup = string.sub(mval, sep + 1)
-          if ededup ~= '' and redis.call('HGET', dedupKey, ededup) == mk then
-            redis.call('HDEL', dedupKey, ededup)
-          end
+        local _, ededup = parseMetaValue(mval)
+        if ededup and ededup ~= '' and redis.call('HGET', dedupKey, ededup) == mk then
+          redis.call('HDEL', dedupKey, ededup)
         end
       end
       redis.call('HDEL', metaKey, mk)
@@ -308,13 +321,14 @@ local function reconcileQueue(nowOrNil)
           removeQueueId(lid, 0)
         else
           local lsz = #lraw
+          local lcreated = tonumber(parsed.created_at) or 0
           local ldedup = tostring(parsed.from or '') .. ':' .. tostring(parsed.msg_id or '')
           curBytes = curBytes + lsz
           redis.call('ZADD', expKey, lexp, lid)
           if ldedup ~= ':' then
             redis.call('HSET', dedupKey, ldedup, lid)
           end
-          redis.call('HSET', metaKey, lid, tostring(lsz) .. '|' .. ldedup)
+          redis.call('HSET', metaKey, lid, tostring(lsz) .. '|' .. tostring(lcreated) .. '|' .. ldedup)
         end
       end
     end
@@ -348,6 +362,7 @@ local ttlMs = tonumber(ARGV[5])
 local expiresAt = tonumber(ARGV[6])
 local byteSize = tonumber(ARGV[7])
 local maxQueueBytes = tonumber(ARGV[8])
+local createdAt = tonumber(ARGV[9]) or 0
 
 ${LUA_QUEUE_COMMON_HELPERS}
 
@@ -396,7 +411,7 @@ redis.call('ZADD', ordKey, seq, id)
 redis.call('ZADD', expKey, expiresAt, id)
 redis.call('HSET', dataKey, id, payloadRaw)
 redis.call('HSET', dedupKey, dedupField, id)
-redis.call('HSET', metaKey, id, tostring(byteSize) .. '|' .. dedupField, '__bytes', tostring(curBytes), '__v', '2')
+redis.call('HSET', metaKey, id, tostring(byteSize) .. '|' .. tostring(createdAt) .. '|' .. dedupField, '__bytes', tostring(curBytes), '__v', '2')
 syncQueueTtl(ttlMs)
 return {'ok', id}
 `;
@@ -446,16 +461,53 @@ for round = 1, 100 do
   local hitLimit = false
   for i = 1, #ids do
     local id = ids[i]
-    local raw = redis.call('HGET', dataKey, id)
-    if not raw then
+    local iexp, nextB, okRow = ensureRowIndexed(id, now, curBytes)
+    curBytes = nextB
+    if not okRow or not iexp or iexp < now then
       curBytes = removeQueueId(id, curBytes)
     else
-      local iexp, nextB, okRow = ensureRowIndexed(id, now, curBytes)
-      curBytes = nextB
-      if not okRow or not iexp or iexp < now then
+      -- NEW6-P1-01: 先凭轻量 metaKey 评估字节预算，超预算（尤其历史超大行）直接跳过或用元数据拼装墓碑，
+      -- 避免先 HGET dataKey 将 1.5MB+ 正文载入 Redis Lua 或 cjson.decode 全量分块！
+      local mval = redis.call('HGET', metaKey, id)
+      local msz, mdedup, mcreated = parseMetaValue(mval)
+      local estWireSz = msz and math.max(0, msz + #id - 16) or nil
+      if estWireSz and (usedBytes + estWireSz) > maxBytes then
+        if included == 0 and tombstoneOversized then
+          local tFrom, tMsgId = '', ''
+          if mdedup then
+            local col = string.find(mdedup, ':', 1, true)
+            if col then
+              tFrom = string.sub(mdedup, 1, col - 1)
+              tMsgId = string.sub(mdedup, col + 1)
+            end
+          end
+          if tFrom ~= '' and tMsgId ~= '' then
+            local tomb = cjson.encode({
+              from = tFrom,
+              msg_id = tMsgId,
+              created_at = mcreated or 0,
+              expiresAt = iexp,
+              oversized = true,
+              byte_size = msz,
+            })
+            table.insert(out, id)
+            table.insert(out, tomb)
+            included = 1
+            offset = offset + 1
+            hitLimit = true
+            break
+          end
+        else
+          hasMore = '1'
+          hitLimit = true
+          break
+        end
+      end
+      local raw = redis.call('HGET', dataKey, id)
+      if not raw then
         curBytes = removeQueueId(id, curBytes)
       else
-        local sz = #raw + #id + 32
+        local sz = math.max(0, #raw + #id - 16)
         if (usedBytes + sz) > maxBytes then
           if included == 0 and tombstoneOversized then
             local okDec, parsed = pcall(cjson.decode, raw)
@@ -466,7 +518,7 @@ for round = 1, 100 do
                 created_at = parsed.created_at or 0,
                 expiresAt = iexp,
                 oversized = true,
-                byte_size = sz,
+                byte_size = #raw,
               })
               table.insert(out, id)
               table.insert(out, tomb)
@@ -802,6 +854,7 @@ export class UpstashRedisStore implements RoomStore {
       String(msg.expiresAt),
       String(byteSize),
       String(maxQueueBytes),
+      String(msg.createdAt),
     ]);
     const status = Array.isArray(reply) ? reply[0] : "full";
     const id = Array.isArray(reply) ? reply[1] : "";

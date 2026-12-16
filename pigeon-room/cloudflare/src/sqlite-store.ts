@@ -361,157 +361,158 @@ export class DurableObjectSqliteStore implements RoomStore {
       return nextRows.length > 0;
     };
 
-    // P0-12 & P1-20: 严禁无界 SELECT + toArray() 整表加载到 128 MB DO 堆内存，也绝不放行超出 maxBytes 的首条消息；
-    // 优先使用 keyset 分页流式游标（0 次 toArray），若运行时缺失 Symbol.iterator 则退化为“轻量元数据分页 + 按主键按需取体”。
-    type QueueRow = {
+    // P0-12, P1-20 & NEW6-P1-01:
+    // 严格先读轻量元数据（id, from_fpr, msg_id, byte_size, created_at），绝不在过滤预算前投影或解析大体积 blocks 正文！
+    // - 远超限行（含 1,536,000 B 遗留行）：在元数据阶段即可精确判定跳过或直接拼出紧凑墓碑，0 次 blocks 列读取、0 次 JSON.parse；
+    // - 可装入预算的行：仅按主键单行读取 blocks 并解析；
+    // - 优先使用 keyset 流式游标（0 次 toArray），缺失 Symbol.iterator 时退化为轻量元数据分页 + 按主键单行取体。
+    type QueueMetaRow = {
       id: number;
       from_fpr: string;
       msg_id: string;
-      blocks: string;
       byte_size: number;
       created_at: number;
     };
 
-    const firstCursor = this.sql.exec<QueueRow>(
-      "SELECT id, from_fpr, msg_id, blocks, byte_size, created_at FROM queue WHERE to_fpr = ? AND expires_at >= ? AND id > ? ORDER BY id ASC LIMIT ?",
+    const exactWireBytesFromMeta = (r: QueueMetaRow): number | null => {
+      const bSz = Number(r.byte_size ?? 0);
+      if (!Number.isFinite(bSz) || bSz <= 0) return null;
+      const idLen = String(Number(r.id)).length;
+      const fromJsonLen = encoder.encode(JSON.stringify(r.from_fpr)).byteLength;
+      const msgIdJsonLen = encoder.encode(JSON.stringify(r.msg_id)).byteLength;
+      const createdLen = String(Number(r.created_at)).length;
+      // {"queue_id":"<id>","from":<fromJson>,"msg_id":<msgIdJson>,"blocks":<blocks>,"created_at":<created>}
+      // 固定键名与标点 = 57 bytes
+      return bSz + 57 + idLen + fromJsonLen + msgIdJsonLen + createdLen;
+    };
+
+    const firstMetaCursor = this.sql.exec<QueueMetaRow>(
+      "SELECT id, from_fpr, msg_id, byte_size, created_at FROM queue WHERE to_fpr = ? AND expires_at >= ? AND id > ? ORDER BY id ASC LIMIT ?",
       toFpr,
       now,
       lastId,
       BATCH_LIMIT,
     );
 
-    if (typeof firstCursor[Symbol.iterator] === "function") {
-      let curCursor: Iterable<QueueRow> = firstCursor as Iterable<QueueRow>;
+    const useIterable = typeof firstMetaCursor[Symbol.iterator] === "function";
+    const fetchBlocksById = (rowId: number): string | null => {
+      if (useIterable) {
+        try {
+          const row = this.sql
+            .exec<{ blocks: string }>("SELECT blocks FROM queue WHERE id = ? AND to_fpr = ?", rowId, toFpr)
+            .one();
+          return typeof row?.blocks === "string" ? row.blocks : null;
+        } catch {
+          return null;
+        }
+      }
+      const rows = this.sql
+        .exec<{ blocks: string }>("SELECT blocks FROM queue WHERE id = ? AND to_fpr = ?", rowId, toFpr)
+        .toArray();
+      return rows.length > 0 && typeof rows[0].blocks === "string" ? rows[0].blocks : null;
+    };
+
+    const processMetaRow = (r: QueueMetaRow): "continue" | "stop" => {
+      const rowId = Number(r.id);
+      const metaSz = exactWireBytesFromMeta(r);
+      if (metaSz !== null && usedBytes + metaSz > maxBytes) {
+        if (messages.length === 0 && tombstoneOversized) {
+          messages.push({
+            queue_id: String(rowId),
+            from: r.from_fpr,
+            msg_id: r.msg_id,
+            blocks: [],
+            created_at: Number(r.created_at),
+            oversized: true,
+            byte_size: metaSz,
+          });
+          hasMore = hasRowsAfter(rowId);
+        } else {
+          hasMore = true;
+        }
+        return "stop";
+      }
+
+      const rawBlocks = fetchBlocksById(rowId);
+      if (rawBlocks === null) {
+        lastId = rowId;
+        return "continue";
+      }
+      const wire: WireMessage = {
+        queue_id: String(rowId),
+        from: r.from_fpr,
+        msg_id: r.msg_id,
+        blocks: safeParseBlocks(rawBlocks),
+        created_at: Number(r.created_at),
+      };
+      const sz = encoder.encode(JSON.stringify(wire)).byteLength;
+      if (usedBytes + sz > maxBytes) {
+        if (messages.length === 0 && tombstoneOversized) {
+          messages.push({
+            queue_id: String(rowId),
+            from: r.from_fpr,
+            msg_id: r.msg_id,
+            blocks: [],
+            created_at: Number(r.created_at),
+            oversized: true,
+            byte_size: sz,
+          });
+          hasMore = hasRowsAfter(rowId);
+        } else {
+          hasMore = true;
+        }
+        return "stop";
+      }
+      messages.push(wire);
+      usedBytes += sz;
+      lastId = rowId;
+      return "continue";
+    };
+
+    if (useIterable) {
+      let curCursor: Iterable<QueueMetaRow> = firstMetaCursor as Iterable<QueueMetaRow>;
       while (true) {
         let fetchedInBatch = 0;
         let stoppedEarly = false;
         for (const r of curCursor) {
           fetchedInBatch += 1;
-          const rowId = Number(r.id);
-          const approxSz = Number(r.byte_size ?? 0) + 128;
-          if (messages.length > 0 && usedBytes + approxSz > maxBytes) {
-            hasMore = true;
+          if (processMetaRow(r) === "stop") {
             stoppedEarly = true;
             break;
           }
-          if (messages.length === 0 && approxSz > maxBytes && !tombstoneOversized) {
-            hasMore = true;
-            stoppedEarly = true;
-            break;
-          }
-          const wire: WireMessage = {
-            queue_id: String(rowId),
-            from: r.from_fpr,
-            msg_id: r.msg_id,
-            blocks: safeParseBlocks(r.blocks),
-            created_at: Number(r.created_at),
-          };
-          const sz = encoder.encode(JSON.stringify(wire)).byteLength;
-          if (usedBytes + sz > maxBytes) {
-            if (messages.length === 0 && tombstoneOversized) {
-              messages.push({
-                queue_id: String(rowId),
-                from: r.from_fpr,
-                msg_id: r.msg_id,
-                blocks: [],
-                created_at: Number(r.created_at),
-                oversized: true,
-                byte_size: sz,
-              });
-              hasMore = hasRowsAfter(rowId);
-            } else {
-              hasMore = true;
-            }
-            stoppedEarly = true;
-            break;
-          }
-          messages.push(wire);
-          usedBytes += sz;
-          lastId = rowId;
         }
         if (stoppedEarly || fetchedInBatch < BATCH_LIMIT) break;
-        curCursor = this.sql.exec<QueueRow>(
-          "SELECT id, from_fpr, msg_id, blocks, byte_size, created_at FROM queue WHERE to_fpr = ? AND expires_at >= ? AND id > ? ORDER BY id ASC LIMIT ?",
+        curCursor = this.sql.exec<QueueMetaRow>(
+          "SELECT id, from_fpr, msg_id, byte_size, created_at FROM queue WHERE to_fpr = ? AND expires_at >= ? AND id > ? ORDER BY id ASC LIMIT ?",
           toFpr,
           now,
           lastId,
           BATCH_LIMIT,
-        ) as Iterable<QueueRow>;
+        ) as Iterable<QueueMetaRow>;
       }
       return { messages, hasMore };
     }
 
-    // 降级路径（无 Symbol.iterator）：绝不调用 firstCursor.toArray()，仅分页读取轻量 (id, byte_size) 后按主键单行取体
-    while (true) {
-      const metaRows = this.sql
-        .exec<{ id: number; byte_size: number }>(
-          "SELECT id, byte_size FROM queue WHERE to_fpr = ? AND expires_at >= ? AND id > ? ORDER BY id ASC LIMIT ?",
+    // 降级路径（无 Symbol.iterator）：复用同一轻量元数据分页 + 按主键按需取体逻辑
+    let metaRows = firstMetaCursor.toArray();
+    while (metaRows.length > 0) {
+      let stoppedEarly = false;
+      for (const r of metaRows) {
+        if (processMetaRow(r) === "stop") {
+          stoppedEarly = true;
+          break;
+        }
+      }
+      if (stoppedEarly || metaRows.length < BATCH_LIMIT) break;
+      metaRows = this.sql
+        .exec<QueueMetaRow>(
+          "SELECT id, from_fpr, msg_id, byte_size, created_at FROM queue WHERE to_fpr = ? AND expires_at >= ? AND id > ? ORDER BY id ASC LIMIT ?",
           toFpr,
           now,
           lastId,
           BATCH_LIMIT,
         )
         .toArray();
-      if (metaRows.length === 0) break;
-      let stoppedEarly = false;
-      for (const m of metaRows) {
-        const rowId = Number(m.id);
-        const approxSz = Number(m.byte_size ?? 0) + 128;
-        if (messages.length > 0 && usedBytes + approxSz > maxBytes) {
-          hasMore = true;
-          stoppedEarly = true;
-          break;
-        }
-        if (messages.length === 0 && approxSz > maxBytes && !tombstoneOversized) {
-          hasMore = true;
-          stoppedEarly = true;
-          break;
-        }
-        const rows = this.sql
-          .exec<{
-            id: number;
-            from_fpr: string;
-            msg_id: string;
-            blocks: string;
-            created_at: number;
-          }>("SELECT id, from_fpr, msg_id, blocks, created_at FROM queue WHERE id = ? AND to_fpr = ?", rowId, toFpr)
-          .toArray();
-        if (rows.length === 0) {
-          lastId = rowId;
-          continue;
-        }
-        const r = rows[0];
-        const wire: WireMessage = {
-          queue_id: String(rowId),
-          from: r.from_fpr,
-          msg_id: r.msg_id,
-          blocks: safeParseBlocks(r.blocks),
-          created_at: Number(r.created_at),
-        };
-        const sz = encoder.encode(JSON.stringify(wire)).byteLength;
-        if (usedBytes + sz > maxBytes) {
-          if (messages.length === 0 && tombstoneOversized) {
-            messages.push({
-              queue_id: String(rowId),
-              from: r.from_fpr,
-              msg_id: r.msg_id,
-              blocks: [],
-              created_at: Number(r.created_at),
-              oversized: true,
-              byte_size: sz,
-            });
-            hasMore = hasRowsAfter(rowId);
-          } else {
-            hasMore = true;
-          }
-          stoppedEarly = true;
-          break;
-        }
-        messages.push(wire);
-        usedBytes += sz;
-        lastId = rowId;
-      }
-      if (stoppedEarly || metaRows.length < BATCH_LIMIT) break;
     }
     return { messages, hasMore };
   }

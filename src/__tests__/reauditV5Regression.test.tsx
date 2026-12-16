@@ -28,7 +28,8 @@ vi.mock("@tauri-apps/plugin-dialog", () => ({
 
 import * as pgp from "../lib/pgp";
 import { sha256 } from "../lib/pq";
-import { b64, toHex } from "../lib/bundle";
+import { b64, toHex, unprotectKeyring } from "../lib/bundle";
+import { deriveLocalDek, encryptLocalString } from "../lib/localCrypto";
 import { splitMessage, randomMsgId } from "../lib/envelope";
 import {
   FILE_CHUNK_SIZE,
@@ -608,5 +609,432 @@ describe("Pigeon Round-5 专项对抗回归（NEW5-P0-01 / P0-03 / P1-01 / P1-02
     expect(ui.getStore().unlocked).toBe(false);
     expect(pgp.isUnlocked()).toBe(false);
     ui.unmount();
+  });
+
+  it("NEW6-P0-01: 旧版合并行（单条 ooo_<key> 同时含文件 B1 与文件 A0）升级后，完成 A 绝不丢失 B1（含拆分成功与拆分失败双路径及跨重启）", async () => {
+    for (const failUnlockSplit of [false, true]) {
+      activeMock = createMockTauriDb();
+      invokeInterceptor = null;
+      localStorage.clear();
+      sessionStorage.clear();
+      pgp.lockIdentity();
+      globalThis.WebSocket = FakeRelayWebSocket as unknown as typeof WebSocket;
+
+      const bob = await makePeer("BobLegacyCombined");
+      const ui1 = renderStore();
+      await waitFor(() => expect(ui1.getStore().ready).toBe(true));
+      await act(async () => {
+        await ui1.getStore().createIdentity({ name: "Alice", email: "a@comb.test", passphrase: "CombPass#1", curve: "curve25519" });
+      });
+      const myId = ui1.getStore().identity!;
+      const bobContact = await act(async () => ui1.getStore().addContactFromKey(bob.pub, "Bob"));
+      const bobCid = bobContact.id;
+
+      // 从当前身份的受保护 PQ 密钥环派生同一 localDek，模拟 3b059aa 旧写端落盘的单条合并 ooo_<oooKey> 行
+      const kr = await unprotectKeyring(activeMock.db.identity!.pqKeys!, "CombPass#1");
+      const dek = deriveLocalDek(kr);
+
+      const sharedFileId = generateFileId();
+      const bytesA = new Uint8Array(64).fill(0x61);
+      const bytesB = new Uint8Array(FILE_CHUNK_SIZE + 64).fill(0x62);
+      const shaA = toHex(sha256(bytesA));
+      const shaB = toHex(sha256(bytesB));
+      const keyA = generateFileKey();
+      const keyB = generateFileKey();
+      const sidA = deriveLocalStorageId(bob.fpr, sharedFileId, { conversationKey: `c:${bobCid}`, manifestSha256: shaA });
+      const sidB = deriveLocalStorageId(bob.fpr, sharedFileId, { conversationKey: `c:${bobCid}`, manifestSha256: shaB });
+      const oooKey = deriveLocalStorageId(bob.fpr, sharedFileId, { conversationKey: `c:${bobCid}` });
+
+      const encA0 = encryptFileChunk({ fileKey: keyA, fileId: sharedFileId, idx: 0, totalChunks: 1, fileSha256: shaA, plaintext: bytesA });
+      const encB0 = encryptFileChunk({
+        fileKey: keyB,
+        fileId: sharedFileId,
+        idx: 0,
+        totalChunks: 2,
+        fileSha256: shaB,
+        plaintext: bytesB.subarray(0, FILE_CHUNK_SIZE),
+      });
+      const encB1 = encryptFileChunk({
+        fileKey: keyB,
+        fileId: sharedFileId,
+        idx: 1,
+        totalChunks: 2,
+        fileSha256: shaB,
+        plaintext: bytesB.subarray(FILE_CHUNK_SIZE),
+      });
+
+      const chunkA0: FileChunkPayload = { kind: "pigeon-file-chunk", v: 1, fileId: sharedFileId, idx: 0, totalChunks: 1, ...encA0 };
+      const chunkB0: FileChunkPayload = { kind: "pigeon-file-chunk", v: 1, fileId: sharedFileId, idx: 0, totalChunks: 2, ...encB0 };
+      const chunkB1: FileChunkPayload = { kind: "pigeon-file-chunk", v: 1, fileId: sharedFileId, idx: 1, totalChunks: 2, ...encB1 };
+
+      // 注入旧版单条合并行 { oooKey, chunks: [B1, A0] }
+      activeMock.db.fileTransfers.set(`ooo_${oooKey}`, {
+        storageId: `ooo_${oooKey}`,
+        fileId: sharedFileId,
+        senderFpr: bob.fpr,
+        direction: "in",
+        contactId: bobCid,
+        groupId: null,
+        status: "pending-ooo",
+        verified: false,
+        payload: encryptLocalString(dek, JSON.stringify({ oooKey, chunks: [chunkB1, chunkA0] }), "file-transfer"),
+        updatedAt: Date.now(),
+      });
+
+      // 模拟关机重启升级到当前版本
+      act(() => ui1.getStore().lock());
+      ui1.unmount();
+
+      if (failUnlockSplit) {
+        // 路径 2：解锁期拆分写失败 -> 验证 Layer 2 在 A 终验/排空时先独立重写 B1 再删旧合并行！
+        invokeInterceptor = async (cmd, args, next) => {
+          if (cmd === "file_transfer_upsert" && String((args?.transfer as { storageId?: string } | undefined)?.storageId ?? "").startsWith("ooo_")) {
+            throw new Error("模拟解锁期拆分写入瞬时失败");
+          }
+          return next(cmd, args);
+        };
+      }
+
+      const ui2 = renderStore();
+      await waitFor(() => expect(ui2.getStore().ready).toBe(true));
+      await act(async () => {
+        await ui2.getStore().unlock("CombPass#1");
+      });
+      invokeInterceptor = null;
+
+      if (!failUnlockSplit) {
+        // 路径 1：解锁即已自动拆分为 2 条独立加密行，旧合并行已清除
+        expect(activeMock.db.fileTransfers.has(`ooo_${oooKey}`)).toBe(false);
+        expect([...activeMock.db.fileTransfers.keys()].filter((k) => k.startsWith("ooo_"))).toHaveLength(2);
+      } else {
+        // 路径 2：拆分失败时旧合并行原样保留
+        expect(activeMock.db.fileTransfers.has(`ooo_${oooKey}`)).toBe(true);
+      }
+
+      const msgManifestA = await sealControlForRelayDm(bob, myId.fingerprint, myId.publicKey, {
+        kind: "pigeon-file-manifest",
+        v: 1,
+        fileId: sharedFileId,
+        name: "legacy-a.bin",
+        mime: "application/octet-stream",
+        size: bytesA.byteLength,
+        sha256: shaA,
+        chunkSize: FILE_CHUNK_SIZE,
+        totalChunks: 1,
+        fileKeyB64: b64(keyA),
+      });
+      const msgManifestB = await sealControlForRelayDm(bob, myId.fingerprint, myId.publicKey, {
+        kind: "pigeon-file-manifest",
+        v: 1,
+        fileId: sharedFileId,
+        name: "legacy-b.bin",
+        mime: "application/octet-stream",
+        size: bytesB.byteLength,
+        sha256: shaB,
+        chunkSize: FILE_CHUNK_SIZE,
+        totalChunks: 2,
+        fileKeyB64: b64(keyB),
+      });
+      const msgChunkB0 = await sealControlForRelayDm(bob, myId.fingerprint, myId.publicKey, chunkB0);
+
+      // 投递 A 清单 -> A 消费 A0 并终验通过，但 B1 必须以独立行完好留存！
+      await act(async () => {
+        await ui2.getStore().receivePaste(msgManifestA.text, bobCid);
+      });
+      await waitFor(() => expect(activeMock.db.attVerified.has(sidA)).toBe(true));
+      const survivingOoo = [...activeMock.db.fileTransfers.keys()].filter((k) => k.startsWith("ooo_"));
+      expect(survivingOoo).toHaveLength(1);
+      expect(survivingOoo[0]).not.toBe(`ooo_${oooKey}`);
+
+      // 在 A 完成与 B 清单到达之间再经历一次完整锁屏重启！
+      act(() => ui2.getStore().lock());
+      ui2.unmount();
+
+      const ui3 = renderStore();
+      await waitFor(() => expect(ui3.getStore().ready).toBe(true));
+      await act(async () => {
+        await ui3.getStore().unlock("CombPass#1");
+      });
+      await act(async () => {
+        await ui3.getStore().receivePaste(msgManifestB.text, bobCid);
+        await ui3.getStore().receivePaste(msgChunkB0.text, bobCid);
+      });
+      await waitFor(() => expect(activeMock.db.attVerified.has(sidB)).toBe(true));
+      expect(activeMock.db.attVerified.has(sidA)).toBe(true);
+      expect([...activeMock.db.fileTransfers.keys()].filter((k) => k.startsWith("ooo_"))).toHaveLength(0);
+      expect(activeMock.db.fileTransfers.size).toBe(0);
+      ui3.unmount();
+    }
+  });
+
+  it("NEW6-P1-02: 清单恢复路径若 messages_list 读库失败，严禁写入 msgId=0 或误发 ACK 导致文件消息隐身", async () => {
+    globalThis.WebSocket = FakeRelayWebSocket as unknown as typeof WebSocket;
+
+    const bob = await makePeer("BobDescRead");
+    const ui = renderStore();
+    await waitFor(() => expect(ui.getStore().ready).toBe(true));
+    await act(async () => {
+      await ui.getStore().createIdentity({ name: "Alice", email: "a@desc.test", passphrase: "DescPass#1", curve: "curve25519" });
+    });
+    const myId = ui.getStore().identity!;
+    const bobContact = await act(async () => ui.getStore().addContactFromKey(bob.pub, "Bob"));
+    const bobCid = bobContact.id;
+
+    await act(async () => {
+      await ui.getStore().connectRelay("ws://localhost:8787");
+    });
+    await waitFor(() => expect(ui.getStore().relayStatus).toBe("online"));
+    const ws = FakeRelayWebSocket.latest!;
+
+    const fileId = generateFileId();
+    const bytes = new Uint8Array(64).fill(0x77);
+    const sha = toHex(sha256(bytes));
+    const fileKey = generateFileKey();
+    const sid = deriveLocalStorageId(bob.fpr, fileId, { conversationKey: `c:${bobCid}`, manifestSha256: sha });
+    const enc0 = encryptFileChunk({ fileKey, fileId, idx: 0, totalChunks: 1, fileSha256: sha, plaintext: bytes });
+    const msgManifest = await sealControlForRelayDm(bob, myId.fingerprint, myId.publicKey, {
+      kind: "pigeon-file-manifest",
+      v: 1,
+      fileId,
+      name: "desc-read.bin",
+      mime: "application/octet-stream",
+      size: bytes.byteLength,
+      sha256: sha,
+      chunkSize: FILE_CHUNK_SIZE,
+      totalChunks: 1,
+      fileKeyB64: b64(fileKey),
+    });
+    const msgChunk = await sealControlForRelayDm(bob, myId.fingerprint, myId.publicKey, {
+      kind: "pigeon-file-chunk",
+      v: 1,
+      fileId,
+      idx: 0,
+      totalChunks: 1,
+      ...enc0,
+    });
+
+    let upsertCalls = 0;
+    let failMsgListOnce = false;
+    let msgListFailures = 0;
+    invokeInterceptor = async (cmd, args, next) => {
+      if (cmd === "file_transfer_upsert") {
+        upsertCalls += 1;
+        if (upsertCalls === 2 || upsertCalls === 3) {
+          throw new Error("工作区代次已变更，拒绝过时写入");
+        }
+      }
+      if (cmd === "messages_list" && failMsgListOnce) {
+        failMsgListOnce = false;
+        msgListFailures += 1;
+        throw new Error("模拟恢复读取 messages_list 瞬时故障");
+      }
+      return next(cmd, args);
+    };
+
+    // 第 1、2 次均被代次冲突拒绝（0 ACK）
+    await act(async () => {
+      ws.emit({ type: "message", from: bob.fpr, group_id: null, msg_id: msgManifest.msgId, blocks: msgManifest.blocks, queue_id: 101 });
+    });
+    await waitFor(() => expect(upsertCalls).toBe(2), { timeout: 4000 });
+    await act(async () => {
+      ws.emit({ type: "message", from: bob.fpr, group_id: null, msg_id: msgManifest.msgId, blocks: msgManifest.blocks, queue_id: 101 });
+    });
+    await waitFor(() => expect(upsertCalls).toBe(3), { timeout: 4000 });
+    expect(ws.ackedIds).toEqual([]);
+
+    // 第 3 次放行 upsert 但注入 messages_list 读失败：严禁 ACK 101，且不发布孤儿接收态！
+    failMsgListOnce = true;
+    await act(async () => {
+      ws.emit({ type: "message", from: bob.fpr, group_id: null, msg_id: msgManifest.msgId, blocks: msgManifest.blocks, queue_id: 101 });
+    });
+    await waitFor(() => expect(msgListFailures).toBe(1), { timeout: 4000 });
+    await new Promise((r) => setTimeout(r, 80));
+    expect(ws.ackedIds).toEqual([]);
+    expect((ui.getStore().messages[String(bobCid)] ?? []).length).toBe(0);
+    expect(ui.getStore().fileTransfers[sid]).toBeUndefined();
+
+    // 第 4 次读库正常：立刻恢复可见消息与接收态并 ACK 101，随后分片 102 完成校验并 ACK 102！
+    invokeInterceptor = null;
+    await act(async () => {
+      ws.emit({ type: "message", from: bob.fpr, group_id: null, msg_id: msgManifest.msgId, blocks: msgManifest.blocks, queue_id: 101 });
+    });
+    await waitFor(() => expect(ws.ackedIds).toContain(101));
+    expect((ui.getStore().messages[String(bobCid)] ?? []).length).toBe(1);
+
+    await act(async () => {
+      ws.emit({ type: "message", from: bob.fpr, group_id: null, msg_id: msgChunk.msgId, blocks: msgChunk.blocks, queue_id: 102 });
+    });
+    await waitFor(() => expect(activeMock.db.attVerified.has(sid)).toBe(true));
+    await waitFor(() => expect(ws.ackedIds).toContain(102));
+    expect((ui.getStore().messages[String(bobCid)] ?? []).length).toBe(1);
+    ui.unmount();
+  });
+
+  it("NEW6-P1-03 & NEW6-P2-01: 在线直投末片终验失败后重试必须重入终验而不误发 ACK；重启后晚到重复分片零 OOO 残留且不误伤同 fileId 其他文件", async () => {
+    globalThis.WebSocket = FakeRelayWebSocket as unknown as typeof WebSocket;
+
+    const bob = await makePeer("BobDirectRetry");
+    const ui = renderStore();
+    await waitFor(() => expect(ui.getStore().ready).toBe(true));
+    await act(async () => {
+      await ui.getStore().createIdentity({ name: "Alice", email: "a@direct.test", passphrase: "DirectPass#1", curve: "curve25519" });
+    });
+    const myId = ui.getStore().identity!;
+    const bobContact = await act(async () => ui.getStore().addContactFromKey(bob.pub, "Bob"));
+    const bobCid = bobContact.id;
+
+    await act(async () => {
+      await ui.getStore().connectRelay("ws://localhost:8787");
+    });
+    await waitFor(() => expect(ui.getStore().relayStatus).toBe("online"));
+    const ws = FakeRelayWebSocket.latest!;
+
+    const sharedFileId = generateFileId();
+    const bytesA = new Uint8Array(64).fill(0x51);
+    const bytesB = new Uint8Array(64).fill(0x52);
+    const shaA = toHex(sha256(bytesA));
+    const shaB = toHex(sha256(bytesB));
+    const keyA = generateFileKey();
+    const keyB = generateFileKey();
+    const sidA = deriveLocalStorageId(bob.fpr, sharedFileId, { conversationKey: `c:${bobCid}`, manifestSha256: shaA });
+    const sidB = deriveLocalStorageId(bob.fpr, sharedFileId, { conversationKey: `c:${bobCid}`, manifestSha256: shaB });
+    const encA0 = encryptFileChunk({ fileKey: keyA, fileId: sharedFileId, idx: 0, totalChunks: 1, fileSha256: shaA, plaintext: bytesA });
+    const encB0 = encryptFileChunk({ fileKey: keyB, fileId: sharedFileId, idx: 0, totalChunks: 1, fileSha256: shaB, plaintext: bytesB });
+
+    const msgManifestA = await sealControlForRelayDm(bob, myId.fingerprint, myId.publicKey, {
+      kind: "pigeon-file-manifest",
+      v: 1,
+      fileId: sharedFileId,
+      name: "direct-a.bin",
+      mime: "application/octet-stream",
+      size: bytesA.byteLength,
+      sha256: shaA,
+      chunkSize: FILE_CHUNK_SIZE,
+      totalChunks: 1,
+      fileKeyB64: b64(keyA),
+    });
+    const msgChunkA = await sealControlForRelayDm(bob, myId.fingerprint, myId.publicKey, {
+      kind: "pigeon-file-chunk",
+      v: 1,
+      fileId: sharedFileId,
+      idx: 0,
+      totalChunks: 1,
+      ...encA0,
+    });
+    const msgChunkB = await sealControlForRelayDm(bob, myId.fingerprint, myId.publicKey, {
+      kind: "pigeon-file-chunk",
+      v: 1,
+      fileId: sharedFileId,
+      idx: 0,
+      totalChunks: 1,
+      ...encB0,
+    });
+    const msgManifestB = await sealControlForRelayDm(bob, myId.fingerprint, myId.publicKey, {
+      kind: "pigeon-file-manifest",
+      v: 1,
+      fileId: sharedFileId,
+      name: "direct-b.bin",
+      mime: "application/octet-stream",
+      size: bytesB.byteLength,
+      sha256: shaB,
+      chunkSize: FILE_CHUNK_SIZE,
+      totalChunks: 1,
+      fileKeyB64: b64(keyB),
+    });
+
+    // 1. 先投递清单 A（ACK 1）
+    await act(async () => {
+      ws.emit({ type: "message", from: bob.fpr, group_id: null, msg_id: msgManifestA.msgId, blocks: msgManifestA.blocks, queue_id: 1 });
+    });
+    await waitFor(() => expect(ws.ackedIds).toEqual([1]));
+
+    // 2. 在线直投末片 A0，连续两次注入 attachment_mark_verified 失败：
+    //    首次和第二次重试都绝不可误发 ACK 2，状态维持 error 且持久化日志完整留存！
+    let markAttempts = 0;
+    let failMark = true;
+    invokeInterceptor = async (cmd, args, next) => {
+      if (cmd === "attachment_mark_verified" && args?.fileId === sidA) {
+        markAttempts += 1;
+        if (failMark) throw new Error("模拟终验标记失败");
+      }
+      return next(cmd, args);
+    };
+
+    await act(async () => {
+      ws.emit({ type: "message", from: bob.fpr, group_id: null, msg_id: msgChunkA.msgId, blocks: msgChunkA.blocks, queue_id: 2 });
+    });
+    await waitFor(() => expect(markAttempts).toBe(1), { timeout: 4000 });
+    await new Promise((r) => setTimeout(r, 80));
+    expect(ws.ackedIds).toEqual([1]);
+    expect(activeMock.db.attVerified.has(sidA)).toBe(false);
+    expect(activeMock.db.fileTransfers.has(sidA)).toBe(true);
+
+    // 立即在线重投同一末片 A0（仍失败）：必须再次尝试终验而不是提前 return 并误发 ACK 2！
+    await act(async () => {
+      ws.emit({ type: "message", from: bob.fpr, group_id: null, msg_id: msgChunkA.msgId, blocks: msgChunkA.blocks, queue_id: 2 });
+    });
+    await waitFor(() => expect(markAttempts).toBe(2), { timeout: 4000 });
+    await new Promise((r) => setTimeout(r, 80));
+    expect(ws.ackedIds).toEqual([1]);
+    expect(activeMock.db.attVerified.has(sidA)).toBe(false);
+    expect(activeMock.db.fileTransfers.has(sidA)).toBe(true);
+
+    // 解除标记故障后第 3 次在线重投末片 A0：立即完成终验、标记 ready 并 ACK 2！
+    failMark = false;
+    invokeInterceptor = null;
+    await act(async () => {
+      ws.emit({ type: "message", from: bob.fpr, group_id: null, msg_id: msgChunkA.msgId, blocks: msgChunkA.blocks, queue_id: 2 });
+    });
+    await waitFor(() => expect(activeMock.db.attVerified.has(sidA)).toBe(true));
+    await waitFor(() => expect(ws.ackedIds).toEqual([1, 2]));
+    expect(ui.getStore().fileTransfers[sidA]?.status).toBe("ready");
+    expect(activeMock.db.fileTransfers.size).toBe(0);
+
+    // 3. NEW6-P2-01: 模拟传输层丢失 ACK，锁屏完整重启后再次投递相同的 A0：
+    //    必须直接判重 ACK 且零 OOO 缓冲行残留，同时同 fileId 的文件 B 分片仍正常入缓冲并完成！
+    act(() => ui.getStore().lock());
+    ui.unmount();
+
+    const ui2 = renderStore();
+    await waitFor(() => expect(ui2.getStore().ready).toBe(true));
+    await act(async () => {
+      await ui2.getStore().unlock("DirectPass#1");
+    });
+    await act(async () => {
+      await ui2.getStore().connectRelay("ws://localhost:8787");
+    });
+    await waitFor(() => expect(ui2.getStore().relayStatus).toBe("online"));
+    const ws2 = FakeRelayWebSocket.latest!;
+
+    await act(async () => {
+      ws2.emit({ type: "message", from: bob.fpr, group_id: null, msg_id: msgChunkA.msgId, blocks: msgChunkA.blocks, queue_id: 20 });
+    });
+    await waitFor(() => expect(ws2.ackedIds).toContain(20));
+    expect(activeMock.db.attVerified.has(sidA)).toBe(true);
+    expect([...activeMock.db.fileTransfers.keys()].filter((k) => k.startsWith("ooo_"))).toHaveLength(0);
+
+    // 模拟即便存在旧版/淘汰索引漏掉的 A0 OOO 缓冲行与 B0 并存，重复投递 A 清单也仅精准退休 A0 而完好保留 B0！
+    activeMock.db.settings.delete("completed_chunk_keys_v1");
+    act(() => ui2.getStore().lock());
+    await act(async () => {
+      await ui2.getStore().unlock("DirectPass#1");
+    });
+    await act(async () => {
+      await ui2.getStore().receivePaste(msgChunkA.text, bobCid);
+      await ui2.getStore().receivePaste(msgChunkB.text, bobCid);
+    });
+    expect([...activeMock.db.fileTransfers.keys()].filter((k) => k.startsWith("ooo_"))).toHaveLength(2);
+
+    await act(async () => {
+      await ui2.getStore().receivePaste(msgManifestA.text, bobCid);
+    });
+    expect([...activeMock.db.fileTransfers.keys()].filter((k) => k.startsWith("ooo_"))).toHaveLength(1);
+
+    await act(async () => {
+      await ui2.getStore().receivePaste(msgManifestB.text, bobCid);
+    });
+    await waitFor(() => expect(activeMock.db.attVerified.has(sidB)).toBe(true));
+    expect([...activeMock.db.fileTransfers.keys()].filter((k) => k.startsWith("ooo_"))).toHaveLength(0);
+    ui2.unmount();
   });
 });

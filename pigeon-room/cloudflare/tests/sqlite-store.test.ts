@@ -383,4 +383,92 @@ describe("Cloudflare DurableObjectSqliteStore + RoomEngine", () => {
       }
     }
   });
+
+  it("NEW6-P1-01: 1,536,000 B 远超限遗留行在 65,536 / 1,499,999 / 1,500,000 B 同步全程零 blocks 投影、零 JSON 解析且至多 2 次 peek", async () => {
+    const fixedNow = 1_797_400_000_000;
+    for (const nonIterable of [false, true]) {
+      const baseSql = createSqliteAdapter();
+      migrateRoomSchema(baseSql);
+      let blocksSelectCount = 0;
+      const countingSql: SqlStorageLike = {
+        exec<T extends Record<string, SqlStorageValueLike> = Record<string, SqlStorageValueLike>>(
+          query: string,
+          ...bindings: unknown[]
+        ): SqlCursorLike<T> {
+          const upper = query.trim().toUpperCase();
+          if (upper.startsWith("SELECT ") && upper.includes("BLOCKS")) {
+            blocksSelectCount += 1;
+          }
+          const cur = baseSql.exec<T>(query, ...bindings);
+          if (nonIterable) {
+            return { toArray: () => cur.toArray(), one: () => cur.one() };
+          }
+          return cur;
+        },
+      };
+      const store = new DurableObjectSqliteStore(countingSql);
+      let peekCalls = 0;
+      const origPeek = store.queuePeek.bind(store);
+      store.queuePeek = async (...args) => {
+        peekCalls += 1;
+        return origPeek(...args);
+      };
+      const engine = new RoomEngine({
+        config: parseRoomConfig({
+          ROOM_MODE: "group",
+          ROOM_NAME: "密鸽房间",
+          MAX_MEMBERS: "2",
+          ROOM_SECRET: "sq-big",
+          SYNC_MAX_BYTES: "1500000",
+        }),
+        store,
+        transports: ["http", "ws"],
+        now: () => fixedNow,
+      });
+      for (const u of [alice, bob]) {
+        const ch = await engine.issueChallenge();
+        await engine.join({
+          fingerprint: u.fpr,
+          public_key: u.pub,
+          sig_b64: await sign(u, "pigeon-room-join", ch.nonce),
+          nonce: ch.nonce,
+          secret: "sq-big",
+        });
+      }
+      const hugeBlocks = Array.from({ length: 96 }, () => "H".repeat(16_000));
+      const pushed = await store.queuePush(
+        {
+          toFpr: bob.fpr,
+          fromFpr: alice.fpr,
+          msgId: "HUGE_1536K",
+          blocks: hugeBlocks,
+          createdAt: fixedNow,
+          expiresAt: fixedNow + 60_000,
+        },
+        100,
+        fixedNow,
+      );
+      expect(pushed.ok).toBe(true);
+
+      for (const budget of [65_536, 1_499_999]) {
+        blocksSelectCount = 0;
+        peekCalls = 0;
+        const page = await engine.sync(bob.fpr, { omitMembers: true, maxBytes: budget });
+        expect(page.messages).toHaveLength(0);
+        expect(page.has_more).toBe(true);
+        expect(blocksSelectCount).toBe(0);
+        expect(peekCalls).toBeLessThanOrEqual(2);
+      }
+
+      blocksSelectCount = 0;
+      peekCalls = 0;
+      const tombPage = await engine.sync(bob.fpr, { omitMembers: true, maxBytes: 1_500_000 });
+      expect(tombPage.messages).toHaveLength(1);
+      expect(tombPage.messages[0].oversized).toBe(true);
+      expect(tombPage.messages[0].blocks).toEqual([]);
+      expect(tombPage.messages[0].msg_id).toBe("HUGE_1536K");
+      expect(blocksSelectCount).toBe(0);
+      expect(peekCalls).toBeLessThanOrEqual(2);
+    }
+  });
 });
