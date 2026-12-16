@@ -326,6 +326,7 @@ export class RoomClient {
   private wsPageDelivered = 0;
   private wsPageAcked = 0;
   private lastMembersCache: RoomMemberInfo[] = [];
+  private lastOnlineCache: string[] = [];
   private wsMemberAcc: RoomMemberInfo[] | null = null;
   private activeControllers = new Set<AbortController>();
   private deliveryChain: Promise<void> = Promise.resolve();
@@ -606,10 +607,19 @@ export class RoomClient {
     }
   }
 
-  private normalizeRoomState(rawRoom: RawRoom, online: string[], membersOmitted?: boolean): RoomStateEvent {
-    const mapped = mapRoomState(rawRoom, online);
+  private normalizeRoomState(
+    rawRoom: RawRoom,
+    online: string[],
+    membersOmitted?: boolean,
+    onlineOmitted?: boolean,
+  ): RoomStateEvent {
+    const effectiveOnline = onlineOmitted && online.length === 0 ? this.lastOnlineCache : online;
+    if (!onlineOmitted) {
+      this.lastOnlineCache = effectiveOnline;
+    }
+    const mapped = mapRoomState(rawRoom, effectiveOnline);
     if (membersOmitted && mapped.members.length === 0 && this.lastMembersCache.length > 0) {
-      const onlineSet = new Set(online);
+      const onlineSet = new Set(effectiveOnline);
       return {
         ...mapped,
         members: this.lastMembersCache.map((m) => ({ ...m, online: onlineSet.has(m.fingerprint) })),
@@ -992,6 +1002,7 @@ export class RoomClient {
     const rawRoom = frame.room as RawRoom;
     const online = Array.isArray(frame.online) ? (frame.online as string[]) : [];
     const membersOmitted = frame.members_omitted === true;
+    const onlineOmitted = frame.online_omitted === true;
     const membersHasMore = frame.members_has_more === true;
     const nextCursor = typeof frame.members_next_cursor === "number" ? frame.members_next_cursor : null;
 
@@ -1017,7 +1028,7 @@ export class RoomClient {
       finalState = { ...mapped, members: fullMembers };
     } else {
       this.wsMemberAcc = null;
-      finalState = this.normalizeRoomState(rawRoom, online, membersOmitted);
+      finalState = this.normalizeRoomState(rawRoom, online, membersOmitted, onlineOmitted);
     }
 
     void this.enqueueDelivery(gen, () => this.handlers.onRoomState?.(finalState));
@@ -1343,13 +1354,19 @@ export class RoomClient {
       messages?: RawWireMessage[];
       has_more?: boolean;
       members_omitted?: boolean;
+      online_omitted?: boolean;
       members_has_more?: boolean;
       members_next_cursor?: number | null;
     },
   ): Promise<boolean> {
     let firstState: RoomStateEvent;
     try {
-      firstState = this.normalizeRoomState(res.room, res.online ?? [], res.members_omitted === true);
+      firstState = this.normalizeRoomState(
+        res.room,
+        res.online ?? [],
+        res.members_omitted === true,
+        res.online_omitted === true,
+      );
     } catch (e) {
       this.failFatal("invalid_response", e instanceof Error ? e.message : String(e));
       return false;

@@ -163,6 +163,8 @@ export interface JoinOrAuthResult {
   has_more?: boolean;
   /** P1-20: 成员快照分页状态，保证单次响应严格不超出 sync_max_bytes */
   members_omitted?: boolean;
+  /** NEW4-P0-01: 当单条存量消息紧贴硬上限时，在 omit_members 页可临时省略 online 数组保消息完整送达 */
+  online_omitted?: boolean;
   members_has_more?: boolean;
   members_next_cursor?: number | null;
   members_total?: number;
@@ -190,6 +192,8 @@ export interface SyncResult {
   bundle_hash?: string | null;
   /** P1-20: 当分页拉取请求省略成员列表以节省字节预算时置 true */
   members_omitted?: boolean;
+  /** NEW4-P0-01: 当单条存量消息紧贴硬上限时，在 omit_members 页可临时省略 online 数组保消息完整送达 */
+  online_omitted?: boolean;
   /** P1-20: 成员快照是否还有下一页及下一个游标 */
   members_has_more?: boolean;
   members_next_cursor?: number | null;

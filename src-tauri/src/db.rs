@@ -1990,7 +1990,14 @@ pub fn secure_shred_all(
     expected_epoch: Option<&str>,
 ) -> Result<(), String> {
     if let Some(exp) = expected_epoch {
-        if !exp.is_empty() {
+        if exp == "__EMPTY__" {
+            let count: i64 = conn
+                .query_row("SELECT COUNT(*) FROM identity", [], |r| r.get(0))
+                .map_err(|e| e.to_string())?;
+            if count > 0 {
+                return Err("身份状态已在其他会话中发生变更，已中止空工作区清理重试".into());
+            }
+        } else if !exp.is_empty() {
             let _ = check_expected_epoch(conn, Some(exp))?;
         }
     }
@@ -2489,7 +2496,10 @@ mod tests {
         assert!(!restored.workspace_epoch.is_empty());
         assert_eq!(settings_get(&conn, "pgp_certs_v1").unwrap().as_deref(), Some("[]"));
         assert!(restore_full_backup_atomic(&conn, &id, &[]).is_err(), "非空库必须拒绝覆盖恢复");
-        secure_shred_all(&conn, &dir, None).unwrap();
+        // NEW3-P0-02: 非空库下 "__EMPTY__" 空库清理守卫必须拒绝，防止误清新建身份；空库下则正常放行清理残留附件
+        assert!(secure_shred_all(&conn, &dir, Some("__EMPTY__")).is_err());
+        secure_shred_all(&conn, &dir, Some(&restored.workspace_epoch)).unwrap();
+        assert!(secure_shred_all(&conn, &dir, Some("__EMPTY__")).is_ok());
 
         // 连接仍然打开，检查主库和 WAL 均无明文残留
         let raw_main = std::fs::read(&db_path).unwrap();

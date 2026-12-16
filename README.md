@@ -73,9 +73,9 @@ harmony/                鸿蒙 HarmonyOS NEXT（API 12+）ArkTS + ArkWeb 容器�
 - **组织信任链与防中间人**：root → admin → member 证书链、稳定抗量子身份锚 `pqAnchor`（`pqIdentityAnchor`，SHA3-256）、60 位安全码 v2 核验、房间绑定 `room_scope` + `bundleHash` 防重放 v2 挑战签名
 
 **零服务器分块传输 & 端到端加密文件 & Serverless 单房间**
-- **端到端加密文件与图片（PigeonFile v1 / PGA2）**：192 KiB 流式分片 XChaCha20-Poly1305 AEAD 加密 + AAD 防篡改绑定 + 整文件 SHA-256 校验，支持跨重启断点续收与本机 `PGA2` 静态帧加密（单文件上限 1,000,000 分片）；在线经 Cloudflare / Vercel / 经典中继逐片直投（受节点默认队列配额约束：单收件人 500 条 / 16 MiB、单次响应分页硬封顶 `<= 1,500,000 B`（约 `1.43 MiB`）），离线流式导出/导入 `.pigeon-file` 密文文件（原生与 File System Access API 确认落盘并标记「已导出密文文件」，Android `content://` 文档全程先在应用私有目录暂存校验后再一次性提交、绝不因中途取消或失败截断原文档；无 File System Access API 的浏览器回退内存导出上限 64 MiB 并明确标记「已触发浏览器下载」，旧版离线 JSON 格式导入上限 32 MiB）
+- **端到端加密文件与图片（PigeonFile v1 / PGA2）**：192 KiB 流式分片 XChaCha20-Poly1305 AEAD 加密 + AAD 防篡改绑定 + 整文件 SHA-256 校验，支持跨重启断点续收与本机 `PGA2` 静态帧加密（单文件上限 1,000,000 分片）；在线经 Cloudflare / Vercel / 经典中继逐片直投（受节点默认队列配额约束：单收件人 500 条 / 16 MiB、单次响应分页硬封顶 `<= 1,500,000 B`（约 `1.43 MiB`）），离线流式导出/导入 `.pigeon-file` 密文文件（原生与 File System Access API 确认落盘并标记「已导出密文文件」，Android `content://` 文档导出在提交前先于应用私有目录暂存并核对完整字节数，预检失败或中途取消不会打开或截断原文档；进入最终系统 DocumentProvider 流式提交写入后如遇外部存储写入故障则受 Android SAF 非事务模型限制无法自动回滚原件；无 File System Access API 的浏览器回退内存导出上限 64 MiB 并明确标记「已触发浏览器下载」，旧版离线 JSON 格式导入上限 32 MiB）
 - **无服务器密文块**：自动分块、序号与 CRC32 校验，乱序/重复/缺块可检测与补发
-- **Serverless 单房间**：`ROOM_MODE=dm` 满 2 人自动锁房、`ROOM_MODE=group` 群聊（支持成员目录与消息双重字节预算分页，环境变量 `SYNC_MAX_BYTES` 强制封顶 `1,500,000 B`（约 `1.43 MiB`），入队准入预留满员 `online` 列表与信封余量、超限返回 `HTTP 413`，仅历史遗留超大行在全额预算省略成员分页时返回紧凑 `oversized` 墓碑防队头阻塞）、默认 fail-closed 访问控制（必须配置 `ROOM_SECRET` 或 `ALLOWED_FPRS`）、显式 `ack` 防丢消息
+- **Serverless 单房间**：`ROOM_MODE=dm` 满 2 人自动锁房、`ROOM_MODE=group` 群聊（支持成员目录与消息双重字节预算分页，环境变量 `SYNC_MAX_BYTES` 强制封顶 `1,500,000 B`（约 `1.43 MiB`），入队准入固定按最大成员上限预留 `online` 列表与信封余量、超限返回 `HTTP 413`；仅历史遗留超大行在省略成员与全额 `1,500,000 B` 上限下仍无法装入时才返回紧凑 `oversized` 墓碑防队头阻塞；在队列非空时扩容 `MAX_MEMBERS` 或调低 `SYNC_MAX_BYTES` 会保留待收消息而不会自动删信，建议调小 `SYNC_MAX_BYTES` 前先清空队列）、默认 fail-closed 访问控制（必须配置 `ROOM_SECRET` 或 `ALLOWED_FPRS`）、显式 `ack` 防丢消息
 - **经典多房间中继（`pigeon-relay`）**：Rust 单二进制，支持 WebSocket 实时直投、全路径先持久化再直推防断连丢信、有界在途窗口 + 显式批量 `ack` 与离线 7 天队列
 
 **锁屏门禁与数据保护**

@@ -76,10 +76,16 @@ export function createMockTauriDb(): {
 
   const ensureEpochMatches = (expected: unknown, requireNonEmpty = false) => {
     const exp = typeof expected === "string" ? expected.trim() : "";
+    if (exp === "__EMPTY__") {
+      if (db.identity !== null) {
+        throw new Error("身份状态已在其他会话中发生变更，已中止空工作区清理重试");
+      }
+      return;
+    }
     if (requireNonEmpty && !exp) {
       throw new Error("缺少有效的工作区代次（expectedEpoch）");
     }
-    if (exp && db.workspaceEpoch && exp !== db.workspaceEpoch) {
+    if (exp && exp !== db.workspaceEpoch) {
       throw new Error("工作区代次已变化，已拒绝过期写入");
     }
   };

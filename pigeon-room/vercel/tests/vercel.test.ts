@@ -316,6 +316,11 @@ function createMockUpstashFetch(opts?: {
               meta.delete(mk);
             }
           }
+          for (const [df, targetId] of [...dedup.entries()]) {
+            if (!targetId || !ord.has(targetId)) {
+              dedup.delete(df);
+            }
+          }
           curBytes = 0;
           for (const lid of [...ord.keys()]) {
             exp.delete(lid);
@@ -929,6 +934,14 @@ describe("Vercel Serverless Room Handler + UpstashRedisStore", () => {
     expect(peekSameCard.messages.map((m) => m.msg_id)).toEqual(["V1_SAME_CARD_MSG"]);
     expect(capturedState!.zsets.get(`${prefix}queue_exp:${bob.fpr}`)!.has(v2Id)).toBe(false);
     expect(capturedState!.zsets.get(`${prefix}queue_exp:${bob.fpr}`)!.has("599")).toBe(true);
+
+    // 7. NEW-P1-03: 强制校准同步清理指向不存在 ID 的孤立 dedupKey 映射
+    const dedupKey = `${prefix}queue_dedup:${bob.fpr}`;
+    capturedState!.hashes.get(dedupKey)!.set(`${alice.fpr}:GHOST_900`, "900");
+    // 制造一处基数漂移触发强制校准
+    capturedState!.hashes.get(dataKey)!.set("901", '{"orphan":true}');
+    expect(await store.queueCount(bob.fpr, t0 + 80)).toBe(1);
+    expect(capturedState!.hashes.get(dedupKey)!.has(`${alice.fpr}:GHOST_900`)).toBe(false);
   });
 
   it("health works even without Redis env vars configured yet", async () => {

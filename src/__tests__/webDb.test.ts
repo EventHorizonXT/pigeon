@@ -251,6 +251,10 @@ describe("Web/PWA IndexedDB 持久化存储（P0-1 & P1-13）", () => {
 
     // 拿着清零前旧代次的抹除请求必须被严格拒绝！
     await expect(webDbInvoke("secure_shred_all", { expectedEpoch: inc.workspaceEpoch })).rejects.toThrow(/变更|变化|epoch/i);
+    // NEW3-P0-02: 非空工作区下 __EMPTY__ 空库清理守卫必须拒绝，防止误清新建身份；清空后则放行清理
+    await expect(webDbInvoke("secure_shred_all", { expectedEpoch: "__EMPTY__" })).rejects.toThrow(/变更|变化|epoch/i);
     expect((await webDbInvoke<{ fingerprint: string }>("identity_get"))?.fingerprint).toBe("c".repeat(40));
+    await webDbInvoke("secure_shred_all", { expectedEpoch: rst.workspaceEpoch });
+    await expect(webDbInvoke("secure_shred_all", { expectedEpoch: "__EMPTY__" })).resolves.toBeNull();
   });
 });

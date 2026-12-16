@@ -178,6 +178,7 @@ export type View =
 
 const UNKNOWN_KEY = "unknown";
 const PENDING_WIPE_RETRY_KEY = "pigeon_pending_wipe_retry";
+const EMPTY_WORKSPACE_SHRED_EPOCH = "__EMPTY__";
 
 interface PendingWipeRetryRecord {
   message: string;
@@ -1576,6 +1577,46 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         });
         state.completed = true;
         await tauri.fileTransferDelete(storageId).catch(() => {});
+        // NEW4-P1-01: 终验成功后同步清理同文件关联的全部内存与持久化 OOO 缓冲行并归还字节配额，避免重启恢复后残留孤立 OOO 行
+        const normSender = normalizeFpr(state.senderFpr);
+        const convKey = state.groupId
+          ? `g:${state.groupId}`
+          : state.contactId != null
+            ? `c:${state.contactId}`
+            : `p:${normSender}`;
+        const candidateOooKeys = new Set<string>([
+          deriveLocalStorageId(normSender, manifest.fileId, { conversationKey: convKey }),
+          deriveLocalStorageId(normSender, manifest.fileId, { conversationKey: `p:${normSender}` }),
+          deriveLocalStorageId(normSender, manifest.fileId),
+        ]);
+        const oooIdsToDelete = new Set<string>();
+        for (const k of candidateOooKeys) {
+          oooIdsToDelete.add(`ooo_${k}`);
+          const entry = incomingOutOfOrderRef.current.get(k);
+          if (entry) {
+            for (const [idx, ch] of entry.chunks.entries()) {
+              const estBytes = ch.ctB64.length + ch.nonceB64.length + 128;
+              incomingOutOfOrderBytesRef.current = Math.max(0, incomingOutOfOrderBytesRef.current - estBytes);
+              oooIdsToDelete.add(`ooo_${k}:${idx}`);
+            }
+            incomingOutOfOrderRef.current.delete(k);
+          }
+        }
+        try {
+          const persistedList = await tauri.fileTransferList();
+          for (const rec of persistedList) {
+            if (!rec.storageId.startsWith("ooo_")) continue;
+            const rawKey = rec.storageId.slice(4).split(":")[0];
+            if (rawKey && candidateOooKeys.has(rawKey)) {
+              oooIdsToDelete.add(rec.storageId);
+            }
+          }
+        } catch {
+          // 兼容不支持 file_transfer_list 的精简测试替身
+        }
+        for (const tid of oooIdsToDelete) {
+          await tauri.fileTransferDelete(tid).catch(() => {});
+        }
         incomingFilesRef.current.delete(storageId);
         if (sessionEpochRef.current === startEpoch && unlockedRef.current) {
           updateFileTransfer(storageId, {
@@ -1813,10 +1854,21 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
           report.errors.push(`消息外层 ID（${opts.expectedOuterMsgId}）与信封 ID（${msgId}）不一致，已拒绝`);
           continue;
         }
-        const alreadyExists =
-          processedControlIdsRef.current.has(msgId) ||
+        const controlAlreadyProcessed = processedControlIdsRef.current.has(msgId);
+        const existsInDb =
+          !controlAlreadyProcessed &&
           (await tauri.messageExists(msgId, senders.get(msgId) ?? null, groupIds.get(msgId) ?? null));
-        if (alreadyExists && !opts.allowInspectDuplicateManifest) {
+        const alreadyExists = controlAlreadyProcessed || existsInDb;
+        // P0-10 & P0-11: 若存在未排空的预清单 OOO 缓冲、进行中文件或既有附件消息，放行进入清单完成度检查，
+        // 避免网络重投同一清单时被提前判定重复并误发 ACK 而跳过失败 OOO 的重试排空！
+        const hasPendingFileWork =
+          incomingOutOfOrderRef.current.size > 0 ||
+          incomingFilesRef.current.size > 0 ||
+          (existsInDb &&
+            Object.values(messagesRef.current).some((list) =>
+              list.some((m) => m.msgId === msgId && parseAttachmentMessage(m.body) !== null),
+            ));
+        if ((controlAlreadyProcessed || (existsInDb && !hasPendingFileWork)) && !opts.allowInspectDuplicateManifest) {
           report.duplicates++;
           continue;
         }
@@ -2409,24 +2461,13 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                   }
                   const msg = { ...savedMsg, body: descBody };
                   incomingState.msgId = msg.id;
-                  // NEW3-P0-03: 绝不吞掉锁屏/代次变更导致的第二次 persistIncomingTransfer 中止异常！
-                  try {
-                    await persistIncomingTransfer(incomingState, "receiving", false, {
-                      startEpoch,
-                      wsEpoch,
-                      dek: dekSnap,
-                    });
-                  } catch (syncErr) {
-                    if (
-                      sessionEpochRef.current !== startEpoch ||
-                      !unlockedRef.current ||
-                      !localDekRef.current ||
-                      tombstonedStorageIdsRef.current.has(storageId)
-                    ) {
-                      throw syncErr;
-                    }
-                    // 仅在同一活跃解锁会话内遇到非锁态瞬时写错误时，保留初始已落盘日志继续流程
-                  }
+                  // NEW3-P0-03: 绝不吞掉第二次 persistIncomingTransfer 的任何拒绝异常（含后端工作区代次/版本冲突、锁屏或存储失败），
+                  // 确保拒绝写入时不会更新 UI 为 receiving、不会计入 addedCount，也不会向服务端发送 ACK！
+                  await persistIncomingTransfer(incomingState, "receiving", false, {
+                    startEpoch,
+                    wsEpoch,
+                    dek: dekSnap,
+                  });
                   if (
                     sessionEpochRef.current !== startEpoch ||
                     !unlockedRef.current ||
@@ -3476,8 +3517,12 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
             } else {
               let sameIdentity = true;
               if (currentGate.exists && rec.targetFingerprint) {
-                const curId = await tauri.identityGet().catch(() => null);
-                if (curId && normalizeFpr(curId.fingerprint) !== rec.targetFingerprint) {
+                // NEW3-P0-02: 身份读取失败或为空时绝不视作“无法区分而放行抹除”，必须中止并报错留在恢复页
+                const curId = await tauri.identityGet();
+                if (!curId) {
+                  throw new Error("无法核验当前身份指纹，已中止清理重试");
+                }
+                if (normalizeFpr(curId.fingerprint) !== rec.targetFingerprint) {
                   sameIdentity = false;
                 }
               }
@@ -3485,9 +3530,13 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                 localStorage.removeItem(PENDING_WIPE_RETRY_KEY);
                 toast("检测到当前身份已变更，已跳过过期清理重试", "info");
               } else {
+                // NEW3-P0-02 & P0-07: 所有重试清理一律携带明确目标守卫——有身份必须带非空 workspaceEpoch，空库必须带 "__EMPTY__" 守卫，绝不调用无守卫清理！
                 const shredEpoch = currentGate.exists
-                  ? rec.targetEpoch || currentGate.workspaceEpoch || undefined
-                  : undefined;
+                  ? rec.targetEpoch || currentGate.workspaceEpoch
+                  : EMPTY_WORKSPACE_SHRED_EPOCH;
+                if (!shredEpoch) {
+                  throw new Error("当前工作区缺少可校验代次，已拒绝执行无守卫清理");
+                }
                 const tokenRes = clearAllStoredTokens();
                 const errs: string[] = [];
                 if (!tokenRes.ok && tokenRes.error) errs.push(`令牌清理异常: ${tokenRes.error}`);
@@ -3496,7 +3545,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                   await tauri.secureShredAll(shredEpoch);
                 } catch (e1) {
                   const msg1 = e1 instanceof Error ? e1.message : String(e1);
-                  if (/会话中发生变更|epoch/i.test(msg1)) {
+                  if (/会话中发生变更|epoch|代次/i.test(msg1)) {
                     epochChanged = true;
                   } else if (/unknown|unsupported|未实现|未知/i.test(msg1)) {
                     try {
@@ -3828,7 +3877,8 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
           const parsed = JSON.parse(plainEp);
           if (Array.isArray(parsed)) {
             loadedEndpoints = parsed as RoomEndpoint[];
-            // P1-29: 解锁时检测历史升级残留的同 groupId 不同 URL 群房间冲突并自动拆分重映射，避免跨房间消息串群
+            // P1-29 & NEW4-P1-02: 解锁时检测历史同 groupId 不同 URL 冲突，先建好目标群记录再提交端点重映射；
+            // 若建群失败保留原冲突待下次离线重启自动重试，并额外校验所有群端点引用的本地群组记录均存在！
             let endpointsMigrated = false;
             const seenGroupUrls = new Map<string, string>();
             for (let i = 0; i < loadedEndpoints.length; i += 1) {
@@ -3839,10 +3889,8 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                 const remappedGid = `${stableGroupIdForRoomUrl(ep.url)}_${toHex(
                   nobleSha256(new TextEncoder().encode(`case:${ep.url}:${ep.id}`)),
                 ).slice(0, 8)}`;
-                loadedEndpoints[i] = { ...ep, groupId: remappedGid };
-                seenGroupUrls.set(remappedGid, ep.url);
-                endpointsMigrated = true;
-                if (!gs.some((g) => g.id === remappedGid)) {
+                let groupReady = gs.some((g) => g.id === remappedGid);
+                if (!groupReady) {
                   const baseGroup = gs.find((g) => g.id === ep.groupId);
                   try {
                     const savedG = await tauri.groupUpsert({
@@ -3854,12 +3902,37 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                     });
                     gs.push(savedG);
                     loadedMessages[remappedGid] = loadedMessages[remappedGid] ?? [];
+                    groupReady = true;
                   } catch {
                     migrationWarnings += 1;
                   }
                 }
+                if (groupReady) {
+                  loadedEndpoints[i] = { ...ep, groupId: remappedGid };
+                  seenGroupUrls.set(remappedGid, ep.url);
+                  endpointsMigrated = true;
+                }
               } else {
                 seenGroupUrls.set(ep.groupId, ep.url);
+              }
+            }
+            // NEW4-P1-02: 对所有群房间端点兜底核验本地 groups 记录是否存在，缺失则离线自动补建并在失败时记录重试警告
+            for (const ep of loadedEndpoints) {
+              if (ep.mode !== "group" || !ep.groupId) continue;
+              if (!gs.some((g) => g.id === ep.groupId)) {
+                try {
+                  const savedG = await tauri.groupUpsert({
+                    id: ep.groupId,
+                    name: ep.name || "加密群聊",
+                    creator: "",
+                    members: [],
+                    createdAt: ep.createdAt || Date.now(),
+                  });
+                  gs.push(savedG);
+                  loadedMessages[ep.groupId] = loadedMessages[ep.groupId] ?? [];
+                } catch {
+                  migrationWarnings += 1;
+                }
               }
             }
             // P1-05 & P1-29: 旧版明文或已重映射的 roomEndpoints 自动加密落盘，失败记入 migrationWarnings
@@ -4414,6 +4487,9 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         if (wipeVerifier) initEntries.push({ key: WIPE_VERIFIER_KEY, value: wipeVerifier });
         if (failLimit > 0) initEntries.push({ key: FAILED_WIPE_LIMIT_KEY, value: String(failLimit) });
         // NEW-P0-03: 绑定工作区代次批量落盘安全配置，杜绝并发切身份时把初始设置串写到其他工作区
+        if (!nextEpoch) {
+          nextEpoch = (await fetchGateStatus()).workspaceEpoch;
+        }
         if (nextEpoch) {
           try {
             await tauri.settingsBatchSetGuarded(initEntries, nextEpoch, false);
@@ -4739,6 +4815,9 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
           }
         }
         // NEW-P0-03: 绑定工作区代次写入独立主口令校验证明，防止并发替换工作区时串写
+        if (!nextEpoch) {
+          nextEpoch = (await fetchGateStatus()).workspaceEpoch;
+        }
         if (nextEpoch) {
           try {
             await tauri.settingsBatchSetGuarded(
@@ -5054,8 +5133,12 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                 }
               }
             }
+            if (!alsoValidPrimary && !primaryUncertainOrCorrupted && !freshPrimaryRaw && !current.pqKeys) {
+              // P0-01 & P0-03: 缺少独立主口令锚点与 PQ 密钥环时，无法排除 PGP 私钥位翻转导致主口令校验误报不匹配，保守中止抹除
+              primaryUncertainOrCorrupted = true;
+            }
             if (primaryUncertainOrCorrupted) {
-              throw new pgp.KeyringCorruptedError("主私钥数据异常，无法核验口令冲突，已中止自动抹除");
+              throw new pgp.KeyringCorruptedError("主私钥数据异常或缺少独立主口令校验锚点，无法核验口令冲突，已中止自动抹除");
             }
             if (!alsoValidPrimary) {
               await executeSecureWipeAndResetInternal(
@@ -5351,25 +5434,29 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
             { key: FAILED_UNLOCK_COUNT_KEY, value: "0" },
           );
         }
+        // P0-01 & P0-02 & P0-03: identityUpdateGuarded 已提交新口令后，后续任意配置持久化路径（含兼容降级路径）失败均强制锁定并刷新门禁
         try {
-          const batch = await tauri.settingsBatchSetGuarded(postEntries, nextEpoch, false);
-          nextEpoch = batch.workspaceEpoch;
-        } catch (batchErr) {
-          const msg = batchErr instanceof Error ? batchErr.message : String(batchErr);
-          if (/unknown|unsupported|未实现|未知/i.test(msg)) {
-            for (const entry of postEntries) {
-              await tauri.settingsSet(entry.key, entry.value);
+          try {
+            const batch = await tauri.settingsBatchSetGuarded(postEntries, nextEpoch, false);
+            nextEpoch = batch.workspaceEpoch;
+          } catch (batchErr) {
+            const msg = batchErr instanceof Error ? batchErr.message : String(batchErr);
+            if (/unknown|unsupported|未实现|未知/i.test(msg)) {
+              for (const entry of postEntries) {
+                await tauri.settingsSet(entry.key, entry.value);
+              }
+            } else {
+              throw batchErr;
             }
-          } else {
-            // P0-02 & P0-03: identityUpdateGuarded 已提交新口令后，配置同步遇到代次冲突或异常时强制锁定当前会话并刷新门禁，绝不留存陈旧解锁态
-            lockInternal(false);
-            const fallbackGate = await fetchGateStatus().catch(() => null);
-            if (fallbackGate) {
-              workspaceEpochRef.current = fallbackGate.workspaceEpoch;
-              setGateStatus(fallbackGate);
-            }
-            throw batchErr;
           }
+        } catch (postSyncErr) {
+          lockInternal(false);
+          const fallbackGate = await fetchGateStatus().catch(() => null);
+          if (fallbackGate) {
+            workspaceEpochRef.current = fallbackGate.workspaceEpoch;
+            setGateStatus(fallbackGate);
+          }
+          throw postSyncErr;
         }
 
         // P0-02 & NEW-P0-03: 写库返回后必须重读持久门禁，防跨窗口清空或本窗锁定后重新挂回旧私钥
@@ -6815,7 +6902,8 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
           msgId: manifestMsgId,
         }).map((b) => b.text);
 
-        // 2. 在会话中写入轻量附件消息描述符；初始状态统一记 "sending"（离线导出完成前绝不提前标 "local"/已导出，P1-13）
+        // 2. 在会话中写入轻量附件消息描述符；初始状态统一记 "sending"（离线导出完成前绝不提前标 "local"/已导出），
+        //    同时将已确定的 exportWriter.deliveryKind 原子写入初始描述符，消除导出成功后二次改体失败导致的标签丢失（P1-13, NEW4-P2-01）
         const descBody = encodeAttachmentMessage({
           fileId,
           storageId,
@@ -6825,6 +6913,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
           sha256: fileSha256,
           totalChunks,
           ...(opts.caption?.trim() ? { caption: opts.caption.trim() } : {}),
+          ...(exportWriter?.deliveryKind ? { deliveryKind: exportWriter.deliveryKind } : {}),
         });
         const savedMsg = await tauri.messageAdd({
           contactId: contact ? contact.id : null,
@@ -6906,6 +6995,8 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         const collectOfflineBlob = !viaNetwork && opts.autoDownloadOffline === false;
         const offlineParts: string[] = [];
         let offlineBuffered = 0;
+        let exportedBytes = 0;
+        const exportEncoder = new TextEncoder();
         const pushOfflinePart = (text: string) => {
           offlineBuffered += text.length;
           if (offlineBuffered > MAX_MEMORY_FALLBACK_EXPORT_BYTES) {
@@ -6914,7 +7005,9 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
           offlineParts.push(text);
         };
         if (exportWriter) {
-          await exportWriter.writeText(formatOfflineStreamHeader(manifestBlocks));
+          const headerText = formatOfflineStreamHeader(manifestBlocks);
+          exportedBytes += exportEncoder.encode(headerText).byteLength;
+          await exportWriter.writeText(headerText);
         } else if (collectOfflineBlob) {
           pushOfflinePart(formatOfflineStreamHeader(manifestBlocks));
         }
@@ -6966,6 +7059,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
           } else {
             const line = formatOfflineStreamChunk({ idx, nonceB64: enc.nonceB64, ctB64: enc.ctB64 });
             if (exportWriter) {
+              exportedBytes += exportEncoder.encode(line).byteLength;
               await exportWriter.writeText(line);
             } else if (collectOfflineBlob) {
               pushOfflinePart(line);
@@ -7006,34 +7100,14 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
           return { fileId, storageId };
         }
 
-        // P1-13: 离线导出必须在 exportWriter.finish() 成功后才持久化 deliveryKind 并将消息标记为 local、传输状态标记为 ready
+        // P1-13 & P1-30 & NEW4-P2-01: 离线导出传入精确独立字节数完成校验落盘；deliveryKind 已随初始消息原子持久化，无二次写体失步风险
         let exportedPath: string | null = null;
         let deliveryKind: "native" | "fsa" | "blob-download" | undefined;
         if (exportWriter) {
           deliveryKind = exportWriter.deliveryKind;
-          exportedPath = await exportWriter.finish();
+          exportedPath = await exportWriter.finish(exportedBytes);
           exportWriter = null;
           checkAborted();
-          if (deliveryKind) {
-            const finalDescBody = encodeAttachmentMessage({
-              fileId,
-              storageId,
-              name: safeName,
-              mime,
-              size,
-              sha256: fileSha256,
-              totalChunks,
-              ...(opts.caption?.trim() ? { caption: opts.caption.trim() } : {}),
-              deliveryKind,
-            });
-            await tauri
-              .messageUpdateBody(msg.id, encryptMessageBody(finalDescBody, dekSnap), wsEpoch || undefined)
-              .catch(() => {});
-            setMessages((m) => ({
-              ...m,
-              [msgKey]: (m[msgKey] ?? []).map((x) => (x.id === msg.id ? { ...x, body: finalDescBody } : x)),
-            }));
-          }
           toast(
             deliveryKind === "blob-download"
               ? `已触发浏览器下载加密文件「${offlineFileName}」，请确认浏览器已保存完成`

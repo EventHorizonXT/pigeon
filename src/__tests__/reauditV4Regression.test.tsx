@@ -44,6 +44,8 @@ import {
 import {
   FAILED_WIPE_LIMIT_KEY,
   PRIMARY_PASSPHRASE_VERIFIER_KEY,
+  WIPE_VERIFIER_KEY,
+  createWipeVerifier,
 } from "../lib/wipeProtection";
 import { RoomClient } from "../lib/roomClient";
 import { StoreProvider, useStore } from "../lib/store";
@@ -291,6 +293,22 @@ describe("Pigeon Round-4 专项对抗回归：5 项 NEW3 + 全部剩余阻断/�
       return next(cmd, args);
     };
 
+    // NEW4-P1-03: 拦截 <a>.click() 消除 jsdom 导航报错，同时捕获 5s URL 释放定时器并在桩存活期内清理，杜绝测试后延迟抛出异常
+    const clickSpy = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
+    const scheduledRevokes: Array<ReturnType<typeof setTimeout>> = [];
+    const origSetTimeout = globalThis.setTimeout;
+    const timeoutSpy = vi.spyOn(globalThis, "setTimeout").mockImplementation(((
+      fn: (...a: unknown[]) => void,
+      ms?: number,
+      ...rest: unknown[]
+    ) => {
+      if (ms === 5000) {
+        const id = origSetTimeout(() => fn(...rest), 5000);
+        scheduledRevokes.push(id);
+        return id;
+      }
+      return origSetTimeout(fn, ms, ...rest);
+    }) as typeof setTimeout);
     const origCreateUrl = URL.createObjectURL;
     const origRevokeUrl = URL.revokeObjectURL;
     URL.createObjectURL = vi.fn(() => "blob:mock-retry");
@@ -302,6 +320,9 @@ describe("Pigeon Round-4 专项对抗回归：5 项 NEW3 + 全部剩余阻断/�
       expect(deletedAttachments).not.toContain(oldSid);
       expect(activeMock.db.attFiles.has(oldSid)).toBe(true);
     } finally {
+      for (const t of scheduledRevokes) clearTimeout(t);
+      timeoutSpy.mockRestore();
+      clickSpy.mockRestore();
       URL.createObjectURL = origCreateUrl;
       URL.revokeObjectURL = origRevokeUrl;
     }
@@ -917,5 +938,250 @@ describe("Pigeon Round-4 专项对抗回归：5 项 NEW3 + 全部剩余阻断/�
     );
     expect(screen.getByText("已触发浏览器下载")).toBeTruthy();
     expect(screen.getByText("已导出密文文件")).toBeTruthy();
+  }, 30000);
+
+  it("Round-5 NEW3-P0-03 & NEW4-P1-01 & P0-10/P0-11: 后端代次冲突拒绝第二次日志写绝不返回成功/ACK；重复清单重投立即重试 OOO 排空；终验恢复后彻底清零 OOO 行", async () => {
+    const ui = renderStore();
+    await waitFor(() => expect(ui.getStore().ready).toBe(true));
+    await act(async () => {
+      await ui.getStore().createIdentity({ name: "R5User", email: "", passphrase: "R5Pass#123", curve: "curve25519" });
+    });
+    const peer = await makePeer("R5Peer");
+    const contact = await act(async () => ui.getStore().addContactFromKey(peer.pub, peer.name));
+    const myId = ui.getStore().identity!;
+
+    // 1. NEW3-P0-03: 本地未锁屏，但后端在第二次 persistIncomingTransfer 前被另一会话推进了 workspaceEpoch -> 必须拒绝、不产生 receiving、addedCount=0、errors>0
+    const m1: FileManifestPayload = {
+      kind: "pigeon-file-manifest",
+      v: 1,
+      fileId: generateFileId(),
+      name: "rev-conflict.bin",
+      mime: "application/octet-stream",
+      size: 64,
+      chunkSize: FILE_CHUNK_SIZE,
+      totalChunks: 1,
+      sha256: toHex(sha256(new Uint8Array(64))),
+      fileKeyB64: b64(generateFileKey()),
+    };
+    const sm1 = await sealControlForReceiver(peer, myId.fingerprint, myId.publicKey, m1);
+    let upsertCalls = 0;
+    invokeInterceptor = async (cmd, args, next) => {
+      if (cmd === "file_transfer_upsert") {
+        upsertCalls += 1;
+        if (upsertCalls === 2) {
+          // 推进真实 mock 后端代次（不调用本地 lock()），使第二次 upsert 因代次不匹配被存储层拒绝
+          await activeMock.invoke("settings_batch_set_guarded", {
+            entries: [{ key: "probe_rev", value: "2" }],
+            expectedEpoch: activeMock.db.workspaceEpoch,
+            advanceEpoch: true,
+          });
+        }
+      }
+      return next(cmd, args);
+    };
+    let revRep!: Awaited<ReturnType<ReturnType<typeof useStore>["receivePaste"]>>;
+    await act(async () => {
+      revRep = await ui.getStore().receivePaste(sm1.text, contact.id);
+    });
+    expect(upsertCalls).toBe(2);
+    expect(revRep.addedCount).toBe(0);
+    expect(revRep.errors.length).toBeGreaterThan(0);
+    expect(Object.keys(ui.getStore().fileTransfers)).toHaveLength(0);
+
+    // 重新对齐当前工作区代次后测试场景 2 & 3
+    invokeInterceptor = null;
+    act(() => ui.getStore().lock());
+    await act(async () => {
+      await ui.getStore().unlock("R5Pass#123");
+    });
+
+    // 2. P0-10/P0-11 & NEW4-P1-01: 先达 2 片 OOO -> 清单首达时 chunk #0 写失败 -> 在线重投同一清单必须真正重试排空；
+    //    随后在 attachment_mark_verified 失败一次后重启解锁恢复，验证 ready 且所有 OOO 行彻底清零！
+    const p0 = new Uint8Array(FILE_CHUNK_SIZE).fill(0x21);
+    const p1 = new Uint8Array(256).fill(0x22);
+    const full = new Uint8Array(p0.length + p1.length);
+    full.set(p0, 0);
+    full.set(p1, p0.length);
+    const sha = toHex(sha256(full));
+    const fid = generateFileId();
+    const fkey = generateFileKey();
+    const m2: FileManifestPayload = {
+      kind: "pigeon-file-manifest",
+      v: 1,
+      fileId: fid,
+      name: "ooo-retire.bin",
+      mime: "application/octet-stream",
+      size: full.length,
+      chunkSize: FILE_CHUNK_SIZE,
+      totalChunks: 2,
+      sha256: sha,
+      fileKeyB64: b64(fkey),
+    };
+    const e0 = encryptFileChunk({ fileKey: fkey, fileId: fid, idx: 0, totalChunks: 2, fileSha256: sha, plaintext: p0 });
+    const e1 = encryptFileChunk({ fileKey: fkey, fileId: fid, idx: 1, totalChunks: 2, fileSha256: sha, plaintext: p1 });
+    const sm2 = await sealControlForReceiver(peer, myId.fingerprint, myId.publicKey, m2);
+    const sc0 = await sealControlForReceiver(peer, myId.fingerprint, myId.publicKey, { kind: "pigeon-file-chunk", v: 1, fileId: fid, idx: 0, totalChunks: 2, ...e0 });
+    const sc1 = await sealControlForReceiver(peer, myId.fingerprint, myId.publicKey, { kind: "pigeon-file-chunk", v: 1, fileId: fid, idx: 1, totalChunks: 2, ...e1 });
+
+    await act(async () => {
+      await ui.getStore().receivePaste(sc0.text, contact.id);
+      await ui.getStore().receivePaste(sc1.text, contact.id);
+    });
+
+    // 首次投递清单：chunk #0 写片失败 1 次；紧接着第二次在线重投同一清单：chunk #0 必须被重试，并令 attachment_mark_verified 失败 1 次
+    let put0Attempts = 0;
+    let markVerifiedFailedOnce = false;
+    invokeInterceptor = async (cmd, args, next) => {
+      if (cmd === "attachment_put_chunk" && args?.index === 0) {
+        put0Attempts += 1;
+        if (put0Attempts === 1) throw new Error("首轮临时写片失败");
+      }
+      if (cmd === "attachment_mark_verified" && !markVerifiedFailedOnce) {
+        markVerifiedFailedOnce = true;
+        throw new Error("首次终验标写失败");
+      }
+      return next(cmd, args);
+    };
+    const rFirst = await ui.getStore().receivePaste(sm2.text, contact.id);
+    expect(rFirst.errors.length).toBeGreaterThan(0);
+    expect(put0Attempts).toBe(1);
+
+    // 不重启，直接重投同一清单 -> 必须真正重试排空（put0Attempts 从 1 增至 2），不会提前按 duplicate 静默跳过！
+    const rRetry = await ui.getStore().receivePaste(sm2.text, contact.id);
+    expect(put0Attempts).toBe(2);
+    expect(rRetry.errors.length).toBeGreaterThan(0); // 因 markVerifiedFailedOnce 触发
+
+    // 恢复正常存储并锁屏重开两次 -> 自动完成终验且残留 OOO 行彻底清零（NEW4-P1-01）！
+    invokeInterceptor = null;
+    act(() => ui.getStore().lock());
+    await act(async () => {
+      await ui.getStore().unlock("R5Pass#123");
+    });
+    const sid = deriveLocalStorageId(peer.fpr, fid, { conversationKey: `c:${contact.id}`, manifestSha256: sha });
+    await waitFor(() => expect(ui.getStore().fileTransfers[sid]?.status).toBe("ready"), { timeout: 10_000 });
+    await waitFor(() => {
+      expect([...activeMock.db.fileTransfers.keys()].filter((k) => k.startsWith("ooo_"))).toHaveLength(0);
+    });
+    expect(activeMock.db.attVerified.has(sid)).toBe(true);
+    ui.unmount();
+  }, 30000);
+
+  it("Round-5 NEW4-P1-02 & NEW4-P2-01 & NEW3-P0-02 & P0-03 & NEW-P2-01: 冲突建群失败下次离线重启自动重试；deliveryKind 原子持久化；__EMPTY__ 守卫与缺失锚点保护", async () => {
+    const ui = renderStore();
+    await waitFor(() => expect(ui.getStore().ready).toBe(true));
+    await act(async () => {
+      await ui.getStore().createIdentity({ name: "MigU", email: "", passphrase: "MigPass#1", curve: "curve25519" });
+    });
+
+    // 1. NEW4-P1-02: 两个不同 URL 碰撞同 groupId，首次解锁 group_upsert 失败时不提前落盘重映射，下次离线重开成功补齐 2 个群！
+    await activeMock.invoke("group_upsert", {
+      group: { id: "rmg_dup", name: "Team", creator: "", members: [], createdAt: 1 },
+    });
+    const epA: RoomEndpoint = {
+      id: "ep_a",
+      url: "https://room.example.com/Team",
+      secret: "",
+      mode: "group",
+      name: "Team",
+      transport: "http",
+      contactId: null,
+      groupId: "rmg_dup",
+      createdAt: 10,
+    };
+    const epB: RoomEndpoint = {
+      id: "ep_b",
+      url: "https://room.example.com/team",
+      secret: "",
+      mode: "group",
+      name: "team",
+      transport: "http",
+      contactId: null,
+      groupId: "rmg_dup",
+      createdAt: 11,
+    };
+    activeMock.db.settings.set("roomEndpoints", JSON.stringify([epA, epB]));
+    act(() => ui.getStore().lock());
+
+    let groupUpsertAttempts = 0;
+    invokeInterceptor = async (cmd, args, next) => {
+      if (cmd === "group_upsert") {
+        groupUpsertAttempts += 1;
+        if (groupUpsertAttempts === 1) throw new Error("首次建群临时失败");
+      }
+      return next(cmd, args);
+    };
+    await act(async () => {
+      await ui.getStore().unlock("MigPass#1");
+    });
+    expect(groupUpsertAttempts).toBe(1);
+    expect(activeMock.db.groups).toHaveLength(1);
+
+    // 恢复正常，离线锁屏重开 -> 自动重试建群并拆分出 2 个独立 groupId 且 2 个群均存在！
+    invokeInterceptor = null;
+    act(() => ui.getStore().lock());
+    await act(async () => {
+      await ui.getStore().unlock("MigPass#1");
+    });
+    expect(ui.getStore().roomEndpoints).toHaveLength(2);
+    const gids = new Set(ui.getStore().roomEndpoints.map((e) => e.groupId));
+    expect(gids.size).toBe(2);
+    for (const gid of gids) {
+      expect(activeMock.db.groups.some((g) => g.id === gid)).toBe(true);
+    }
+
+    // 2. NEW4-P2-01: 离线发送即便后续 message_update_body 不可用，初始消息已原子写入 deliveryKind，重启后完整保留！
+    const peer = await makePeer("OffPeer");
+    const contact = await act(async () => ui.getStore().addContactFromKey(peer.pub, peer.name));
+    const origShowSave = (window as unknown as { showSaveFilePicker?: unknown }).showSaveFilePicker;
+    (window as unknown as { showSaveFilePicker?: unknown }).showSaveFilePicker = vi.fn().mockResolvedValue({
+      name: "saved.pigeon-file",
+      createWritable: async () => ({
+        write: async () => {},
+        close: async () => {},
+        abort: async () => {},
+      }),
+    });
+    invokeInterceptor = async (cmd, args, next) => {
+      if (cmd === "message_update_body") throw new Error("禁用二次改体");
+      return next(cmd, args);
+    };
+    try {
+      await act(async () => {
+        await ui.getStore().sendFile(
+          { contact },
+          { name: "atomic.txt", type: "text/plain", data: new TextEncoder().encode("atomic-delivery-kind") },
+        );
+      });
+    } finally {
+      (window as unknown as { showSaveFilePicker?: unknown }).showSaveFilePicker = origShowSave;
+      invokeInterceptor = null;
+    }
+    act(() => ui.getStore().lock());
+    await act(async () => {
+      await ui.getStore().unlock("MigPass#1");
+    });
+    const reopenedMsgs = ui.getStore().messages[String(contact.id)] ?? [];
+    const savedAtt = parseAttachmentMessage(reopenedMsgs[reopenedMsgs.length - 1]?.body ?? "");
+    expect(savedAtt?.deliveryKind).toBe("fsa");
+
+    // 3. P0-03: 缺失独立主口令锚点与 PQ 密钥环的旧身份在命中备用抹除口令路径时同样保守拒绝抹除
+    const savedFpr = activeMock.db.identity!.fingerprint;
+    activeMock.db.identity = { ...activeMock.db.identity!, pqKeys: null };
+    activeMock.db.settings.delete(PRIMARY_PASSPHRASE_VERIFIER_KEY);
+    activeMock.db.settings.set(WIPE_VERIFIER_KEY, await createWipeVerifier("ErasePass#9"));
+    act(() => ui.getStore().lock());
+    await expect(ui.getStore().unlock("ErasePass#9")).rejects.toSatisfy((e: unknown) => pgp.isKeyringCorruptedError(e));
+    expect(activeMock.db.identity?.fingerprint).toBe(savedFpr);
+
+    // 4. NEW3-P0-02 & NEW-P2-01: __EMPTY__ 守卫在有身份时必须拒绝，空库时允许；空库下传入过期非空代次必须被拒绝！
+    await expect(activeMock.invoke("secure_shred_all", { expectedEpoch: "__EMPTY__" })).rejects.toThrow(/变更|中止/);
+    expect(activeMock.db.identity?.fingerprint).toBe(savedFpr);
+    const staleEp = activeMock.db.workspaceEpoch;
+    activeMock.reset();
+    await expect(activeMock.invoke("message_update_body", { id: 1, body: "x", expectedEpoch: staleEp })).rejects.toThrow(
+      /变化|变更|epoch/i,
+    );
+    await expect(activeMock.invoke("secure_shred_all", { expectedEpoch: "__EMPTY__" })).resolves.toBeNull();
+    ui.unmount();
   }, 30000);
 });

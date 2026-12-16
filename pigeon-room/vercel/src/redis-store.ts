@@ -256,7 +256,7 @@ local function reconcileQueue(nowOrNil)
     end
   end
 
-  -- 2) 清理 dataKey 与 metaKey 中残留的孤立条目
+  -- 2) 清理 dataKey、metaKey 与 dedupKey 中残留的孤立条目（NEW-P1-03）
   local dataKeys = redis.call('HKEYS', dataKey)
   for i = 1, #dataKeys do
     local dk = dataKeys[i]
@@ -279,6 +279,14 @@ local function reconcileQueue(nowOrNil)
         end
       end
       redis.call('HDEL', metaKey, mk)
+    end
+  end
+  local dedupFields = redis.call('HKEYS', dedupKey)
+  for i = 1, #dedupFields do
+    local df = dedupFields[i]
+    local targetId = redis.call('HGET', dedupKey, df)
+    if (not targetId) or (not redis.call('ZSCORE', ordKey, targetId)) then
+      redis.call('HDEL', dedupKey, df)
     end
   end
 

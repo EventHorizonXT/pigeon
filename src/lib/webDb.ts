@@ -746,7 +746,12 @@ export async function webDbInvoke<T>(cmd: string, args: Record<string, unknown> 
     case "secure_shred_all": {
       const expectedEpoch = typeof args.expectedEpoch === "string" ? args.expectedEpoch : undefined;
       await runTx(ALL_STORES, "readwrite", async (tx) => {
-        if (expectedEpoch !== undefined && expectedEpoch !== "") {
+        if (expectedEpoch === "__EMPTY__") {
+          const existing = await reqPromise<Identity | undefined>(tx.objectStore(STORE_META).get("identity"));
+          if (existing) {
+            throw new WorkspaceEpochMismatchError("身份状态已在其他会话中发生变更，已中止空工作区清理重试");
+          }
+        } else if (expectedEpoch !== undefined && expectedEpoch !== "") {
           await assertExpectedEpoch(tx.objectStore(STORE_META), expectedEpoch);
         }
         await Promise.all([

@@ -2,6 +2,11 @@
 // 环境变量解析与校验（Cloudflare Workers 与 Vercel 完全共用）
 import { RoomError, type RoomConfig, type RoomEnvVars, type RoomMode } from "./types.js";
 
+/** 协议单页同步响应绝对硬上限（1,500,000 B ≈ 1.43 MiB，严格低于 Vercel 4.5 MB 响应上限） */
+export const ABSOLUTE_SYNC_MAX_BYTES = 1_500_000;
+/** 协议群聊成员数绝对上限 */
+export const ABSOLUTE_MAX_MEMBERS = 256;
+
 export function normalizeFpr(raw: string): string {
   return raw.replace(/[\s:-]+/g, "").toLowerCase();
 }
@@ -64,7 +69,7 @@ export function parseRoomConfig(env: RoomEnvVars): RoomConfig {
   }
 
   const maxMembers =
-    mode === "dm" ? 2 : parsePositiveInt(env.MAX_MEMBERS, 128, 2, 256);
+    mode === "dm" ? 2 : parsePositiveInt(env.MAX_MEMBERS, 128, 2, ABSOLUTE_MAX_MEMBERS);
 
   return {
     mode,
@@ -86,8 +91,8 @@ export function parseRoomConfig(env: RoomEnvVars): RoomConfig {
     maxBlocks: parsePositiveInt(env.MAX_BLOCKS, 512, 1, 2048),
     maxBlockBytes: parsePositiveInt(env.MAX_BLOCK_BYTES, 16384, 256, 65536),
     maxBodyBytes: parsePositiveInt(env.MAX_BODY_BYTES, 2 * 1024 * 1024, 65536, 4 * 1024 * 1024),
-    // 分页拉取响应字节硬上限：严格封顶 1,500,000 B（远低于 Vercel 4.5MB 响应上限且保证单页预算一致，P1-20）
-    syncMaxBytes: parsePositiveInt(env.SYNC_MAX_BYTES, 1_500_000, 65536, 1_500_000),
+    // 分页拉取响应字节硬上限：严格封顶 ABSOLUTE_SYNC_MAX_BYTES（1,500,000 B，P1-20）
+    syncMaxBytes: parsePositiveInt(env.SYNC_MAX_BYTES, ABSOLUTE_SYNC_MAX_BYTES, 65536, ABSOLUTE_SYNC_MAX_BYTES),
     nonceTtlSecs: 120,
     presenceTtlSecs: 45,
   };

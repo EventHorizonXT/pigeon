@@ -424,6 +424,7 @@ export class PigeonRoomDO extends DurableObject<CloudflareRoomEnv> {
               queued: res.queued,
               has_more: res.has_more ?? false,
               ...(res.members_omitted ? { members_omitted: true } : {}),
+              ...(res.online_omitted ? { online_omitted: true } : {}),
               ...(res.members_has_more
                 ? { members_has_more: true, members_next_cursor: res.members_next_cursor }
                 : {}),
@@ -467,6 +468,7 @@ export class PigeonRoomDO extends DurableObject<CloudflareRoomEnv> {
               queued: res.queued,
               has_more: res.has_more ?? false,
               ...(res.members_omitted ? { members_omitted: true } : {}),
+              ...(res.online_omitted ? { online_omitted: true } : {}),
               ...(res.members_has_more
                 ? { members_has_more: true, members_next_cursor: res.members_next_cursor }
                 : {}),
@@ -502,6 +504,7 @@ export class PigeonRoomDO extends DurableObject<CloudflareRoomEnv> {
               queued: res.queued,
               has_more: res.has_more ?? false,
               ...(res.members_omitted ? { members_omitted: true } : {}),
+              ...(res.online_omitted ? { online_omitted: true } : {}),
               ...(res.members_has_more
                 ? { members_has_more: true, members_next_cursor: res.members_next_cursor }
                 : {}),
@@ -559,6 +562,7 @@ export class PigeonRoomDO extends DurableObject<CloudflareRoomEnv> {
               has_more: res.has_more ?? false,
               bundle_hash: res.bundle_hash ?? null,
               ...(res.members_omitted ? { members_omitted: true } : {}),
+              ...(res.online_omitted ? { online_omitted: true } : {}),
               ...(res.members_has_more
                 ? { members_has_more: true, members_next_cursor: res.members_next_cursor }
                 : {}),

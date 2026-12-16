@@ -853,4 +853,106 @@ describe("pigeon-room core", () => {
     expect(fullBudgetPage.messages[0].oversized).toBeUndefined();
     expect(fullBudgetPage.messages[0].blocks).toHaveLength(5);
   });
+
+  it("NEW4-P0-01: 有待收消息的房间扩容 MAX_MEMBERS（2→128→256）或调低 SYNC_MAX_BYTES（1.5MB→64KB）绝不误标墓碑删信", async () => {
+    const enc = new TextEncoder();
+    const now = Date.now();
+
+    // 场景 A：存量队列已有旧版 2 人房遗留的 1,495,677 B 消息，随后扩容到 128/256 人且全员在线
+    const growStore = new MemoryRoomStore();
+    const growEngineOld = new RoomEngine({
+      config: parseRoomConfig({ ROOM_MODE: "group", MAX_MEMBERS: "2", ROOM_SECRET: "grow-sec", SYNC_MAX_BYTES: "1500000" }),
+      store: growStore,
+      transports: ["http"],
+      now: () => now,
+    });
+    for (const u of [alice, bob]) {
+      const ch = await growEngineOld.issueChallenge();
+      await growEngineOld.join({
+        fingerprint: u.fpr,
+        public_key: u.pub,
+        sig_b64: await signChallenge(u, "pigeon-room-join", ch.nonce),
+        nonce: ch.nonce,
+        secret: "grow-sec",
+      });
+    }
+    // 直接塞入 1,495,600 B 级别遗留消息（模拟旧版 4KB 预留准入）
+    const legacyBorderBlocks = [...Array.from({ length: 93 }, () => "A".repeat(16_000)), "A".repeat(7_000)];
+    await growStore.queuePush(
+      {
+        toFpr: bob.fpr,
+        fromFpr: alice.fpr,
+        msgId: "LEGACY_NEAR_1500K",
+        blocks: legacyBorderBlocks,
+        createdAt: now,
+        expiresAt: now + 60_000,
+      },
+      100,
+      now,
+    );
+    // 扩容到 256 人且 254 个 64-hex 成员全员在线
+    for (let i = 0; i < 254; i += 1) {
+      const fpr64 = i.toString(16).padStart(64, "0");
+      await growStore.memberJoinAtomic(
+        { fingerprint: fpr64, publicKey: `PUB_${i}`, bundle: null, joinedAt: now, updatedAt: now },
+        256,
+      );
+      await growStore.presenceTouch(fpr64, now + 60_000);
+    }
+    const growEngine256 = new RoomEngine({
+      config: parseRoomConfig({ ROOM_MODE: "group", MAX_MEMBERS: "256", ROOM_SECRET: "grow-sec", SYNC_MAX_BYTES: "1500000" }),
+      store: growStore,
+      transports: ["http"],
+      now: () => now,
+    });
+    const grownSync = await growEngine256.sync(bob.fpr, { omitMembers: true });
+    expect(enc.encode(JSON.stringify(grownSync)).byteLength).toBeLessThanOrEqual(1_500_000);
+    expect(grownSync.online_omitted).toBe(true);
+    expect(grownSync.messages).toHaveLength(1);
+    expect(grownSync.messages[0].msg_id).toBe("LEGACY_NEAR_1500K");
+    expect(grownSync.messages[0].oversized).toBeUndefined();
+    expect(grownSync.messages[0].blocks).toHaveLength(94);
+
+    // 场景 B：有 80KB 待收消息的房间，运维临时把服务端 SYNC_MAX_BYTES 从 1,500,000 调低到 65,536
+    const shrinkStore = new MemoryRoomStore();
+    const shrinkEngineBefore = new RoomEngine({
+      config: parseRoomConfig({ ROOM_MODE: "group", MAX_MEMBERS: "128", ROOM_SECRET: "shr-sec", SYNC_MAX_BYTES: "1500000" }),
+      store: shrinkStore,
+      transports: ["http"],
+      now: () => now,
+    });
+    for (const u of [alice, bob]) {
+      const ch = await shrinkEngineBefore.issueChallenge();
+      await shrinkEngineBefore.join({
+        fingerprint: u.fpr,
+        public_key: u.pub,
+        sig_b64: await signChallenge(u, "pigeon-room-join", ch.nonce),
+        nonce: ch.nonce,
+        secret: "shr-sec",
+      });
+    }
+    await shrinkEngineBefore.send(alice.fpr, {
+      msg_id: "PENDING_80K_BEFORE_SHRINK",
+      blocks: Array.from({ length: 5 }, () => "Q".repeat(16_000)),
+    });
+    const shrinkEngineAfter = new RoomEngine({
+      config: parseRoomConfig({ ROOM_MODE: "group", MAX_MEMBERS: "128", ROOM_SECRET: "shr-sec", SYNC_MAX_BYTES: "65536" }),
+      store: shrinkStore,
+      transports: ["http"],
+      now: () => now,
+    });
+    const shrunkSync = await shrinkEngineAfter.sync(bob.fpr, { omitMembers: true });
+    expect(enc.encode(JSON.stringify(shrunkSync)).byteLength).toBeLessThanOrEqual(65_536);
+    // 绝不返回 oversized 墓碑，保留在队列中！
+    expect(shrunkSync.messages).toHaveLength(0);
+    expect(shrunkSync.has_more).toBe(true);
+    expect(await shrinkStore.queueCount(bob.fpr, now)).toBe(1);
+
+    // 恢复 SYNC_MAX_BYTES=1,500,000 后原消息完好无损送达！
+    const restoredSync = await shrinkEngineBefore.sync(bob.fpr, { omitMembers: true });
+    expect(restoredSync.messages).toHaveLength(1);
+    expect(restoredSync.messages[0].msg_id).toBe("PENDING_80K_BEFORE_SHRINK");
+    expect(restoredSync.messages[0].oversized).toBeUndefined();
+    expect(restoredSync.messages[0].blocks).toHaveLength(5);
+  });
 });
