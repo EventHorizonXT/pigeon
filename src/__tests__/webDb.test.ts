@@ -369,6 +369,39 @@ describe("Web/PWA IndexedDB 持久化存储（P0-1 & P1-13）", () => {
       });
       expect((await webDbInvoke<{ verified: boolean }>("attachment_info", { fileId: fid })).verified).toBe(true);
       expect(await webDbInvoke<unknown[]>("file_transfer_list")).toHaveLength(0);
+
+      // NEW9-P1-01: attachment_cleanup_unverified 校验 expectedEpoch，且清理未组装外发残片时完整保留 verified=true 副本
+      const orphanOutFid = "b1c2d3e4f5061728394a5b6c7d8e9f01";
+      await webDbInvoke("attachment_put_chunk", {
+        fileId: orphanOutFid,
+        index: 0,
+        dataB64: chunkB64,
+        expectedEpoch: rotated.workspaceEpoch,
+        expectedSessionToken: tok1,
+      });
+      await expect(
+        webDbInvoke("attachment_cleanup_unverified", {
+          keepStorageIds: [],
+          expectedEpoch: created.workspaceEpoch,
+        }),
+      ).rejects.toThrow(/变更|变化|epoch/i);
+      const removedCount = await webDbInvoke<number>("attachment_cleanup_unverified", {
+        keepStorageIds: [],
+        expectedEpoch: rotated.workspaceEpoch,
+      });
+      expect(removedCount).toBe(1);
+      expect((await webDbInvoke<{ exists: boolean; verified: boolean }>("attachment_info", { fileId: fid }))).toMatchObject({
+        exists: true,
+        verified: true,
+      });
+      await expect(
+        webDbInvoke("attachment_assemble", {
+          fileId: orphanOutFid,
+          totalChunks: 1,
+          expectedEpoch: rotated.workspaceEpoch,
+          expectedSessionToken: tok1,
+        }),
+      ).rejects.toThrow(/缺少附件分片/);
     } finally {
       endActiveWriteSession(tok1);
     }

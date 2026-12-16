@@ -389,6 +389,7 @@ export function createMockTauriDb(): {
         return null;
       }
       case "attachment_cleanup_unverified": {
+        ensureEpochMatches(args.expectedEpoch, false);
         const keep = new Set<string>(
           Array.isArray(args.keepStorageIds) ? (args.keepStorageIds as string[]) : [],
         );

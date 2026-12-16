@@ -878,9 +878,12 @@ export async function webDbInvoke<T>(cmd: string, args: Record<string, unknown> 
       return null as unknown as T;
     }
     case "attachment_cleanup_unverified": {
-      // NEW-P0-01：绝不删除 verified === undefined 的 v26.12.15 历史完整附件；仅删除显式 verified === false 且不在保留列表的半成品
+      // NEW-P0-01 & NEW9-P1-01：绝不删除 verified === undefined 的 v26.12.15 历史完整附件或 verified === true 的已校验副本；
+      // 仅在校验持久 workspaceEpoch 一致后，清理不在保留列表里的显式 verified === false 半成品与未组装孤立分片
       const keep = new Set<string>(Array.isArray(args.keepStorageIds) ? (args.keepStorageIds as string[]) : []);
-      const removed = await runTx([STORE_ATTACHMENTS, STORE_ATTACHMENT_CHUNKS], "readwrite", async (tx) => {
+      const expectedEpoch = typeof args.expectedEpoch === "string" ? args.expectedEpoch : undefined;
+      const removed = await runTx([STORE_META, STORE_ATTACHMENTS, STORE_ATTACHMENT_CHUNKS], "readwrite", async (tx) => {
+        await assertExpectedEpoch(tx.objectStore(STORE_META), expectedEpoch);
         const attStore = tx.objectStore(STORE_ATTACHMENTS);
         const chunkStore = tx.objectStore(STORE_ATTACHMENT_CHUNKS);
         const metas = await reqPromise<WebAttachmentMeta[]>(attStore.getAll());

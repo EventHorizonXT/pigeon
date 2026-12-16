@@ -538,10 +538,15 @@ fn attachment_mark_verified(
 
 #[tauri::command]
 fn attachment_cleanup_unverified(
+    db: tauri::State<Db>,
     app_dir: tauri::State<AppDataDir>,
     keep_storage_ids: Vec<String>,
+    expected_epoch: Option<String>,
 ) -> Result<u64, String> {
-    db::attachment_cleanup_unverified(&app_dir.0, &keep_storage_ids)
+    with_conn(&db, |c| {
+        check_expected_epoch_in_tx(c, expected_epoch.as_deref())?;
+        db::attachment_cleanup_unverified(&app_dir.0, &keep_storage_ids)
+    })
 }
 
 #[tauri::command]

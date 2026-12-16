@@ -181,8 +181,11 @@ export const tauri = {
       ...(expectedEpoch !== undefined ? { expectedEpoch } : {}),
       ...(expectedSessionToken !== undefined ? { expectedSessionToken } : {}),
     }),
-  attachmentCleanupUnverified: (keepStorageIds: string[]) =>
-    call<number>("attachment_cleanup_unverified", { keepStorageIds }),
+  attachmentCleanupUnverified: (keepStorageIds: string[], expectedEpoch?: string) =>
+    call<number>("attachment_cleanup_unverified", {
+      keepStorageIds,
+      ...(expectedEpoch !== undefined ? { expectedEpoch } : {}),
+    }),
   attachmentInfo: (fileId: string) => call<AttachmentInfo>("attachment_info", { fileId }),
   attachmentReadChunk: (fileId: string, offset: number, length: number) =>
     call<{ dataB64: string; totalSize: number; eof: boolean }>("attachment_read_chunk", { fileId, offset, length }),

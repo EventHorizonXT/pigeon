@@ -1541,4 +1541,143 @@ describe("Pigeon Round-5 专项对抗回归（NEW5-P0-01 / P0-03 / P1-01 / P1-02
     expect(activeMock.db.settings.has("completed_chunk_keys_v1")).toBe(true);
     ui2.unmount();
   });
+
+  it("NEW9-P1-01: 离线单片/多片与流式外发在锁屏瞬间阻断滞后写片，下次授权解锁安全回收全部外发未校验残片且保留已校验重试副本与入站日志", async () => {
+    const bob = await makePeer("BobOutLock");
+    const ui1 = renderStore();
+    await waitFor(() => expect(ui1.getStore().ready).toBe(true));
+    await act(async () => {
+      await ui1.getStore().createIdentity({ name: "Alice", email: "a@out.test", passphrase: "OutPass#9", curve: "curve25519" });
+    });
+    const myId = ui1.getStore().identity!;
+    const bobContact = await act(async () => ui1.getStore().addContactFromKey(bob.pub, "Bob"));
+    const bobCid = bobContact.id;
+
+    // 预置 1 条已校验外发重试副本（P1-11 控制）与 1 条未完成入站传输日志+分片（入站保护控制）
+    const verifiedOutSid = "11111111111111112222222222222222";
+    activeMock.db.attFiles.set(verifiedOutSid, new Uint8Array([1, 2, 3, 4]));
+    activeMock.db.attVerified.add(verifiedOutSid);
+    const keepInSid = "33333333333333334444444444444444";
+    activeMock.db.attChunks.set(`${keepInSid}:0`, new Uint8Array([9, 8, 7]));
+    activeMock.db.fileTransfers.set(keepInSid, {
+      storageId: keepInSid,
+      fileId: "keepin1",
+      senderFpr: bob.fpr,
+      direction: "in",
+      contactId: bobCid,
+      groupId: null,
+      status: "receiving",
+      verified: false,
+      payload: "UNREADABLE_KEEP_CONTROL",
+      updatedAt: Date.now(),
+    });
+
+    // 场景 1：393,280 B（3 片）离线外发，第 0/1 片正常落盘，第 2 片写前挂起 -> 锁屏 -> 释放第 2 片！
+    const multiBytes = new Uint8Array(FILE_CHUNK_SIZE * 2 + 64).fill(0x42);
+    let releaseChunk2!: () => void;
+    let chunk2Paused = false;
+    let lockedMsgStatusWrites = 0;
+    let isLockedNow = false;
+    invokeInterceptor = async (cmd, args, next) => {
+      if (cmd === "message_set_status" && isLockedNow) {
+        lockedMsgStatusWrites += 1;
+      }
+      if (cmd === "attachment_put_chunk" && Number(args?.index) === 2 && !chunk2Paused) {
+        chunk2Paused = true;
+        await new Promise<void>((r) => {
+          releaseChunk2 = r;
+        });
+        return next(cmd, args);
+      }
+      return next(cmd, args);
+    };
+
+    const sendMultiPromise = ui1
+      .getStore()
+      .sendFile({ contact: bobContact }, { name: "multi-offline.bin", type: "application/octet-stream", data: multiBytes }, { autoDownloadOffline: false })
+      .catch((e) => e);
+
+    await waitFor(() => expect(chunk2Paused).toBe(true));
+    // 锁前已写入前 2 片（idx 0 & 1）
+    const stagedKeysBeforeLock = [...activeMock.db.attChunks.keys()].filter((k) => !k.startsWith(`${keepInSid}:`));
+    expect(stagedKeysBeforeLock).toHaveLength(2);
+    const multiSid = stagedKeysBeforeLock[0].split(":")[0];
+    expect(activeMock.db.attChunks.has(`${multiSid}:2`)).toBe(false);
+
+    // 触发锁屏并释放滞后的第 2 片写请求 -> 必须被活跃写会话令牌阻断，绝不落盘第 2 片，也不在锁态调用 message_set_status！
+    isLockedNow = true;
+    act(() => ui1.getStore().lock());
+    await act(async () => {
+      releaseChunk2();
+      await sendMultiPromise;
+      await new Promise((r) => setTimeout(r, 30));
+    });
+    expect(activeMock.db.attChunks.has(`${multiSid}:2`)).toBe(false);
+    expect(lockedMsgStatusWrites).toBe(0);
+
+    // 场景 2：重解锁后测试冷重启回收（前 2 片外发残片必须彻底清空为 0 字节，同时保留已校验重试副本与入站分片！）
+    invokeInterceptor = null;
+    isLockedNow = false;
+    ui1.unmount();
+
+    const ui2 = renderStore();
+    await waitFor(() => expect(ui2.getStore().ready).toBe(true));
+    await act(async () => {
+      await ui2.getStore().unlock("OutPass#9");
+    });
+    const remainingMultiChunks = [...activeMock.db.attChunks.keys()].filter((k) => k.startsWith(`${multiSid}:`));
+    expect(remainingMultiChunks).toHaveLength(0);
+    expect(activeMock.db.attFiles.has(multiSid)).toBe(false);
+    // 中断的外发附件消息状态自动收敛为 failed
+    const bobMsgs = ui2.getStore().messages[String(bobCid)] ?? [];
+    expect(bobMsgs.some((m) => m.direction === "out" && m.status === "failed")).toBe(true);
+    // 已校验外发重试副本与入站未完成分片均完好保留！
+    expect(activeMock.db.attVerified.has(verifiedOutSid)).toBe(true);
+    expect(activeMock.db.attFiles.has(verifiedOutSid)).toBe(true);
+    expect(activeMock.db.attChunks.has(`${keepInSid}:0`)).toBe(true);
+    expect(activeMock.db.fileTransfers.has(keepInSid)).toBe(true);
+
+    // 场景 3：流式外发（streamReadChunk）64 B 在片 0 写前挂起 -> 锁屏 -> 释放 -> 0 片落盘、0 字节残留！
+    const streamBytes = new Uint8Array(64).fill(0x33);
+    const streamSha = toHex(sha256(streamBytes));
+    let releaseStreamChunk0!: () => void;
+    let streamChunk0Paused = false;
+    invokeInterceptor = async (cmd, args, next) => {
+      if (cmd === "attachment_put_chunk" && Number(args?.index) === 0 && !streamChunk0Paused) {
+        streamChunk0Paused = true;
+        await new Promise<void>((r) => {
+          releaseStreamChunk0 = r;
+        });
+        return next(cmd, args);
+      }
+      return next(cmd, args);
+    };
+    const sendStreamPromise = ui2
+      .getStore()
+      .sendFile(
+        { contact: bobContact },
+        {
+          name: "stream-offline.bin",
+          type: "application/octet-stream",
+          size: streamBytes.byteLength,
+          sha256: streamSha,
+          streamReadChunk: async () => streamBytes,
+        },
+        { autoDownloadOffline: false },
+      )
+      .catch((e) => e);
+    await waitFor(() => expect(streamChunk0Paused).toBe(true));
+    act(() => ui2.getStore().lock());
+    await act(async () => {
+      releaseStreamChunk0();
+      await sendStreamPromise;
+      await new Promise((r) => setTimeout(r, 30));
+    });
+    // 除受保护的入站控制片外，0 条外发残片落盘
+    const orphanChunks = [...activeMock.db.attChunks.keys()].filter((k) => !k.startsWith(`${keepInSid}:`));
+    expect(orphanChunks).toHaveLength(0);
+    // 确认 myId 未受影响
+    expect(myId.fingerprint).toBeTruthy();
+    ui2.unmount();
+  });
 });
