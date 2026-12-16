@@ -424,18 +424,18 @@ fn attachment_put_chunk(
     data_b64: String,
     expected_epoch: Option<String>,
 ) -> Result<(), String> {
-    if let Some(exp) = expected_epoch.as_deref() {
-        if !exp.is_empty() {
-            with_conn(&db, |c| {
+    // NEW-P0-02: 在同一 DB 互斥锁临界区内完成代次校验与分片落盘，消除校验后与并发抹除/切换身份之间的竞态窗口
+    with_conn(&db, |c| {
+        if let Some(exp) = expected_epoch.as_deref() {
+            if !exp.is_empty() {
                 let gate = db::identity_gate_status(c)?;
                 if !gate.exists || gate.workspace_epoch != exp {
                     return Err("身份状态已在其他会话中发生变更，本次写入已中止".into());
                 }
-                Ok(())
-            })?;
+            }
         }
-    }
-    db::attachment_put_chunk(&app_dir.0, &file_id, index, &data_b64)
+        db::attachment_put_chunk(&app_dir.0, &file_id, index, &data_b64)
+    })
 }
 
 #[tauri::command]

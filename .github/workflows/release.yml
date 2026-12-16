@@ -47,6 +47,13 @@ jobs:
       - id: meta
         run: |
           if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            if [[ "${{ inputs.require_release_signing }}" == "false" ]]; then
+              REQ_SIGN="false"
+              IS_PRE="true"
+            else
+              REQ_SIGN="true"
+              IS_PRE="false"
+            fi
             INPUT_TAG="${{ github.event.inputs.tag }}"
             if [[ -n "$INPUT_TAG" ]]; then
               TAG="$INPUT_TAG"
@@ -61,19 +68,15 @@ jobs:
               TAG="v${VER}"
               if git rev-parse --verify "refs/tags/${TAG}^{commit}" >/dev/null 2>&1; then
                 TARGET_SHA="$(git rev-parse "refs/tags/${TAG}^{commit}")"
-              else
+              elif [[ "$REQ_SIGN" == "false" ]]; then
                 TARGET_SHA="${{ github.sha }}"
+              else
+                echo "[release] 推断的正式发布标签 ${TAG} 不存在，拒绝在正式签名模式下回退到触发分支 HEAD" >&2
+                exit 1
               fi
             fi
             PLATFORMS="${{ github.event.inputs.platforms }}"
             [[ -z "$PLATFORMS" ]] && PLATFORMS="all"
-            if [[ "${{ inputs.require_release_signing }}" == "false" ]]; then
-              REQ_SIGN="false"
-              IS_PRE="true"
-            else
-              REQ_SIGN="true"
-              IS_PRE="false"
-            fi
           else
             TAG="${{ github.ref_name }}"
             PLATFORMS="all"
@@ -149,8 +152,8 @@ jobs:
           端到端抗量子加密聊天工具（**X25519 + ML-KEM-768 / Ed25519 + ML-DSA-65**）· 服务器不可信设计 · **一部署一房间**。
 
           ### 核心能力与已知边界
-          - **端到端加密文件与图片（PigeonFile v1 / PGA2 静态存储）**：192 KiB 流式分片 XChaCha20-Poly1305 AEAD 加密、整文件 SHA-256 校验、跨重启断点续收；在线逐片直投受单房间队列配额限制（默认单收件人 500 条 / 16 MiB、单页 1.5 MiB），离线流式导出/导入 \`.pigeon-file\` 上限 1,000,000 分片（无 File System Access API 的浏览器回退导出上限 64 MiB，旧版离线 JSON 导入上限 32 MiB）
-          - **全屏锁屏门禁与本地数据保护**：新建身份强制访问口令，锁屏态零网络请求且不预读取私钥或会话正文；支持闲置/切后台自动锁定、备用抹除口令与连续输错自动抹除（销毁私钥、SQLite WAL/IndexedDB 与本地附件，旧版 \`v26.12.15\` 附件与消息在解锁后自动平滑升级迁移）
+          - **端到端加密文件与图片（PigeonFile v1 / PGA2 静态存储）**：192 KiB 流式分片 XChaCha20-Poly1305 AEAD 加密、整文件 SHA-256 校验、跨重启断点续收；在线逐片直投受单房间队列配额限制（默认单收件人 500 条 / 16 MiB、单页硬上限 1,500,000 B（约 1.43 MiB）），离线流式导出/导入 \`.pigeon-file\` 上限 1,000,000 分片（无 File System Access API 的浏览器回退导出上限 64 MiB，旧版离线 JSON 导入上限 32 MiB）
+          - **全屏锁屏门禁与本地数据保护**：新建身份强制访问口令，锁屏态零网络请求且常规启动不读取私钥或会话正文（旧版浏览器库首次升至 v4 时会一次性回填门禁元数据）；支持闲置/切后台自动锁定、备用抹除口令与连续输错自动抹除（销毁私钥、SQLite WAL/IndexedDB 与本地附件；旧版 \`v26.12.15\` 有效附件在解锁后流式迁移为 \`PGA2\`，损坏原件原样保留不丢弃）
           - **新版陶土橙信鸽视觉与全平台图标**：Anthropic 暖纸编辑部双栏/移动单栏设计，支持本地文件选择器导入密钥与完整加密备份
           - **CalVer 日期版本号**：功能更新按日期发行（如 \`26.12.16\`，同日一次），紧急安全修复使用 \`-fixN\` 后缀即时发布
 
@@ -682,22 +685,20 @@ jobs:
           draft: true
           prerelease: ${{ needs.prepare-release.outputs.is_prerelease == 'true' }}
           files: all-artifacts/SHA256SUMS.txt
-      - name: 核验 Release 资产与 SHA256SUMS.txt 完全一致后再转正发布（P1-23）
+      - name: 核验 Release 资产与 SHA256SUMS.txt 集合完全一致后再转正发布（P1-23）
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.prepare-release.outputs.tag }}
           IS_PRE: ${{ needs.prepare-release.outputs.is_prerelease }}
         run: |
-          ASSETS="$(gh release view "$TAG" --repo "${{ github.repository }}" --json assets --jq '.assets[].name')"
-          while read -r _sum fname; do
-            [[ -z "$fname" ]] && continue
-            if ! echo "$ASSETS" | grep -Fxq "$fname"; then
-              echo "[release] GitHub Release 缺少 SHA256SUMS.txt 中列出的资产: $fname" >&2
-              exit 1
-            fi
-          done < all-artifacts/SHA256SUMS.txt
-          if ! echo "$ASSETS" | grep -Fxq "SHA256SUMS.txt"; then
-            echo "[release] GitHub Release 缺少 SHA256SUMS.txt" >&2
+          EXPECTED_SORTED="$( { awk '{print $2}' all-artifacts/SHA256SUMS.txt; echo "SHA256SUMS.txt"; } | sed '/^$/d' | LC_ALL=C sort -u )"
+          ACTUAL_SORTED="$( gh release view "$TAG" --repo "${{ github.repository }}" --json assets --jq '.assets[].name' | sed '/^$/d' | LC_ALL=C sort -u )"
+          if [[ "$EXPECTED_SORTED" != "$ACTUAL_SORTED" ]]; then
+            echo "[release] GitHub Release 远端资产集合与 SHA256SUMS.txt 不完全一致（缺失或残留旧产物）！" >&2
+            echo "--- 期望集合 ---" >&2
+            echo "$EXPECTED_SORTED" >&2
+            echo "--- 实际远端集合 ---" >&2
+            echo "$ACTUAL_SORTED" >&2
             exit 1
           fi
           if [[ "$IS_PRE" == "true" ]]; then

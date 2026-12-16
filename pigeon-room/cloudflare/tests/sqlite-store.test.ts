@@ -273,5 +273,23 @@ describe("Cloudflare DurableObjectSqliteStore + RoomEngine", () => {
     const zeroBudget = await fallbackStore.queuePeek(bob.fpr, 0, now);
     expect(zeroBudget.messages).toHaveLength(0);
     expect(zeroBudget.hasMore).toBe(true);
+
+    // P1-20: 首条消息本身超出预算时，严禁突破 maxBytes；tombstoneOversized=false 返回空+hasMore，true 返回紧凑墓碑
+    const tinyNoTomb = await store.queuePeek(bob.fpr, 5_000, now, { tombstoneOversized: false });
+    expect(tinyNoTomb.messages).toHaveLength(0);
+    expect(tinyNoTomb.hasMore).toBe(true);
+    const tinyTomb = await store.queuePeek(bob.fpr, 5_000, now, { tombstoneOversized: true });
+    expect(tinyTomb.messages).toHaveLength(1);
+    expect(tinyTomb.messages[0].oversized).toBe(true);
+    expect(tinyTomb.messages[0].blocks).toEqual([]);
+    expect(tinyTomb.hasMore).toBe(true);
+
+    const fbTinyNoTomb = await fallbackStore.queuePeek(bob.fpr, 5_000, now, { tombstoneOversized: false });
+    expect(fbTinyNoTomb.messages).toHaveLength(0);
+    expect(fbTinyNoTomb.hasMore).toBe(true);
+    const fbTinyTomb = await fallbackStore.queuePeek(bob.fpr, 5_000, now, { tombstoneOversized: true });
+    expect(fbTinyTomb.messages).toHaveLength(1);
+    expect(fbTinyTomb.messages[0].oversized).toBe(true);
+    expect(fbTinyTomb.messages[0].blocks).toEqual([]);
   });
 });

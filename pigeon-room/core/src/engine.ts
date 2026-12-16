@@ -282,11 +282,14 @@ export class RoomEngine {
       // 成员尚未翻完或剩余预算不足：本页不附带消息，先让客户端翻完成员列表后再以 omit_members 拉消息
       hasMore = (await this.store.queueCount(fpr, now)) > 0;
     } else {
-      const peeked = await this.store.queuePeek(fpr, msgBudget, now);
+      const canTombstoneOversized = roomPage.members.length === 0;
+      const peeked = await this.store.queuePeek(fpr, msgBudget, now, {
+        tombstoneOversized: canTombstoneOversized,
+      });
       messages = [...peeked.messages];
       hasMore = peeked.hasMore;
 
-      // 最终精确 UTF-8 序列化字节复核：确保整体 JSON 响应严格 <= budget
+      // 最终精确 UTF-8 序列化字节复核：确保整体 JSON 响应严格 <= budget（绝不因首条例外突破 syncMaxBytes，P1-20）
       const measureTotal = () =>
         encoder.encode(
           JSON.stringify({
@@ -309,7 +312,20 @@ export class RoomEngine {
           hasMore = true;
           break;
         } else {
-          // 成员已省略且单条消息本身大于预算：保留该条避免队列永久死锁
+          // P1-20: 成员已省略但历史遗留单条消息本身大于 syncMaxBytes：替换为紧凑墓碑（~180 B）避免超限且不阻塞队列
+          const oversizedMsg = messages[0];
+          const rawSize = encoder.encode(JSON.stringify(oversizedMsg)).byteLength;
+          messages = [
+            {
+              queue_id: oversizedMsg.queue_id,
+              from: oversizedMsg.from,
+              msg_id: oversizedMsg.msg_id,
+              blocks: [],
+              created_at: oversizedMsg.created_at,
+              oversized: true,
+              byte_size: rawSize,
+            },
+          ];
           break;
         }
       }
@@ -657,6 +673,26 @@ export class RoomEngine {
       }
     }
 
+    // P1-20: 按最终 HTTP/WS 完整封装测量单条消息 UTF-8 字节长度，入队前直接拒绝任何超出单页同步硬上限的消息
+    const maxSingleWireBytes = Math.max(4096, this.config.syncMaxBytes - 4096);
+    const probeWireBytes = encoder.encode(
+      JSON.stringify({
+        type: "message",
+        queue_id: "999999999999",
+        from: fromFpr,
+        msg_id: req.msg_id,
+        blocks: req.blocks,
+        created_at: now,
+      }),
+    ).byteLength;
+    if (probeWireBytes > maxSingleWireBytes) {
+      throw new RoomError(
+        "payload_too_large",
+        `单条消息封装后体积（${probeWireBytes} 字节）超出同步上限（${maxSingleWireBytes} 字节），请拆分后发送`,
+        413,
+      );
+    }
+
     await this.store.presenceTouch(fromFpr, now + this.config.presenceTtlSecs * 1000);
 
     const members = await this.listAllowedMembers();
@@ -814,6 +850,20 @@ export class RoomEngine {
       includeMessages: false,
       extraEnvelope: { left: true },
     });
+    // P1-20: 若剩余成员快照超过单页预算，退出者无需残缺目录，明确省略成员并给出总数
+    if (page.membersHasMore) {
+      return {
+        left: true,
+        room: {
+          mode: fullRoom.mode,
+          name: fullRoom.name,
+          max_members: fullRoom.max_members,
+          members: [],
+        },
+        members_omitted: true,
+        members_total: fullRoom.members.length,
+      };
+    }
     return { left: true, room: page.room };
   }
 

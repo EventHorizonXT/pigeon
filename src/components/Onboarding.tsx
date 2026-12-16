@@ -147,7 +147,11 @@ export default function Onboarding() {
               event.preventDefault();
               if (!busy) void (mode === "create" ? submitCreate() : submitImport());
             }}
-            onChange={() => setError("")}
+            onChange={(event) => {
+              // P2-05: 忽略来自文件选择器的冒泡 change 事件，避免刚设置的 5 MiB 超限错误被立即清空
+              if ((event.target as HTMLInputElement | null)?.type === "file") return;
+              setError("");
+            }}
           >
             <fieldset className="flex min-w-0 flex-col gap-4" disabled={busy}>
               {mode === "create" ? (

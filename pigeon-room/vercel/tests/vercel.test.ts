@@ -218,6 +218,49 @@ function createMockUpstashFetch(opts?: {
           sets.get(keys[2])!.add(argv[2]);
           return 1;
         }
+        const ensureRowIndexed = (
+          lid: string,
+          ord: Map<string, number>,
+          data: Map<string, string>,
+          exp: Map<string, number>,
+          dedup: Map<string, string>,
+          meta: Map<string, string>,
+          now: number | null,
+          curBytes: number,
+        ): { lexp: number | null; curBytes: number; ok: boolean } => {
+          const existingExp = exp.get(lid);
+          if (existingExp !== undefined) {
+            return { lexp: existingExp, curBytes, ok: true };
+          }
+          const lraw = data.get(lid);
+          if (!lraw) {
+            ord.delete(lid);
+            meta.delete(lid);
+            return { lexp: null, curBytes, ok: false };
+          }
+          try {
+            const parsed = JSON.parse(lraw) as { expiresAt?: number; from?: string; msg_id?: string };
+            const lexp = Number(parsed.expiresAt ?? 0) || 0;
+            if (now !== null && lexp < now) {
+              ord.delete(lid);
+              data.delete(lid);
+              meta.delete(lid);
+              return { lexp: null, curBytes, ok: false };
+            }
+            const lsz = Buffer.byteLength(lraw, "utf8");
+            const ldedup = `${parsed.from ?? ""}:${parsed.msg_id ?? ""}`;
+            exp.set(lid, lexp);
+            if (ldedup !== ":") dedup.set(ldedup, lid);
+            if (!meta.has(lid)) curBytes += lsz;
+            meta.set(lid, `${lsz}|${ldedup}`);
+            return { lexp, curBytes, ok: true };
+          } catch {
+            ord.delete(lid);
+            data.delete(lid);
+            meta.delete(lid);
+            return { lexp: null, curBytes, ok: false };
+          }
+        };
         const migrateV1IfNeeded = (
           ord: Map<string, number>,
           data: Map<string, string>,
@@ -225,36 +268,42 @@ function createMockUpstashFetch(opts?: {
           dedup: Map<string, string>,
           meta: Map<string, string>,
           now: number | null,
-        ) => {
-          if (meta.get("__v") === "2") return;
-          let totalB = 0;
-          for (const lid of [...ord.keys()]) {
-            const lraw = data.get(lid);
-            if (!lraw) {
-              ord.delete(lid);
-              continue;
+        ): number => {
+          if (ord.size === 0) {
+            ord.clear();
+            exp.clear();
+            data.clear();
+            dedup.clear();
+            meta.clear();
+            return 0;
+          }
+          const isV2 = meta.get("__v") === "2";
+          let curBytes = Number(meta.get("__bytes") ?? "0") || 0;
+          if (isV2 && ord.size <= exp.size) return curBytes;
+          if (!isV2) {
+            curBytes = 0;
+            for (const lid of [...ord.keys()]) {
+              exp.delete(lid);
+              meta.delete(lid);
+              const r = ensureRowIndexed(lid, ord, data, exp, dedup, meta, now, curBytes);
+              curBytes = r.curBytes;
             }
-            try {
-              const parsed = JSON.parse(lraw) as { expiresAt?: number; from?: string; msg_id?: string };
-              const lexp = Number(parsed.expiresAt ?? 0) || 0;
-              if (now !== null && lexp < now) {
-                ord.delete(lid);
-                data.delete(lid);
-                continue;
+          } else {
+            for (const lid of [...ord.keys()]) {
+              if (!exp.has(lid)) {
+                const r = ensureRowIndexed(lid, ord, data, exp, dedup, meta, now, curBytes);
+                curBytes = r.curBytes;
               }
-              const lsz = Buffer.byteLength(lraw, "utf8");
-              const ldedup = `${parsed.from ?? ""}:${parsed.msg_id ?? ""}`;
-              totalB += lsz;
-              exp.set(lid, lexp);
-              if (ldedup !== ":") dedup.set(ldedup, lid);
-              meta.set(lid, `${lsz}|${ldedup}`);
-            } catch {
-              ord.delete(lid);
-              data.delete(lid);
             }
           }
-          meta.set("__bytes", String(totalB));
-          meta.set("__v", "2");
+          if (ord.size > 0) {
+            meta.set("__bytes", String(curBytes));
+            meta.set("__v", "2");
+          } else {
+            meta.clear();
+            curBytes = 0;
+          }
+          return curBytes;
         };
         const removeQueueId = (
           eid: string,
@@ -360,9 +409,11 @@ function createMockUpstashFetch(opts?: {
           const meta = getHash(keys[4]);
           const now = Number(argv[0]);
           const maxBytes = Number(argv[1]);
+          const tombstoneOversized = argv[2] === "1";
 
-          migrateV1IfNeeded(ord, data, exp, dedup, meta, now);
-          let curBytes = pruneExpired(ord, data, exp, dedup, meta, now, 128).curBytes;
+          let curBytes = migrateV1IfNeeded(ord, data, exp, dedup, meta, now);
+          if (ord.size === 0) return ["0", []];
+          curBytes = pruneExpired(ord, data, exp, dedup, meta, now, 128).curBytes;
           if (maxBytes <= 0) {
             const validRem = [...exp.values()].filter((s) => s >= now).length;
             return [validRem > 0 ? "1" : "0", []];
@@ -382,14 +433,33 @@ function createMockUpstashFetch(opts?: {
                 curBytes = removeQueueId(id, ord, data, exp, dedup, meta, curBytes);
                 continue;
               }
-              const iexp = exp.get(id) ?? 0;
-              if (iexp < now) {
+              const idxRes = ensureRowIndexed(id, ord, data, exp, dedup, meta, now, curBytes);
+              curBytes = idxRes.curBytes;
+              if (!idxRes.ok || idxRes.lexp === null || idxRes.lexp < now) {
                 curBytes = removeQueueId(id, ord, data, exp, dedup, meta, curBytes);
                 continue;
               }
               const sz = Buffer.byteLength(raw, "utf8") + id.length + 32;
-              if (included > 0 && usedBytes + sz > maxBytes) {
-                hasMore = "1";
+              if (usedBytes + sz > maxBytes) {
+                if (included === 0 && tombstoneOversized) {
+                  const parsed = JSON.parse(raw) as { from?: string; msg_id?: string; created_at?: number };
+                  out.push(
+                    id,
+                    JSON.stringify({
+                      from: parsed.from ?? "",
+                      msg_id: parsed.msg_id ?? "",
+                      blocks: [],
+                      created_at: parsed.created_at ?? 0,
+                      expiresAt: idxRes.lexp,
+                      oversized: true,
+                      byte_size: sz,
+                    }),
+                  );
+                  included = 1;
+                  offset += 1;
+                } else {
+                  hasMore = "1";
+                }
                 hitLimit = true;
                 break;
               }
@@ -726,6 +796,78 @@ describe("Vercel Serverless Room Handler + UpstashRedisStore", () => {
     );
     expect(pushedNew.ok).toBe(true);
     expect(await storeMany.queueCount(bob.fpr, tLater)).toBe(3);
+  });
+
+  it("NEW2-P0-02: 滚动升级新旧写端交叠时，旧端后写入的无索引有效消息绝不被误删或漏计，且超大首行支持墓碑出队", async () => {
+    const t0 = 1_700_000_000_000;
+    const prefix = "pigeon:test:overlap:";
+    let capturedState: {
+      zsets: Map<string, Map<string, number>>;
+      hashes: Map<string, Map<string, string>>;
+    } | null = null;
+    const mockFetch = createMockUpstashFetch({
+      seed: ({ zsets, hashes }) => {
+        capturedState = { zsets, hashes };
+      },
+    });
+    const store = new UpstashRedisStore({
+      restUrl: "https://mock-upstash.example.com",
+      restToken: "tok",
+      keyPrefix: prefix,
+      fetchImpl: mockFetch,
+    });
+
+    // 1. 新端先访问空队列（复现 NEW2-P0-02 首步）
+    expect(await store.queueCount(bob.fpr, t0)).toBe(0);
+
+    // 2. 模拟滚动升级中的旧 v1 实例写入一条 1 小时有效的新消息（只写 queue_ord 和 queue_data，不写 queue_exp/meta）
+    const ordKey = `${prefix}queue_ord:${bob.fpr}`;
+    const dataKey = `${prefix}queue_data:${bob.fpr}`;
+    if (!capturedState!.zsets.has(ordKey)) capturedState!.zsets.set(ordKey, new Map());
+    if (!capturedState!.hashes.has(dataKey)) capturedState!.hashes.set(dataKey, new Map());
+    capturedState!.zsets.get(ordKey)!.set("527", 527);
+    capturedState!.hashes.get(dataKey)!.set(
+      "527",
+      JSON.stringify({
+        from: alice.fpr,
+        msg_id: "V1_OVERLAP_MSG",
+        blocks: ["overlap-block"],
+        created_at: t0,
+        expiresAt: t0 + 3_600_000,
+      }),
+    );
+
+    // 3. 新端 count 与 peek 必须即时补齐索引并完整保留消息（绝不视为 0 或删除！）
+    expect(await store.queueCount(bob.fpr, t0 + 10)).toBe(1);
+    const peeked = await store.queuePeek(bob.fpr, 1_000_000, t0 + 10);
+    expect(peeked.messages.map((m) => m.msg_id)).toEqual(["V1_OVERLAP_MSG"]);
+    expect(capturedState!.zsets.get(ordKey)!.size).toBe(1);
+
+    // 4. 在已有 v2 队列 (__v='2') 上旧端再混写一条消息，也必须被增量校准识别
+    capturedState!.zsets.get(ordKey)!.set("528", 528);
+    capturedState!.hashes.get(dataKey)!.set(
+      "528",
+      JSON.stringify({
+        from: alice.fpr,
+        msg_id: "V1_OVERLAP_MSG_2",
+        blocks: ["B".repeat(12_000)],
+        created_at: t0 + 20,
+        expiresAt: t0 + 3_600_000,
+      }),
+    );
+    expect(await store.queueCount(bob.fpr, t0 + 30)).toBe(2);
+    const peeked2 = await store.queuePeek(bob.fpr, 1_000_000, t0 + 30);
+    expect(peeked2.messages.map((m) => m.msg_id)).toEqual(["V1_OVERLAP_MSG", "V1_OVERLAP_MSG_2"]);
+
+    // 5. P1-20: 超大首行在 tombstoneOversized=false 返回空+hasMore，true 返回紧凑墓碑
+    await store.queueAck(bob.fpr, ["527"]);
+    const smallNoTomb = await store.queuePeek(bob.fpr, 5_000, t0 + 40, { tombstoneOversized: false });
+    expect(smallNoTomb.messages).toHaveLength(0);
+    expect(smallNoTomb.hasMore).toBe(true);
+    const smallTomb = await store.queuePeek(bob.fpr, 5_000, t0 + 40, { tombstoneOversized: true });
+    expect(smallTomb.messages).toHaveLength(1);
+    expect(smallTomb.messages[0].oversized).toBe(true);
+    expect(smallTomb.messages[0].blocks).toEqual([]);
   });
 
   it("health works even without Redis env vars configured yet", async () => {

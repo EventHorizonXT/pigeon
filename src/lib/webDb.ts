@@ -421,6 +421,9 @@ export async function webDbInvoke<T>(cmd: string, args: Record<string, unknown> 
         if (!expectedEpoch || (curEpoch ?? "") !== expectedEpoch) {
           throw new WorkspaceEpochMismatchError();
         }
+        if (existing.fingerprint.toLowerCase() !== id.fingerprint.toLowerCase()) {
+          throw new Error("拒绝以不同指纹覆盖既有身份");
+        }
         if (existing.pqKeys && !id.pqKeys) {
           throw new Error("拒绝清除已有抗量子密钥环（pqKeys 不能为空）");
         }
@@ -767,15 +770,28 @@ export async function webDbInvoke<T>(cmd: string, args: Record<string, unknown> 
       const totalChunks = Number(args.totalChunks);
       if (!Number.isInteger(totalChunks) || totalChunks <= 0) throw new Error("无效的分片总数");
       const totalSize = await runTx([STORE_ATTACHMENTS, STORE_ATTACHMENT_CHUNKS], "readwrite", async (tx) => {
+        const attStore = tx.objectStore(STORE_ATTACHMENTS);
         const chunkStore = tx.objectStore(STORE_ATTACHMENT_CHUNKS);
         const chunkSizes: number[] = [];
         let sum = 0;
+        let missing = false;
         for (let i = 0; i < totalChunks; i++) {
           const part = await reqPromise<Uint8Array | undefined>(chunkStore.get(`${fid}:${i}`));
-          if (!part) throw new Error(`缺少附件分片 #${i}`);
+          if (!part) {
+            missing = true;
+            break;
+          }
           const len = part.byteLength;
           chunkSizes.push(len);
           sum += len;
+        }
+        if (missing) {
+          // P0-10: 幂等恢复已组装未校验记录
+          const existing = await reqPromise<WebAttachmentMeta | undefined>(attStore.get(fid));
+          if (existing && existing.verified === false && existing.totalChunks === totalChunks) {
+            return existing.size;
+          }
+          throw new Error("缺少附件分片");
         }
         const meta: WebAttachmentMeta = {
           fileId: fid,
@@ -786,7 +802,7 @@ export async function webDbInvoke<T>(cmd: string, args: Record<string, unknown> 
           verified: false,
           createdAt: Date.now(),
         };
-        await reqPromise(tx.objectStore(STORE_ATTACHMENTS).put(meta));
+        await reqPromise(attStore.put(meta));
         return sum;
       });
       return totalSize as unknown as T;

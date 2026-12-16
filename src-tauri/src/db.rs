@@ -526,13 +526,18 @@ pub fn identity_update_guarded(
         if expected_epoch.is_empty() || current_epoch != expected_epoch {
             return Err("身份状态已在其他会话中发生变更，本次写入已中止".into());
         }
-        let prev_pq: Option<Option<String>> = conn
-            .query_row("SELECT pq_keys FROM identity WHERE id = 1", [], |r| r.get(0))
+        let prev_row: Option<(String, Option<String>)> = conn
+            .query_row("SELECT fingerprint, pq_keys FROM identity WHERE id = 1", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
             .optional()
             .map_err(|e| e.to_string())?;
-        let Some(existing_pq) = prev_pq else {
+        let Some((existing_fpr, existing_pq)) = prev_row else {
             return Err("当前身份不存在或已被清理，无法更新".into());
         };
+        if !existing_fpr.eq_ignore_ascii_case(&identity.fingerprint) {
+            return Err("拒绝以不同指纹覆盖既有身份".into());
+        }
         if existing_pq.as_deref().map(|s| !s.is_empty()).unwrap_or(false)
             && identity.pq_keys.as_deref().unwrap_or("").is_empty()
         {
@@ -1443,15 +1448,37 @@ fn open_write_nofollow_same_inode(
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        #[cfg(target_os = "macos")]
+        // P0-07: 全覆盖 Apple (macOS/iOS)、Linux/Android (x86/x86_64/arm/aarch64/riscv64) 及 BSD 的 O_NOFOLLOW 常量
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "dragonfly"
+        ))]
         const O_NOFOLLOW_FLAG: i32 = 0x0100;
-        #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86")))]
+        #[cfg(all(
+            any(target_os = "linux", target_os = "android"),
+            any(target_arch = "x86_64", target_arch = "x86", target_arch = "riscv64")
+        ))]
         const O_NOFOLLOW_FLAG: i32 = 0x20000;
-        #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+        #[cfg(all(
+            any(target_os = "linux", target_os = "android"),
+            any(target_arch = "aarch64", target_arch = "arm")
+        ))]
         const O_NOFOLLOW_FLAG: i32 = 0x10000;
         #[cfg(not(any(
             target_os = "macos",
-            all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64", target_arch = "arm"))
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "dragonfly",
+            all(
+                any(target_os = "linux", target_os = "android"),
+                any(target_arch = "x86_64", target_arch = "x86", target_arch = "riscv64", target_arch = "aarch64", target_arch = "arm")
+            )
         )))]
         const O_NOFOLLOW_FLAG: i32 = 0;
         if O_NOFOLLOW_FLAG != 0 {
@@ -1644,6 +1671,16 @@ pub fn attachment_assemble(
     let tmp_dir = root.join(format!(".tmp_{fid}"));
     let staging = root.join(format!("{fid}.bin.assembling"));
     let final_path = root.join(format!("{fid}.bin"));
+    let unverified_marker = root.join(format!("{fid}.unverified"));
+
+    // P0-10: 幂等恢复 —— 若上次组装已在重命名后、校验标记前崩溃（.bin 与 .unverified 存在且分片已回收），直接返回已组装大小供上层校验
+    if !tmp_dir.exists() && final_path.is_file() && unverified_marker.is_file() {
+        let meta = std::fs::symlink_metadata(&final_path)
+            .map_err(|e| format!("读取已组装附件元信息失败: {e}"))?;
+        if meta.file_type().is_file() {
+            return Ok(meta.len());
+        }
+    }
 
     std::fs::create_dir_all(&root).map_err(|e| format!("创建附件目录失败: {e}"))?;
     let mut out = std::fs::OpenOptions::new()
@@ -1674,7 +1711,6 @@ pub fn attachment_assemble(
     drop(out);
 
     // 先落盘 .unverified 标记再替换 .bin，明确区分新版未校验半成品与 v26.12.15 历史完整附件（NEW-P0-01）
-    let unverified_marker = root.join(format!("{fid}.unverified"));
     {
         let mut mf = std::fs::OpenOptions::new()
             .create(true)

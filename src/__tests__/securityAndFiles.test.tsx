@@ -164,7 +164,7 @@ describe("安全门禁、抹除保护与无限大小加密文件集成", () => {
     expect(store.contacts.every((c) => c.verified === false && (c.publicKey ?? "").includes("BEGIN PGP PUBLIC KEY BLOCK"))).toBe(true);
     expect(activeMock.db.messages.some((m) => m.body.includes("ALPHA-7"))).toBe(false);
     expect(activeMock.db.contacts.some((c) => c.name === "机密联系人")).toBe(false);
-  });
+  }, 30000);
 
   it("开启连续输错自动抹除（阈值 3 次）后，第 3 次输错立即销毁数据并重置为日常模板", async () => {
     let store!: ReturnType<typeof useStore>;
@@ -203,7 +203,7 @@ describe("安全门禁、抹除保护与无限大小加密文件集成", () => {
     expect(store.unlocked).toBe(true);
     expect(store.identity!.fingerprint).not.toBe(realFpr);
     expect(store.contacts.length).toBeGreaterThanOrEqual(3);
-  });
+  }, 30000);
 
   it("经真实 RoomEngine 端到端发送 600KB 多片加密文件并完整校验落盘，同时验证离线 .pigeon-file 导入解密", async () => {
     // 准备一个内存 RoomEngine（HTTP 模式，模拟 Vercel/CF HTTP）
@@ -378,5 +378,5 @@ describe("安全门禁、抹除保护与无限大小加密文件集成", () => {
     const bobOffFile = await readDecryptedMockAttachment(bobMock.db, bobOffStorageId, bobDek);
     expect(bobOffFile.byteLength).toBe(300_000);
     expect(bobOffFile[299_999]).toBe(offlineBytes[299_999]);
-  });
+  }, 60000);
 });

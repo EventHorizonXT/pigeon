@@ -7,6 +7,8 @@ import {
   dsaSign,
   dsaVerify,
   deriveKey,
+  kemDecapsulate,
+  kemEncapsulate,
   kemKeygen,
   randomSeed,
   sha256,
@@ -714,13 +716,15 @@ function decodeFixedB64(raw: unknown, expectedLen: number, label: string): Uint8
   return bytes;
 }
 
+const KEYRING_PAIR_CHECK_MSG = new TextEncoder().encode("pigeon-keyring-pair-selftest-v1");
+
 function validateKemEntry(entry: unknown, label: string): void {
   if (!entry || typeof entry !== "object") {
     throw new KeyringCorruptedError(`PQ 密钥环封装钥结构无效：${label}`);
   }
   const kem = entry as Partial<PqKeyring["kem"]>;
-  decodeFixedB64(kem.pk, 1184, `${label}.pk`);
-  decodeFixedB64(kem.sk, 2400, `${label}.sk`);
+  const mlPk = decodeFixedB64(kem.pk, 1184, `${label}.pk`);
+  const mlSk = decodeFixedB64(kem.sk, 2400, `${label}.sk`);
   const xPk = decodeFixedB64(kem.xPk, 32, `${label}.xPk`);
   const xSk = decodeFixedB64(kem.xSk, 32, `${label}.xSk`);
   try {
@@ -728,11 +732,21 @@ function validateKemEntry(entry: unknown, label: string): void {
     if (!bytesEqual(derivedXPk, xPk)) {
       throw new KeyringCorruptedError(`PQ 密钥环 X25519 公私钥不成对：${label}`);
     }
+    // P1-28: 校验 ML-KEM-768 公私钥数学配对，杜绝公钥被替换/损坏而静默通过
+    const { cipherText, sharedSecret } = kemEncapsulate(mlPk);
+    const decapped = kemDecapsulate(cipherText, mlSk);
+    const match = bytesEqual(sharedSecret, decapped);
+    sharedSecret.fill(0);
+    decapped.fill(0);
+    if (!match) {
+      throw new KeyringCorruptedError(`PQ 密钥环 ML-KEM-768 公私钥不成对：${label}`);
+    }
   } catch (err) {
     if (err instanceof KeyringCorruptedError) throw err;
-    throw new KeyringCorruptedError(`PQ 密钥环 X25519 校验失败：${label}`);
+    throw new KeyringCorruptedError(`PQ 密钥环封装钥校验失败：${label}`);
   } finally {
     xSk.fill(0);
+    mlSk.fill(0);
   }
 }
 
@@ -754,8 +768,20 @@ export function validatePqKeyringStructure(kr: unknown): PqKeyring {
   } finally {
     edSk.fill(0);
   }
-  decodeFixedB64(obj.mldsaPk, 1952, "mldsaPk");
-  decodeFixedB64(obj.mldsaSk, 4032, "mldsaSk");
+  const mldsaPk = decodeFixedB64(obj.mldsaPk, 1952, "mldsaPk");
+  const mldsaSk = decodeFixedB64(obj.mldsaSk, 4032, "mldsaSk");
+  try {
+    // P1-28: 校验 ML-DSA-65 公私钥数学配对，杜绝抗量子签名公钥被替换
+    const probeSig = dsaSign(mldsaSk, KEYRING_PAIR_CHECK_MSG);
+    if (!dsaVerify(mldsaPk, KEYRING_PAIR_CHECK_MSG, probeSig)) {
+      throw new KeyringCorruptedError("PQ 密钥环 ML-DSA-65 公私钥不成对");
+    }
+  } catch (err) {
+    if (err instanceof KeyringCorruptedError) throw err;
+    throw new KeyringCorruptedError("PQ 密钥环 ML-DSA-65 校验失败");
+  } finally {
+    mldsaSk.fill(0);
+  }
   validateKemEntry(obj.kem, "kem");
   if (obj.gen !== undefined && (typeof obj.gen !== "number" || !Number.isInteger(obj.gen) || obj.gen < 1)) {
     throw new KeyringCorruptedError("PQ 密钥环代次无效");

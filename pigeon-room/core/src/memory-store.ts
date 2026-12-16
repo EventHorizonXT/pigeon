@@ -148,7 +148,12 @@ export class MemoryRoomStore implements RoomStore {
     return { ok: true, id };
   }
 
-  async queuePeek(toFpr: string, maxBytes: number, now: number): Promise<QueuePeekResult> {
+  async queuePeek(
+    toFpr: string,
+    maxBytes: number,
+    now: number,
+    opts?: { tombstoneOversized?: boolean },
+  ): Promise<QueuePeekResult> {
     this.queue = this.queue.filter((m) => m.expiresAt >= now);
     const mine = this.queue.filter((m) => m.toFpr === toFpr);
     if (maxBytes <= 0) {
@@ -157,7 +162,8 @@ export class MemoryRoomStore implements RoomStore {
     const messages: WireMessage[] = [];
     let usedBytes = 0;
     let hasMore = false;
-    for (const item of mine) {
+    for (let idx = 0; idx < mine.length; idx += 1) {
+      const item = mine[idx];
       const wire: WireMessage = {
         queue_id: item.id,
         from: item.fromFpr,
@@ -166,8 +172,21 @@ export class MemoryRoomStore implements RoomStore {
         created_at: item.createdAt,
       };
       const sz = estimateWireBytes(wire);
-      if (messages.length > 0 && usedBytes + sz > maxBytes) {
-        hasMore = true;
+      if (usedBytes + sz > maxBytes) {
+        if (messages.length === 0 && opts?.tombstoneOversized) {
+          messages.push({
+            queue_id: item.id,
+            from: item.fromFpr,
+            msg_id: item.msgId,
+            blocks: [],
+            created_at: item.createdAt,
+            oversized: true,
+            byte_size: sz,
+          });
+          hasMore = idx + 1 < mine.length;
+        } else {
+          hasMore = true;
+        }
         break;
       }
       messages.push(wire);

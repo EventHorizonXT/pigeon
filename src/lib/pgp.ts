@@ -16,6 +16,18 @@ export function isPassphraseMismatchError(err: unknown): boolean {
   return err instanceof PassphraseMismatchError || (err instanceof Error && err.name === "PassphraseMismatchError");
 }
 
+/** 主口令已通过独立证明或 PQ 密钥环验证，但本机 PGP 私钥包受损无法解密时抛出（严禁计入输错次数或触发抹除，P0-01） */
+export class KeyringCorruptedError extends Error {
+  constructor(message = "主口令验证通过，但本地私钥数据已损坏，无法解密（未计入输错次数）") {
+    super(message);
+    this.name = "KeyringCorruptedError";
+  }
+}
+
+export function isKeyringCorruptedError(err: unknown): boolean {
+  return err instanceof KeyringCorruptedError || (err instanceof Error && err.name === "KeyringCorruptedError");
+}
+
 /** openpgp.js 6.x 的 KeyID 只带原始字节，转成大写十六进制 */
 function keyIdHex(kid: unknown): string | null {
   if (!kid) return null;

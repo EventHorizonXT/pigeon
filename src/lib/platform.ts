@@ -404,8 +404,38 @@ export function revokeTrackedPreviewUrl(url: string | null | undefined): void {
   URL.revokeObjectURL(url);
 }
 
-/** 快速从 PNG/JPEG/GIF/WEBP 头部解析像素尺寸，防止小体积图片炸弹耗尽解码内存（P2-03） */
+/** 快速从 PNG/JPEG/GIF/WEBP/BMP/ICO 头部解析像素尺寸，防止小体积图片炸弹耗尽解码内存（P2-03） */
 export function inspectRasterDimensions(bytes: Uint8Array): { width: number; height: number } | null {
+  if (bytes.length < 10) return null;
+  // BMP: "BM" + 14B file header + DIB header (>=12B)
+  if (bytes[0] === 0x42 && bytes[1] === 0x4d && bytes.length >= 26) {
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const dibSize = view.getUint32(14, true);
+    if (dibSize === 12) {
+      return { width: view.getUint16(18, true), height: view.getUint16(20, true) };
+    }
+    if (dibSize >= 40) {
+      return { width: Math.abs(view.getInt32(18, true)), height: Math.abs(view.getInt32(22, true)) };
+    }
+    return null;
+  }
+  // ICO: 00 00 01 00 + count + entries (16B each; 0 means 256)
+  if (bytes[0] === 0x00 && bytes[1] === 0x00 && bytes[2] === 0x01 && bytes[3] === 0x00 && bytes.length >= 22) {
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const count = Math.min(view.getUint16(4, true), Math.floor((bytes.length - 6) / 16));
+    let maxW = 0;
+    let maxH = 0;
+    for (let i = 0; i < count; i++) {
+      const off = 6 + i * 16;
+      const w = bytes[off] === 0 ? 256 : bytes[off];
+      const h = bytes[off + 1] === 0 ? 256 : bytes[off + 1];
+      if (w * h > maxW * maxH) {
+        maxW = w;
+        maxH = h;
+      }
+    }
+    return maxW > 0 && maxH > 0 ? { width: maxW, height: maxH } : null;
+  }
   if (bytes.length < 24) return null;
   // PNG: 8B sig + 4B len + "IHDR" + 4B width + 4B height
   if (bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) {
@@ -502,15 +532,16 @@ export async function loadAttachmentBlobUrl(
         throw new Error("非安全位图格式，已跳过内联预览");
       }
       const dims = inspectRasterDimensions(plain);
+      // P2-03: 无法可靠探测像素尺寸的位图同样拒绝内联预览（fail-closed，防止未知格式或截断头绕过像素上限）
       if (
-        dims &&
-        (dims.width <= 0 ||
-          dims.height <= 0 ||
-          dims.width > MAX_PREVIEW_EDGE ||
-          dims.height > MAX_PREVIEW_EDGE ||
-          dims.width * dims.height > MAX_PREVIEW_PIXELS)
+        !dims ||
+        dims.width <= 0 ||
+        dims.height <= 0 ||
+        dims.width > MAX_PREVIEW_EDGE ||
+        dims.height > MAX_PREVIEW_EDGE ||
+        dims.width * dims.height > MAX_PREVIEW_PIXELS
       ) {
-        throw new Error("图片像素尺寸超出安全预览上限");
+        throw new Error("图片像素尺寸无法识别或超出安全预览上限");
       }
     }
     totalPlain += plain.byteLength;

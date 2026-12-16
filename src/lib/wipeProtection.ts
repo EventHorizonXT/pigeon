@@ -3,6 +3,7 @@ import { b64, unb64 } from "./bundle";
 import { randomSeed } from "./pq";
 
 export const WIPE_VERIFIER_KEY = "wipe_pass_verifier_v1";
+export const PRIMARY_PASSPHRASE_VERIFIER_KEY = "primary_pass_verifier_v1";
 export const FAILED_WIPE_LIMIT_KEY = "failed_wipe_limit";
 export const FAILED_UNLOCK_COUNT_KEY = "failed_unlock_count";
 export const DEFAULT_FAILED_WIPE_LIMIT = 10;
@@ -128,6 +129,43 @@ export async function verifyWipePassphrase(passphrase: string, storedRaw: string
   const inspected = inspectWipeVerifier(storedRaw);
   if (inspected.state !== "valid") return false;
   const actual = await deriveVerifierBytes(passphrase, inspected.salt, inspected.record.iters);
+  return constantTimeEqual(actual, inspected.expectedHash);
+}
+
+const PRIMARY_PASS_DOMAIN_PREFIX = "pigeon-primary-pass-v1:";
+
+/** P0-01: 独立主口令证明（与 OpenPGP 私钥包解耦，防止私钥位翻转/包损坏时将正确口令误判为口令错误触发自动抹除） */
+export async function createPrimaryPassphraseVerifier(
+  passphrase: string,
+  iters = DEFAULT_PBKDF2_ITERS,
+): Promise<string> {
+  if (!passphrase) {
+    return "";
+  }
+  if (!Number.isInteger(iters) || iters < MIN_WIPE_PBKDF2_ITERS || iters > MAX_WIPE_PBKDF2_ITERS) {
+    throw new Error("KDF 迭代次数超出安全边界");
+  }
+  const salt = randomSeed(16);
+  const hash = await deriveVerifierBytes(`${PRIMARY_PASS_DOMAIN_PREFIX}${passphrase}`, salt, iters);
+  const record: WipeVerifierRecord = {
+    v: 1,
+    alg: "PBKDF2-SHA256",
+    iters,
+    saltB64: b64(salt),
+    hashB64: b64(hash),
+  };
+  return JSON.stringify(record);
+}
+
+/** 常量时间验证输入口令是否与独立主口令证明一致 */
+export async function verifyPrimaryPassphrase(
+  passphrase: string,
+  storedRaw: string | null | undefined,
+): Promise<boolean> {
+  if (!passphrase) return false;
+  const inspected = inspectWipeVerifier(storedRaw);
+  if (inspected.state !== "valid") return false;
+  const actual = await deriveVerifierBytes(`${PRIMARY_PASS_DOMAIN_PREFIX}${passphrase}`, inspected.salt, inspected.record.iters);
   return constantTimeEqual(actual, inspected.expectedHash);
 }
 

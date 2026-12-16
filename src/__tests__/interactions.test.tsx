@@ -12,6 +12,7 @@ import SettingsView from "../components/SettingsView";
 import UnlockModal from "../components/UnlockModal";
 import { buildSignedBundle, createKeyring, pqIdentityAnchor, safetyNumberV2 } from "../lib/bundle";
 import { encodeAttachmentMessage } from "../lib/fileTransfer";
+import pkg from "../../package.json";
 import { generateIdentity, signDetachedWithPrivateKeyB64 } from "../lib/pgp";
 import { copyText, loadAttachmentBlobUrl, saveBinaryAttachment } from "../lib/platform";
 import { useStore } from "../lib/store";
@@ -217,7 +218,8 @@ describe("密鸽交互", () => {
     expect(container.textContent).not.toMatch(/胁迫|duress/i);
     expect(container.textContent).toContain("备用抹除口令");
     expect(container.textContent).toContain("连续输错自动抹掉数据");
-    expect(container.textContent).toMatch(/v26\.12\.15/);
+    const expectedVersionRe = new RegExp(`v${pkg.version.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`);
+    expect(container.textContent).toMatch(expectedVersionRe);
 
     fireEvent.click(screen.getByRole("button", { name: "设置备用口令" }));
     fireEvent.change(screen.getByLabelText("当前访问口令"), { target: { value: "main-pass-1" } });

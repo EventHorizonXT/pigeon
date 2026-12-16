@@ -100,6 +100,8 @@ interface RawWireMessage {
   msg_id: string;
   blocks: string[];
   created_at: number;
+  oversized?: boolean;
+  byte_size?: number;
 }
 
 function mapRoomState(rawRoom: RawRoom, online: string[]): RoomStateEvent {
@@ -335,7 +337,10 @@ export class RoomClient {
     reject: (err: Error) => void;
     timer: ReturnType<typeof setTimeout>;
   } | null = null;
+  private wsAckSeq = 0;
+  private timedOutWsAckCount = 0;
   private pendingWsAck: {
+    seq: number;
     resolve: (acked: number) => void;
     timer: ReturnType<typeof setTimeout>;
   } | null = null;
@@ -522,6 +527,8 @@ export class RoomClient {
 
   private closeSocketInternal() {
     this.clearWsPhaseTimers();
+    this.timedOutWsAckCount = 0;
+    this.resolvePendingWsAck(0);
     if (this.ws) {
       const w = this.ws;
       this.ws = null;
@@ -864,6 +871,18 @@ export class RoomClient {
         const blocks = Array.isArray(frame.blocks) ? (frame.blocks as string[]) : [];
         const createdAt = Number(frame.created_at ?? Date.now());
         const queueId = typeof frame.queue_id === "string" && frame.queue_id ? frame.queue_id : undefined;
+        if (frame.oversized === true && queueId) {
+          this.wsPageDelivered += 1;
+          void this.enqueueDelivery(gen, async () => {
+            this.handlers.onError?.(
+              "oversized_message",
+              `跳过一条超出单页上限（${Number(frame.byte_size ?? 0)} B）的历史超大房间消息（${msgId}）`,
+              false,
+            );
+            await this.ack([queueId]);
+          });
+          break;
+        }
         this.wsPageDelivered += 1;
         void this.enqueueDelivery(gen, () => this.handlers.onMessage?.(from, msgId, blocks, createdAt, queueId));
         break;
@@ -890,7 +909,17 @@ export class RoomClient {
         break;
       }
       case "ack_ok": {
-        // P1-21: 仅以服务端 ack_ok 确认条数计入页推进进度，严禁在发送前虚增
+        // P1-21: 严格关联 ack_seq 请求序号，丢弃已超时旧请求的迟到回执；兼容旧服务端时亦扣除已超时未回报数量
+        const incomingSeq =
+          typeof frame.ack_seq === "number" && Number.isFinite(frame.ack_seq) ? frame.ack_seq : undefined;
+        if (incomingSeq !== undefined) {
+          if (!this.pendingWsAck || incomingSeq !== this.pendingWsAck.seq) {
+            break;
+          }
+        } else if (this.timedOutWsAckCount > 0) {
+          this.timedOutWsAckCount -= 1;
+          break;
+        }
         const confirmed = Number(frame.acked ?? 0);
         this.resolvePendingWsAck(Number.isFinite(confirmed) && confirmed > 0 ? confirmed : 0);
         break;
@@ -1377,6 +1406,17 @@ export class RoomClient {
       };
       await this.enqueueDelivery(gen, () => this.handlers.onRoomState?.(combinedState));
       for (const m of allMsgs) {
+        if (m.oversized === true && m.queue_id) {
+          await this.enqueueDelivery(gen, async () => {
+            this.handlers.onError?.(
+              "oversized_message",
+              `跳过一条超出单页上限（${Number(m.byte_size ?? 0)} B）的历史超大房间消息（${m.msg_id}）`,
+              false,
+            );
+            await this.ack([m.queue_id!]);
+          });
+          continue;
+        }
         await this.enqueueDelivery(gen, () =>
           this.handlers.onMessage?.(m.from, m.msg_id, m.blocks, m.created_at, m.queue_id),
         );
@@ -1386,6 +1426,17 @@ export class RoomClient {
 
     await this.enqueueDelivery(gen, () => this.handlers.onRoomState?.(firstState));
     for (const m of res.messages ?? []) {
+      if (m.oversized === true && m.queue_id) {
+        await this.enqueueDelivery(gen, async () => {
+          this.handlers.onError?.(
+            "oversized_message",
+            `跳过一条超出单页上限（${Number(m.byte_size ?? 0)} B）的历史超大房间消息（${m.msg_id}）`,
+            false,
+          );
+          await this.ack([m.queue_id!]);
+        });
+        continue;
+      }
       await this.enqueueDelivery(gen, () =>
         this.handlers.onMessage?.(m.from, m.msg_id, m.blocks, m.created_at, m.queue_id),
       );
@@ -1410,6 +1461,17 @@ export class RoomClient {
     if (!this.assertModeMatches(roomState.mode)) return false;
     await this.enqueueDelivery(gen, () => this.handlers.onRoomState?.(roomState));
     for (const m of msgs) {
+      if (m.oversized === true && m.queue_id) {
+        await this.enqueueDelivery(gen, async () => {
+          this.handlers.onError?.(
+            "oversized_message",
+            `跳过一条超出单页上限（${Number(m.byte_size ?? 0)} B）的历史超大房间消息（${m.msg_id}）`,
+            false,
+          );
+          await this.ack([m.queue_id!]);
+        });
+        continue;
+      }
       await this.enqueueDelivery(gen, () =>
         this.handlers.onMessage?.(m.from, m.msg_id, m.blocks, m.created_at, m.queue_id),
       );
@@ -1554,14 +1616,21 @@ export class RoomClient {
     if (clean.length === 0) return;
     if (this.transport === "ws" && this.ws && this.status === "online") {
       try {
+        const seq = ++this.wsAckSeq;
         const confirmed = await new Promise<number>((resolve) => {
-          this.resolvePendingWsAck(0);
+          if (this.pendingWsAck) {
+            this.timedOutWsAckCount += 1;
+            this.resolvePendingWsAck(0);
+          }
           const timer = setTimeout(() => {
-            this.pendingWsAck = null;
-            resolve(0);
+            if (this.pendingWsAck && this.pendingWsAck.seq === seq) {
+              this.pendingWsAck = null;
+              this.timedOutWsAckCount += 1;
+              resolve(0);
+            }
           }, 1500);
-          this.pendingWsAck = { resolve, timer };
-          this.ws!.send(JSON.stringify({ type: "ack", queue_ids: clean }));
+          this.pendingWsAck = { seq, resolve, timer };
+          this.ws!.send(JSON.stringify({ type: "ack", queue_ids: clean, ack_seq: seq }));
         });
         if (confirmed > 0) {
           this.wsPageAcked += confirmed;

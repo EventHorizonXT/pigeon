@@ -20,7 +20,7 @@
 | **Windows** | `Pigeon_<tag>_windows_x64.msi` / `_setup.exe` | Windows 10/11 `x86_64` 原生 Tauri 2 安装包 |
 | **Linux** | `Pigeon_<tag>_linux_x64.deb` / `.rpm` / `.AppImage` | `x86_64` Debian/Ubuntu/Fedora 与通用 Linux |
 | **macOS** | `Pigeon_<tag>_macos_universal.dmg` / `_arm64.dmg` | macOS 13.0+（Apple Silicon + Intel 双架构与 arm64 单架构） |
-| **Android** | `Pigeon_<tag>_android_arm64.apk` | Android `arm64-v8a`（正式 `v*` 标签推送强制要求配置 `ANDROID_KEYSTORE_B64` 等正式签名 Secrets 并核验指纹；仅手动预发布流水线允许生成隔离包名 `app.pigeon.desktop.test` 的 `_test_signed.apk`） |
+| **Android** | `Pigeon_<tag>_android_arm64.apk` | Android `arm64-v8a`（正式 `v*` 标签推送强制要求配置 `ANDROID_KEYSTORE_B64` 等正式签名 Secrets；配置可选 `ANDROID_SIGNING_CERT_SHA256` 时同步强制核验签名证书 SHA-256 指纹；仅手动预发布流水线允许生成隔离包名 `app.pigeon.desktop.test` 的 `_test_signed.apk`） |
 | **iOS** | `Pigeon_<tag>_ios_arm64_unsigned.ipa` & `.xcarchive.tar.gz` | iOS 16.4+ 真机未签名测试包（可用 AltStore / Sideloadly / Xcode 个人证书重签安装） |
 | **鸿蒙 HarmonyOS & Web PWA** | `Pigeon_<tag>_harmony_project.zip` & `Pigeon_<tag>_web_pwa.zip` | 鸿蒙 ArkWeb 工程已内置最新 `rawfile/dist`，DevEco Studio 打开即可构建 `.hap`（配置 `HARMONY_CLI_URL` Secret 可自动出 `.hap`）；Web PWA 离线可用、IndexedDB 持久化 |
 
@@ -77,6 +77,6 @@ scripts/build-android.sh   # 需 Java 17 + Android SDK 34 + NDK 26+
 
 - **macOS 正式签名与公证**：配置 `APPLE_SIGNING_IDENTITY`、`APPLE_ID`、`APPLE_PASSWORD`、`APPLE_TEAM_ID`，签名后使用 `codesign --verify --deep --strict` 与 `xcrun notarytool submit` / `xcrun stapler staple`。
 - **Windows**：配置代码签名证书（EV / Azure Trusted Signing）。
-- **Android**：在 GitHub Secrets 配置 `ANDROID_KEYSTORE_B64`、`ANDROID_KEYSTORE_PASS`、`ANDROID_KEY_ALIAS`、`ANDROID_KEY_PASS`。
+- **Android**：在 GitHub Secrets 配置 `ANDROID_KEYSTORE_B64`、`ANDROID_KEYSTORE_PASS`、`ANDROID_KEY_ALIAS`、`ANDROID_KEY_PASS`（推荐同时配置 `ANDROID_SIGNING_CERT_SHA256` 开启签名证书 SHA-256 指纹强校验）。
 - **iOS**：使用 Apple Developer 证书与 Provisioning Profile 导出已签名 `.ipa`（TestFlight / App Store / Ad-Hoc）。
 - **鸿蒙**：在 DevEco Studio 中配置 HarmonyOS 应用签名证书（`.p12` / `.cer` / `.p7b`）导出正式 `.hap`，或在 GitHub Secrets 配置 `HARMONY_CLI_URL` 启用无头 `.hap` 构建。

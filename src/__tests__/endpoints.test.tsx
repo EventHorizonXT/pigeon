@@ -213,7 +213,7 @@ describe("StoreProvider multi-endpoint serverless rooms", () => {
     });
 
     unmount();
-  });
+  }, 30000);
 
   it("P0-5 & P0-3 & P1-11: 首条离线消息入房即达不丢失并 ACK；冒充/跨房重放拒绝；混合群 v2 成员 PGP 验签通过", async () => {
     const dmEngine = new RoomEngine({

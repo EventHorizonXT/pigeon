@@ -185,6 +185,8 @@ export interface OpenSealOptions {
   expectedRoomId?: string;
   expectedMsgId?: string;
   currentSenderBundleGen?: number;
+  /** P1-16: 网络消息强制要求签名上下文显式包含非空 recipients 且命中本机指纹 */
+  requireRecipients?: boolean;
 }
 
 function tryOpenWithKey(
@@ -280,6 +282,8 @@ export function openSealV2(
   if (seal.ctx?.recipients && seal.ctx.recipients.length > 0) {
     const recSet = new Set(seal.ctx.recipients.map((f) => normalizeFpr(f)));
     if (!recSet.has(myNorm)) contextOk = false;
+  } else if (opts?.requireRecipients) {
+    contextOk = false;
   }
 
   const parsed = JSON.parse(new TextDecoder().decode(plain)) as { text: string; ts: number };

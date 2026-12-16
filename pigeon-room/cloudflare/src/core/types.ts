@@ -106,6 +106,9 @@ export interface WireMessage {
   msg_id: string;
   blocks: string[];
   created_at: number;
+  /** P1-20: 历史遗留单条超大消息无法在 sync_max_bytes 内完整下发时，以紧凑墓碑下发供客户端报错并 ACK 清空队列 */
+  oversized?: boolean;
+  byte_size?: number;
 }
 
 export interface JoinRequest {
@@ -196,6 +199,8 @@ export interface SyncResult {
 export interface LeaveResult {
   left: true;
   room: RoomSnapshot;
+  members_omitted?: boolean;
+  members_total?: number;
 }
 
 /** 签名验证器接口（生产用 OpenPGP，测试也可注入） */
@@ -285,7 +290,12 @@ export interface RoomStore {
     maxQueueBytes?: number,
   ): Promise<QueuePushResult>;
   /** 按字节预算分页读取未过期待确认消息（不删除！需等客户端落库后显式 queueAck） */
-  queuePeek(toFpr: string, maxBytes: number, now: number): Promise<QueuePeekResult>;
+  queuePeek(
+    toFpr: string,
+    maxBytes: number,
+    now: number,
+    opts?: { tombstoneOversized?: boolean },
+  ): Promise<QueuePeekResult>;
   /** 幂等确认并删除已落库的待收消息 ID 列表 */
   queueAck(toFpr: string, queueIds: string[]): Promise<number>;
 

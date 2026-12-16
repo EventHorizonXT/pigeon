@@ -327,6 +327,10 @@ export async function streamDecryptLocalAttachment(
 
   const probe = await readSlice(0, ATT_V2_HEADER_LEN);
   if (probe.totalSize === 0) {
+    // NEW-P1-05: 强制加密模式（含 PGA2 空文件的 57 B 认证终帧）下，0 字节表示认证帧整体丢失，必须严格抛错！
+    if (requireEncrypted) {
+      throw new LocalAttachmentIntegrityError("本地加密附件缺少认证帧（文件为空或遭整体截断）");
+    }
     if (expectedPlainSize !== undefined && expectedPlainSize !== 0) {
       throw new LocalAttachmentIntegrityError(
         `本地附件长度为 0，与预期 ${expectedPlainSize} 字节不符（可能已被截断）`,
@@ -486,13 +490,15 @@ export async function streamDecryptLocalAttachment(
 
   // 尾部截断与完整度核验（NEW-P1-05）
   if (mode === "pga2") {
-    if (declaredTotalChunks > 0) {
-      if (!seenFinal || idx !== declaredTotalChunks) {
-        throw new LocalAttachmentIntegrityError(
-          `本地加密附件遭整帧截断：预期 ${declaredTotalChunks} 帧，仅读到 ${idx} 帧`,
-        );
-      }
-    } else if (expectedTotalChunks !== undefined && idx !== expectedTotalChunks) {
+    if (!seenFinal) {
+      throw new LocalAttachmentIntegrityError(`本地加密附件缺少认证终帧（仅读到 ${idx} 帧）`);
+    }
+    if (declaredTotalChunks > 0 && idx !== declaredTotalChunks) {
+      throw new LocalAttachmentIntegrityError(
+        `本地加密附件遭整帧截断：预期 ${declaredTotalChunks} 帧，仅读到 ${idx} 帧`,
+      );
+    }
+    if (expectedTotalChunks !== undefined && idx !== expectedTotalChunks) {
       throw new LocalAttachmentIntegrityError(
         `本地加密附件帧数不完整：预期 ${expectedTotalChunks} 帧，仅读到 ${idx} 帧`,
       );

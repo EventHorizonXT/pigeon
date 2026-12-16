@@ -332,18 +332,36 @@ export class DurableObjectSqliteStore implements RoomStore {
     return { ok: true, id: String(inserted.id) };
   }
 
-  async queuePeek(toFpr: string, maxBytes: number, now: number): Promise<QueuePeekResult> {
+  async queuePeek(
+    toFpr: string,
+    maxBytes: number,
+    now: number,
+    opts?: { tombstoneOversized?: boolean },
+  ): Promise<QueuePeekResult> {
     this.sql.exec("DELETE FROM queue WHERE expires_at < ?", now);
     if (maxBytes <= 0) {
       return { messages: [], hasMore: (await this.queueCount(toFpr, now)) > 0 };
     }
+    const tombstoneOversized = opts?.tombstoneOversized === true;
     const messages: WireMessage[] = [];
     let usedBytes = 0;
     let hasMore = false;
     let lastId = 0;
     const BATCH_LIMIT = 32;
 
-    // P0-12: 严禁无界 SELECT + toArray() 整表加载到 128 MB DO 堆内存；
+    const hasRowsAfter = (afterId: number): boolean => {
+      const nextRows = this.sql
+        .exec<{ id: number }>(
+          "SELECT id FROM queue WHERE to_fpr = ? AND expires_at >= ? AND id > ? ORDER BY id ASC LIMIT 1",
+          toFpr,
+          now,
+          afterId,
+        )
+        .toArray();
+      return nextRows.length > 0;
+    };
+
+    // P0-12 & P1-20: 严禁无界 SELECT + toArray() 整表加载到 128 MB DO 堆内存，也绝不放行超出 maxBytes 的首条消息；
     // 优先使用 keyset 分页流式游标（0 次 toArray），若运行时缺失 Symbol.iterator 则退化为“轻量元数据分页 + 按主键按需取体”。
     type QueueRow = {
       id: number;
@@ -376,6 +394,11 @@ export class DurableObjectSqliteStore implements RoomStore {
             stoppedEarly = true;
             break;
           }
+          if (messages.length === 0 && approxSz > maxBytes && !tombstoneOversized) {
+            hasMore = true;
+            stoppedEarly = true;
+            break;
+          }
           const wire: WireMessage = {
             queue_id: String(rowId),
             from: r.from_fpr,
@@ -384,8 +407,21 @@ export class DurableObjectSqliteStore implements RoomStore {
             created_at: Number(r.created_at),
           };
           const sz = encoder.encode(JSON.stringify(wire)).byteLength;
-          if (messages.length > 0 && usedBytes + sz > maxBytes) {
-            hasMore = true;
+          if (usedBytes + sz > maxBytes) {
+            if (messages.length === 0 && tombstoneOversized) {
+              messages.push({
+                queue_id: String(rowId),
+                from: r.from_fpr,
+                msg_id: r.msg_id,
+                blocks: [],
+                created_at: Number(r.created_at),
+                oversized: true,
+                byte_size: sz,
+              });
+              hasMore = hasRowsAfter(rowId);
+            } else {
+              hasMore = true;
+            }
             stoppedEarly = true;
             break;
           }
@@ -426,6 +462,11 @@ export class DurableObjectSqliteStore implements RoomStore {
           stoppedEarly = true;
           break;
         }
+        if (messages.length === 0 && approxSz > maxBytes && !tombstoneOversized) {
+          hasMore = true;
+          stoppedEarly = true;
+          break;
+        }
         const rows = this.sql
           .exec<{
             id: number;
@@ -448,8 +489,21 @@ export class DurableObjectSqliteStore implements RoomStore {
           created_at: Number(r.created_at),
         };
         const sz = encoder.encode(JSON.stringify(wire)).byteLength;
-        if (messages.length > 0 && usedBytes + sz > maxBytes) {
-          hasMore = true;
+        if (usedBytes + sz > maxBytes) {
+          if (messages.length === 0 && tombstoneOversized) {
+            messages.push({
+              queue_id: String(rowId),
+              from: r.from_fpr,
+              msg_id: r.msg_id,
+              blocks: [],
+              created_at: Number(r.created_at),
+              oversized: true,
+              byte_size: sz,
+            });
+            hasMore = hasRowsAfter(rowId);
+          } else {
+            hasMore = true;
+          }
           stoppedEarly = true;
           break;
         }

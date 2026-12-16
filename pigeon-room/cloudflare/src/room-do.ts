@@ -146,6 +146,10 @@ export class PigeonRoomDO extends DurableObject<CloudflareRoomEnv> {
 
   private deliverLiveMessage(recipientFpr: string, msg: WireMessage): boolean {
     const payload = JSON.stringify({ type: "message", ...msg });
+    const maxBytes = this.engine?.config.syncMaxBytes ?? 1_500_000;
+    if (new TextEncoder().encode(payload).byteLength > maxBytes) {
+      return false;
+    }
     let delivered = false;
     for (const ws of this.ctx.getWebSockets()) {
       const att = this.getAttachment(ws);
@@ -581,8 +585,17 @@ export class PigeonRoomDO extends DurableObject<CloudflareRoomEnv> {
           const ids = Array.isArray(frame.queue_ids)
             ? frame.queue_ids.filter((x): x is string => typeof x === "string")
             : [];
+          const ackSeq =
+            typeof frame.ack_seq === "number" && Number.isFinite(frame.ack_seq) ? frame.ack_seq : undefined;
           const res = await engine.ack(att.fpr, ids);
-          ws.send(JSON.stringify({ type: "ack_ok", acked: res.acked, remaining: res.remaining }));
+          ws.send(
+            JSON.stringify({
+              type: "ack_ok",
+              acked: res.acked,
+              remaining: res.remaining,
+              ...(ackSeq !== undefined ? { ack_seq: ackSeq } : {}),
+            }),
+          );
           return;
         }
         case "leave": {
@@ -593,7 +606,13 @@ export class PigeonRoomDO extends DurableObject<CloudflareRoomEnv> {
           // 先发送 left 确认给发起退出的连接，再由 leave 统一断开其余设备连接
           this.setAttachment(ws, { nonce: "", fpr: null, scope });
           const res = await engine.leave(fpr);
-          ws.send(JSON.stringify({ type: "left", room: res.room }));
+          ws.send(
+            JSON.stringify({
+              type: "left",
+              room: res.room,
+              ...(res.members_omitted ? { members_omitted: true, members_total: res.members_total } : {}),
+            }),
+          );
           return;
         }
         default: {

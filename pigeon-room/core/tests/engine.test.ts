@@ -656,5 +656,99 @@ describe("pigeon-room core", () => {
       for (const msg of msgPage.messages) collectedMsgIds.add(msg.msg_id);
     }
     expect(collectedMsgIds.size).toBe(2);
+
+    // P1-20: 超大群 leave() 不返回残缺成员列表，显式省略成员并携带 members_total，且严格 <= budget
+    const leaveRes = await engine.leave(alice.fpr);
+    expect(enc.encode(JSON.stringify(leaveRes)).byteLength).toBeLessThanOrEqual(budget);
+    expect(leaveRes.members_omitted).toBe(true);
+    expect(leaveRes.room.members).toHaveLength(0);
+    expect(leaveRes.members_total).toBe(127);
+  });
+
+  it("P1-20 (admission + legacy oversized tombstone): 拒绝 96×16KB 单条超大消息入队，并对历史遗留超大行以紧凑墓碑出队且严格 <= 1,500,000 B", async () => {
+    const store = new MemoryRoomStore();
+    const budget = 1_500_000;
+    const engine = new RoomEngine({
+      config: parseRoomConfig({
+        ROOM_MODE: "dm",
+        ROOM_SECRET: "oversize-sec",
+        SYNC_MAX_BYTES: String(budget),
+      }),
+      store,
+      transports: ["http"],
+    });
+
+    const chA = await engine.issueChallenge();
+    await engine.join({
+      fingerprint: alice.fpr,
+      public_key: alice.pub,
+      sig_b64: await signChallenge(alice, "pigeon-room-join", chA.nonce),
+      nonce: chA.nonce,
+      secret: "oversize-sec",
+    });
+    const chB = await engine.issueChallenge();
+    await engine.join({
+      fingerprint: bob.fpr,
+      public_key: bob.pub,
+      sig_b64: await signChallenge(bob, "pigeon-room-join", chB.nonce),
+      nonce: chB.nonce,
+      secret: "oversize-sec",
+    });
+
+    // 1. 新发送 96 × 16,000 B（约 1,536,316 B）必须在入队前直接返回 413 payload_too_large
+    const hugeBlocks = Array.from({ length: 96 }, () => "A".repeat(16_000));
+    await expect(
+      engine.send(alice.fpr, { msg_id: "HUGE_ADMIT", blocks: hugeBlocks }),
+    ).rejects.toMatchObject({ code: "payload_too_large", httpStatus: 413 });
+
+    // 2. 模拟历史遗留直接落库的一条 1,536,316 B 超大行 + 其后一条正常消息
+    const now = Date.now();
+    await store.queuePush(
+      {
+        toFpr: bob.fpr,
+        fromFpr: alice.fpr,
+        msgId: "LEGACY_HUGE",
+        blocks: hugeBlocks,
+        createdAt: now,
+        expiresAt: now + 60_000,
+      },
+      100,
+      now,
+    );
+    await store.queuePush(
+      {
+        toFpr: bob.fpr,
+        fromFpr: alice.fpr,
+        msgId: "NORMAL_AFTER",
+        blocks: ["normal-block"],
+        createdAt: now + 1,
+        expiresAt: now + 60_000,
+      },
+      100,
+      now,
+    );
+
+    const enc = new TextEncoder();
+    // 带成员快照的 sync 绝不超限，退回空消息 + has_more=true
+    const page1 = await engine.sync(bob.fpr);
+    expect(enc.encode(JSON.stringify(page1)).byteLength).toBeLessThanOrEqual(budget);
+    expect(page1.messages).toHaveLength(0);
+    expect(page1.has_more).toBe(true);
+
+    // 省略成员后的 sync 依然严格 <= 1,500,000 B，下发紧凑 oversized 墓碑供客户端报错并 ACK 清空队列
+    const page2 = await engine.sync(bob.fpr, { omitMembers: true });
+    expect(enc.encode(JSON.stringify(page2)).byteLength).toBeLessThanOrEqual(budget);
+    expect(page2.messages).toHaveLength(1);
+    expect(page2.messages[0].msg_id).toBe("LEGACY_HUGE");
+    expect(page2.messages[0].oversized).toBe(true);
+    expect(page2.messages[0].blocks).toEqual([]);
+    expect(page2.has_more).toBe(true);
+
+    // ACK 掉超大墓碑后，后续正常消息顺畅下发
+    await engine.ack(bob.fpr, [page2.messages[0].queue_id!]);
+    const page3 = await engine.sync(bob.fpr, { omitMembers: true });
+    expect(enc.encode(JSON.stringify(page3)).byteLength).toBeLessThanOrEqual(budget);
+    expect(page3.messages.map((m) => m.msg_id)).toEqual(["NORMAL_AFTER"]);
+    expect(page3.has_more).toBe(false);
   });
 });

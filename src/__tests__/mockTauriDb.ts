@@ -143,6 +143,9 @@ export function createMockTauriDb(): {
         if (!db.identity) throw new Error("身份不存在");
         ensureEpochMatches(args.expectedEpoch, true);
         const incoming = args.identity as Identity;
+        if (db.identity.fingerprint.toLowerCase() !== incoming.fingerprint.toLowerCase()) {
+          throw new Error("拒绝以不同指纹覆盖既有身份");
+        }
         if (db.identity.pqKeys && !incoming.pqKeys) {
           throw new Error("拒绝将已存在的抗量子密钥环覆盖为空");
         }
@@ -158,7 +161,12 @@ export function createMockTauriDb(): {
         const identity = args.identity as Identity;
         const contacts = (args.contacts as Contact[]) ?? [];
         const groups = (args.groups as Group[]) ?? [];
-        const settings = (args.settings as SettingEntry[]) ?? [];
+        // NEW-P2-01: 对齐 db.ts / webDb.ts / db.rs 参数名 settingsEntries（同时向后兼容 settings）
+        const settingsEntries = Array.isArray(args.settingsEntries)
+          ? (args.settingsEntries as SettingEntry[])
+          : Array.isArray(args.settings)
+            ? (args.settings as SettingEntry[])
+            : [];
         const savedContacts: Contact[] = [];
         for (const c of contacts) {
           const added = { ...c, id: db.nextContactId++ };
@@ -171,9 +179,10 @@ export function createMockTauriDb(): {
           db.groups = [...db.groups.filter((x) => x.id !== copy.id), copy];
           savedGroups.push({ ...copy });
         }
-        for (const s of settings) {
+        for (const s of settingsEntries) {
           db.settings.set(s.key, s.value);
         }
+        db.settings.set(FAILED_UNLOCK_COUNT_KEY, "0");
         db.identity = { ...identity };
         db.workspaceEpoch = nextEpoch();
         db.settings.set("workspace_epoch_v1", db.workspaceEpoch);
@@ -308,11 +317,22 @@ export function createMockTauriDb(): {
         const total = Number(args.totalChunks);
         const parts: Uint8Array[] = [];
         let sum = 0;
+        let missing = false;
         for (let i = 0; i < total; i++) {
           const p = db.attChunks.get(`${fid}:${i}`);
-          if (!p) throw new Error(`missing chunk ${i}`);
+          if (!p) {
+            missing = true;
+            break;
+          }
           parts.push(p);
           sum += p.byteLength;
+        }
+        if (missing) {
+          const existing = db.attFiles.get(fid);
+          if (existing && db.attUnverified.has(fid)) {
+            return existing.byteLength;
+          }
+          throw new Error("缺少附件分片");
         }
         const merged = new Uint8Array(sum);
         let off = 0;
