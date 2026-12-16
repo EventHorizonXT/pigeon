@@ -1037,4 +1037,278 @@ describe("Pigeon Round-5 专项对抗回归（NEW5-P0-01 / P0-03 / P1-01 / P1-02
     expect([...activeMock.db.fileTransfers.keys()].filter((k) => k.startsWith("ooo_"))).toHaveLength(0);
     ui2.unmount();
   });
+
+  it("NEW7-P1-01: 启动自动终验挂起期间收到重复末片必须排队等待终验落地，绝不抢先 ACK 或阻断后续重试", async () => {
+    globalThis.WebSocket = FakeRelayWebSocket as unknown as typeof WebSocket;
+
+    const bob = await makePeer("BobStartupOverlap");
+    const ui1 = renderStore();
+    await waitFor(() => expect(ui1.getStore().ready).toBe(true));
+    await act(async () => {
+      await ui1.getStore().createIdentity({ name: "Alice", email: "a@ov.test", passphrase: "OvPass#1", curve: "curve25519" });
+    });
+    const myId = ui1.getStore().identity!;
+    const bobContact = await act(async () => ui1.getStore().addContactFromKey(bob.pub, "Bob"));
+    const bobCid = bobContact.id;
+
+    await act(async () => {
+      await ui1.getStore().connectRelay("ws://localhost:8787");
+    });
+    await waitFor(() => expect(ui1.getStore().relayStatus).toBe("online"));
+    const ws1 = FakeRelayWebSocket.latest!;
+
+    const fileId = generateFileId();
+    const bytesA = new Uint8Array(64).fill(0x5a);
+    const shaA = toHex(sha256(bytesA));
+    const keyA = generateFileKey();
+    const sidA = deriveLocalStorageId(bob.fpr, fileId, { conversationKey: `c:${bobCid}`, manifestSha256: shaA });
+    const encA0 = encryptFileChunk({ fileKey: keyA, fileId, idx: 0, totalChunks: 1, fileSha256: shaA, plaintext: bytesA });
+
+    const msgManifestA = await sealControlForRelayDm(bob, myId.fingerprint, myId.publicKey, {
+      kind: "pigeon-file-manifest",
+      v: 1,
+      fileId,
+      name: "startup-overlap.bin",
+      mime: "application/octet-stream",
+      size: bytesA.byteLength,
+      sha256: shaA,
+      chunkSize: FILE_CHUNK_SIZE,
+      totalChunks: 1,
+      fileKeyB64: b64(keyA),
+    });
+    const msgChunkA = await sealControlForRelayDm(bob, myId.fingerprint, myId.publicKey, {
+      kind: "pigeon-file-chunk",
+      v: 1,
+      fileId,
+      idx: 0,
+      totalChunks: 1,
+      ...encA0,
+    });
+
+    // 1. 先投递清单 A（ACK 1），随后在线直投 A0 时令 attachment_mark_verified 失败一次（无 ACK 2）
+    await act(async () => {
+      ws1.emit({ type: "message", from: bob.fpr, group_id: null, msg_id: msgManifestA.msgId, blocks: msgManifestA.blocks, queue_id: 1 });
+    });
+    await waitFor(() => expect(ws1.ackedIds).toEqual([1]));
+
+    let initialMarkFailed = false;
+    invokeInterceptor = async (cmd, args, next) => {
+      if (cmd === "attachment_mark_verified" && args?.fileId === sidA && !initialMarkFailed) {
+        initialMarkFailed = true;
+        throw new Error("模拟首次终验标记失败");
+      }
+      return next(cmd, args);
+    };
+    await act(async () => {
+      ws1.emit({ type: "message", from: bob.fpr, group_id: null, msg_id: msgChunkA.msgId, blocks: msgChunkA.blocks, queue_id: 2 });
+    });
+    await waitFor(() => expect(initialMarkFailed).toBe(true));
+    await new Promise((r) => setTimeout(r, 80));
+    expect(ws1.ackedIds).toEqual([1]);
+    expect(activeMock.db.attVerified.has(sidA)).toBe(false);
+    expect(activeMock.db.fileTransfers.has(sidA)).toBe(true);
+
+    // 2. 重启会话并在解锁自动终验处挂起第一次 attachment_mark_verified Promise，且令第二次也失败
+    act(() => ui1.getStore().lock());
+    ui1.unmount();
+
+    let rejectPausedMark!: (err: Error) => void;
+    let pausedMarkStarted = false;
+    let startupMarkCount = 0;
+    let sustainedMarkFailure = true;
+    invokeInterceptor = async (cmd, args, next) => {
+      if (cmd === "attachment_mark_verified" && args?.fileId === sidA) {
+        startupMarkCount += 1;
+        if (startupMarkCount === 1) {
+          pausedMarkStarted = true;
+          await new Promise<void>((_, reject) => {
+            rejectPausedMark = reject;
+          });
+        }
+        if (sustainedMarkFailure) {
+          throw new Error("模拟持续终验标记故障");
+        }
+      }
+      return next(cmd, args);
+    };
+
+    const ui2 = renderStore();
+    await waitFor(() => expect(ui2.getStore().ready).toBe(true));
+    await act(async () => {
+      await ui2.getStore().unlock("OvPass#1");
+    });
+    await waitFor(() => expect(pausedMarkStarted).toBe(true));
+
+    await act(async () => {
+      await ui2.getStore().connectRelay("ws://localhost:8787");
+    });
+    await waitFor(() => expect(ui2.getStore().relayStatus).toBe("online"));
+    const ws2 = FakeRelayWebSocket.latest!;
+
+    // 3. 在启动终验仍未落盘时投递重复 A0（queue 2）：必须排队等待，绝不提前发 ACK 2！
+    await act(async () => {
+      ws2.emit({ type: "message", from: bob.fpr, group_id: null, msg_id: msgChunkA.msgId, blocks: msgChunkA.blocks, queue_id: 2 });
+    });
+    await new Promise((r) => setTimeout(r, 120));
+    expect(ws2.ackedIds).toEqual([]);
+    expect(activeMock.db.attVerified.has(sidA)).toBe(false);
+
+    // 4. 令挂起的启动终验拒绝（同时持续故障也拒绝排队重试的 mark #2）：仍 0 ACK、状态 error、日志完整保留！
+    await act(async () => {
+      rejectPausedMark(new Error("模拟启动终验标记拒绝"));
+    });
+    await waitFor(() => expect(startupMarkCount).toBe(2), { timeout: 4000 });
+    await new Promise((r) => setTimeout(r, 100));
+    expect(ws2.ackedIds).toEqual([]);
+    expect(activeMock.db.attVerified.has(sidA)).toBe(false);
+    expect(activeMock.db.fileTransfers.has(sidA)).toBe(true);
+    expect(ui2.getStore().fileTransfers[sidA]?.status).toBe("error");
+
+    // 5. 清除故障后再次投递相同的 A0（queue 2）：绝不命中 processedControlIds 提前误 ACK，必须真正完成终验并 ACK [2]！
+    sustainedMarkFailure = false;
+    invokeInterceptor = null;
+    await act(async () => {
+      ws2.emit({ type: "message", from: bob.fpr, group_id: null, msg_id: msgChunkA.msgId, blocks: msgChunkA.blocks, queue_id: 2 });
+    });
+    await waitFor(() => expect(activeMock.db.attVerified.has(sidA)).toBe(true));
+    await waitFor(() => expect(ws2.ackedIds).toEqual([2]));
+    expect(ui2.getStore().fileTransfers[sidA]?.status).toBe("ready");
+    expect(activeMock.db.fileTransfers.size).toBe(0);
+    ui2.unmount();
+  });
+
+  it("NEW7-P2-01: 拆分写故障贯穿解锁与 A 终验全程后，下次重启恢复仅保留未完成 B1 而不再还原已终验 A0", async () => {
+    const bob = await makePeer("BobExtendedOutage");
+    const ui1 = renderStore();
+    await waitFor(() => expect(ui1.getStore().ready).toBe(true));
+    await act(async () => {
+      await ui1.getStore().createIdentity({ name: "Alice", email: "a@outage.test", passphrase: "OutPass#1", curve: "curve25519" });
+    });
+    const myId = ui1.getStore().identity!;
+    const bobContact = await act(async () => ui1.getStore().addContactFromKey(bob.pub, "Bob"));
+    const bobCid = bobContact.id;
+
+    const kr = await unprotectKeyring(activeMock.db.identity!.pqKeys!, "OutPass#1");
+    const dek = deriveLocalDek(kr);
+
+    const sharedFileId = generateFileId();
+    const bytesA = new Uint8Array(64).fill(0x31);
+    const bytesB = new Uint8Array(FILE_CHUNK_SIZE + 64).fill(0x32);
+    const shaA = toHex(sha256(bytesA));
+    const shaB = toHex(sha256(bytesB));
+    const keyA = generateFileKey();
+    const keyB = generateFileKey();
+    const sidA = deriveLocalStorageId(bob.fpr, sharedFileId, { conversationKey: `c:${bobCid}`, manifestSha256: shaA });
+    const sidB = deriveLocalStorageId(bob.fpr, sharedFileId, { conversationKey: `c:${bobCid}`, manifestSha256: shaB });
+    const oooKey = deriveLocalStorageId(bob.fpr, sharedFileId, { conversationKey: `c:${bobCid}` });
+
+    const encA0 = encryptFileChunk({ fileKey: keyA, fileId: sharedFileId, idx: 0, totalChunks: 1, fileSha256: shaA, plaintext: bytesA });
+    const encB0 = encryptFileChunk({
+      fileKey: keyB,
+      fileId: sharedFileId,
+      idx: 0,
+      totalChunks: 2,
+      fileSha256: shaB,
+      plaintext: bytesB.subarray(0, FILE_CHUNK_SIZE),
+    });
+    const encB1 = encryptFileChunk({
+      fileKey: keyB,
+      fileId: sharedFileId,
+      idx: 1,
+      totalChunks: 2,
+      fileSha256: shaB,
+      plaintext: bytesB.subarray(FILE_CHUNK_SIZE),
+    });
+    const chunkA0: FileChunkPayload = { kind: "pigeon-file-chunk", v: 1, fileId: sharedFileId, idx: 0, totalChunks: 1, ...encA0 };
+    const chunkB0: FileChunkPayload = { kind: "pigeon-file-chunk", v: 1, fileId: sharedFileId, idx: 0, totalChunks: 2, ...encB0 };
+    const chunkB1: FileChunkPayload = { kind: "pigeon-file-chunk", v: 1, fileId: sharedFileId, idx: 1, totalChunks: 2, ...encB1 };
+
+    // 注入旧合并行 [B1, A0]
+    activeMock.db.fileTransfers.set(`ooo_${oooKey}`, {
+      storageId: `ooo_${oooKey}`,
+      fileId: sharedFileId,
+      senderFpr: bob.fpr,
+      direction: "in",
+      contactId: bobCid,
+      groupId: null,
+      status: "pending-ooo",
+      verified: false,
+      payload: encryptLocalString(dek, JSON.stringify({ oooKey, chunks: [chunkB1, chunkA0] }), "file-transfer"),
+      updatedAt: Date.now(),
+    });
+    act(() => ui1.getStore().lock());
+    ui1.unmount();
+
+    // 故障贯穿整个解锁与 A 完成阶段：所有 ooo_* 拆分写入均失败，旧合并行被保护以防丢 B1
+    invokeInterceptor = async (cmd, args, next) => {
+      if (cmd === "file_transfer_upsert" && String((args?.transfer as { storageId?: string } | undefined)?.storageId ?? "").startsWith("ooo_")) {
+        throw new Error("模拟持续 ooo 拆分写故障");
+      }
+      return next(cmd, args);
+    };
+
+    const ui2 = renderStore();
+    await waitFor(() => expect(ui2.getStore().ready).toBe(true));
+    await act(async () => {
+      await ui2.getStore().unlock("OutPass#1");
+    });
+
+    const msgManifestA = await sealControlForRelayDm(bob, myId.fingerprint, myId.publicKey, {
+      kind: "pigeon-file-manifest",
+      v: 1,
+      fileId: sharedFileId,
+      name: "outage-a.bin",
+      mime: "application/octet-stream",
+      size: bytesA.byteLength,
+      sha256: shaA,
+      chunkSize: FILE_CHUNK_SIZE,
+      totalChunks: 1,
+      fileKeyB64: b64(keyA),
+    });
+    const msgManifestB = await sealControlForRelayDm(bob, myId.fingerprint, myId.publicKey, {
+      kind: "pigeon-file-manifest",
+      v: 1,
+      fileId: sharedFileId,
+      name: "outage-b.bin",
+      mime: "application/octet-stream",
+      size: bytesB.byteLength,
+      sha256: shaB,
+      chunkSize: FILE_CHUNK_SIZE,
+      totalChunks: 2,
+      fileKeyB64: b64(keyB),
+    });
+    const msgChunkB0 = await sealControlForRelayDm(bob, myId.fingerprint, myId.publicKey, chunkB0);
+
+    await act(async () => {
+      await ui2.getStore().receivePaste(msgManifestA.text, bobCid);
+    });
+    await waitFor(() => expect(activeMock.db.attVerified.has(sidA)).toBe(true));
+    // 持续写故障下旧合并行受保护，且已完成索引已写入
+    expect(activeMock.db.fileTransfers.has(`ooo_${oooKey}`)).toBe(true);
+    expect(activeMock.db.settings.has("completed_chunk_keys_v1")).toBe(true);
+
+    // 写能力恢复后重启解锁：必须利用已完成索引过滤掉 A0，仅拆出 B1 一条独立行，旧合并行清空！
+    invokeInterceptor = null;
+    act(() => ui2.getStore().lock());
+    ui2.unmount();
+
+    const ui3 = renderStore();
+    await waitFor(() => expect(ui3.getStore().ready).toBe(true));
+    await act(async () => {
+      await ui3.getStore().unlock("OutPass#1");
+    });
+    const oooAfterRecovery = [...activeMock.db.fileTransfers.keys()].filter((k) => k.startsWith("ooo_"));
+    expect(oooAfterRecovery).toHaveLength(1);
+    expect(oooAfterRecovery[0]).not.toBe(`ooo_${oooKey}`);
+
+    // 无需重放 A 清单，直接交付 B 清单与 B0 -> B 2/2 校验完成，0 条 OOO 残留！
+    await act(async () => {
+      await ui3.getStore().receivePaste(msgManifestB.text, bobCid);
+      await ui3.getStore().receivePaste(msgChunkB0.text, bobCid);
+    });
+    await waitFor(() => expect(activeMock.db.attVerified.has(sidB)).toBe(true));
+    expect([...activeMock.db.fileTransfers.keys()].filter((k) => k.startsWith("ooo_"))).toHaveLength(0);
+    expect(activeMock.db.fileTransfers.size).toBe(0);
+    ui3.unmount();
+  });
 });

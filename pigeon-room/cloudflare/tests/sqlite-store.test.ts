@@ -471,4 +471,61 @@ describe("Cloudflare DurableObjectSqliteStore + RoomEngine", () => {
       expect(peekCalls).toBeLessThanOrEqual(2);
     }
   });
+
+  it("NEW7-P2-02: SQLite 流式路径在 SELECT blocks 发生瞬时存储异常时必须上抛错误而非静默跳过消息，真正缺失行仍正常跳过", async () => {
+    const fixedNow = 1_797_400_000_000;
+    const baseSql = createSqliteAdapter();
+    migrateRoomSchema(baseSql);
+
+    let failFirstBlocksRead = false;
+    let deleteRowBeforeBodyRead: number | null = null;
+    const faultSql: SqlStorageLike = {
+      exec<T extends Record<string, SqlStorageValueLike> = Record<string, SqlStorageValueLike>>(
+        query: string,
+        ...bindings: unknown[]
+      ): SqlCursorLike<T> {
+        const upper = query.trim().toUpperCase();
+        if (upper.startsWith("SELECT BLOCKS FROM QUEUE")) {
+          if (failFirstBlocksRead) {
+            failFirstBlocksRead = false;
+            throw new Error("SQLITE_IOERR: simulated transient body read failure");
+          }
+          if (deleteRowBeforeBodyRead !== null && Number(bindings[0]) === deleteRowBeforeBodyRead) {
+            const rid = deleteRowBeforeBodyRead;
+            deleteRowBeforeBodyRead = null;
+            baseSql.exec("DELETE FROM queue WHERE id = ?", rid);
+          }
+        }
+        return baseSql.exec<T>(query, ...bindings);
+      },
+    };
+
+    const store = new DurableObjectSqliteStore(faultSql);
+    const p1 = await store.queuePush(
+      { toFpr: bob.fpr, fromFpr: alice.fpr, msgId: "M1", blocks: ["BLK_1"], createdAt: fixedNow, expiresAt: fixedNow + 60_000 },
+      100,
+      fixedNow,
+    );
+    const p2 = await store.queuePush(
+      { toFpr: bob.fpr, fromFpr: alice.fpr, msgId: "M2", blocks: ["BLK_2"], createdAt: fixedNow + 1, expiresAt: fixedNow + 60_000 },
+      100,
+      fixedNow,
+    );
+    expect(p1.ok && p2.ok).toBe(true);
+
+    // 1. 瞬时存储异常必须直接抛出，绝不返回空页或跳过 M1 乱序下发 M2！
+    failFirstBlocksRead = true;
+    await expect(store.queuePeek(bob.fpr, 1_500_000, fixedNow)).rejects.toThrow(/SQLITE_IOERR/);
+
+    // 2. 故障恢复后按原始顺序完整交付 [M1, M2]
+    const intact = await store.queuePeek(bob.fpr, 1_500_000, fixedNow);
+    expect(intact.messages.map((m) => m.msg_id)).toEqual(["M1", "M2"]);
+    expect(intact.hasMore).toBe(false);
+
+    // 3. 真正并发删除导致的缺失行（非存储异常）应安全跳过并继续交付 M2
+    deleteRowBeforeBodyRead = Number(p1.id);
+    const afterAbsent = await store.queuePeek(bob.fpr, 1_500_000, fixedNow);
+    expect(afterAbsent.messages.map((m) => m.msg_id)).toEqual(["M2"]);
+    expect(afterAbsent.hasMore).toBe(false);
+  });
 });

@@ -402,8 +402,19 @@ export class DurableObjectSqliteStore implements RoomStore {
             .exec<{ blocks: string }>("SELECT blocks FROM queue WHERE id = ? AND to_fpr = ?", rowId, toFpr)
             .one();
           return typeof row?.blocks === "string" ? row.blocks : null;
-        } catch {
-          return null;
+        } catch (err) {
+          // NEW7-P2-02: 严禁将 SQLite 瞬时存储异常当作“行不存在”静默跳过导致漏页或乱序！
+          // 仅当异常明确表示空结果且复核确认该主键已不存在时才返回 null，其余存储异常原样向上抛出。
+          const msg = err instanceof Error ? err.message : String(err);
+          if (/expected\s+(?:exactly\s+)?one\s+row|no\s+rows|zero\s+rows|0\s+rows|did\s+not\s+return\s+any\s+rows/i.test(msg)) {
+            const existsRow = this.sql
+              .exec<{ cnt: number }>("SELECT COUNT(*) AS cnt FROM queue WHERE id = ? AND to_fpr = ?", rowId, toFpr)
+              .one();
+            if (Number(existsRow?.cnt ?? 0) === 0) {
+              return null;
+            }
+          }
+          throw err;
         }
       }
       const rows = this.sql

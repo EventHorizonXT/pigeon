@@ -4490,6 +4490,17 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
               if (oooData?.chunk) chunksToAdd.push(oooData.chunk);
               if (Array.isArray(oooData?.chunks)) chunksToAdd.push(...oooData.chunks);
               if (oooData?.oooKey && chunksToAdd.length > 0) {
+                // NEW7-P2-01: 先按已终验分片摘要索引（nextCompletedChunkKeys）过滤掉已完成文件的陈旧分片，
+                // 避免在“解锁与终验期间持续写失败”后的下次恢复把已验证的 A0 再次拆分还原并占用配额！
+                const liveChunks = chunksToAdd.filter(
+                  (c) => !nextCompletedChunkKeys.has(`${oooData.oooKey}:${makeOooChunkKey(c)}`),
+                );
+                const skippedCompleted = chunksToAdd.length - liveChunks.length;
+                if (liveChunks.length === 0) {
+                  // 该 OOO 行内的全部分片均已属于已终验文件，直接安全退休而不占内存或配额
+                  await tauri.fileTransferDelete(rec.storageId).catch(() => {});
+                  continue;
+                }
                 let entry = nextOooMap.get(oooData.oooKey);
                 if (!entry) {
                   entry = {
@@ -4500,15 +4511,15 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                   };
                   nextOooMap.set(oooData.oooKey, entry);
                 }
-                // NEW6-P0-01: 检测到旧版合并行（chunks 数组或无后缀 ooo_<oooKey>）时，解锁即先原子拆分为独立分片行，
-                // 全部落盘后再删除旧合并行，彻底杜绝两份不同文件的分片共享同一 storageId 导致互相误删！
+                // NEW6-P0-01 & NEW7-P2-01: 检测到旧版合并行（chunks 数组或无后缀 ooo_<oooKey>）或含已过滤陈旧分片时，
+                // 仅将幸存的未完成分片（liveChunks）原子拆分为独立分片行，全部落盘后再删除旧合并行！
                 const isLegacyCombined =
                   Array.isArray(oooData?.chunks) || rec.storageId === `ooo_${oooData.oooKey}`;
                 let splitMap: Map<string, string> | null = null;
-                if (isLegacyCombined) {
+                if (isLegacyCombined || skippedCompleted > 0) {
                   const candidateSplit = new Map<string, string>();
                   let allSplitOk = true;
-                  for (const c of chunksToAdd) {
+                  for (const c of liveChunks) {
                     const ck = makeOooChunkKey(c);
                     const splitSid = `ooo_${oooData.oooKey}:${ck}`;
                     try {
@@ -4546,7 +4557,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                     }
                   }
                 }
-                for (const c of chunksToAdd) {
+                for (const c of liveChunks) {
                   const chunkKey = makeOooChunkKey(c);
                   if (!entry.chunks.has(chunkKey)) {
                     const assignedSid = splitMap?.get(chunkKey) ?? rec.storageId;
@@ -4672,14 +4683,18 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         toast(`有 ${prep.migrationWarnings} 项历史记录未完成静态加密迁移（已完整保留原件，下次解锁自动重试）`, "info");
       }
 
-      // P0-10: 对锁定前已收齐分片但未完成最终校验的传输自动重入组装与 SHA-256 校验；
+      // P0-10 & NEW7-P1-01: 对锁定前已收齐分片但未完成最终校验的传输自动重入组装与 SHA-256 校验，
+      // 且严格与在线分片共用同一按槽串行队列 withFileSlotLock(sid)，防止启动校验未落盘前被重复末片抢先 ACK！
       // 同时对解锁恢复后已存在清单且仍有持久 pending-ooo 分片的传输自动排空续传！
       const readySet = new Set(prep.readyToFinalize);
       for (const sid of prep.readyToFinalize) {
         const st = prep.nextIncomingFiles.get(sid);
         if (st) {
           const dekCopy = new Uint8Array(dek);
-          void finalizeIncomingTransfer(st, startEpoch, dekCopy)
+          void withFileSlotLock(sid, async () => {
+            if (st.completed || incomingFilesRef.current.get(sid) !== st) return;
+            await finalizeIncomingTransfer(st, startEpoch, dekCopy);
+          })
             .catch(() => {})
             .finally(() => zeroizeBytes(dekCopy));
         }
@@ -4706,7 +4721,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         }
       }
     },
-    [drainBufferedOooForKey, finalizeIncomingTransfer, toast],
+    [drainBufferedOooForKey, finalizeIncomingTransfer, toast, withFileSlotLock],
   );
 
   const hydrateUnlockedWorkspace = useCallback(
