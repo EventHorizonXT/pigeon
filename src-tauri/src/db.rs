@@ -1647,9 +1647,10 @@ pub fn attachment_assemble(
     let staging = root.join(format!("{fid}.bin.assembling"));
     let final_path = root.join(format!("{fid}.bin"));
     let unverified_marker = root.join(format!("{fid}.unverified"));
+    let verified_marker = root.join(format!("{fid}.verified"));
 
-    // P0-10: 幂等恢复 —— 若上次组装已在重命名后、校验标记前崩溃（.bin 与 .unverified 存在且分片已回收），直接返回已组装大小供上层校验
-    if !tmp_dir.exists() && final_path.is_file() && unverified_marker.is_file() {
+    // P0-10 & NEW8-P1-01: 幂等恢复 —— 若上次组装已完成且已落盘 .unverified 或 .verified（在删除传输日志前崩溃或锁屏），直接返回已组装大小供上层重新校验并清理日志
+    if !tmp_dir.exists() && final_path.is_file() && (unverified_marker.is_file() || verified_marker.is_file()) {
         let meta = std::fs::symlink_metadata(&final_path)
             .map_err(|e| format!("读取已组装附件元信息失败: {e}"))?;
         if meta.file_type().is_file() {

@@ -1,4 +1,5 @@
 // 内存版 Tauri Invoke 替身（与 src-tauri/src/db.rs、lib.rs 及 src/lib/webDb.ts 全部命令语义保持严格一致）
+import { assertActiveWriteSession } from "../lib/sessionFence";
 import { FAILED_UNLOCK_COUNT_KEY, FAILED_WIPE_LIMIT_KEY, parseFailedWipeLimit } from "../lib/wipeProtection";
 import type {
   AttachmentVerifiedMeta,
@@ -294,17 +295,22 @@ export function createMockTauriDb(): {
       case "file_transfer_list":
         return [...db.fileTransfers.values()].map((t) => ({ ...t }));
       case "file_transfer_upsert": {
+        assertActiveWriteSession(typeof args.expectedSessionToken === "number" ? args.expectedSessionToken : undefined);
         ensureEpochMatches(args.expectedEpoch, false);
         const t = args.transfer as PersistedFileTransfer;
         db.fileTransfers.set(t.storageId, { ...t });
         return null;
       }
       case "file_transfer_delete":
+        assertActiveWriteSession(typeof args.expectedSessionToken === "number" ? args.expectedSessionToken : undefined);
+        ensureEpochMatches(args.expectedEpoch, false);
         db.fileTransfers.delete(String(args.storageId));
         return null;
       case "settings_get":
         return db.settings.get(String(args.key)) ?? null;
       case "settings_set":
+        assertActiveWriteSession(typeof args.expectedSessionToken === "number" ? args.expectedSessionToken : undefined);
+        ensureEpochMatches(args.expectedEpoch, false);
         db.settings.set(String(args.key), String(args.value));
         return null;
       case "settings_batch_set_guarded": {
@@ -325,10 +331,13 @@ export function createMockTauriDb(): {
         reset();
         return null;
       case "attachment_put_chunk":
+        assertActiveWriteSession(typeof args.expectedSessionToken === "number" ? args.expectedSessionToken : undefined);
         ensureEpochMatches(args.expectedEpoch, false);
         db.attChunks.set(`${args.fileId}:${args.index}`, b64ToU8(String(args.dataB64 ?? "")));
         return null;
       case "attachment_assemble": {
+        assertActiveWriteSession(typeof args.expectedSessionToken === "number" ? args.expectedSessionToken : undefined);
+        ensureEpochMatches(args.expectedEpoch, false);
         const fid = String(args.fileId);
         const total = Number(args.totalChunks);
         const parts: Uint8Array[] = [];
@@ -345,7 +354,10 @@ export function createMockTauriDb(): {
         }
         if (missing) {
           const existing = db.attFiles.get(fid);
-          if (existing && db.attUnverified.has(fid)) {
+          if (existing && (db.attUnverified.has(fid) || db.attVerified.has(fid))) {
+            db.attVerified.delete(fid);
+            db.attMeta.delete(fid);
+            db.attUnverified.add(fid);
             return existing.byteLength;
           }
           throw new Error("缺少附件分片");
@@ -364,6 +376,8 @@ export function createMockTauriDb(): {
         return sum;
       }
       case "attachment_mark_verified": {
+        assertActiveWriteSession(typeof args.expectedSessionToken === "number" ? args.expectedSessionToken : undefined);
+        ensureEpochMatches(args.expectedEpoch, false);
         const fid = String(args.fileId);
         if (db.attFiles.has(fid)) {
           db.attUnverified.delete(fid);
@@ -427,6 +441,8 @@ export function createMockTauriDb(): {
         return { dataB64: u8ToB64(slice), totalSize: buf.byteLength, eof: off + slice.byteLength >= buf.byteLength };
       }
       case "attachment_delete": {
+        assertActiveWriteSession(typeof args.expectedSessionToken === "number" ? args.expectedSessionToken : undefined);
+        ensureEpochMatches(args.expectedEpoch, false);
         const fid = String(args.fileId);
         db.attFiles.delete(fid);
         db.attVerified.delete(fid);

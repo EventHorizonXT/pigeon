@@ -3,6 +3,7 @@
 // - Web / PWA / 鸿蒙浏览器：默认走持久化 IndexedDB（webDb），首次启动空白走创建/导入身份
 // - 演示数据 mock.ts 仅允许在开发模式显式带 ?demo=1 访问，生产包完全 tree-shake 移除，绝不包含共享演示私钥
 import { invoke } from "@tauri-apps/api/core";
+import { assertActiveWriteSession } from "./sessionFence";
 import { webDbInvoke } from "./webDb";
 import type {
   AttachmentInfo,
@@ -36,7 +37,16 @@ export function isDemoMode(): boolean {
 }
 
 async function call<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
-  if (inTauri()) return invoke<T>(cmd, args);
+  if (args && typeof args.expectedSessionToken === "number") {
+    assertActiveWriteSession(args.expectedSessionToken);
+  }
+  if (inTauri()) {
+    if (args && "expectedSessionToken" in args) {
+      const { expectedSessionToken: _ignored, ...nativeArgs } = args;
+      return invoke<T>(cmd, nativeArgs);
+    }
+    return invoke<T>(cmd, args);
+  }
   if (import.meta.env.DEV && isDemoMode()) {
     const { mockInvoke } = await import("./mock");
     return mockInvoke<T>(cmd, args);
@@ -102,15 +112,27 @@ export const tauri = {
   partialDelete: (msgId: string) => call<void>("partial_delete", { msgId }),
 
   fileTransferList: () => call<PersistedFileTransfer[]>("file_transfer_list"),
-  fileTransferUpsert: (transfer: PersistedFileTransfer, expectedEpoch?: string) =>
-    call<void>(
-      "file_transfer_upsert",
-      expectedEpoch !== undefined ? { transfer, expectedEpoch } : { transfer },
-    ),
-  fileTransferDelete: (storageId: string) => call<void>("file_transfer_delete", { storageId }),
+  fileTransferUpsert: (transfer: PersistedFileTransfer, expectedEpoch?: string, expectedSessionToken?: number) =>
+    call<void>("file_transfer_upsert", {
+      transfer,
+      ...(expectedEpoch !== undefined ? { expectedEpoch } : {}),
+      ...(expectedSessionToken !== undefined ? { expectedSessionToken } : {}),
+    }),
+  fileTransferDelete: (storageId: string, expectedEpoch?: string, expectedSessionToken?: number) =>
+    call<void>("file_transfer_delete", {
+      storageId,
+      ...(expectedEpoch !== undefined ? { expectedEpoch } : {}),
+      ...(expectedSessionToken !== undefined ? { expectedSessionToken } : {}),
+    }),
 
   settingsGet: (key: string) => call<string | null>("settings_get", { key }),
-  settingsSet: (key: string, value: string) => call<void>("settings_set", { key, value }),
+  settingsSet: (key: string, value: string, expectedEpoch?: string, expectedSessionToken?: number) =>
+    call<void>("settings_set", {
+      key,
+      value,
+      ...(expectedEpoch !== undefined ? { expectedEpoch } : {}),
+      ...(expectedSessionToken !== undefined ? { expectedSessionToken } : {}),
+    }),
   settingsBatchSetGuarded: (entries: SettingEntry[], expectedEpoch: string, advanceEpoch = false) =>
     call<SettingsGuardResult>("settings_batch_set_guarded", { entries, expectedEpoch, advanceEpoch }),
 
@@ -126,15 +148,39 @@ export const tauri = {
     call<number>("export_stream_finish", { handleId, expectedBytes: expectedBytes ?? null }),
   exportStreamAbort: (handleId: number) => call<void>("export_stream_abort", { handleId }),
 
-  attachmentPutChunk: (fileId: string, index: number, dataB64: string, expectedEpoch?: string) =>
-    call<void>(
-      "attachment_put_chunk",
-      expectedEpoch !== undefined ? { fileId, index, dataB64, expectedEpoch } : { fileId, index, dataB64 },
-    ),
-  attachmentAssemble: (fileId: string, totalChunks: number) =>
-    call<number>("attachment_assemble", { fileId, totalChunks }),
-  attachmentMarkVerified: (fileId: string, meta?: AttachmentVerifiedMeta) =>
-    call<void>("attachment_mark_verified", meta ? { fileId, meta } : { fileId }),
+  attachmentPutChunk: (
+    fileId: string,
+    index: number,
+    dataB64: string,
+    expectedEpoch?: string,
+    expectedSessionToken?: number,
+  ) =>
+    call<void>("attachment_put_chunk", {
+      fileId,
+      index,
+      dataB64,
+      ...(expectedEpoch !== undefined ? { expectedEpoch } : {}),
+      ...(expectedSessionToken !== undefined ? { expectedSessionToken } : {}),
+    }),
+  attachmentAssemble: (fileId: string, totalChunks: number, expectedEpoch?: string, expectedSessionToken?: number) =>
+    call<number>("attachment_assemble", {
+      fileId,
+      totalChunks,
+      ...(expectedEpoch !== undefined ? { expectedEpoch } : {}),
+      ...(expectedSessionToken !== undefined ? { expectedSessionToken } : {}),
+    }),
+  attachmentMarkVerified: (
+    fileId: string,
+    meta?: AttachmentVerifiedMeta,
+    expectedEpoch?: string,
+    expectedSessionToken?: number,
+  ) =>
+    call<void>("attachment_mark_verified", {
+      fileId,
+      ...(meta ? { meta } : {}),
+      ...(expectedEpoch !== undefined ? { expectedEpoch } : {}),
+      ...(expectedSessionToken !== undefined ? { expectedSessionToken } : {}),
+    }),
   attachmentCleanupUnverified: (keepStorageIds: string[]) =>
     call<number>("attachment_cleanup_unverified", { keepStorageIds }),
   attachmentInfo: (fileId: string) => call<AttachmentInfo>("attachment_info", { fileId }),
@@ -142,5 +188,10 @@ export const tauri = {
     call<{ dataB64: string; totalSize: number; eof: boolean }>("attachment_read_chunk", { fileId, offset, length }),
   attachmentSaveToPath: (fileId: string, destPath: string) =>
     call<number>("attachment_save_to_path", { fileId, destPath }),
-  attachmentDelete: (fileId: string) => call<void>("attachment_delete", { fileId }),
+  attachmentDelete: (fileId: string, expectedEpoch?: string, expectedSessionToken?: number) =>
+    call<void>("attachment_delete", {
+      fileId,
+      ...(expectedEpoch !== undefined ? { expectedEpoch } : {}),
+      ...(expectedSessionToken !== undefined ? { expectedSessionToken } : {}),
+    }),
 };

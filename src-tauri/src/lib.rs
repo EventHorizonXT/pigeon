@@ -45,6 +45,21 @@ fn with_conn<T>(db: &Db, f: impl FnOnce(&rusqlite::Connection) -> Result<T, Stri
     f(&conn)
 }
 
+fn check_expected_epoch_in_tx(
+    conn: &rusqlite::Connection,
+    expected_epoch: Option<&str>,
+) -> Result<(), String> {
+    if let Some(exp) = expected_epoch {
+        if !exp.is_empty() {
+            let gate = db::identity_gate_status(conn)?;
+            if !gate.exists || gate.workspace_epoch != exp {
+                return Err("身份状态已在其他会话中发生变更，本次写入已中止".into());
+            }
+        }
+    }
+    Ok(())
+}
+
 fn open_content_uri_writer(app: &tauri::AppHandle, raw_uri: &str) -> Result<std::fs::File, String> {
     let url = tauri::Url::parse(raw_uri.trim()).map_err(|e| format!("无效的目标 URI: {e}"))?;
     let mut opts = FsOpenOptions::new();
@@ -267,8 +282,15 @@ fn file_transfer_upsert(
 }
 
 #[tauri::command]
-fn file_transfer_delete(db: tauri::State<Db>, storage_id: String) -> Result<(), String> {
-    with_conn(&db, |c| db::file_transfer_delete(c, &storage_id))
+fn file_transfer_delete(
+    db: tauri::State<Db>,
+    storage_id: String,
+    expected_epoch: Option<String>,
+) -> Result<(), String> {
+    with_conn(&db, |c| {
+        check_expected_epoch_in_tx(c, expected_epoch.as_deref())?;
+        db::file_transfer_delete(c, &storage_id)
+    })
 }
 
 #[tauri::command]
@@ -277,8 +299,16 @@ fn settings_get(db: tauri::State<Db>, key: String) -> Result<Option<String>, Str
 }
 
 #[tauri::command]
-fn settings_set(db: tauri::State<Db>, key: String, value: String) -> Result<(), String> {
-    with_conn(&db, |c| db::settings_set(c, &key, &value))
+fn settings_set(
+    db: tauri::State<Db>,
+    key: String,
+    value: String,
+    expected_epoch: Option<String>,
+) -> Result<(), String> {
+    with_conn(&db, |c| {
+        check_expected_epoch_in_tx(c, expected_epoch.as_deref())?;
+        db::settings_set(c, &key, &value)
+    })
 }
 
 #[tauri::command]
@@ -473,34 +503,37 @@ fn attachment_put_chunk(
 ) -> Result<(), String> {
     // NEW-P0-02: 在同一 DB 互斥锁临界区内完成代次校验与分片落盘，消除校验后与并发抹除/切换身份之间的竞态窗口
     with_conn(&db, |c| {
-        if let Some(exp) = expected_epoch.as_deref() {
-            if !exp.is_empty() {
-                let gate = db::identity_gate_status(c)?;
-                if !gate.exists || gate.workspace_epoch != exp {
-                    return Err("身份状态已在其他会话中发生变更，本次写入已中止".into());
-                }
-            }
-        }
+        check_expected_epoch_in_tx(c, expected_epoch.as_deref())?;
         db::attachment_put_chunk(&app_dir.0, &file_id, index, &data_b64)
     })
 }
 
 #[tauri::command]
 fn attachment_assemble(
+    db: tauri::State<Db>,
     app_dir: tauri::State<AppDataDir>,
     file_id: String,
     total_chunks: u32,
+    expected_epoch: Option<String>,
 ) -> Result<u64, String> {
-    db::attachment_assemble(&app_dir.0, &file_id, total_chunks)
+    with_conn(&db, |c| {
+        check_expected_epoch_in_tx(c, expected_epoch.as_deref())?;
+        db::attachment_assemble(&app_dir.0, &file_id, total_chunks)
+    })
 }
 
 #[tauri::command]
 fn attachment_mark_verified(
+    db: tauri::State<Db>,
     app_dir: tauri::State<AppDataDir>,
     file_id: String,
     meta: Option<AttachmentVerifiedMeta>,
+    expected_epoch: Option<String>,
 ) -> Result<(), String> {
-    db::attachment_mark_verified(&app_dir.0, &file_id, meta.as_ref())
+    with_conn(&db, |c| {
+        check_expected_epoch_in_tx(c, expected_epoch.as_deref())?;
+        db::attachment_mark_verified(&app_dir.0, &file_id, meta.as_ref())
+    })
 }
 
 #[tauri::command]
@@ -562,8 +595,16 @@ fn attachment_save_to_path(
 }
 
 #[tauri::command]
-fn attachment_delete(app_dir: tauri::State<AppDataDir>, file_id: String) -> Result<(), String> {
-    db::attachment_delete(&app_dir.0, &file_id)
+fn attachment_delete(
+    db: tauri::State<Db>,
+    app_dir: tauri::State<AppDataDir>,
+    file_id: String,
+    expected_epoch: Option<String>,
+) -> Result<(), String> {
+    with_conn(&db, |c| {
+        check_expected_epoch_in_tx(c, expected_epoch.as_deref())?;
+        db::attachment_delete(&app_dir.0, &file_id)
+    })
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -681,6 +722,43 @@ mod tests {
         assert!(opened.load(Ordering::SeqCst));
         assert_eq!(copied, 28);
         assert_eq!(std::fs::read(&dest).unwrap(), b"NEW-ENCRYPTED-STREAM-PAYLOAD");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn check_expected_epoch_blocks_stale_attachment_and_journal_writes_after_unlock_rotation() {
+        let dir = std::env::temp_dir().join(format!(
+            "pigeon-epoch-fence-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let conn = db::open(&dir.join("pigeon.db")).unwrap();
+        let created = db::identity_create_if_empty(
+            &conn,
+            &db::Identity {
+                name: "EpochGuard".into(),
+                email: "".into(),
+                public_key: "PUB".into(),
+                private_key: "PRIV".into(),
+                fingerprint: "f".repeat(40),
+                curve: "curve25519".into(),
+                has_passphrase: true,
+                pq_keys: Some("ENC".into()),
+                revoked_at: None,
+                created_at: 100,
+            },
+        )
+        .unwrap();
+        let rotated = db::failed_unlock_reset(&conn, Some(&created.workspace_epoch)).unwrap();
+        assert_ne!(created.workspace_epoch, rotated.workspace_epoch);
+
+        // 旧会话代次必须被原子拒绝，新解锁代次放行（NEW8-P1-01）
+        assert!(check_expected_epoch_in_tx(&conn, Some(&created.workspace_epoch)).is_err());
+        assert!(check_expected_epoch_in_tx(&conn, Some(&rotated.workspace_epoch)).is_ok());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

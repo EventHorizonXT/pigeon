@@ -231,6 +231,16 @@ function wait(ms: number): Promise<void> {
   return new Promise((r) => setTimeout(r, ms));
 }
 
+async function waitUntil(predicate: () => boolean, timeoutMs = 5000, stepMs = 15): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!predicate()) {
+    if (Date.now() >= deadline) {
+      throw new Error(`waitUntil timed out after ${timeoutMs}ms`);
+    }
+    await wait(stepMs);
+  }
+}
+
 describe("RelayClient ↔ 协议替身（真实 PGP 挑战签名）", () => {
   let alice: { publicKey: string; privateKey: string; fingerprint: string };
   let bob: { publicKey: string; privateKey: string; fingerprint: string };
@@ -247,22 +257,24 @@ describe("RelayClient ↔ 协议替身（真实 PGP 挑战签名）", () => {
     const gotMessages: unknown[] = [];
     const acks: unknown[] = [];
     const statuses: string[] = [];
+    const bStatuses: string[] = [];
 
     const a = makeClient(server, "alice-conn", alice, {
       onStatus: (s) => statuses.push(s),
       onSentAck: (msgId, to, queued) => acks.push({ msgId, to, queued }),
     });
     const b = makeClient(server, "bob-conn", bob, {
+      onStatus: (s) => bStatuses.push(s),
       onMessage: (from, groupId, msgId, blocks) => gotMessages.push({ from, groupId, msgId, blocks }),
     });
     a.connect("wss://fake");
     b.connect("wss://fake");
-    await wait(80);
+    await waitUntil(() => statuses.includes("online") && bStatuses.includes("online"));
     expect(statuses).toContain("online");
 
     const msgId = randomMsgId();
     a.send(bob.fingerprint, msgId, ["-----BEGIN PIGEON MESSAGE-----"]);
-    await wait(30);
+    await waitUntil(() => acks.length >= 1 && gotMessages.length >= 1);
     expect(acks).toHaveLength(1);
     expect(gotMessages).toHaveLength(1);
     const m = gotMessages[0] as { from: string; blocks: string[] };
@@ -273,67 +285,85 @@ describe("RelayClient ↔ 协议替身（真实 PGP 挑战签名）", () => {
   it("对方离线 → 排队 → 重连收到离线消息", async () => {
     const bMessages: unknown[] = [];
     const bobToken = { value: null as string | null };
+    const aStatuses: string[] = [];
+    const bStatuses: string[] = [];
+    const aSentAcks: unknown[] = [];
 
-    const a = makeClient(server, "alice-conn", alice, {});
+    const a = makeClient(server, "alice-conn", alice, {
+      onStatus: (s) => aStatuses.push(s),
+      onSentAck: (msgId, to, queued) => aSentAcks.push({ msgId, to, queued }),
+    });
     a.connect("wss://fake");
-    await wait(50);
+    await waitUntil(() => aStatuses.includes("online"));
 
     // B 先上线注册拿到令牌，再"断线"
     const b = makeClient(server, "bob-conn", bob, {
+      onStatus: (s) => bStatuses.push(s),
       onMessage: (from, groupId, msgId, blocks) => bMessages.push({ from, groupId, msgId, blocks }),
     }, bobToken);
     b.connect("wss://fake");
-    await wait(50);
+    await waitUntil(() => bStatuses.includes("online") && Boolean(bobToken.value));
     b.disconnect();
 
     // A 给离线的 B 发消息 → 排队
     a.send(bob.fingerprint, "OFFLINE-1", ["queued-block"]);
-    await wait(30);
+    await waitUntil(() => aSentAcks.length >= 1);
 
     // B 重连（resume 令牌）→ 收到离线消息
     const b2 = makeClient(server, "bob-conn2", bob, {
       onMessage: (from, groupId, msgId, blocks) => bMessages.push({ from, groupId, msgId, blocks }),
     }, bobToken);
     b2.connect("wss://fake");
-    await wait(60);
+    await waitUntil(() => bMessages.some((m) => (m as { msgId: string }).msgId === "OFFLINE-1"));
     expect(bMessages.some((m) => (m as { msgId: string }).msgId === "OFFLINE-1")).toBe(true);
   }, 60000);
 
   it("建群 → 群消息扇出给成员", async () => {
     const bGroups: { groupId: string; members: string[] }[] = [];
     const bMessages: { from: string; groupId: string | null }[] = [];
+    const aStatuses: string[] = [];
+    const bStatuses: string[] = [];
 
-    const a = makeClient(server, "alice-conn", alice, {});
+    const a = makeClient(server, "alice-conn", alice, {
+      onStatus: (s) => aStatuses.push(s),
+    });
     const b = makeClient(server, "bob-conn", bob, {
+      onStatus: (s) => bStatuses.push(s),
       onGroupState: (g) => bGroups.push(g),
       onMessage: (from, groupId) => bMessages.push({ from, groupId }),
     });
     a.connect("wss://fake");
     b.connect("wss://fake");
-    await wait(60);
+    await waitUntil(() => aStatuses.includes("online") && bStatuses.includes("online"));
 
     a.groupCreate("项目群", [bob.fingerprint]);
-    await wait(40);
+    await waitUntil(() => bGroups.length >= 1);
     expect(bGroups).toHaveLength(1);
     const groupId = bGroups[0].groupId;
     expect(bGroups[0].members).toEqual([alice.fingerprint, bob.fingerprint].sort());
 
     a.send(groupId, randomMsgId(), ["group-block"]);
-    await wait(30);
+    await waitUntil(() => bMessages.length >= 1);
     expect(bMessages).toHaveLength(1);
     expect(bMessages[0].groupId).toBe(groupId);
   }, 60000);
 
   it("按指纹查找公钥（keyLookupOnce）", async () => {
-    const a = makeClient(server, "alice-conn", alice, {});
+    const aStatuses: string[] = [];
+    const bStatuses: string[] = [];
+    const a = makeClient(server, "alice-conn", alice, {
+      onStatus: (s) => aStatuses.push(s),
+    });
     a.connect("wss://fake");
-    await wait(50);
+    await waitUntil(() => aStatuses.includes("online"));
     // Bob 未注册 → null
     expect(await a.keyLookupOnce(bob.fingerprint, 300)).toBeNull();
     // Bob 注册后 → 返回公钥
-    const b = makeClient(server, "bob-conn", bob, {});
+    const b = makeClient(server, "bob-conn", bob, {
+      onStatus: (s) => bStatuses.push(s),
+    });
     b.connect("wss://fake");
-    await wait(50);
+    await waitUntil(() => bStatuses.includes("online"));
     const pk = await a.keyLookupOnce(bob.fingerprint, 1000);
     expect(pk).toBe(bob.publicKey);
   }, 60000);

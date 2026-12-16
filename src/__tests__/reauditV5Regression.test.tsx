@@ -1311,4 +1311,234 @@ describe("Pigeon Round-5 专项对抗回归（NEW5-P0-01 / P0-03 / P1-01 / P1-02
     expect(activeMock.db.fileTransfers.size).toBe(0);
     ui3.unmount();
   });
+
+  it("NEW8-P1-01: 启动终验挂起期间锁屏/重解锁（预提交与提交后双暂停点 + 锁态释放），旧回调绝不改盘、不删新会话日志、不向新连接误发 ACK", async () => {
+    globalThis.WebSocket = FakeRelayWebSocket as unknown as typeof WebSocket;
+
+    const bob = await makePeer("BobLockEpoch");
+    const ui1 = renderStore();
+    await waitFor(() => expect(ui1.getStore().ready).toBe(true));
+    await act(async () => {
+      await ui1.getStore().createIdentity({ name: "Alice", email: "a@le.test", passphrase: "LePass#1", curve: "curve25519" });
+    });
+    const myId = ui1.getStore().identity!;
+    const bobContact = await act(async () => ui1.getStore().addContactFromKey(bob.pub, "Bob"));
+    const bobCid = bobContact.id;
+
+    await act(async () => {
+      await ui1.getStore().connectRelay("ws://localhost:8787");
+    });
+    await waitFor(() => expect(ui1.getStore().relayStatus).toBe("online"));
+    const ws1 = FakeRelayWebSocket.latest!;
+
+    const fileId = generateFileId();
+    const bytesA = new Uint8Array(64).fill(0x6b);
+    const shaA = toHex(sha256(bytesA));
+    const keyA = generateFileKey();
+    const sidA = deriveLocalStorageId(bob.fpr, fileId, { conversationKey: `c:${bobCid}`, manifestSha256: shaA });
+    const encA0 = encryptFileChunk({ fileKey: keyA, fileId, idx: 0, totalChunks: 1, fileSha256: shaA, plaintext: bytesA });
+
+    const msgManifestA = await sealControlForRelayDm(bob, myId.fingerprint, myId.publicKey, {
+      kind: "pigeon-file-manifest",
+      v: 1,
+      fileId,
+      name: "lock-epoch.bin",
+      mime: "application/octet-stream",
+      size: bytesA.byteLength,
+      sha256: shaA,
+      chunkSize: FILE_CHUNK_SIZE,
+      totalChunks: 1,
+      fileKeyB64: b64(keyA),
+    });
+    const msgChunkA = await sealControlForRelayDm(bob, myId.fingerprint, myId.publicKey, {
+      kind: "pigeon-file-chunk",
+      v: 1,
+      fileId,
+      idx: 0,
+      totalChunks: 1,
+      ...encA0,
+    });
+
+    // 0. 先投递清单 A（ACK 1）并在直投 A0 时令首次 attachment_mark_verified 失败，留下未校验文件与日志
+    await act(async () => {
+      ws1.emit({ type: "message", from: bob.fpr, group_id: null, msg_id: msgManifestA.msgId, blocks: msgManifestA.blocks, queue_id: 1 });
+    });
+    await waitFor(() => expect(ws1.ackedIds).toEqual([1]));
+
+    let initFail = true;
+    invokeInterceptor = async (cmd, args, next) => {
+      if (cmd === "attachment_mark_verified" && args?.fileId === sidA && initFail) {
+        initFail = false;
+        throw new Error("模拟初始终验标记失败");
+      }
+      return next(cmd, args);
+    };
+    await act(async () => {
+      ws1.emit({ type: "message", from: bob.fpr, group_id: null, msg_id: msgChunkA.msgId, blocks: msgChunkA.blocks, queue_id: 2 });
+    });
+    await waitFor(() => expect(ui1.getStore().fileTransfers[sidA]?.status).toBe("error"));
+    expect(ws1.ackedIds).toEqual([1]);
+    expect(activeMock.db.attVerified.has(sidA)).toBe(false);
+    expect(activeMock.db.fileTransfers.has(sidA)).toBe(true);
+
+    // ===== 场景 A：预提交暂停 + 锁屏态直接释放（必须保持 100% 写隔离：verified 仍 false、日志保留）=====
+    let releasePreLocked!: () => void;
+    let preLockedHit = false;
+    invokeInterceptor = async (cmd, args, next) => {
+      if (cmd === "attachment_mark_verified" && args?.fileId === sidA && !preLockedHit) {
+        preLockedHit = true;
+        await new Promise<void>((r) => {
+          releasePreLocked = r;
+        });
+        return next(cmd, args);
+      }
+      return next(cmd, args);
+    };
+    act(() => ui1.getStore().lock());
+    await act(async () => {
+      await ui1.getStore().unlock("LePass#1");
+    });
+    await waitFor(() => expect(preLockedHit).toBe(true));
+    await waitFor(() => expect(ui1.getStore().relayStatus).toBe("online"));
+    const wsS0 = FakeRelayWebSocket.latest!;
+    act(() => {
+      wsS0.emit({ type: "message", from: bob.fpr, group_id: null, msg_id: msgChunkA.msgId, blocks: msgChunkA.blocks, queue_id: 2 });
+    });
+    await new Promise((r) => setTimeout(r, 40));
+    expect(wsS0.ackedIds).toEqual([]);
+
+    // 锁屏后在锁态释放旧预提交 Promise -> 写令牌已吊销，必须拒绝落盘且保留日志
+    act(() => ui1.getStore().lock());
+    await act(async () => {
+      releasePreLocked();
+      await new Promise((r) => setTimeout(r, 40));
+    });
+    expect(activeMock.db.attVerified.has(sidA)).toBe(false);
+    expect(activeMock.db.fileTransfers.has(sidA)).toBe(true);
+    expect(activeMock.db.settings.has("completed_chunk_keys_v1")).toBe(false);
+
+    // ===== 场景 B：预提交暂停 + 锁屏后立即重解锁（新会话 mark 失败）+ 释放旧 Promise =====
+    let releasePreReunlock!: () => void;
+    let preCallIdx = 0;
+    invokeInterceptor = async (cmd, args, next) => {
+      if (cmd === "attachment_mark_verified" && args?.fileId === sidA) {
+        preCallIdx += 1;
+        if (preCallIdx === 1) {
+          await new Promise<void>((r) => {
+            releasePreReunlock = r;
+          });
+          return next(cmd, args);
+        }
+        if (preCallIdx === 2) {
+          throw new Error("模拟新会话启动终验失败");
+        }
+      }
+      return next(cmd, args);
+    };
+    await act(async () => {
+      await ui1.getStore().unlock("LePass#1");
+    });
+    await waitFor(() => expect(preCallIdx).toBe(1));
+    await waitFor(() => expect(ui1.getStore().relayStatus).toBe("online"));
+    const wsPreOld = FakeRelayWebSocket.latest!;
+    act(() => {
+      wsPreOld.emit({ type: "message", from: bob.fpr, group_id: null, msg_id: msgChunkA.msgId, blocks: msgChunkA.blocks, queue_id: 2 });
+    });
+    await new Promise((r) => setTimeout(r, 40));
+    expect(wsPreOld.ackedIds).toEqual([]);
+
+    // 锁屏并立即重解锁进入新会话（新会话启动终验失败）
+    act(() => ui1.getStore().lock());
+    await act(async () => {
+      await ui1.getStore().unlock("LePass#1");
+    });
+    await waitFor(() => expect(preCallIdx).toBe(2));
+    await waitFor(() => expect(ui1.getStore().fileTransfers[sidA]?.status).toBe("error"));
+    await waitFor(() => expect(ui1.getStore().relayStatus).toBe("online"));
+    const wsPreNew = FakeRelayWebSocket.latest!;
+    expect(wsPreNew).not.toBe(wsPreOld);
+    expect(wsPreNew.ackedIds).toEqual([]);
+
+    // 释放旧预提交 Promise -> 必须被新代次/写令牌阻断：verified 仍 false、日志保留、新 WebSocket 0 ACK
+    await act(async () => {
+      releasePreReunlock();
+      await new Promise((r) => setTimeout(r, 50));
+    });
+    expect(activeMock.db.attVerified.has(sidA)).toBe(false);
+    expect(activeMock.db.fileTransfers.has(sidA)).toBe(true);
+    expect(wsPreNew.ackedIds).toEqual([]);
+    expect(activeMock.db.settings.has("completed_chunk_keys_v1")).toBe(false);
+
+    // ===== 场景 C：提交后暂停（旧 DB 写入在锁前已提交，仅 JS Promise 挂起）+ 锁屏重解锁（新会话重组装清零 verified 且新 mark 失败）+ 释放旧 Promise + 冷重启自愈 =====
+    let releasePostCommit!: () => void;
+    let postCallIdx = 0;
+    invokeInterceptor = async (cmd, args, next) => {
+      if (cmd === "attachment_mark_verified" && args?.fileId === sidA) {
+        postCallIdx += 1;
+        if (postCallIdx === 1) {
+          const out = await next(cmd, args);
+          await new Promise<void>((r) => {
+            releasePostCommit = r;
+          });
+          return out;
+        }
+        if (postCallIdx === 2) {
+          throw new Error("模拟提交后场景新会话终验失败");
+        }
+      }
+      return next(cmd, args);
+    };
+    act(() => ui1.getStore().lock());
+    await act(async () => {
+      await ui1.getStore().unlock("LePass#1");
+    });
+    await waitFor(() => expect(postCallIdx).toBe(1));
+    await waitFor(() => expect(activeMock.db.attVerified.has(sidA)).toBe(true));
+    await waitFor(() => expect(ui1.getStore().relayStatus).toBe("online"));
+    const wsPostOld = FakeRelayWebSocket.latest!;
+    act(() => {
+      wsPostOld.emit({ type: "message", from: bob.fpr, group_id: null, msg_id: msgChunkA.msgId, blocks: msgChunkA.blocks, queue_id: 2 });
+    });
+    await new Promise((r) => setTimeout(r, 40));
+    expect(wsPostOld.ackedIds).toEqual([]);
+
+    // 锁屏并重解锁：新会话 attachment_assemble 重置 verified=false 且新会话 mark 失败
+    act(() => ui1.getStore().lock());
+    await act(async () => {
+      await ui1.getStore().unlock("LePass#1");
+    });
+    await waitFor(() => expect(postCallIdx).toBe(2));
+    await waitFor(() => expect(ui1.getStore().fileTransfers[sidA]?.status).toBe("error"));
+    await waitFor(() => expect(ui1.getStore().relayStatus).toBe("online"));
+    const wsPostNew = FakeRelayWebSocket.latest!;
+    expect(wsPostNew).not.toBe(wsPostOld);
+    expect(activeMock.db.attVerified.has(sidA)).toBe(false);
+    expect(activeMock.db.fileTransfers.has(sidA)).toBe(true);
+
+    // 释放旧提交后 Promise -> 必须立即可感知代次/归属失效，绝不删新日志、不写去重、不向 wsPostNew 发 ACK！
+    await act(async () => {
+      releasePostCommit();
+      await new Promise((r) => setTimeout(r, 60));
+    });
+    expect(activeMock.db.attVerified.has(sidA)).toBe(false);
+    expect(activeMock.db.fileTransfers.has(sidA)).toBe(true);
+    expect(wsPostNew.ackedIds).toEqual([]);
+    expect(activeMock.db.settings.has("completed_chunk_keys_v1")).toBe(false);
+
+    // 模拟冷重启（故障已清除且无网络重投）-> 保留的日志驱动自动终验完成，verified=true、日志清零、索引落盘！
+    invokeInterceptor = null;
+    act(() => ui1.getStore().lock());
+    ui1.unmount();
+
+    const ui2 = renderStore();
+    await waitFor(() => expect(ui2.getStore().ready).toBe(true));
+    await act(async () => {
+      await ui2.getStore().unlock("LePass#1");
+    });
+    await waitFor(() => expect(activeMock.db.attVerified.has(sidA)).toBe(true));
+    await waitFor(() => expect(activeMock.db.fileTransfers.size).toBe(0));
+    expect(ui2.getStore().fileTransfers[sidA]?.status).toBe("ready");
+    expect(activeMock.db.settings.has("completed_chunk_keys_v1")).toBe(true);
+    ui2.unmount();
+  });
 });

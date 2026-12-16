@@ -1,5 +1,6 @@
 // P0-1 & P1-13 回归测试：Web/PWA IndexedDB 持久化存储（空白初始态、无共享演示私钥、wipe_all 清空含 groups）
 import { afterEach, describe, expect, it } from "vitest";
+import { beginActiveWriteSession, endActiveWriteSession } from "../lib/sessionFence";
 import { resetWebDbConnection, webDbInvoke } from "../lib/webDb";
 import { isDemoMode } from "../lib/db";
 
@@ -256,5 +257,120 @@ describe("Web/PWA IndexedDB 持久化存储（P0-1 & P1-13）", () => {
     expect((await webDbInvoke<{ fingerprint: string }>("identity_get"))?.fingerprint).toBe("c".repeat(40));
     await webDbInvoke("secure_shred_all", { expectedEpoch: rst.workspaceEpoch });
     await expect(webDbInvoke("secure_shred_all", { expectedEpoch: "__EMPTY__" })).resolves.toBeNull();
+  });
+
+  it("NEW8-P1-01: Web IndexedDB 附件与传输日志变更强制校验 expectedEpoch 与活跃写会话令牌", async () => {
+    installMockIndexedDB();
+    const created = await webDbInvoke<{ workspaceEpoch: string }>("identity_create_if_empty", {
+      identity: {
+        name: "FenceUser",
+        email: "",
+        publicKey: "PUB",
+        privateKey: "PRIV",
+        fingerprint: "d".repeat(40),
+        curve: "curve25519",
+        hasPassphrase: true,
+        pqKeys: "ENC",
+        createdAt: 100,
+      },
+    });
+    const tok0 = beginActiveWriteSession();
+    const fid = "a1b2c3d4e5f60718293a4b5c6d7e8f90";
+    const chunkB64 = btoa("hello-fence");
+    await webDbInvoke("attachment_put_chunk", {
+      fileId: fid,
+      index: 0,
+      dataB64: chunkB64,
+      expectedEpoch: created.workspaceEpoch,
+      expectedSessionToken: tok0,
+    });
+    await webDbInvoke("attachment_assemble", {
+      fileId: fid,
+      totalChunks: 1,
+      expectedEpoch: created.workspaceEpoch,
+      expectedSessionToken: tok0,
+    });
+    await webDbInvoke("file_transfer_upsert", {
+      transfer: {
+        storageId: fid,
+        fileId: "f1",
+        senderFpr: "e".repeat(40),
+        direction: "in",
+        contactId: 1,
+        groupId: null,
+        status: "receiving",
+        verified: false,
+        payload: "ENC",
+        updatedAt: 100,
+      },
+      expectedEpoch: created.workspaceEpoch,
+      expectedSessionToken: tok0,
+    });
+
+    // 1. 锁屏吊销 tok0（尚未重新解锁）-> 携带旧令牌的 mark_verified / file_transfer_delete / attachment_delete 必须全部被拒绝！
+    endActiveWriteSession(tok0);
+    await expect(
+      webDbInvoke("attachment_mark_verified", {
+        fileId: fid,
+        meta: { format: "pga2", plainSize: 11, sha256: "a".repeat(64), totalChunks: 1 },
+        expectedEpoch: created.workspaceEpoch,
+        expectedSessionToken: tok0,
+      }),
+    ).rejects.toThrow(/锁定|切换|中止/);
+    await expect(
+      webDbInvoke("file_transfer_delete", {
+        storageId: fid,
+        expectedEpoch: created.workspaceEpoch,
+        expectedSessionToken: tok0,
+      }),
+    ).rejects.toThrow(/锁定|切换|中止/);
+    await expect(
+      webDbInvoke("attachment_delete", {
+        fileId: fid,
+        expectedEpoch: created.workspaceEpoch,
+        expectedSessionToken: tok0,
+      }),
+    ).rejects.toThrow(/锁定|切换|中止/);
+    expect((await webDbInvoke<{ verified: boolean }>("attachment_info", { fileId: fid })).verified).toBe(false);
+    expect(await webDbInvoke<unknown[]>("file_transfer_list")).toHaveLength(1);
+
+    // 2. 重解锁推进 workspaceEpoch 并开启新令牌 tok1 -> 即使不带旧令牌，仅凭旧 workspaceEpoch 同样原子拒绝！
+    const rotated = await webDbInvoke<{ workspaceEpoch: string }>("failed_unlock_reset", {
+      expectedEpoch: created.workspaceEpoch,
+    });
+    const tok1 = beginActiveWriteSession();
+    try {
+      await expect(
+        webDbInvoke("attachment_mark_verified", {
+          fileId: fid,
+          expectedEpoch: created.workspaceEpoch,
+        }),
+      ).rejects.toThrow(/变更|变化|epoch/i);
+      await expect(
+        webDbInvoke("file_transfer_delete", {
+          storageId: fid,
+          expectedEpoch: created.workspaceEpoch,
+        }),
+      ).rejects.toThrow(/变更|变化|epoch/i);
+      expect((await webDbInvoke<{ verified: boolean }>("attachment_info", { fileId: fid })).verified).toBe(false);
+      expect(await webDbInvoke<unknown[]>("file_transfer_list")).toHaveLength(1);
+
+      // 3. 新代次 + 新令牌放行提交
+      await webDbInvoke("attachment_mark_verified", {
+        fileId: fid,
+        meta: { format: "pga2", plainSize: 11, sha256: "a".repeat(64), totalChunks: 1 },
+        expectedEpoch: rotated.workspaceEpoch,
+        expectedSessionToken: tok1,
+      });
+      await webDbInvoke("file_transfer_delete", {
+        storageId: fid,
+        expectedEpoch: rotated.workspaceEpoch,
+        expectedSessionToken: tok1,
+      });
+      expect((await webDbInvoke<{ verified: boolean }>("attachment_info", { fileId: fid })).verified).toBe(true);
+      expect(await webDbInvoke<unknown[]>("file_transfer_list")).toHaveLength(0);
+    } finally {
+      endActiveWriteSession(tok1);
+    }
   });
 });

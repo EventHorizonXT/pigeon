@@ -14,6 +14,7 @@ import type {
   PersistedFileTransfer,
   SettingEntry,
 } from "./types";
+import { assertActiveWriteSession } from "./sessionFence";
 import { FAILED_UNLOCK_COUNT_KEY, FAILED_WIPE_LIMIT_KEY, parseFailedWipeLimit } from "./wipeProtection";
 
 const DB_NAME = "pigeon-secure-db-v1";
@@ -684,15 +685,25 @@ export async function webDbInvoke<T>(cmd: string, args: Record<string, unknown> 
     case "file_transfer_upsert": {
       const rec = { ...(args.transfer as PersistedFileTransfer) };
       const expectedEpoch = typeof args.expectedEpoch === "string" ? args.expectedEpoch : undefined;
+      const expectedSessionToken =
+        typeof args.expectedSessionToken === "number" ? args.expectedSessionToken : undefined;
+      assertActiveWriteSession(expectedSessionToken);
       await runTx([STORE_META, STORE_FILE_TRANSFERS], "readwrite", async (tx) => {
         await assertExpectedEpoch(tx.objectStore(STORE_META), expectedEpoch);
+        assertActiveWriteSession(expectedSessionToken);
         await reqPromise(tx.objectStore(STORE_FILE_TRANSFERS).put(rec));
       });
       return null as unknown as T;
     }
     case "file_transfer_delete": {
       const storageId = String(args.storageId ?? "");
-      await runTx([STORE_FILE_TRANSFERS], "readwrite", async (tx) => {
+      const expectedEpoch = typeof args.expectedEpoch === "string" ? args.expectedEpoch : undefined;
+      const expectedSessionToken =
+        typeof args.expectedSessionToken === "number" ? args.expectedSessionToken : undefined;
+      assertActiveWriteSession(expectedSessionToken);
+      await runTx([STORE_META, STORE_FILE_TRANSFERS], "readwrite", async (tx) => {
+        await assertExpectedEpoch(tx.objectStore(STORE_META), expectedEpoch);
+        assertActiveWriteSession(expectedSessionToken);
         await reqPromise(tx.objectStore(STORE_FILE_TRANSFERS).delete(storageId));
       });
       return null as unknown as T;
@@ -707,8 +718,15 @@ export async function webDbInvoke<T>(cmd: string, args: Record<string, unknown> 
     case "settings_set": {
       const key = `setting:${String(args.key ?? "")}`;
       const value = String(args.value ?? "");
+      const expectedEpoch = typeof args.expectedEpoch === "string" ? args.expectedEpoch : undefined;
+      const expectedSessionToken =
+        typeof args.expectedSessionToken === "number" ? args.expectedSessionToken : undefined;
+      assertActiveWriteSession(expectedSessionToken);
       await runTx([STORE_META], "readwrite", async (tx) => {
-        await reqPromise(tx.objectStore(STORE_META).put(value, key));
+        const metaStore = tx.objectStore(STORE_META);
+        await assertExpectedEpoch(metaStore, expectedEpoch);
+        assertActiveWriteSession(expectedSessionToken);
+        await reqPromise(metaStore.put(value, key));
       });
       return null as unknown as T;
     }
@@ -774,8 +792,12 @@ export async function webDbInvoke<T>(cmd: string, args: Record<string, unknown> 
       if (!Number.isInteger(index) || index < 0) throw new Error("无效的分片序号");
       const bytes = b64ToBytes(String(args.dataB64 ?? ""));
       const expectedEpoch = typeof args.expectedEpoch === "string" ? args.expectedEpoch : undefined;
+      const expectedSessionToken =
+        typeof args.expectedSessionToken === "number" ? args.expectedSessionToken : undefined;
+      assertActiveWriteSession(expectedSessionToken);
       await runTx([STORE_META, STORE_ATTACHMENT_CHUNKS], "readwrite", async (tx) => {
         await assertExpectedEpoch(tx.objectStore(STORE_META), expectedEpoch);
+        assertActiveWriteSession(expectedSessionToken);
         await reqPromise(tx.objectStore(STORE_ATTACHMENT_CHUNKS).put(bytes, `${fid}:${index}`));
       });
       return null as unknown as T;
@@ -784,7 +806,13 @@ export async function webDbInvoke<T>(cmd: string, args: Record<string, unknown> 
       const fid = validateFileId(args.fileId);
       const totalChunks = Number(args.totalChunks);
       if (!Number.isInteger(totalChunks) || totalChunks <= 0) throw new Error("无效的分片总数");
-      const totalSize = await runTx([STORE_ATTACHMENTS, STORE_ATTACHMENT_CHUNKS], "readwrite", async (tx) => {
+      const expectedEpoch = typeof args.expectedEpoch === "string" ? args.expectedEpoch : undefined;
+      const expectedSessionToken =
+        typeof args.expectedSessionToken === "number" ? args.expectedSessionToken : undefined;
+      assertActiveWriteSession(expectedSessionToken);
+      const totalSize = await runTx([STORE_META, STORE_ATTACHMENTS, STORE_ATTACHMENT_CHUNKS], "readwrite", async (tx) => {
+        await assertExpectedEpoch(tx.objectStore(STORE_META), expectedEpoch);
+        assertActiveWriteSession(expectedSessionToken);
         const attStore = tx.objectStore(STORE_ATTACHMENTS);
         const chunkStore = tx.objectStore(STORE_ATTACHMENT_CHUNKS);
         const chunkSizes: number[] = [];
@@ -808,6 +836,7 @@ export async function webDbInvoke<T>(cmd: string, args: Record<string, unknown> 
           }
           throw new Error("缺少附件分片");
         }
+        assertActiveWriteSession(expectedSessionToken);
         const meta: WebAttachmentMeta = {
           fileId: fid,
           totalChunks,
@@ -825,10 +854,17 @@ export async function webDbInvoke<T>(cmd: string, args: Record<string, unknown> 
     case "attachment_mark_verified": {
       const fid = validateFileId(args.fileId);
       const vmeta = (args.meta ?? {}) as AttachmentVerifiedMeta;
-      await runTx([STORE_ATTACHMENTS], "readwrite", async (tx) => {
+      const expectedEpoch = typeof args.expectedEpoch === "string" ? args.expectedEpoch : undefined;
+      const expectedSessionToken =
+        typeof args.expectedSessionToken === "number" ? args.expectedSessionToken : undefined;
+      assertActiveWriteSession(expectedSessionToken);
+      await runTx([STORE_META, STORE_ATTACHMENTS], "readwrite", async (tx) => {
+        await assertExpectedEpoch(tx.objectStore(STORE_META), expectedEpoch);
+        assertActiveWriteSession(expectedSessionToken);
         const store = tx.objectStore(STORE_ATTACHMENTS);
         const meta = await reqPromise<WebAttachmentMeta | undefined>(store.get(fid));
         if (!meta) throw new Error("附件尚未组装完成，无法标记已校验");
+        assertActiveWriteSession(expectedSessionToken);
         await reqPromise(
           store.put({
             ...meta,
@@ -942,7 +978,13 @@ export async function webDbInvoke<T>(cmd: string, args: Record<string, unknown> 
     }
     case "attachment_delete": {
       const fid = validateFileId(args.fileId);
-      await runTx([STORE_ATTACHMENTS, STORE_ATTACHMENT_CHUNKS], "readwrite", async (tx) => {
+      const expectedEpoch = typeof args.expectedEpoch === "string" ? args.expectedEpoch : undefined;
+      const expectedSessionToken =
+        typeof args.expectedSessionToken === "number" ? args.expectedSessionToken : undefined;
+      assertActiveWriteSession(expectedSessionToken);
+      await runTx([STORE_META, STORE_ATTACHMENTS, STORE_ATTACHMENT_CHUNKS], "readwrite", async (tx) => {
+        await assertExpectedEpoch(tx.objectStore(STORE_META), expectedEpoch);
+        assertActiveWriteSession(expectedSessionToken);
         await reqPromise(tx.objectStore(STORE_ATTACHMENTS).delete(fid));
         // P1-07: 直接按前缀范围删除该 fileId 的全部分片，即便未曾组装（meta 不存在）也能彻底清理
         await deleteChunksByPrefix(tx.objectStore(STORE_ATTACHMENT_CHUNKS), fid);
