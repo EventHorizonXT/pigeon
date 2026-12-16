@@ -365,7 +365,7 @@ export async function webDbInvoke<T>(cmd: string, args: Record<string, unknown> 
           reqPromise<Identity | undefined>(metaStore.get("identity")),
           reqPromise<string | undefined>(metaStore.get(WORKSPACE_EPOCH_META_KEY)),
         ]);
-        if (prev && prev.fingerprint !== id.fingerprint) {
+        if (prev && prev.fingerprint.toLowerCase() !== id.fingerprint.toLowerCase()) {
           throw new Error("本机已存在其他身份，拒绝覆盖不同密钥环（请先显式清空原数据）");
         }
         if (expectedEpoch !== undefined && (curEpoch ?? "") !== expectedEpoch) {
@@ -491,16 +491,26 @@ export async function webDbInvoke<T>(cmd: string, args: Record<string, unknown> 
     }
     case "failed_unlock_reset": {
       const expectedEpoch = typeof args.expectedEpoch === "string" ? args.expectedEpoch : undefined;
-      await runTx([STORE_META], "readwrite", async (tx) => {
-        const store = tx.objectStore(STORE_META);
-        const existing = await reqPromise<Identity | undefined>(store.get("identity"));
+      const out = await runTx([STORE_META, STORE_GATE], "readwrite", async (tx) => {
+        const metaStore = tx.objectStore(STORE_META);
+        const gateStore = tx.objectStore(STORE_GATE);
+        const existing = await reqPromise<Identity | undefined>(metaStore.get("identity"));
         if (!existing) {
           throw new WorkspaceEpochMismatchError("身份已不存在，跳过重置失败次数");
         }
-        await assertExpectedEpoch(store, expectedEpoch);
-        await reqPromise(store.put("0", FAILED_UNLOCK_COUNT_META_KEY));
+        const curEpoch = await assertExpectedEpoch(metaStore, expectedEpoch);
+        // P0-08: 解锁清零失败计数时同步推进工作区代次，令此前同代次挂起的旧抹除决定立即失效
+        const nextEpoch = nextEpochToken(curEpoch);
+        await reqPromise(metaStore.put("0", FAILED_UNLOCK_COUNT_META_KEY));
+        await reqPromise(metaStore.put(nextEpoch, WORKSPACE_EPOCH_META_KEY));
+        await writeGateMeta(gateStore, {
+          exists: true,
+          hasPassphrase: !!existing.hasPassphrase,
+          workspaceEpoch: nextEpoch,
+        });
+        return { workspaceEpoch: nextEpoch };
       });
-      return null as unknown as T;
+      return out as unknown as T;
     }
     case "contacts_list": {
       const rows = await runTx([STORE_CONTACTS], "readonly", (tx) =>

@@ -2711,6 +2711,7 @@ dependencies = [
 name = "pigeon"
 version = "26.12.15"
 dependencies = [
+ "libc",
  "rusqlite",
  "serde",
  "serde_json",

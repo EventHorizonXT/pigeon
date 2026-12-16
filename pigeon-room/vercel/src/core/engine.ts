@@ -158,6 +158,15 @@ export class RoomEngine {
   }
 
   /**
+   * NEW3-P0-01 & P1-20: 计算入队单条消息的安全上限，预留最坏情况下 maxMembers 全员在线（64-hex online 数组）
+   * 与分页/响应信封开销，确保任何准入的合法消息在全额预算 omitMembers=true 同步中都能完整装下，绝不误触发墓碑。
+   */
+  private maxAdmittedWireBytes(): number {
+    const worstCaseEnvelopeReserve = this.config.maxMembers * 70 + 4096;
+    return Math.max(4096, this.config.syncMaxBytes - worstCaseEnvelopeReserve);
+  }
+
+  /**
    * P1-20: 按严格 UTF-8 响应总字节预算（<= budget）裁剪成员页与消息页，
    * 杜绝 128 人 × 58KB 密钥束时响应突破 syncMaxBytes / Vercel 4.5MB 限制。
    */
@@ -283,7 +292,9 @@ export class RoomEngine {
       // 成员尚未翻完或剩余预算不足：本页不附带消息，先让客户端翻完成员列表后再以 omit_members 拉消息
       hasMore = (await this.store.queueCount(fpr, now)) > 0;
     } else {
-      const canTombstoneOversized = roomPage.members.length === 0;
+      // NEW3-P0-01: 仅当成员列表已省略且本次使用完整同步预算（budget >= syncMaxBytes）时，
+      // 才允许对历史遗留超大消息返回紧凑墓碑；若带成员快照或调用方缩小了 maxBytes，绝不误杀合法消息！
+      const canTombstoneOversized = roomPage.members.length === 0 && budget >= this.config.syncMaxBytes;
       const peeked = await this.store.queuePeek(fpr, msgBudget, now, {
         tombstoneOversized: canTombstoneOversized,
       });
@@ -307,13 +318,14 @@ export class RoomEngine {
         if (messages.length > 1) {
           messages.pop();
           hasMore = true;
-        } else if (roomPage.members.length > 0) {
-          // 当前页附带了成员快照导致第一条大消息放不下：本页退回空消息并标记 has_more，下一页 omit_members 可完整装下
+        } else if (!canTombstoneOversized) {
+          // 当前页附带了成员快照，或调用方缩小了 maxBytes 预算导致第一条合法消息放不下：
+          // 本页退回空消息并标记 has_more，待后续全额预算 omit_members 完整下发，绝不误标墓碑！
           messages = [];
           hasMore = true;
           break;
         } else {
-          // P1-20: 成员已省略但历史遗留单条消息本身大于 syncMaxBytes：替换为紧凑墓碑（~180 B）避免超限且不阻塞队列
+          // P1-20: 成员已省略且为全额预算，仅历史遗留单条消息本身大于 syncMaxBytes：替换为紧凑墓碑（~180 B）避免超限且不阻塞队列
           const oversizedMsg = messages[0];
           const rawSize = encoder.encode(JSON.stringify(oversizedMsg)).byteLength;
           messages = [
@@ -674,8 +686,9 @@ export class RoomEngine {
       }
     }
 
-    // P1-20: 按最终 HTTP/WS 完整封装测量单条消息 UTF-8 字节长度，入队前直接拒绝任何超出单页同步硬上限的消息
-    const maxSingleWireBytes = Math.max(4096, this.config.syncMaxBytes - 4096);
+    // P1-20 & NEW3-P0-01: 按最终 HTTP/WS 完整封装测量单条消息 UTF-8 字节长度，
+    // 预留满员 online 列表与响应信封预算，入队前直接拒绝任何超出单页安全容量的消息
+    const maxSingleWireBytes = this.maxAdmittedWireBytes();
     const probeWireBytes = encoder.encode(
       JSON.stringify({
         type: "message",

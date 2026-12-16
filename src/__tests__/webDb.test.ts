@@ -216,4 +216,41 @@ describe("Web/PWA IndexedDB 持久化存储（P0-1 & P1-13）", () => {
     await webDbInvoke("secure_shred_all");
     expect(await webDbInvoke("attachment_info", { fileId: fid })).toEqual({ exists: false, size: 0, verified: false });
   });
+
+  it("P0-08: Web IndexedDB failed_unlock_reset 同步推进 workspaceEpoch 与 gate_meta，阻断过时代次抹除", async () => {
+    installMockIndexedDB();
+    const created = await webDbInvoke<{ workspaceEpoch: string }>("identity_create_if_empty", {
+      identity: {
+        name: "WebEpoch",
+        email: "",
+        publicKey: "PUB",
+        privateKey: "PRIV",
+        fingerprint: "c".repeat(40),
+        curve: "curve25519",
+        hasPassphrase: true,
+        pqKeys: "ENC",
+        createdAt: 100,
+      },
+    });
+    const inc = await webDbInvoke<{ count: number; reachedLimit: boolean; workspaceEpoch: string }>(
+      "failed_unlock_increment",
+      { limit: 3, expectedEpoch: created.workspaceEpoch },
+    );
+    expect(inc.count).toBe(1);
+    expect(inc.workspaceEpoch).toBe(created.workspaceEpoch);
+
+    const rst = await webDbInvoke<{ workspaceEpoch: string }>("failed_unlock_reset", {
+      expectedEpoch: created.workspaceEpoch,
+    });
+    expect(rst.workspaceEpoch).toBeTruthy();
+    expect(rst.workspaceEpoch).not.toBe(created.workspaceEpoch);
+
+    const gate = await webDbInvoke<{ exists: boolean; workspaceEpoch: string }>("identity_gate_status");
+    expect(gate.exists).toBe(true);
+    expect(gate.workspaceEpoch).toBe(rst.workspaceEpoch);
+
+    // 拿着清零前旧代次的抹除请求必须被严格拒绝！
+    await expect(webDbInvoke("secure_shred_all", { expectedEpoch: inc.workspaceEpoch })).rejects.toThrow(/变更|变化|epoch/i);
+    expect((await webDbInvoke<{ fingerprint: string }>("identity_get"))?.fingerprint).toBe("c".repeat(40));
+  });
 });

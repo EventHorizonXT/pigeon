@@ -676,22 +676,31 @@ pub fn failed_unlock_increment(
     }
 }
 
-pub fn failed_unlock_reset(conn: &Connection, expected_epoch: Option<&str>) -> Result<(), String> {
+pub fn failed_unlock_reset(
+    conn: &Connection,
+    expected_epoch: Option<&str>,
+) -> Result<SettingsGuardResult, String> {
     conn.execute_batch("BEGIN IMMEDIATE;").map_err(|e| e.to_string())?;
-    let res = (|| -> Result<(), String> {
+    let res = (|| -> Result<SettingsGuardResult, String> {
         let count: i64 = conn
             .query_row("SELECT COUNT(*) FROM identity", [], |r| r.get(0))
             .map_err(|e| e.to_string())?;
         if count == 0 {
             return Err("身份已不存在，跳过重置失败次数".into());
         }
-        let _ = check_expected_epoch(conn, expected_epoch)?;
-        settings_set(conn, FAILED_UNLOCK_COUNT_KEY, "0")
+        let cur_epoch = check_expected_epoch(conn, expected_epoch)?;
+        settings_set(conn, FAILED_UNLOCK_COUNT_KEY, "0")?;
+        // P0-08: 解锁清零失败计数时同步推进工作区代次，使同代次之前挂起的旧抹除决定立即失效
+        let next_epoch = next_epoch_token(if cur_epoch.is_empty() { None } else { Some(&cur_epoch) });
+        settings_set(conn, WORKSPACE_EPOCH_KEY, &next_epoch)?;
+        Ok(SettingsGuardResult {
+            workspace_epoch: next_epoch,
+        })
     })();
     match res {
-        Ok(()) => {
+        Ok(out) => {
             conn.execute_batch("COMMIT;").map_err(|e| e.to_string())?;
-            Ok(())
+            Ok(out)
         }
         Err(e) => {
             let _ = conn.execute_batch("ROLLBACK;");
@@ -1448,42 +1457,8 @@ fn open_write_nofollow_same_inode(
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        // P0-07: 全覆盖 Apple (macOS/iOS)、Linux/Android (x86/x86_64/arm/aarch64/riscv64) 及 BSD 的 O_NOFOLLOW 常量
-        #[cfg(any(
-            target_os = "macos",
-            target_os = "ios",
-            target_os = "freebsd",
-            target_os = "openbsd",
-            target_os = "netbsd",
-            target_os = "dragonfly"
-        ))]
-        const O_NOFOLLOW_FLAG: i32 = 0x0100;
-        #[cfg(all(
-            any(target_os = "linux", target_os = "android"),
-            any(target_arch = "x86_64", target_arch = "x86", target_arch = "riscv64")
-        ))]
-        const O_NOFOLLOW_FLAG: i32 = 0x20000;
-        #[cfg(all(
-            any(target_os = "linux", target_os = "android"),
-            any(target_arch = "aarch64", target_arch = "arm")
-        ))]
-        const O_NOFOLLOW_FLAG: i32 = 0x10000;
-        #[cfg(not(any(
-            target_os = "macos",
-            target_os = "ios",
-            target_os = "freebsd",
-            target_os = "openbsd",
-            target_os = "netbsd",
-            target_os = "dragonfly",
-            all(
-                any(target_os = "linux", target_os = "android"),
-                any(target_arch = "x86_64", target_arch = "x86", target_arch = "riscv64", target_arch = "aarch64", target_arch = "arm")
-            )
-        )))]
-        const O_NOFOLLOW_FLAG: i32 = 0;
-        if O_NOFOLLOW_FLAG != 0 {
-            opts.custom_flags(O_NOFOLLOW_FLAG);
-        }
+        // NEW3-P1-02 / P0-07: 直接使用 libc::O_NOFOLLOW，精确覆盖 macOS/iOS/BSD/Linux/Android 全架构（含 ARM/AArch64）
+        opts.custom_flags(libc::O_NOFOLLOW);
     }
     let file = opts
         .open(path)
@@ -2059,7 +2034,7 @@ pub fn secure_shred_all(
         errs.push(format!("数据库清理阶段失败: {e}"));
     }
 
-    // 阶段 2：附件目录销毁独立执行，不受 DB 阶段失败影响，且严格禁止跟随符号链接
+    // 阶段 2：附件目录与导出暂存目录销毁独立执行，不受 DB 阶段失败影响，且严格禁止跟随符号链接
     let att_root = attachments_root(app_dir);
     if let Err(e) = shred_dir_recursive(&att_root) {
         errs.push(format!("附件目录清理阶段失败: {e}"));
@@ -2067,6 +2042,15 @@ pub fn secure_shred_all(
     if let Err(e) = std::fs::remove_dir(&att_root) {
         if e.kind() != std::io::ErrorKind::NotFound {
             errs.push(format!("移除附件根目录失败: {e}"));
+        }
+    }
+    let staging_root = app_dir.join(".export_staging");
+    if let Err(e) = shred_dir_recursive(&staging_root) {
+        errs.push(format!("导出暂存目录清理阶段失败: {e}"));
+    }
+    if let Err(e) = std::fs::remove_dir(&staging_root) {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            errs.push(format!("移除导出暂存目录失败: {e}"));
         }
     }
 
@@ -2409,7 +2393,7 @@ mod tests {
         .unwrap();
         assert_ne!(updated.workspace_epoch, created.workspace_epoch);
 
-        // P0-08: 原子计数增一与清零（绑定代次）
+        // P0-08: 原子计数增一与清零（清零必须推进工作区代次，使同代次挂起的旧抹除决定立即失效）
         assert!(failed_unlock_increment(&conn, 3, Some("stale-epoch")).is_err());
         let r1 = failed_unlock_increment(&conn, 3, Some(&updated.workspace_epoch)).unwrap();
         assert_eq!((r1.count, r1.reached_limit), (1, false));
@@ -2417,8 +2401,13 @@ mod tests {
         assert_eq!((r2.count, r2.reached_limit), (2, false));
         let r3 = failed_unlock_increment(&conn, 3, Some(&updated.workspace_epoch)).unwrap();
         assert_eq!((r3.count, r3.reached_limit), (3, true));
-        failed_unlock_reset(&conn, Some(&updated.workspace_epoch)).unwrap();
+        let reset_res = failed_unlock_reset(&conn, Some(&updated.workspace_epoch)).unwrap();
+        assert_ne!(reset_res.workspace_epoch, updated.workspace_epoch);
         assert_eq!(settings_get(&conn, FAILED_UNLOCK_COUNT_KEY).unwrap().as_deref(), Some("0"));
+        assert!(
+            secure_shred_all(&conn, &dir, Some(&r3.workspace_epoch)).is_err(),
+            "成功解锁清零计数后，旧抹除决定对应的过期代次必须被拒绝"
+        );
 
         // P0-03 & P2-06: 原子批量安全配置更新共享 workspace_epoch
         let batch_res = settings_batch_set_guarded(
@@ -2427,12 +2416,12 @@ mod tests {
                 SettingEntry { key: FAILED_WIPE_LIMIT_KEY.into(), value: "5".into() },
                 SettingEntry { key: FAILED_UNLOCK_COUNT_KEY.into(), value: "0".into() },
             ],
-            &updated.workspace_epoch,
+            &reset_res.workspace_epoch,
             true,
         )
         .unwrap();
-        assert_ne!(batch_res.workspace_epoch, updated.workspace_epoch);
-        assert!(identity_update_guarded(&conn, &id, &updated.workspace_epoch).is_err());
+        assert_ne!(batch_res.workspace_epoch, reset_res.workspace_epoch);
+        assert!(identity_update_guarded(&conn, &id, &reset_res.workspace_epoch).is_err());
 
         // NEW-P0-01: 模拟 v26.12.15 升级前遗留 .bin（既无 .verified 也无 .unverified）绝不可被清理误删
         let legacy_fid = "11112222333344445555666677778888";

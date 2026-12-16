@@ -227,52 +227,91 @@ local function reconcileQueue(nowOrNil)
   end
   local isV2 = redis.call('HGET', metaKey, '__v') == '2'
   local expCard = redis.call('ZCARD', expKey)
+  local dataCard = redis.call('HLEN', dataKey)
+  local metaCard = redis.call('HLEN', metaKey)
   local curBytes = tonumber(redis.call('HGET', metaKey, '__bytes') or '0') or 0
-  if isV2 and ordCard <= expCard then
-    return curBytes
+  -- NEW2-P0-02: O(1) 多重不变量快路径：同时校验版本标记、四键基数一致以及首尾成员交叉存在；
+  -- 即使旧 v1 实例先 ACK 删掉 1 条再压入 1 条导致 ZCARD(ordKey) == ZCARD(expKey)，尾元素校验也会立即发现漂移并全量自愈！
+  if isV2 and ordCard == expCard and ordCard == dataCard and metaCard == (ordCard + 2) then
+    local firstOrd = redis.call('ZRANGE', ordKey, 0, 0)[1]
+    local lastOrd = redis.call('ZRANGE', ordKey, -1, -1)[1]
+    local firstExp = redis.call('ZRANGE', expKey, 0, 0)[1]
+    local lastExp = redis.call('ZRANGE', expKey, -1, -1)[1]
+    if firstOrd and lastOrd and firstExp and lastExp
+       and redis.call('ZSCORE', expKey, firstOrd)
+       and redis.call('ZSCORE', expKey, lastOrd)
+       and redis.call('ZSCORE', ordKey, firstExp)
+       and redis.call('ZSCORE', ordKey, lastExp) then
+      return curBytes
+    end
   end
-  local allIds = redis.call('ZRANGE', ordKey, 0, -1)
-  if not isV2 then
-    -- 首次 v1 -> v2 全量校准：精确重算字节数与索引，避免历史偏移
-    curBytes = 0
-    for i = 1, #allIds do
-      local lid = allIds[i]
-      local lraw = redis.call('HGET', dataKey, lid)
-      if not lraw then
-        redis.call('ZREM', ordKey, lid)
-      else
-        local okDec, parsed = pcall(cjson.decode, lraw)
-        if not okDec or type(parsed) ~= 'table' then
-          redis.call('ZREM', ordKey, lid)
-          redis.call('HDEL', dataKey, lid)
-        else
-          local lexp = tonumber(parsed.expiresAt) or 0
-          if nowOrNil ~= nil and lexp < nowOrNil then
-            redis.call('ZREM', ordKey, lid)
-            redis.call('HDEL', dataKey, lid)
-          else
-            local lsz = #lraw
-            local ldedup = tostring(parsed.from or '') .. ':' .. tostring(parsed.msg_id or '')
-            curBytes = curBytes + lsz
-            redis.call('ZADD', expKey, lexp, lid)
-            if ldedup ~= ':' then
-              redis.call('HSET', dedupKey, ldedup, lid)
-            end
-            redis.call('HSET', metaKey, lid, tostring(lsz) .. '|' .. ldedup)
+
+  -- 漂移/首迁自愈路径：
+  -- 1) 清理 expKey 中已被 v1 删除（ordKey 或 dataKey 缺失）的陈旧索引与对应 meta/dedup 条目
+  local expIds = redis.call('ZRANGE', expKey, 0, -1)
+  for i = 1, #expIds do
+    local eid = expIds[i]
+    if (not redis.call('ZSCORE', ordKey, eid)) or redis.call('HEXISTS', dataKey, eid) == 0 then
+      curBytes = removeQueueId(eid, curBytes)
+    end
+  end
+
+  -- 2) 清理 dataKey 与 metaKey 中残留的孤立条目
+  local dataKeys = redis.call('HKEYS', dataKey)
+  for i = 1, #dataKeys do
+    local dk = dataKeys[i]
+    if not redis.call('ZSCORE', ordKey, dk) then
+      redis.call('HDEL', dataKey, dk)
+    end
+  end
+  local metaKeys = redis.call('HKEYS', metaKey)
+  for i = 1, #metaKeys do
+    local mk = metaKeys[i]
+    if mk ~= '__bytes' and mk ~= '__v' and (not redis.call('ZSCORE', ordKey, mk)) then
+      local mval = redis.call('HGET', metaKey, mk)
+      if mval then
+        local sep = string.find(mval, '|', 1, true)
+        if sep then
+          local ededup = string.sub(mval, sep + 1)
+          if ededup ~= '' and redis.call('HGET', dedupKey, ededup) == mk then
+            redis.call('HDEL', dedupKey, ededup)
           end
         end
       end
+      redis.call('HDEL', metaKey, mk)
     end
-  else
-    -- 滚动混部增量补齐：仅对缺失 expKey 的新写入旧版行回填索引与字节数
-    for i = 1, #allIds do
-      local lid = allIds[i]
-      if not redis.call('ZSCORE', expKey, lid) then
-        local _, nextB = ensureRowIndexed(lid, nowOrNil, curBytes)
-        curBytes = nextB
+  end
+
+  -- 3) 按 ordKey + dataKey 权威正文重算精确 curBytes，并补齐全部缺失的 expKey / dedupKey / metaKey
+  curBytes = 0
+  local allIds = redis.call('ZRANGE', ordKey, 0, -1)
+  for i = 1, #allIds do
+    local lid = allIds[i]
+    local lraw = redis.call('HGET', dataKey, lid)
+    if not lraw then
+      removeQueueId(lid, 0)
+    else
+      local okDec, parsed = pcall(cjson.decode, lraw)
+      if not okDec or type(parsed) ~= 'table' then
+        removeQueueId(lid, 0)
+      else
+        local lexp = tonumber(parsed.expiresAt) or 0
+        if nowOrNil ~= nil and lexp < nowOrNil then
+          removeQueueId(lid, 0)
+        else
+          local lsz = #lraw
+          local ldedup = tostring(parsed.from or '') .. ':' .. tostring(parsed.msg_id or '')
+          curBytes = curBytes + lsz
+          redis.call('ZADD', expKey, lexp, lid)
+          if ldedup ~= ':' then
+            redis.call('HSET', dedupKey, ldedup, lid)
+          end
+          redis.call('HSET', metaKey, lid, tostring(lsz) .. '|' .. ldedup)
+        end
       end
     end
   end
+
   if not cleanupIfEmpty() then
     redis.call('HSET', metaKey, '__bytes', tostring(curBytes), '__v', '2')
     syncQueueTtl(60000)

@@ -279,27 +279,58 @@ function createMockUpstashFetch(opts?: {
           }
           const isV2 = meta.get("__v") === "2";
           let curBytes = Number(meta.get("__bytes") ?? "0") || 0;
-          if (isV2 && ord.size <= exp.size) return curBytes;
-          if (!isV2) {
-            curBytes = 0;
-            for (const lid of [...ord.keys()]) {
-              exp.delete(lid);
-              meta.delete(lid);
-              const r = ensureRowIndexed(lid, ord, data, exp, dedup, meta, now, curBytes);
-              curBytes = r.curBytes;
+          const ordSorted = [...ord.entries()].sort((a, b) => a[1] - b[1]).map(([id]) => id);
+          const expSorted = [...exp.entries()].sort((a, b) => a[1] - b[1]).map(([id]) => id);
+          if (
+            isV2 &&
+            ord.size === exp.size &&
+            ord.size === data.size &&
+            meta.size === ord.size + 2 &&
+            ordSorted.length > 0 &&
+            expSorted.length > 0 &&
+            exp.has(ordSorted[0]) &&
+            exp.has(ordSorted[ordSorted.length - 1]) &&
+            ord.has(expSorted[0]) &&
+            ord.has(expSorted[expSorted.length - 1])
+          ) {
+            return curBytes;
+          }
+          for (const eid of [...exp.keys()]) {
+            if (!ord.has(eid) || !data.has(eid)) {
+              curBytes = removeQueueId(eid, ord, data, exp, dedup, meta, curBytes);
             }
-          } else {
-            for (const lid of [...ord.keys()]) {
-              if (!exp.has(lid)) {
-                const r = ensureRowIndexed(lid, ord, data, exp, dedup, meta, now, curBytes);
-                curBytes = r.curBytes;
+          }
+          for (const dk of [...data.keys()]) {
+            if (!ord.has(dk)) data.delete(dk);
+          }
+          for (const mk of [...meta.keys()]) {
+            if (mk !== "__bytes" && mk !== "__v" && !ord.has(mk)) {
+              const mval = meta.get(mk);
+              if (mval) {
+                const sep = mval.indexOf("|");
+                if (sep >= 0) {
+                  const ededup = mval.slice(sep + 1);
+                  if (ededup && dedup.get(ededup) === mk) dedup.delete(ededup);
+                }
               }
+              meta.delete(mk);
             }
+          }
+          curBytes = 0;
+          for (const lid of [...ord.keys()]) {
+            exp.delete(lid);
+            meta.delete(lid);
+            const r = ensureRowIndexed(lid, ord, data, exp, dedup, meta, now, curBytes);
+            curBytes = r.curBytes;
           }
           if (ord.size > 0) {
             meta.set("__bytes", String(curBytes));
             meta.set("__v", "2");
           } else {
+            ord.clear();
+            exp.clear();
+            data.clear();
+            dedup.clear();
             meta.clear();
             curBytes = 0;
           }
@@ -868,6 +899,36 @@ describe("Vercel Serverless Room Handler + UpstashRedisStore", () => {
     expect(smallTomb.messages).toHaveLength(1);
     expect(smallTomb.messages[0].oversized).toBe(true);
     expect(smallTomb.messages[0].blocks).toEqual([]);
+    // 6. NEW2-P0-02 等基数漂移场景：v2 写 id=530 -> 旧 v1 实例 ACK 掉 530（仅删 ord/data 不删 exp/meta）并压入 531（仅写 ord/data 不写 exp/meta）
+    // 此时 ZCARD(ordKey) == ZCARD(expKey)，reconcileQueue 必须通过尾元素与元信息校验识别漂移、清理 530 并完整保留 531！
+    await store.queueAck(bob.fpr, ["528"]);
+    const pushedV2 = await store.queuePush(
+      { toFpr: bob.fpr, fromFpr: alice.fpr, msgId: "V2_SEED_530", blocks: ["v2-payload"], createdAt: t0 + 50, expiresAt: t0 + 3_600_000 },
+      50,
+      t0 + 50,
+    );
+    expect(pushedV2.ok).toBe(true);
+    const v2Id = pushedV2.id!;
+    // 模拟旧 v1 ACK 删掉 v2Id，仅操作 ordKey 与 dataKey，残留 expKey/metaKey/dedupKey
+    capturedState!.zsets.get(ordKey)!.delete(v2Id);
+    capturedState!.hashes.get(dataKey)!.delete(v2Id);
+    // 紧接着旧 v1 push 一条新消息 599，只写 ordKey/dataKey -> 此时 ord.size === exp.size === 1
+    capturedState!.zsets.get(ordKey)!.set("599", 599);
+    capturedState!.hashes.get(dataKey)!.set(
+      "599",
+      JSON.stringify({
+        from: alice.fpr,
+        msg_id: "V1_SAME_CARD_MSG",
+        blocks: ["same-card-payload"],
+        created_at: t0 + 60,
+        expiresAt: t0 + 3_600_000,
+      }),
+    );
+    expect(await store.queueCount(bob.fpr, t0 + 70)).toBe(1);
+    const peekSameCard = await store.queuePeek(bob.fpr, 1_000_000, t0 + 70);
+    expect(peekSameCard.messages.map((m) => m.msg_id)).toEqual(["V1_SAME_CARD_MSG"]);
+    expect(capturedState!.zsets.get(`${prefix}queue_exp:${bob.fpr}`)!.has(v2Id)).toBe(false);
+    expect(capturedState!.zsets.get(`${prefix}queue_exp:${bob.fpr}`)!.has("599")).toBe(true);
   });
 
   it("health works even without Redis env vars configured yet", async () => {

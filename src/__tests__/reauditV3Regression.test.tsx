@@ -190,7 +190,7 @@ describe("Pigeon Round-3 专项回归：全部 NEW2-P0 / NEW2-P1 / 剩余 PARTIA
     let lockedOnCreate = false;
     invokeInterceptor = async (cmd, args, next) => {
       const res = await next(cmd, args);
-      if (cmd === "settings_set" && !lockedOnCreate) {
+      if ((cmd === "settings_set" || cmd === "settings_batch_set_guarded") && !lockedOnCreate) {
         lockedOnCreate = true;
         ui1.getStore().lock();
       }

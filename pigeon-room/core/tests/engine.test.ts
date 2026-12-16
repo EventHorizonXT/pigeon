@@ -751,4 +751,106 @@ describe("pigeon-room core", () => {
     expect(page3.messages.map((m) => m.msg_id)).toEqual(["NORMAL_AFTER"]);
     expect(page3.has_more).toBe(false);
   });
+
+  it("NEW3-P0-01: SYNC_MAX_BYTES 严格封顶 1,500,000 B；128 人全在线最大准入消息绝不被误标墓碑；缩小 maxBytes 拉取绝不误杀正常消息", async () => {
+    // 1. 环境变量尝试配置 2,000,000 必须严格封顶 1,500,000 B
+    const clampedCfg = parseRoomConfig({
+      ROOM_MODE: "group",
+      ROOM_SECRET: "clamp-sec",
+      SYNC_MAX_BYTES: "2000000",
+    });
+    expect(clampedCfg.syncMaxBytes).toBe(1_500_000);
+
+    // 2. 128 人全员在线场景：1,495,313 B 必须在 send 准入阶段直接 413 拒绝；而恰低于安全准入上限的消息入队后，在全员在线 omitMembers=true 同步中必须原样送达绝不墓碑化
+    const store128 = new MemoryRoomStore();
+    const now = Date.now();
+    const engine128 = new RoomEngine({
+      config: parseRoomConfig({
+        ROOM_MODE: "group",
+        MAX_MEMBERS: "128",
+        ROOM_SECRET: "grp128",
+        SYNC_MAX_BYTES: "1500000",
+      }),
+      store: store128,
+      transports: ["http"],
+      now: () => now,
+    });
+    for (let i = 0; i < 126; i += 1) {
+      const fpr = i.toString(16).padStart(40, "0");
+      await store128.memberJoinAtomic(
+        {
+          fingerprint: fpr,
+          publicKey: `PUB_${i}`,
+          bundle: null,
+          joinedAt: now,
+          updatedAt: now,
+        },
+        128,
+      );
+      await store128.presenceTouch(fpr, now + 60_000);
+    }
+    for (const u of [alice, bob]) {
+      const ch = await engine128.issueChallenge();
+      await engine128.join({
+        fingerprint: u.fpr,
+        public_key: u.pub,
+        sig_b64: await signChallenge(u, "pigeon-room-join", ch.nonce),
+        nonce: ch.nonce,
+        secret: "grp128",
+      });
+    }
+    // 约 1,495,313 B（93×16KB + 7KB）必须被准入拒绝，避免事后被 128 online 数组挤爆成墓碑
+    const borderlineBlocks = [...Array.from({ length: 93 }, () => "A".repeat(16_000)), "A".repeat(7_000)];
+    await expect(
+      engine128.send(alice.fpr, { msg_id: "BORDERLINE_OVER", blocks: borderlineBlocks }),
+    ).rejects.toMatchObject({ code: "payload_too_large", httpStatus: 413 });
+
+    // 合法准入的最大级消息（92×16KB ≈ 1,472,300 B）必须成功入队，且 128 人全在线 omitMembers=true 原样送达！
+    const safeLargeBlocks = Array.from({ length: 92 }, () => "B".repeat(16_000));
+    await engine128.send(alice.fpr, { msg_id: "SAFE_LARGE_128", blocks: safeLargeBlocks });
+    const enc = new TextEncoder();
+    const synced128 = await engine128.sync(bob.fpr, { omitMembers: true });
+    expect(synced128.online).toHaveLength(128);
+    expect(enc.encode(JSON.stringify(synced128)).byteLength).toBeLessThanOrEqual(1_500_000);
+    expect(synced128.messages).toHaveLength(1);
+    expect(synced128.messages[0].msg_id).toBe("SAFE_LARGE_128");
+    expect(synced128.messages[0].oversized).toBeUndefined();
+    expect(synced128.messages[0].blocks).toHaveLength(92);
+
+    // 3. 合法 80KB DM 消息在调用方传入较小 maxBytes=65536 时，绝不可返回 oversized 墓碑，必须退回空+has_more，待全额预算完整送达
+    const dmStore = new MemoryRoomStore();
+    const dmEngine = new RoomEngine({
+      config: parseRoomConfig({
+        ROOM_MODE: "dm",
+        ROOM_SECRET: "dm-small-budget",
+        SYNC_MAX_BYTES: "1500000",
+      }),
+      store: dmStore,
+      transports: ["http"],
+    });
+    for (const u of [alice, bob]) {
+      const ch = await dmEngine.issueChallenge();
+      await dmEngine.join({
+        fingerprint: u.fpr,
+        public_key: u.pub,
+        sig_b64: await signChallenge(u, "pigeon-room-join", ch.nonce),
+        nonce: ch.nonce,
+        secret: "dm-small-budget",
+      });
+    }
+    const blocks80k = Array.from({ length: 5 }, () => "Z".repeat(16_000));
+    await dmEngine.send(alice.fpr, { msg_id: "DM_80K_VALID", blocks: blocks80k });
+
+    const smallBudgetPage = await dmEngine.sync(bob.fpr, { omitMembers: true, maxBytes: 65536 });
+    expect(enc.encode(JSON.stringify(smallBudgetPage)).byteLength).toBeLessThanOrEqual(65536);
+    expect(smallBudgetPage.messages).toHaveLength(0);
+    expect(smallBudgetPage.has_more).toBe(true);
+
+    // 紧接着用默认全额预算同步，完整收到 5 个密文块，毫发无损！
+    const fullBudgetPage = await dmEngine.sync(bob.fpr, { omitMembers: true });
+    expect(fullBudgetPage.messages).toHaveLength(1);
+    expect(fullBudgetPage.messages[0].msg_id).toBe("DM_80K_VALID");
+    expect(fullBudgetPage.messages[0].oversized).toBeUndefined();
+    expect(fullBudgetPage.messages[0].blocks).toHaveLength(5);
+  });
 });

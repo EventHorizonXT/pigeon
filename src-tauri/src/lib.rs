@@ -6,8 +6,8 @@ use db::{
     SettingsGuardResult,
 };
 use std::collections::HashMap;
-use std::io::Write;
-use std::path::PathBuf;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use tauri::Manager;
@@ -17,8 +17,8 @@ struct AppDataDir(PathBuf);
 
 struct ActiveExportStream {
     file: Option<std::fs::File>,
-    /// Android content:// URI 延迟至首次实际写入数据才打开截断，取消/前置校验失败绝不破坏原文件（P1-30）
-    pending_content_uri: Option<String>,
+    /// Android content:// URI 全程暂存到本地应用私有目录，仅在 finish 校验完整后一次性提交写入，彻底避免中途失败截断原文档（P1-30）
+    content_uri_dest: Option<String>,
     temp_path: Option<PathBuf>,
     dest_path: Option<PathBuf>,
     written: u64,
@@ -52,6 +52,48 @@ fn open_content_uri_writer(app: &tauri::AppHandle, raw_uri: &str) -> Result<std:
     app.fs()
         .open(FilePath::Url(url), opts)
         .map_err(|e| format!("无法打开系统文档 URI 进行写入: {e}"))
+}
+
+fn copy_staged_file_to_writer<F>(
+    staged_path: &Path,
+    expected_written: u64,
+    open_dst: F,
+) -> Result<u64, String>
+where
+    F: FnOnce() -> Result<std::fs::File, String>,
+{
+    let meta = std::fs::metadata(staged_path)
+        .map_err(|e| format!("校验暂存导出文件失败: {e}"))?;
+    if meta.len() != expected_written {
+        return Err(format!(
+            "磁盘长度校验失败：预期 {expected_written} 字节，实际 {} 字节",
+            meta.len()
+        ));
+    }
+    let mut src = std::fs::File::open(staged_path)
+        .map_err(|e| format!("打开暂存导出文件失败: {e}"))?;
+    let mut dst = open_dst()?;
+    let mut buf = vec![0u8; 65_536];
+    let mut copied: u64 = 0;
+    loop {
+        let n = src
+            .read(&mut buf)
+            .map_err(|e| format!("读取暂存导出文件失败: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        dst.write_all(&buf[..n])
+            .map_err(|e| format!("提交写入系统文档 URI 失败: {e}"))?;
+        copied = copied.saturating_add(n as u64);
+    }
+    dst.sync_all()
+        .map_err(|e| format!("同步系统文档 URI 失败: {e}"))?;
+    if copied != expected_written {
+        return Err(format!(
+            "提交字节校验失败：预期 {expected_written} 字节，实际 {copied} 字节"
+        ));
+    }
+    Ok(copied)
 }
 
 #[tauri::command]
@@ -106,7 +148,10 @@ fn failed_unlock_increment(
 }
 
 #[tauri::command]
-fn failed_unlock_reset(db: tauri::State<Db>, expected_epoch: Option<String>) -> Result<(), String> {
+fn failed_unlock_reset(
+    db: tauri::State<Db>,
+    expected_epoch: Option<String>,
+) -> Result<SettingsGuardResult, String> {
     with_conn(&db, |c| db::failed_unlock_reset(c, expected_epoch.as_deref()))
 }
 
@@ -280,16 +325,26 @@ fn write_text_file(app: tauri::AppHandle, path: String, contents: String) -> Res
 
 #[tauri::command]
 fn export_stream_open(
+    app_dir: tauri::State<AppDataDir>,
     streams: tauri::State<ExportStreams>,
     dest_path: String,
 ) -> Result<u64, String> {
     let entry = if db::is_content_uri(&dest_path) {
-        // 先校验 URI 语法，但延迟至首次写入数据才打开截断，避免取消或前置验证失败破坏已有文档（P1-30）
+        // 先校验 URI 语法，随后全程写入应用私有暂存文件，仅在 finish 完整性校验通过后才打开截断 content:// 目标（P1-30）
         tauri::Url::parse(dest_path.trim()).map_err(|e| format!("无效的目标 URI: {e}"))?;
+        let staging_dir = app_dir.0.join(".export_staging");
+        std::fs::create_dir_all(&staging_dir)
+            .map_err(|e| format!("无法创建导出暂存目录: {e}"))?;
+        let temp = db::make_atomic_temp_path(&staging_dir.join("content_export.bin"))?;
+        let file = std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&temp)
+            .map_err(|e| format!("无法创建导出暂存文件: {e}"))?;
         ActiveExportStream {
-            file: None,
-            pending_content_uri: Some(dest_path),
-            temp_path: None,
+            file: Some(file),
+            content_uri_dest: Some(dest_path),
+            temp_path: Some(temp),
             dest_path: None,
             written: 0,
         }
@@ -307,7 +362,7 @@ fn export_stream_open(
             .map_err(|e| format!("无法创建临时导出文件 ({resolved}): {e}"))?;
         ActiveExportStream {
             file: Some(file),
-            pending_content_uri: None,
+            content_uri_dest: None,
             temp_path: Some(temp),
             dest_path: Some(dest),
             written: 0,
@@ -321,7 +376,6 @@ fn export_stream_open(
 
 #[tauri::command]
 fn export_stream_write(
-    app: tauri::AppHandle,
     streams: tauri::State<ExportStreams>,
     handle_id: u64,
     data_b64: String,
@@ -331,11 +385,6 @@ fn export_stream_write(
     let entry = map
         .get_mut(&handle_id)
         .ok_or_else(|| "导出流句柄不存在或已关闭".to_string())?;
-    if entry.file.is_none() {
-        if let Some(uri) = entry.pending_content_uri.take() {
-            entry.file = Some(open_content_uri_writer(&app, &uri)?);
-        }
-    }
     let file = entry
         .file
         .as_mut()
@@ -367,12 +416,6 @@ fn export_stream_finish(
                 ));
             }
         }
-        // 空文件（0 字节）且为延迟打开的 content:// URI，在校验通过后写入 0 字节
-        if entry.file.is_none() {
-            if let Some(uri) = entry.pending_content_uri.take() {
-                entry.file = Some(open_content_uri_writer(&app, &uri)?);
-            }
-        }
         if let Some(file) = entry.file.take() {
             file.sync_all()
                 .map_err(|e| format!("同步导出文件到磁盘失败: {e}"))?;
@@ -388,10 +431,14 @@ fn export_stream_finish(
                 ));
             }
             db::commit_atomic_temp(temp, dest)?;
+        } else if let (Some(temp), Some(uri)) = (&entry.temp_path, &entry.content_uri_dest) {
+            copy_staged_file_to_writer(temp, entry.written, || open_content_uri_writer(&app, uri))?;
+            let _ = std::fs::remove_file(temp);
         }
         Ok(entry.written)
     })();
     if res.is_err() {
+        let _ = entry.file.take();
         if let Some(temp) = &entry.temp_path {
             let _ = std::fs::remove_file(temp);
         }
@@ -407,7 +454,7 @@ fn export_stream_abort(streams: tauri::State<ExportStreams>, handle_id: u64) -> 
     };
     if let Some(mut entry) = removed {
         let _ = entry.file.take();
-        entry.pending_content_uri = None;
+        entry.content_uri_dest = None;
         if let Some(temp) = entry.temp_path {
             let _ = std::fs::remove_file(temp);
         }
@@ -487,7 +534,6 @@ fn attachment_save_to_path(
     dest_path: String,
 ) -> Result<u64, String> {
     if db::is_content_uri(&dest_path) {
-        use std::io::Read;
         // 先校验源文件可读再打开并截断文档 URI，避免源缺失破坏目标文档（P1-30）
         let info = db::attachment_info(&app_dir.0, &file_id)?;
         if !info.exists || !info.verified {
@@ -586,4 +632,56 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+
+    #[test]
+    fn staged_content_uri_copy_never_opens_dest_on_mismatch_and_commits_cleanly() {
+        let dir = std::env::temp_dir().join(format!(
+            "pigeon-staged-export-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let staged = dir.join("staged.tmp");
+        let dest = dir.join("existing_saf_doc.bin");
+        std::fs::write(&dest, b"ORIGINAL-CONTENT-MUST-SURVIVE").unwrap();
+        std::fs::write(&staged, b"NEW-ENCRYPTED-STREAM-PAYLOAD").unwrap();
+
+        // 1) 字节数不匹配时绝不调用目标打开回调，原文档内容完好无损（P1-30）
+        let opened = AtomicBool::new(false);
+        let err = copy_staged_file_to_writer(&staged, 999, || {
+            opened.store(true, Ordering::SeqCst);
+            std::fs::OpenOptions::new()
+                .write(true)
+                .truncate(true)
+                .open(&dest)
+                .map_err(|e| e.to_string())
+        });
+        assert!(err.is_err());
+        assert!(!opened.load(Ordering::SeqCst), "校验失败前不可打开或截断目标 URI");
+        assert_eq!(std::fs::read(&dest).unwrap(), b"ORIGINAL-CONTENT-MUST-SURVIVE");
+
+        // 2) 校验通过后一次性流式提交并落盘完整内容
+        let copied = copy_staged_file_to_writer(&staged, 28, || {
+            opened.store(true, Ordering::SeqCst);
+            std::fs::OpenOptions::new()
+                .write(true)
+                .truncate(true)
+                .open(&dest)
+                .map_err(|e| e.to_string())
+        })
+        .unwrap();
+        assert!(opened.load(Ordering::SeqCst));
+        assert_eq!(copied, 28);
+        assert_eq!(std::fs::read(&dest).unwrap(), b"NEW-ENCRYPTED-STREAM-PAYLOAD");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -33,6 +33,8 @@ export interface AttachmentDescriptor {
   sha256: string;
   totalChunks: number;
   caption?: string;
+  /** P1-13: 离线导出落地方式（native/fsa 为已确认落盘，blob-download 为仅触发浏览器下载） */
+  deliveryKind?: "native" | "fsa" | "blob-download";
 }
 
 export interface FileManifestPayload {
@@ -311,6 +313,10 @@ export function parseAttachmentMessage(body: string): AttachmentDescriptor | nul
       typeof parsed.storageId === "string" && isValidFileId(parsed.storageId)
         ? parsed.storageId
         : undefined;
+    const deliveryKind =
+      parsed.deliveryKind === "native" || parsed.deliveryKind === "fsa" || parsed.deliveryKind === "blob-download"
+        ? parsed.deliveryKind
+        : undefined;
     return {
       fileId: parsed.fileId,
       ...(storageId ? { storageId } : {}),
@@ -320,6 +326,7 @@ export function parseAttachmentMessage(body: string): AttachmentDescriptor | nul
       sha256: parsed.sha256.toLowerCase(),
       totalChunks: Math.max(1, Math.floor(parsed.totalChunks)),
       ...(typeof parsed.caption === "string" && parsed.caption.trim() ? { caption: parsed.caption.trim() } : {}),
+      ...(deliveryKind ? { deliveryKind } : {}),
     };
   } catch {
     return null;

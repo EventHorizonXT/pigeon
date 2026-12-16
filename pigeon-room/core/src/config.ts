@@ -85,8 +85,8 @@ export function parseRoomConfig(env: RoomEnvVars): RoomConfig {
     maxBlocks: parsePositiveInt(env.MAX_BLOCKS, 512, 1, 2048),
     maxBlockBytes: parsePositiveInt(env.MAX_BLOCK_BYTES, 16384, 256, 65536),
     maxBodyBytes: parsePositiveInt(env.MAX_BODY_BYTES, 2 * 1024 * 1024, 65536, 4 * 1024 * 1024),
-    // 分页拉取响应字节预算 < Vercel 4.5MB 响应上限
-    syncMaxBytes: parsePositiveInt(env.SYNC_MAX_BYTES, 1_500_000, 65536, 3_500_000),
+    // 分页拉取响应字节硬上限：严格封顶 1,500,000 B（远低于 Vercel 4.5MB 响应上限且保证单页预算一致，P1-20）
+    syncMaxBytes: parsePositiveInt(env.SYNC_MAX_BYTES, 1_500_000, 65536, 1_500_000),
     nonceTtlSecs: 120,
     presenceTtlSecs: 45,
   };

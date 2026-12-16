@@ -9,11 +9,11 @@
   npm run version:bump        # 常规功能版（若当日已发常规版会自动阻止）
   npm run version:security    # 安全紧急修复版（自动递增 -fixN）
   ```
-  脚本原子同步 `package.json`、`package-lock.json`、`src-tauri/Cargo.toml`、`src-tauri/tauri.conf.json`、`harmony/AppScope/app.json5`（单调递增 `versionCode`），前端通过 Vite `__APP_VERSION__` 自动展示当前版本。
+  脚本原子同步 `package.json`、`package-lock.json`、`src-tauri/Cargo.toml`、`src-tauri/Cargo.lock`、`src-tauri/tauri.conf.json`、`harmony/AppScope/app.json5`（单调递增 `versionCode`），前端通过 Vite `__APP_VERSION__` 自动展示当前版本。
 
 ## 6 平台自动化发行矩阵
 
-推送 `v*` 标签（如 `v0.1.0`）或在 GitHub Actions 手动触发 `.github/workflows/release.yml` 后，流水线会自动构建并将全部 6 个平台的客户端挂载到 GitHub Release：
+推送 `v*` 标签（如 `v26.12.16`）或在 GitHub Actions 手动触发 `.github/workflows/release.yml` 后，流水线会自动构建并将全部 6 个平台的客户端挂载到 GitHub Release：
 
 | 平台 | GitHub Release 产物 | 最低版本 / 说明 |
 | --- | --- | --- |

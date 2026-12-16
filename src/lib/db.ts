@@ -69,7 +69,7 @@ export const tauri = {
       expectedEpoch !== undefined ? { limit, expectedEpoch } : { limit },
     ),
   failedUnlockReset: (expectedEpoch?: string) =>
-    call<void>("failed_unlock_reset", expectedEpoch !== undefined ? { expectedEpoch } : {}),
+    call<SettingsGuardResult>("failed_unlock_reset", expectedEpoch !== undefined ? { expectedEpoch } : {}),
 
   contactsList: () => call<Contact[]>("contacts_list"),
   contactAdd: (contact: Omit<Contact, "id">) => call<Contact>("contact_add", { contact: { id: 0, ...contact } }),

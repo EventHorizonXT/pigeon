@@ -292,11 +292,23 @@ export default function MessageBubble({ message, sender }: { message: Message; s
   const status = att && message.status === "local"
     ? transfer?.status === "sending"
       ? { label: "正在生成密文文件…", title: "正在流式加密并导出离线 .pigeon-file 文件", icon: "refresh" }
-      : {
-          label: "已导出 / 已触发保存",
-          title: "已生成离线 .pigeon-file 密文文件并导出（浏览器回退模式下已触发下载，请确认保存完成后发给对方）",
-          icon: "lock",
-        }
+      : att.deliveryKind === "blob-download"
+        ? {
+            label: "已触发浏览器下载",
+            title: "浏览器回退模式已触发 .pigeon-file 下载，请确认浏览器保存完成后发给对方",
+            icon: "lock",
+          }
+        : att.deliveryKind === "native" || att.deliveryKind === "fsa"
+          ? {
+              label: "已导出密文文件",
+              title: "离线 .pigeon-file 密文文件已确认写入磁盘，发送给对方即可离线解密",
+              icon: "lock",
+            }
+          : {
+              label: "已导出 / 已触发保存",
+              title: "已生成离线 .pigeon-file 密文文件并导出（浏览器回退模式下已触发下载，请确认保存完成后发给对方）",
+              icon: "lock",
+            }
     : (delivery[message.status] ?? delivery.local);
   const canRetry =
     outgoing &&

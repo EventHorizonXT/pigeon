@@ -341,6 +341,7 @@ export class RoomClient {
   private timedOutWsAckCount = 0;
   private pendingWsAck: {
     seq: number;
+    legacySkipped: boolean;
     resolve: (acked: number) => void;
     timer: ReturnType<typeof setTimeout>;
   } | null = null;
@@ -918,6 +919,10 @@ export class RoomClient {
           }
         } else if (this.timedOutWsAckCount > 0) {
           this.timedOutWsAckCount -= 1;
+          // P1-21: 标记当前挂起请求已消费过一次旧服务端无序回执，避免若旧回执永久丢失时本请求超时再次累加造成级联吞没
+          if (this.pendingWsAck) {
+            this.pendingWsAck.legacySkipped = true;
+          }
           break;
         }
         const confirmed = Number(frame.acked ?? 0);
@@ -1619,17 +1624,22 @@ export class RoomClient {
         const seq = ++this.wsAckSeq;
         const confirmed = await new Promise<number>((resolve) => {
           if (this.pendingWsAck) {
-            this.timedOutWsAckCount += 1;
+            if (!this.pendingWsAck.legacySkipped) {
+              this.timedOutWsAckCount += 1;
+            }
             this.resolvePendingWsAck(0);
           }
           const timer = setTimeout(() => {
             if (this.pendingWsAck && this.pendingWsAck.seq === seq) {
+              const skipped = this.pendingWsAck.legacySkipped;
               this.pendingWsAck = null;
-              this.timedOutWsAckCount += 1;
+              if (!skipped) {
+                this.timedOutWsAckCount += 1;
+              }
               resolve(0);
             }
           }, 1500);
-          this.pendingWsAck = { seq, resolve, timer };
+          this.pendingWsAck = { seq, legacySkipped: false, resolve, timer };
           this.ws!.send(JSON.stringify({ type: "ack", queue_ids: clean, ack_seq: seq }));
         });
         if (confirmed > 0) {

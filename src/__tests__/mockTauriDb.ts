@@ -125,7 +125,14 @@ export function createMockTauriDb(): {
         return db.identity ? { ...db.identity } : null;
       case "identity_save": {
         ensureEpochMatches(args.expectedEpoch, false);
-        db.identity = { ...(args.identity as Identity) };
+        const incoming = args.identity as Identity;
+        if (db.identity && db.identity.fingerprint.toLowerCase() !== incoming.fingerprint.toLowerCase()) {
+          throw new Error("本机已存在其他身份，拒绝覆盖不同密钥环（请先显式清空原数据）");
+        }
+        if (db.identity?.pqKeys && !incoming.pqKeys) {
+          throw new Error("拒绝将已存在的抗量子密钥环覆盖为空");
+        }
+        db.identity = { ...incoming };
         db.workspaceEpoch = nextEpoch();
         db.settings.set("workspace_epoch_v1", db.workspaceEpoch);
         return { ...db.identity };
@@ -208,7 +215,9 @@ export function createMockTauriDb(): {
       case "failed_unlock_reset": {
         ensureEpochMatches(args.expectedEpoch, false);
         db.settings.set(FAILED_UNLOCK_COUNT_KEY, "0");
-        return null;
+        db.workspaceEpoch = nextEpoch();
+        db.settings.set("workspace_epoch_v1", db.workspaceEpoch);
+        return { workspaceEpoch: db.workspaceEpoch };
       }
       case "contacts_list":
         return db.contacts.map((c) => ({ ...c }));
@@ -248,6 +257,7 @@ export function createMockTauriDb(): {
         return null;
       }
       case "message_update_body": {
+        ensureEpochMatches(args.expectedEpoch, false);
         const m = db.messages.find((x) => x.id === args.id);
         if (m) m.body = String(args.body ?? "");
         return null;
