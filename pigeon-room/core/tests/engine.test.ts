@@ -955,4 +955,127 @@ describe("pigeon-room core", () => {
     expect(restoredSync.messages[0].oversized).toBeUndefined();
     expect(restoredSync.messages[0].blocks).toHaveLength(5);
   });
+
+  it("NEW5-P0-02: 紧贴 1,500,000 B 精确上限（1,499,969/1,499,970/1,499,990/1,500,000 B）必须原样送达，1,500,001 B 才墓碑化", async () => {
+    const enc = new TextEncoder();
+    const fixedNow = 1_797_400_000_000;
+
+    // 针对每一个精确整页目标字节数构造单条遗留队列行，验证 MemoryRoomStore 精确到单字节零误删
+    const targets = [1_499_969, 1_499_970, 1_499_990, 1_500_000, 1_500_001];
+    for (const targetBytes of targets) {
+      const store = new MemoryRoomStore();
+      const engine = new RoomEngine({
+        config: parseRoomConfig({
+          ROOM_MODE: "group",
+          ROOM_NAME: "密鸽房间",
+          MAX_MEMBERS: "2",
+          ROOM_SECRET: "edge-sec",
+          SYNC_MAX_BYTES: "1500000",
+        }),
+        store,
+        transports: ["http"],
+        now: () => fixedNow,
+      });
+      for (const u of [alice, bob]) {
+        const ch = await engine.issueChallenge();
+        await engine.join({
+          fingerprint: u.fpr,
+          public_key: u.pub,
+          sig_b64: await signChallenge(u, "pigeon-room-join", ch.nonce),
+          nonce: ch.nonce,
+          secret: "edge-sec",
+        });
+      }
+      // 先测算空块基准信封长度（online_omitted=true 最小合法单页），精确反推尾块长度
+      const baseBlocks = [...Array.from({ length: 93 }, () => "E".repeat(16_000)), ""];
+      const probePushed = await store.queuePush(
+        {
+          toFpr: bob.fpr,
+          fromFpr: alice.fpr,
+          msgId: "edge",
+          blocks: baseBlocks,
+          createdAt: fixedNow,
+          expiresAt: fixedNow + 60_000,
+        },
+        100,
+        fixedNow,
+      );
+      expect(probePushed.ok).toBe(true);
+      const probeWire = {
+        queue_id: probePushed.id!,
+        from: alice.fpr,
+        msg_id: "edge",
+        blocks: baseBlocks,
+        created_at: fixedNow,
+      };
+      const basePageBytes = enc.encode(
+        JSON.stringify({
+          room: { mode: "group", name: "密鸽房间", max_members: 2, members: [] },
+          online: [],
+          messages: [probeWire],
+          has_more: false,
+          bundle_hash: null,
+          members_omitted: true,
+          online_omitted: true,
+          members_total: 2,
+        }),
+      ).byteLength;
+      await store.queueAck(bob.fpr, [probePushed.id!]);
+
+      const tailLen = targetBytes - basePageBytes;
+      expect(tailLen).toBeGreaterThan(0);
+      const exactBlocks = [...Array.from({ length: 93 }, () => "E".repeat(16_000)), "X".repeat(tailLen)];
+      const pushed = await store.queuePush(
+        {
+          toFpr: bob.fpr,
+          fromFpr: alice.fpr,
+          msgId: "edge",
+          blocks: exactBlocks,
+          createdAt: fixedNow,
+          expiresAt: fixedNow + 60_000,
+        },
+        100,
+        fixedNow,
+      );
+      expect(pushed.ok).toBe(true);
+      // queue_id 位数变化时微调一次确保整页长度精确等于 targetBytes
+      const idDelta = pushed.id!.length - probePushed.id!.length;
+      if (idDelta !== 0) {
+        await store.queueAck(bob.fpr, [pushed.id!]);
+        exactBlocks[exactBlocks.length - 1] = "X".repeat(tailLen - idDelta);
+        const pushed2 = await store.queuePush(
+          {
+            toFpr: bob.fpr,
+            fromFpr: alice.fpr,
+            msgId: "edge",
+            blocks: exactBlocks,
+            createdAt: fixedNow,
+            expiresAt: fixedNow + 60_000,
+          },
+          100,
+          fixedNow,
+        );
+        expect(pushed2.ok).toBe(true);
+      }
+
+      // 缩小预算 1,499,999 B 绝不可墓碑化
+      const reduced = await engine.sync(bob.fpr, { omitMembers: true, maxBytes: 1_499_999 });
+      expect(reduced.messages.some((m) => m.oversized)).toBe(false);
+
+      // 全额 1,500,000 B 精确判定
+      const page = await engine.sync(bob.fpr, { omitMembers: true });
+      const actualBytes = enc.encode(JSON.stringify(page)).byteLength;
+      expect(actualBytes).toBeLessThanOrEqual(1_500_000);
+      expect(page.messages).toHaveLength(1);
+      if (targetBytes <= 1_500_000) {
+        expect(actualBytes).toBe(targetBytes);
+        expect(page.messages[0].oversized).toBeUndefined();
+        expect(page.messages[0].blocks).toEqual(exactBlocks);
+        expect(page.has_more).toBe(false);
+      } else {
+        expect(page.messages[0].oversized).toBe(true);
+        expect(page.messages[0].blocks).toEqual([]);
+      }
+    }
+  });
 });

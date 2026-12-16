@@ -584,4 +584,144 @@ describe("RoomClient (WS + HTTP transports)", () => {
     await expect(offlineClient.leave(500)).rejects.toThrow();
     expect(token).toBeTruthy();
   });
+
+  it("NEW5-P2-01: HTTP 后续分页携带 online_omitted=true 时保留缓存的在线成员数，真正的空 online 列表仍正常清空缓存", async () => {
+    const alice = await pgp.generateIdentity({ name: "Alice", email: "a@p2.test" });
+    await pgp.unlockIdentity(alice.privateKey, "");
+
+    const allMembers = [
+      { fingerprint: alice.fingerprint, public_key: alice.publicKey, bundle: null, joined_at: 1000, updated_at: 1000 },
+      ...Array.from({ length: 127 }, (_, i) => ({
+        fingerprint: (i + 1).toString(16).padStart(40, "a"),
+        public_key: `PUB_${i}`,
+        bundle: null,
+        joined_at: 1000 + i,
+        updated_at: 1000 + i,
+      })),
+    ];
+    const allOnline = allMembers.map((m) => m.fingerprint);
+
+    let syncCall = 0;
+    const fakeFetch: typeof fetch = async (input) => {
+      const url = new URL(typeof input === "string" ? input : input.toString());
+      if (url.pathname === "/health") {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            kind: "pigeon-room",
+            protocol: 2,
+            mode: "group",
+            room_name: "Presence Group",
+            max_members: 128,
+            transport: ["http"],
+            requires_secret: false,
+            storage_ready: true,
+            room_scope: "https://presence.vercel.app",
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url.pathname === "/api/sync") {
+        syncCall += 1;
+        if (syncCall === 1) {
+          // 首页返回全部 128 名在线成员 + has_more=true，触发 drainAdditionalHttpPages
+          return new Response(
+            JSON.stringify({
+              room: { mode: "group", name: "Presence Group", max_members: 128, members: allMembers },
+              online: allOnline,
+              messages: [],
+              has_more: true,
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        if (syncCall === 2) {
+          // 续页：紧贴预算启用 online_omitted=true + members_omitted=true + online=[]
+          return new Response(
+            JSON.stringify({
+              room: { mode: "group", name: "Presence Group", max_members: 128, members: [] },
+              online: [],
+              online_omitted: true,
+              members_omitted: true,
+              messages: [
+                {
+                  queue_id: "q1",
+                  from: allMembers[1].fingerprint,
+                  msg_id: "M_TIGHT_PAGE",
+                  blocks: ["BLK"],
+                  created_at: 2000,
+                },
+              ],
+              has_more: true,
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        // 第三页：真正全员离线（online=[] 且无 online_omitted），必须清空缓存至 0！
+        return new Response(
+          JSON.stringify({
+            room: { mode: "group", name: "Presence Group", max_members: 128, members: [] },
+            online: [],
+            members_omitted: true,
+            messages: [
+              {
+                queue_id: "q2",
+                from: allMembers[1].fingerprint,
+                msg_id: "M_GENUINE_EMPTY",
+                blocks: ["BLK2"],
+                created_at: 2001,
+              },
+            ],
+            has_more: false,
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url.pathname === "/api/ack") {
+        return new Response(JSON.stringify({ acked: 1, remaining: 0 }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      return new Response(JSON.stringify({ error: { code: "not_found", message: "404" } }), { status: 404 });
+    };
+
+    const observedOnlineCounts: number[] = [];
+    const observedMemberOnlineCounts: number[] = [];
+    const receivedMsgIds: string[] = [];
+    let tok: string | null = "valid-http-token";
+    const client = new RoomClient({
+      url: "https://presence.vercel.app",
+      fetchImpl: fakeFetch,
+      pollIntervalMs: 60_000,
+      identity: {
+        getPgpPublicKey: () => alice.publicKey,
+        getBundle: () => null,
+        getFingerprint: () => alice.fingerprint,
+        canSign: () => true,
+      },
+      getToken: () => tok,
+      setToken: (t) => {
+        tok = t || null;
+      },
+      handlers: {
+        onRoomState: (st) => {
+          observedOnlineCounts.push(st.online.length);
+          observedMemberOnlineCounts.push(st.members.filter((m) => m.online).length);
+        },
+        onMessage: (_from, msgId) => {
+          receivedMsgIds.push(msgId);
+        },
+      },
+    });
+
+    client.connect();
+    await waitFor(() => receivedMsgIds.length === 2);
+    client.disconnect();
+
+    expect(receivedMsgIds).toEqual(["M_TIGHT_PAGE", "M_GENUINE_EMPTY"]);
+    // 第 1 页 128 在线 -> 第 2 页（online_omitted=true）仍保留 128 在线 -> 第 3 页（真正空 online）清空为 0！
+    expect(observedOnlineCounts).toEqual([128, 128, 0]);
+    expect(observedMemberOnlineCounts).toEqual([128, 128, 0]);
+  });
 });

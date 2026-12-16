@@ -308,7 +308,9 @@ export class RoomEngine {
       ).byteLength;
 
     const envelopeBytes = computeEnvelopeBytes(effectiveOnline, onlineOmitted);
-    const msgBudget = Math.max(0, budget - envelopeBytes - 32);
+    // 预估阶段不额外扣减固定 slack，最终严格由下方 UTF-8 精确 measureTotal 校验 <= budget（NEW5-P0-02）
+    const msgBudget = Math.max(0, budget - envelopeBytes);
+    const STORE_ESTIMATE_HEADROOM_BYTES = 1024;
     let messages: WireMessage[] = [];
     let hasMore = false;
 
@@ -316,22 +318,22 @@ export class RoomEngine {
       // 成员尚未翻完或剩余预算不足：本页不附带消息，先让客户端翻完成员列表后再以 omit_members 拉消息
       hasMore = (await this.store.queueCount(fpr, now)) > 0;
     } else {
-      // NEW3-P0-01 & NEW4-P0-01:
+      // NEW3-P0-01, NEW4-P0-01 & NEW5-P0-02:
       // 1) 仅当显式 omitMembers 且预算达到协议绝对上限 ABSOLUTE_SYNC_MAX_BYTES (1,500,000 B) 时，
-      //    才允许对物理上永远无法装入单页的历史遗留超大消息（>1.5MB）返回墓碑；
-      //    若运维临时调低 SYNC_MAX_BYTES（如 1.5MB → 64KB）或客户端传入较小 maxBytes，绝不墓碑化/删除存量合法消息！
-      // 2) 当成员列表已省略但存量消息紧贴 1.5MB、仅被增长后的 online 数组挤超预算时，先临时省略 online 重试拉取以原样送达！
+      //    才允许对精确序列化后仍物理超限（> 1,500,000 B）的历史遗留超大消息返回墓碑；
+      //    绝不凭底层存储的粗略字节估算直接触发不可逆墓碑与自动 ACK！
+      // 2) 若运维临时调低 SYNC_MAX_BYTES（如 1.5MB → 64KB）或客户端传入较小 maxBytes，绝不墓碑化/删除存量合法消息！
+      // 3) 当成员列表已省略但存量消息紧贴预算、仅被增长后的 online 数组挤超预算时，先临时省略 online 重试拉取以原样送达！
       const canTombstoneAtAbsoluteCeiling =
         omitMembers && roomPage.members.length === 0 && budget >= ABSOLUTE_SYNC_MAX_BYTES;
       const canRetryWithoutOnline = omitMembers && roomPage.members.length === 0 && effectiveOnline.length > 0;
 
-      const peeked = await this.store.queuePeek(fpr, msgBudget, now, {
-        tombstoneOversized: canTombstoneAtAbsoluteCeiling && !canRetryWithoutOnline,
-      });
+      // 首轮始终禁用存储层估算墓碑
+      const peeked = await this.store.queuePeek(fpr, msgBudget, now, { tombstoneOversized: false });
       messages = [...peeked.messages];
       hasMore = peeked.hasMore;
 
-      // 若省略成员但带全量 online 时首条存量消息放不下，则清空本页 online（online_omitted=true）释放全部预算再取一次
+      // 若省略成员但带全量 online 时首条存量消息放不下（或精确复核超限），则清空本页 online（online_omitted=true）释放全部预算再取一次
       const singleExceededWithOnline =
         canRetryWithoutOnline &&
         ((messages.length === 0 && hasMore) ||
@@ -340,12 +342,52 @@ export class RoomEngine {
         effectiveOnline = [];
         onlineOmitted = true;
         const tightEnvelopeBytes = computeEnvelopeBytes(effectiveOnline, true);
-        const tightMsgBudget = Math.max(0, budget - tightEnvelopeBytes - 32);
+        const tightMsgBudget = Math.max(0, budget - tightEnvelopeBytes);
         const retryPeeked = await this.store.queuePeek(fpr, tightMsgBudget, now, {
-          tombstoneOversized: canTombstoneAtAbsoluteCeiling,
+          tombstoneOversized: false,
         });
         messages = [...retryPeeked.messages];
         hasMore = retryPeeked.hasMore;
+      }
+
+      // NEW5-P0-02: 若常规 peek 因底层存储估算偏高（如 Redis #raw+#id+32 或 SQLite byte_size+128）返回空消息且队列非空，
+      // 使用最小有界探查余量（+1024 B）拉取队首单条真实消息，并以精确 UTF-8 measureTotal 决定原样送达、暂留或墓碑化！
+      if (messages.length === 0 && hasMore) {
+        const curEnvelopeBytes = computeEnvelopeBytes(effectiveOnline, onlineOmitted);
+        const exactProbeBudget = Math.max(0, budget - curEnvelopeBytes + STORE_ESTIMATE_HEADROOM_BYTES);
+        const probed = await this.store.queuePeek(fpr, exactProbeBudget, now, { tombstoneOversized: false });
+        if (probed.messages.length > 0) {
+          const head = probed.messages[0];
+          const headHasMore = probed.messages.length > 1 || probed.hasMore;
+          const exactBytes = measureTotal([head], headHasMore, effectiveOnline, onlineOmitted);
+          if (exactBytes <= budget) {
+            messages = [head];
+            hasMore = headHasMore;
+          } else if (canTombstoneAtAbsoluteCeiling) {
+            const rawSize = encoder.encode(JSON.stringify(head)).byteLength;
+            messages = [
+              {
+                queue_id: head.queue_id,
+                from: head.from,
+                msg_id: head.msg_id,
+                blocks: [],
+                created_at: head.created_at,
+                oversized: true,
+                byte_size: rawSize,
+              },
+            ];
+            hasMore = headHasMore;
+          } else {
+            messages = [];
+            hasMore = true;
+          }
+        } else if (canTombstoneAtAbsoluteCeiling) {
+          // 队首单条远超 1,500,000 B（连 +1024 B 探查都装不下），由存储直接返回轻量墓碑避免将超大正文载入 DO 内存
+          const tightMsgBudget = Math.max(0, budget - curEnvelopeBytes);
+          const tombPeeked = await this.store.queuePeek(fpr, tightMsgBudget, now, { tombstoneOversized: true });
+          messages = [...tombPeeked.messages];
+          hasMore = tombPeeked.hasMore;
+        }
       }
 
       // 最终精确 UTF-8 序列化字节复核：确保整体 JSON 响应严格 <= budget（绝不因首条例外突破 syncMaxBytes，P1-20）

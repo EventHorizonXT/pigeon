@@ -205,11 +205,19 @@ function parsePendingWipeRetry(raw: string): PendingWipeRetryRecord {
   return { message: raw };
 }
 
+function makeOooChunkKey(chunk: FileChunkPayload): string {
+  const tag = toHex(
+    nobleSha256(new TextEncoder().encode(`${chunk.idx}|${chunk.totalChunks}|${chunk.nonceB64}|${chunk.ctB64}`)),
+  ).slice(0, 12);
+  return `${chunk.idx}:${tag}`;
+}
+
 interface IncomingFileEntry {
   storageId: string;
   manifest: FileManifestPayload;
   senderFpr: string;
   receivedIndices: Set<number>;
+  consumedOooStorageIds: Set<string>;
   msgId: number;
   msgKey: string;
   contactId: number | null;
@@ -241,6 +249,8 @@ interface StoreValue {
   initState: "loading" | "error" | "ready";
   initError: string | null;
   retryInit: () => void;
+  pendingWipeUnbound: boolean;
+  dismissStalePendingWipe: () => void;
   hasIdentity: boolean;
   gateHasPassphrase: boolean;
   demoMode: boolean;
@@ -467,6 +477,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
   const [ready, setReady] = useState(false);
   const [initState, setInitState] = useState<"loading" | "error" | "ready">("loading");
   const [initError, setInitError] = useState<string | null>(null);
+  const [pendingWipeUnbound, setPendingWipeUnbound] = useState(false);
   const [initSeq, setInitSeq] = useState(0);
   const [gateStatus, setGateStatus] = useState<IdentityGateStatus>({
     exists: false,
@@ -556,7 +567,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         contactId: number | null;
         groupId: string | null;
         senderFpr: string;
-        chunks: Map<number, FileChunkPayload>;
+        chunks: Map<string, { storageId: string; chunk: FileChunkPayload }>;
       }
     >
   >(new Map());
@@ -801,10 +812,10 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         if (matchContact || matchGroup) {
           tombstonedStorageIdsRef.current.add(oooKey);
           transferIds.add(`ooo_${oooKey}`);
-          for (const [idx, ch] of entry.chunks.entries()) {
-            const estBytes = ch.ctB64.length + ch.nonceB64.length + 128;
+          for (const item of entry.chunks.values()) {
+            const estBytes = item.chunk.ctB64.length + item.chunk.nonceB64.length + 128;
             incomingOutOfOrderBytesRef.current = Math.max(0, incomingOutOfOrderBytesRef.current - estBytes);
-            transferIds.add(`ooo_${oooKey}:${idx}`);
+            transferIds.add(item.storageId);
           }
           incomingOutOfOrderRef.current.delete(oooKey);
         }
@@ -1384,6 +1395,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         manifest: FileManifestPayload;
         senderFpr: string;
         receivedIndices: Set<number>;
+        consumedOooStorageIds?: Set<string>;
         msgId: number;
         msgKey: string;
         contactId: number | null;
@@ -1403,6 +1415,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       const payloadJson = JSON.stringify({
         manifest: state.manifest,
         receivedIndices: [...state.receivedIndices],
+        consumedOooStorageIds: [...(state.consumedOooStorageIds ?? [])],
         msgId: state.msgId,
         msgKey: state.msgKey,
       });
@@ -1577,7 +1590,9 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         });
         state.completed = true;
         await tauri.fileTransferDelete(storageId).catch(() => {});
-        // NEW4-P1-01: 终验成功后同步清理同文件关联的全部内存与持久化 OOO 缓冲行并归还字节配额，避免重启恢复后残留孤立 OOO 行
+        // NEW4-P1-01 & NEW5-P0-01: 终验成功后，仅精准清理已被本次传输消费或经 AEAD 认证确属本清单的 OOO 缓冲行，
+        // 严禁按无摘要 fileId 误删同发送者同 fileId 的其他在途文件分片！
+        const consumedIds = new Set<string>(state.consumedOooStorageIds ?? []);
         const normSender = normalizeFpr(state.senderFpr);
         const convKey = state.groupId
           ? `g:${state.groupId}`
@@ -1590,29 +1605,88 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
           deriveLocalStorageId(normSender, manifest.fileId),
         ]);
         const oooIdsToDelete = new Set<string>();
+        const isChunkOwnedByManifest = (ch: FileChunkPayload): boolean => {
+          if (ch.totalChunks !== manifest.totalChunks || ch.idx < 0 || ch.idx >= manifest.totalChunks) {
+            return false;
+          }
+          try {
+            decryptFileChunk({
+              fileKey: unb64(manifest.fileKeyB64),
+              fileId: manifest.fileId,
+              idx: ch.idx,
+              totalChunks: manifest.totalChunks,
+              fileSha256: manifest.sha256,
+              nonceB64: ch.nonceB64,
+              ctB64: ch.ctB64,
+            });
+            return true;
+          } catch {
+            return false;
+          }
+        };
         for (const k of candidateOooKeys) {
-          oooIdsToDelete.add(`ooo_${k}`);
           const entry = incomingOutOfOrderRef.current.get(k);
-          if (entry) {
-            for (const [idx, ch] of entry.chunks.entries()) {
-              const estBytes = ch.ctB64.length + ch.nonceB64.length + 128;
+          if (!entry) continue;
+          const touchedStorageIds = new Set<string>();
+          for (const [chunkKey, item] of [...entry.chunks.entries()]) {
+            if (consumedIds.has(item.storageId) || isChunkOwnedByManifest(item.chunk)) {
+              entry.chunks.delete(chunkKey);
+              const estBytes = item.chunk.ctB64.length + item.chunk.nonceB64.length + 128;
               incomingOutOfOrderBytesRef.current = Math.max(0, incomingOutOfOrderBytesRef.current - estBytes);
-              oooIdsToDelete.add(`ooo_${k}:${idx}`);
+              touchedStorageIds.add(item.storageId);
             }
+          }
+          for (const sid of touchedStorageIds) {
+            const stillReferenced = [...entry.chunks.values()].some((x) => x.storageId === sid);
+            if (!stillReferenced) oooIdsToDelete.add(sid);
+          }
+          if (entry.chunks.size === 0) {
             incomingOutOfOrderRef.current.delete(k);
+            oooIdsToDelete.add(`ooo_${k}`);
           }
         }
+        // 对仍未在内存映射中的持久化 OOO 行，仅删除显式记录在 consumedIds 或解密后明确经 AEAD 认证属于本次清单的行
         try {
           const persistedList = await tauri.fileTransferList();
           for (const rec of persistedList) {
             if (!rec.storageId.startsWith("ooo_")) continue;
             const rawKey = rec.storageId.slice(4).split(":")[0];
-            if (rawKey && candidateOooKeys.has(rawKey)) {
+            if (!rawKey || !candidateOooKeys.has(rawKey)) continue;
+            const stillReferencedInMem = (() => {
+              const entry = incomingOutOfOrderRef.current.get(rawKey);
+              return Boolean(entry && [...entry.chunks.values()].some((x) => x.storageId === rec.storageId));
+            })();
+            if (stillReferencedInMem) continue;
+            if (consumedIds.has(rec.storageId)) {
               oooIdsToDelete.add(rec.storageId);
+              continue;
+            }
+            try {
+              const plain = decryptLocalString(dekSnap, rec.payload, "file-transfer");
+              const oooData = JSON.parse(plain) as { chunk?: FileChunkPayload; chunks?: FileChunkPayload[] };
+              const chunks: FileChunkPayload[] = [];
+              if (oooData?.chunk) chunks.push(oooData.chunk);
+              if (Array.isArray(oooData?.chunks)) chunks.push(...oooData.chunks);
+              if (chunks.length > 0 && chunks.every((c) => isChunkOwnedByManifest(c))) {
+                oooIdsToDelete.add(rec.storageId);
+              }
+            } catch {
+              // 无法证明归属当前清单的行一律保留
             }
           }
         } catch {
           // 兼容不支持 file_transfer_list 的精简测试替身
+        }
+        for (const cid of consumedIds) {
+          let stillReferencedInMem = false;
+          for (const k of candidateOooKeys) {
+            const entry = incomingOutOfOrderRef.current.get(k);
+            if (entry && [...entry.chunks.values()].some((x) => x.storageId === cid)) {
+              stillReferencedInMem = true;
+              break;
+            }
+          }
+          if (!stillReferencedInMem) oooIdsToDelete.add(cid);
         }
         for (const tid of oooIdsToDelete) {
           await tauri.fileTransferDelete(tid).catch(() => {});
@@ -1680,7 +1754,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
     async (
       state: IncomingFileEntry,
       chunk: FileChunkPayload,
-      opts: { strictDuplicate?: boolean } = {},
+      opts: { strictDuplicate?: boolean; sourceOooStorageId?: string } = {},
     ) => {
       const { manifest, storageId } = state;
       return withFileSlotLock(storageId, async () => {
@@ -1707,6 +1781,22 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
           if (state.receivedIndices.has(chunk.idx)) {
             if (opts.strictDuplicate) {
               throw new Error(`加密文件包含重复的分片 #${chunk.idx}`);
+            }
+            if (opts.sourceOooStorageId) {
+              // 仅在密码学验签确认归属本清单时记为已消费，并在全片已齐时推进最终校验
+              decryptFileChunk({
+                fileKey: unb64(manifest.fileKeyB64),
+                fileId: manifest.fileId,
+                idx: chunk.idx,
+                totalChunks: manifest.totalChunks,
+                fileSha256: manifest.sha256,
+                nonceB64: chunk.nonceB64,
+                ctB64: chunk.ctB64,
+              });
+              state.consumedOooStorageIds.add(opts.sourceOooStorageId);
+              if (state.receivedIndices.size >= manifest.totalChunks && !state.finalizing && !state.completed) {
+                await finalizeIncomingTransfer(state, startEpoch, dekSnap);
+              }
             }
             return;
           }
@@ -1743,6 +1833,10 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
             throw new Error("会话在写入分片期间已锁定，中止日志持久化与 ACK");
           }
           state.receivedIndices.add(chunk.idx);
+          const hadConsumedOoo = opts.sourceOooStorageId ? state.consumedOooStorageIds.has(opts.sourceOooStorageId) : true;
+          if (opts.sourceOooStorageId) {
+            state.consumedOooStorageIds.add(opts.sourceOooStorageId);
+          }
           const doneCount = state.receivedIndices.size;
 
           // P0-10: 持久化接收进度（失败必须上抛，阻止服务端 ACK）
@@ -1750,6 +1844,9 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
             await persistIncomingTransfer(state, "receiving", false, { startEpoch, wsEpoch, dek: dekSnap });
           } catch (journalErr) {
             state.receivedIndices.delete(chunk.idx);
+            if (opts.sourceOooStorageId && !hadConsumedOoo) {
+              state.consumedOooStorageIds.delete(opts.sourceOooStorageId);
+            }
             throw journalErr;
           }
 
@@ -1783,23 +1880,56 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
 
   const drainBufferedOooForKey = useCallback(
     async (targetIncoming: IncomingFileEntry, oooKey: string) => {
-      // P0-10: 逐片成功后再从内存与持久 OOO 日志中移除，绝不预先清空 oooKey 导致中途 I/O 失败丢片！
+      // P0-10 & NEW5-P0-01: 逐片先做 AEAD 归属校验再消费——跳过同 fileId 其他在途文件的缓冲分片并保留原样，
+      // 对属于当前清单的分片则逐片成功后再从内存与持久 OOO 日志中移除，遇 I/O 或终验失败原样上抛！
+      const unmatchedKeys = new Set<string>();
       for (;;) {
         const entry = incomingOutOfOrderRef.current.get(oooKey);
         if (!entry || entry.chunks.size === 0) break;
-        const batch = [...entry.chunks.values()].sort((a, b) => a.idx - b.idx);
+        const batch = [...entry.chunks.entries()]
+          .filter(([k]) => !unmatchedKeys.has(k))
+          .sort(([, a], [, b]) => a.chunk.idx - b.chunk.idx);
+        if (batch.length === 0) break;
         let progressed = false;
-        for (const chunk of batch) {
-          await processIncomingFileChunk(targetIncoming, chunk);
+        for (const [chunkKey, item] of batch) {
+          const { chunk, storageId: oooStorageId } = item;
+          if (
+            chunk.totalChunks !== targetIncoming.manifest.totalChunks ||
+            chunk.idx < 0 ||
+            chunk.idx >= targetIncoming.manifest.totalChunks
+          ) {
+            unmatchedKeys.add(chunkKey);
+            continue;
+          }
+          try {
+            decryptFileChunk({
+              fileKey: unb64(targetIncoming.manifest.fileKeyB64),
+              fileId: targetIncoming.manifest.fileId,
+              idx: chunk.idx,
+              totalChunks: targetIncoming.manifest.totalChunks,
+              fileSha256: targetIncoming.manifest.sha256,
+              nonceB64: chunk.nonceB64,
+              ctB64: chunk.ctB64,
+            });
+          } catch {
+            unmatchedKeys.add(chunkKey);
+            continue;
+          }
+          await processIncomingFileChunk(targetIncoming, chunk, { sourceOooStorageId: oooStorageId });
           const curEntry = incomingOutOfOrderRef.current.get(oooKey);
-          if (curEntry?.chunks.delete(chunk.idx)) {
-            const estBytes = chunk.ctB64.length + chunk.nonceB64.length + 128;
+          const removed = curEntry?.chunks.get(chunkKey);
+          if (curEntry && removed) {
+            curEntry.chunks.delete(chunkKey);
+            const estBytes = removed.chunk.ctB64.length + removed.chunk.nonceB64.length + 128;
             incomingOutOfOrderBytesRef.current = Math.max(0, incomingOutOfOrderBytesRef.current - estBytes);
+            const stillReferenced = [...curEntry.chunks.values()].some((x) => x.storageId === removed.storageId);
+            if (!stillReferenced) {
+              await tauri.fileTransferDelete(removed.storageId).catch(() => {});
+            }
             if (curEntry.chunks.size === 0) {
               incomingOutOfOrderRef.current.delete(oooKey);
             }
           }
-          await tauri.fileTransferDelete(`ooo_${oooKey}:${chunk.idx}`).catch(() => {});
           progressed = true;
         }
         if (!incomingOutOfOrderRef.current.has(oooKey)) {
@@ -1859,15 +1989,26 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
           !controlAlreadyProcessed &&
           (await tauri.messageExists(msgId, senders.get(msgId) ?? null, groupIds.get(msgId) ?? null));
         const alreadyExists = controlAlreadyProcessed || existsInDb;
-        // P0-10 & P0-11: 若存在未排空的预清单 OOO 缓冲、进行中文件或既有附件消息，放行进入清单完成度检查，
-        // 避免网络重投同一清单时被提前判定重复并误发 ACK 而跳过失败 OOO 的重试排空！
-        const hasPendingFileWork =
+        // P0-10 & P0-11 & NEW5-P1-01: 若存在未排空的预清单 OOO 缓冲、进行中文件、既有附件消息，
+        // 或持久层中存在任何未验证的入站传输日志（含首次清单写完 message_add 后第二次 persistIncomingTransfer 被拒后的状态），
+        // 一律放行进入清单完成度与恢复检查，绝不提前误判为重复并发送 ACK！
+        let hasPendingFileWork =
           incomingOutOfOrderRef.current.size > 0 ||
           incomingFilesRef.current.size > 0 ||
           (existsInDb &&
             Object.values(messagesRef.current).some((list) =>
               list.some((m) => m.msgId === msgId && parseAttachmentMessage(m.body) !== null),
             ));
+        if (existsInDb && !controlAlreadyProcessed && !hasPendingFileWork) {
+          try {
+            const persistedTransfers = await tauri.fileTransferList();
+            if (persistedTransfers.some((r) => r.direction === "in" && !r.verified)) {
+              hasPendingFileWork = true;
+            }
+          } catch {
+            hasPendingFileWork = true;
+          }
+        }
         if ((controlAlreadyProcessed || (existsInDb && !hasPendingFileWork)) && !opts.allowInspectDuplicateManifest) {
           report.duplicates++;
           continue;
@@ -2071,41 +2212,42 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                   report.duplicates++;
                   continue;
                 }
-                // P1-10: 在当前会话与发送者下定位已到达的清单接收态；同 fileId 存在多条不同清单时按总片数和 AEAD 认证精确匹配
+                // P1-10 & NEW5-P0-01: 按发送者 + 会话 + fileId 收集候选清单，并统一通过 AEAD 认证精确匹配归属；
+                // 若当前已到清单均无法解开该已验签分片，说明它属于同 fileId 另一份清单尚未到达的在途文件，进入 OOO 缓冲而非错配报错！
                 const candidates = [...incomingFilesRef.current.values()].filter(
                   (st) =>
                     st.senderFpr === senderNorm &&
                     st.manifest.fileId === fileCtrl.fileId &&
                     (groupId ? st.groupId === groupId : st.groupId === null),
                 );
-                let matchedState = candidates.length === 1 ? candidates[0] : undefined;
-                if (candidates.length > 1) {
-                  const byTotal = candidates.filter((st) => st.manifest.totalChunks === fileCtrl.totalChunks);
-                  if (byTotal.length === 1) {
-                    matchedState = byTotal[0];
-                  } else {
-                    for (const cand of byTotal.length > 0 ? byTotal : candidates) {
-                      try {
-                        decryptFileChunk({
-                          fileKey: unb64(cand.manifest.fileKeyB64),
-                          fileId: cand.manifest.fileId,
-                          idx: fileCtrl.idx,
-                          totalChunks: cand.manifest.totalChunks,
-                          fileSha256: cand.manifest.sha256,
-                          nonceB64: fileCtrl.nonceB64,
-                          ctB64: fileCtrl.ctB64,
-                        });
-                        matchedState = cand;
-                        break;
-                      } catch {
-                        // 尝试下一个候选清单
-                      }
-                    }
-                  }
+                const legacyCand = incomingFilesRef.current.get(deriveLocalStorageId(senderNorm, fileCtrl.fileId));
+                if (legacyCand && legacyCand.senderFpr === senderNorm && !candidates.includes(legacyCand)) {
+                  candidates.push(legacyCand);
                 }
-                if (!matchedState) {
-                  const legacySid = deriveLocalStorageId(senderNorm, fileCtrl.fileId);
-                  matchedState = incomingFilesRef.current.get(legacySid);
+                let matchedState: IncomingFileEntry | undefined;
+                for (const cand of candidates) {
+                  if (
+                    cand.manifest.totalChunks !== fileCtrl.totalChunks ||
+                    fileCtrl.idx < 0 ||
+                    fileCtrl.idx >= cand.manifest.totalChunks
+                  ) {
+                    continue;
+                  }
+                  try {
+                    decryptFileChunk({
+                      fileKey: unb64(cand.manifest.fileKeyB64),
+                      fileId: cand.manifest.fileId,
+                      idx: fileCtrl.idx,
+                      totalChunks: cand.manifest.totalChunks,
+                      fileSha256: cand.manifest.sha256,
+                      nonceB64: fileCtrl.nonceB64,
+                      ctB64: fileCtrl.ctB64,
+                    });
+                    matchedState = cand;
+                    break;
+                  } catch {
+                    // 尝试下一个候选清单
+                  }
                 }
 
                 if (matchedState) {
@@ -2114,12 +2256,14 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                   }
                   await processIncomingFileChunk(matchedState, fileCtrl);
                 } else {
-                  // NEW2-P0-01 & P0-10 & P0-11 & P1-07: 按 ooo_${oooKey}:${idx} 独立行持久化每个预清单乱序分片，并发到达零覆盖，删除会话竞态自动回滚！
+                  // NEW2-P0-01 & P0-10 & P0-11 & P1-07 & NEW5-P0-01: 按 ooo_${oooKey}:${idx}:${tag} 独立行持久化每个预清单乱序分片，
+                  // 同 fileId 不同清单同片号并发到达同样零覆盖，删除会话竞态自动回滚！
                   const startEpoch = sessionEpochRef.current;
                   const wsEpoch = workspaceEpochRef.current;
                   const startDelGen = convDeleteGenRef.current;
                   const dekSnap = localDekRef.current ? new Uint8Array(localDekRef.current) : null;
-                  const chunkStorageId = `ooo_${oooKey}:${fileCtrl.idx}`;
+                  const chunkKey = makeOooChunkKey(fileCtrl);
+                  const chunkStorageId = `ooo_${oooKey}:${chunkKey}`;
                   const oooContactId = !groupId ? (resolved.contact?.id ?? null) : null;
                   try {
                     if (!dekSnap || !unlockedRef.current || tombstonedStorageIdsRef.current.has(oooKey)) {
@@ -2127,7 +2271,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                     }
                     const estBytes = fileCtrl.ctB64.length + fileCtrl.nonceB64.length + 128;
                     const existingEntry = incomingOutOfOrderRef.current.get(oooKey);
-                    if (!existingEntry?.chunks.has(fileCtrl.idx)) {
+                    if (!existingEntry?.chunks.has(chunkKey)) {
                       if (incomingOutOfOrderBytesRef.current + estBytes > MAX_OOO_TOTAL_BYTES) {
                         throw new Error("乱序文件分片缓存已达上限，暂不确认该分片，待清单到达后自动重试");
                       }
@@ -2170,16 +2314,39 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                             : "会话已锁定或传输已取消，乱序分片写入已中止",
                         );
                       }
-                      // 并发竞态保护：若写入期间清单已经到达，直接移交给清单处理并清理临时 OOO 行
-                      const arrivedManifest = [...incomingFilesRef.current.values()].find(
-                        (st) =>
-                          st.senderFpr === senderNorm &&
-                          st.manifest.fileId === fileCtrl.fileId &&
-                          (groupId ? st.groupId === groupId : st.groupId === null) &&
-                          st.manifest.totalChunks === fileCtrl.totalChunks,
-                      );
+                      // 并发竞态保护：若写入期间确属该分片的清单已经到达（经 AEAD 确认），直接移交并清理临时 OOO 行
+                      let arrivedManifest: IncomingFileEntry | undefined;
+                      for (const st of incomingFilesRef.current.values()) {
+                        if (
+                          st.senderFpr !== senderNorm ||
+                          st.manifest.fileId !== fileCtrl.fileId ||
+                          (groupId ? st.groupId !== groupId : st.groupId !== null) ||
+                          st.manifest.totalChunks !== fileCtrl.totalChunks ||
+                          fileCtrl.idx < 0 ||
+                          fileCtrl.idx >= st.manifest.totalChunks
+                        ) {
+                          continue;
+                        }
+                        try {
+                          decryptFileChunk({
+                            fileKey: unb64(st.manifest.fileKeyB64),
+                            fileId: st.manifest.fileId,
+                            idx: fileCtrl.idx,
+                            totalChunks: st.manifest.totalChunks,
+                            fileSha256: st.manifest.sha256,
+                            nonceB64: fileCtrl.nonceB64,
+                            ctB64: fileCtrl.ctB64,
+                          });
+                          arrivedManifest = st;
+                          break;
+                        } catch {
+                          // 不属于该清单
+                        }
+                      }
                       if (arrivedManifest) {
-                        await processIncomingFileChunk(arrivedManifest, fileCtrl);
+                        await processIncomingFileChunk(arrivedManifest, fileCtrl, {
+                          sourceOooStorageId: chunkStorageId,
+                        });
                         await tauri.fileTransferDelete(chunkStorageId).catch(() => {});
                       } else {
                         let entry = incomingOutOfOrderRef.current.get(oooKey);
@@ -2192,8 +2359,8 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                           };
                           incomingOutOfOrderRef.current.set(oooKey, entry);
                         }
-                        if (!entry.chunks.has(fileCtrl.idx)) {
-                          entry.chunks.set(fileCtrl.idx, fileCtrl);
+                        if (!entry.chunks.has(chunkKey)) {
+                          entry.chunks.set(chunkKey, { storageId: chunkStorageId, chunk: fileCtrl });
                           incomingOutOfOrderBytesRef.current += estBytes;
                         }
                       }
@@ -2302,15 +2469,33 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                     const resumeStorageId = existingActive?.storageId ?? storageId;
                     let activeState = existingActive;
                     if (!activeState) {
-                      const existingMsgRow = (messagesRef.current[key] ?? []).find(
+                      let existingMsgRow = (messagesRef.current[key] ?? []).find(
                         (m) => m.msgId === effectiveMsgId || m.msgId === msgId,
                       );
+                      let recoveredDbMsg: Message | null = null;
                       const startEpoch = sessionEpochRef.current;
                       const wsEpoch = workspaceEpochRef.current;
                       const dekSnap = localDekRef.current ? new Uint8Array(localDekRef.current) : null;
                       try {
-                        // 尝试恢复此前已落盘的 receivedIndices，避免续传时覆盖归零（P0-10）
+                        if (!existingMsgRow && dekSnap) {
+                          try {
+                            const dbMsgs = targetGroupId
+                              ? await tauri.messagesListByGroup(targetGroupId)
+                              : targetContactId != null
+                                ? await tauri.messagesList(targetContactId)
+                                : [];
+                            const found = dbMsgs.find((m) => m.msgId === effectiveMsgId || m.msgId === msgId);
+                            if (found) {
+                              recoveredDbMsg = decryptMessageRow(found, dekSnap);
+                              existingMsgRow = recoveredDbMsg;
+                            }
+                          } catch {
+                            // 忽略列表读取异常
+                          }
+                        }
+                        // 尝试恢复此前已落盘的 receivedIndices 与 consumedOooStorageIds，避免续传时覆盖归零（P0-10 & NEW5-P0-01）
                         const restoredIndices = new Set<number>();
+                        const restoredConsumedOoo = new Set<string>();
                         if (dekSnap) {
                           try {
                             const persisted = await tauri.fileTransferList();
@@ -2318,9 +2503,15 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                             if (prevRec) {
                               const prevData = JSON.parse(decryptLocalString(dekSnap, prevRec.payload, "file-transfer")) as {
                                 receivedIndices?: number[];
+                                consumedOooStorageIds?: string[];
                               };
                               if (Array.isArray(prevData?.receivedIndices)) {
                                 for (const idx of prevData.receivedIndices) restoredIndices.add(idx);
+                              }
+                              if (Array.isArray(prevData?.consumedOooStorageIds)) {
+                                for (const cid of prevData.consumedOooStorageIds) {
+                                  if (typeof cid === "string" && cid) restoredConsumedOoo.add(cid);
+                                }
                               }
                             }
                           } catch {
@@ -2332,6 +2523,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                           manifest: fileCtrl,
                           senderFpr: senderNorm,
                           receivedIndices: restoredIndices,
+                          consumedOooStorageIds: restoredConsumedOoo,
                           msgId: existingMsgRow?.id ?? 0,
                           msgKey: key,
                           contactId: targetContactId,
@@ -2344,6 +2536,14 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                         });
                         if (sessionEpochRef.current !== startEpoch || !unlockedRef.current || !localDekRef.current) {
                           throw new Error("会话已锁定，中止恢复文件接收态");
+                        }
+                        if (recoveredDbMsg) {
+                          const msgToAdd = recoveredDbMsg;
+                          setMessages((m) => {
+                            const list = m[key] ?? [];
+                            if (list.some((x) => x.id === msgToAdd.id || x.msgId === msgToAdd.msgId)) return m;
+                            return { ...m, [key]: [...list, msgToAdd] };
+                          });
                         }
                         incomingFilesRef.current.set(resumeStorageId, resumedState);
                         activeState = resumedState;
@@ -2399,14 +2599,16 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                   throw new Error("会话已锁定，拒绝保存文件清单");
                 }
                 try {
-                  // P0-10: 若此前在写 messageAdd 前中断并留存了同槽接收进度，保留已有 receivedIndices
+                  // P0-10: 若此前在写 messageAdd 前中断并留存了同槽接收进度，保留已有 receivedIndices 与 consumedOooStorageIds
                   const prevInMem = incomingFilesRef.current.get(storageId);
                   const initialIndices = new Set<number>(prevInMem ? prevInMem.receivedIndices : []);
+                  const initialConsumedOoo = new Set<string>(prevInMem ? prevInMem.consumedOooStorageIds : []);
                   const incomingState: IncomingFileEntry = {
                     storageId,
                     manifest: fileCtrl,
                     senderFpr: senderNorm,
                     receivedIndices: initialIndices,
+                    consumedOooStorageIds: initialConsumedOoo,
                     msgId: 0,
                     msgKey: key,
                     contactId: targetContactId,
@@ -2607,6 +2809,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       return report;
     },
     [
+      decryptMessageRow,
       drainBufferedOooForKey,
       encryptMessageBody,
       openSealV2Message,
@@ -2803,8 +3006,21 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
             throw err;
           }
         }
-        // P0-02 & NEW-P0-03: 写库返回后必须重新读取持久门禁，核对跨窗口清空/代次变化与本窗口锁态
-        const latestGate = await fetchGateStatus();
+        // P0-02 & NEW-P0-03 & NEW5-P1-02: 写库返回后必须重新读取持久门禁；若门禁重读本身失败同样视作不确定态强制锁定，绝不残留旧密钥会话
+        let latestGate: IdentityGateStatus;
+        try {
+          latestGate = await fetchGateStatus();
+        } catch (gateErr) {
+          lockInternal(false);
+          const fallbackGate = await fetchGateStatus().catch(() => null);
+          if (fallbackGate) {
+            workspaceEpochRef.current = fallbackGate.workspaceEpoch;
+            setGateStatus(fallbackGate);
+          } else if (committedEpoch) {
+            workspaceEpochRef.current = committedEpoch;
+          }
+          throw gateErr;
+        }
         if (!latestGate.exists) {
           lockInternal(false);
           workspaceEpochRef.current = latestGate.workspaceEpoch;
@@ -3504,8 +3720,20 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
             setInitState("loading");
             setInitError(null);
             const rec = parsePendingWipeRetry(pending);
-            // NEW3-P0-02: 重试前必须先校验当前工作区门禁代次与身份指纹，防止残留清理标记误删其他窗口或后续新建的身份！
+            // NEW3-P0-02 & NEW5-P0-03: 重试前必须先校验当前工作区门禁代次与身份指纹，防止残留清理标记误删其他窗口或后续新建的身份！
             const currentGate = await fetchGateStatus();
+            if (currentGate.exists && !rec.targetEpoch && !rec.targetFingerprint) {
+              // NEW5-P0-03: 已有身份工作区遇到旧版未绑定目标的残留清理标记时，严禁套用当前代次执行自动清理；
+              // 保留错误恢复态并由用户通过非破坏性操作跳过该旧标记重新打开当前身份。
+              setPendingWipeUnbound(true);
+              setInitError(
+                "检测到旧版未绑定目标代次或指纹的残留清理标记，为防止误删当前已有身份已拒绝自动清理。请点击「忽略旧清理标记并继续打开」恢复进入当前身份。",
+              );
+              setInitState("error");
+              setReady(true);
+              return;
+            }
+            setPendingWipeUnbound(false);
             if (
               currentGate.exists &&
               rec.targetEpoch &&
@@ -3587,12 +3815,35 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         setReady(true);
         return;
       }
+      setPendingWipeUnbound(false);
       setInitState("loading");
       setInitError(null);
       setReady(false);
       setInitSeq((n) => n + 1);
     })();
   }, [fetchGateStatus, toast]);
+
+  const dismissStalePendingWipe = useCallback(() => {
+    try {
+      if (typeof localStorage !== "undefined") {
+        const pending = localStorage.getItem(PENDING_WIPE_RETRY_KEY);
+        if (pending) {
+          const rec = parsePendingWipeRetry(pending);
+          // 仅允许非破坏性跳过未绑定目标代次与指纹的旧版残留标记
+          if (!rec.targetEpoch && !rec.targetFingerprint) {
+            localStorage.removeItem(PENDING_WIPE_RETRY_KEY);
+          }
+        }
+      }
+    } catch {
+      // 忽略无 localStorage 环境
+    }
+    setPendingWipeUnbound(false);
+    setInitState("loading");
+    setInitError(null);
+    setReady(false);
+    setInitSeq((n) => n + 1);
+  }, []);
 
   /**
    * 解锁后准备全量工作区数据并执行可中断、可重入、O(1) 恒定内存的升级迁移（P1-05, NEW-P0-01, NEW2-P1-03, NEW-P0-04, P0-10）：
@@ -3951,27 +4202,14 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
 
       // P0-10 & NEW-P0-04: 区分可信空列表与读取失败；读取失败时绝不执行清理，单条解密失败时隔离保留绝不删日志或分片
       const keepStorageIds = new Set<string>(referencedStorageIds);
-      const nextIncomingFiles = new Map<
-        string,
-        {
-          storageId: string;
-          manifest: FileManifestPayload;
-          senderFpr: string;
-          receivedIndices: Set<number>;
-          msgId: number;
-          msgKey: string;
-          contactId: number | null;
-          groupId: string | null;
-          finalizing?: boolean;
-        }
-      >();
+      const nextIncomingFiles = new Map<string, IncomingFileEntry>();
       const nextOooMap = new Map<
         string,
         {
           contactId: number | null;
           groupId: string | null;
           senderFpr: string;
-          chunks: Map<number, FileChunkPayload>;
+          chunks: Map<string, { storageId: string; chunk: FileChunkPayload }>;
         }
       >();
       let nextOooBytes = 0;
@@ -4012,8 +4250,9 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                   nextOooMap.set(oooData.oooKey, entry);
                 }
                 for (const c of chunksToAdd) {
-                  if (!entry.chunks.has(c.idx)) {
-                    entry.chunks.set(c.idx, c);
+                  const chunkKey = makeOooChunkKey(c);
+                  if (!entry.chunks.has(chunkKey)) {
+                    entry.chunks.set(chunkKey, { storageId: rec.storageId, chunk: c });
                     nextOooBytes += c.ctB64.length + c.nonceB64.length + 128;
                   }
                 }
@@ -4023,16 +4262,23 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
             const data = JSON.parse(plain) as {
               manifest: FileManifestPayload;
               receivedIndices: number[];
+              consumedOooStorageIds?: string[];
               msgId: number;
               msgKey: string;
             };
             if (!data?.manifest?.fileId) continue;
             const idxSet = new Set<number>(Array.isArray(data.receivedIndices) ? data.receivedIndices : []);
+            const consumedOooSet = new Set<string>(
+              Array.isArray(data.consumedOooStorageIds)
+                ? data.consumedOooStorageIds.filter((x): x is string => typeof x === "string" && x.length > 0)
+                : [],
+            );
             nextIncomingFiles.set(rec.storageId, {
               storageId: rec.storageId,
               manifest: data.manifest,
               senderFpr: rec.senderFpr,
               receivedIndices: idxSet,
+              consumedOooStorageIds: consumedOooSet,
               msgId: data.msgId,
               msgKey: data.msgKey,
               contactId: rec.contactId,
@@ -4232,7 +4478,9 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
     const bootEpoch = sessionEpochRef.current;
     (async () => {
       try {
-        // P0-07 & NEW3-P0-02: 冷启动消费上次中断的待重试清理标记；若工作区已清空或已切换为新代次身份，自动清除过时标记绝不误删新身份
+        // P0-07 & NEW3-P0-02 & NEW5-P0-03: 冷启动消费上次中断的待重试清理标记；
+        // 若工作区已切换为新代次身份则自动清除过时标记；若为未绑定目标代次/指纹的旧版纯文本标记且当前存在身份，
+        // 拒绝自动清理并展示非破坏性恢复选项，绝不套用当前代次误删当前身份！
         try {
           if (typeof localStorage !== "undefined") {
             const pendingWipe = localStorage.getItem(PENDING_WIPE_RETRY_KEY);
@@ -4247,11 +4495,22 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                 probeGate.workspaceEpoch !== rec.targetEpoch
               ) {
                 localStorage.removeItem(PENDING_WIPE_RETRY_KEY);
+                setPendingWipeUnbound(false);
+              } else if (probeGate && probeGate.exists && !rec.targetEpoch && !rec.targetFingerprint) {
+                setPendingWipeUnbound(true);
+                setInitError(
+                  "检测到旧版未绑定目标代次或指纹的残留清理标记，为防止误删当前已有身份已暂停自动清理。请点击「忽略旧清理标记并继续打开」恢复进入当前身份。",
+                );
+                setInitState("error");
+                return;
               } else {
+                setPendingWipeUnbound(false);
                 setInitError(rec.message);
                 setInitState("error");
                 return;
               }
+            } else {
+              setPendingWipeUnbound(false);
             }
           }
         } catch {
@@ -5434,7 +5693,10 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
             { key: FAILED_UNLOCK_COUNT_KEY, value: "0" },
           );
         }
-        // P0-01 & P0-02 & P0-03: identityUpdateGuarded 已提交新口令后，后续任意配置持久化路径（含兼容降级路径）失败均强制锁定并刷新门禁
+        // P0-01 & P0-02 & P0-03 & NEW5-P1-02: identityUpdateGuarded 已提交新口令后，
+        // 后续任意配置持久化路径（含兼容降级路径）或最终门禁重读（fetchGateStatus）失败，
+        // 一律强制锁定 Store 与 PGP 并尝试刷新门禁快照，绝不残留过时解锁态！
+        let latestGate: IdentityGateStatus;
         try {
           try {
             const batch = await tauri.settingsBatchSetGuarded(postEntries, nextEpoch, false);
@@ -5449,18 +5711,24 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
               throw batchErr;
             }
           }
+          // P0-02 & NEW-P0-03 & NEW5-P1-02: 写库返回后必须重读持久门禁，防跨窗口清空或本窗锁定后重新挂回旧私钥；此步失败亦必须锁定
+          latestGate = await fetchGateStatus();
         } catch (postSyncErr) {
           lockInternal(false);
           const fallbackGate = await fetchGateStatus().catch(() => null);
           if (fallbackGate) {
             workspaceEpochRef.current = fallbackGate.workspaceEpoch;
             setGateStatus(fallbackGate);
+          } else {
+            workspaceEpochRef.current = nextEpoch || "";
+            setGateStatus((prev) => ({
+              exists: prev.exists,
+              hasPassphrase: !!newPass,
+              workspaceEpoch: nextEpoch || prev.workspaceEpoch,
+            }));
           }
           throw postSyncErr;
         }
-
-        // P0-02 & NEW-P0-03: 写库返回后必须重读持久门禁，防跨窗口清空或本窗锁定后重新挂回旧私钥
-        const latestGate = await fetchGateStatus();
         if (!latestGate.exists) {
           lockInternal(false);
           workspaceEpochRef.current = latestGate.workspaceEpoch;
@@ -7173,18 +7441,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       const abortKey = `import_${randomMsgId()}`;
       fileAbortersRef.current.set(abortKey, importAbort);
 
-      type IncomingEntry = {
-        storageId: string;
-        manifest: FileManifestPayload;
-        senderFpr: string;
-        receivedIndices: Set<number>;
-        msgId: number;
-        msgKey: string;
-        contactId: number | null;
-        groupId: string | null;
-        finalizing?: boolean;
-      };
-      let targetState: IncomingEntry | null = null;
+      let targetState: IncomingFileEntry | null = null;
       let alreadyCompleted = false;
       let newlyAddedMsg: { id: number; key: string } | null = null;
       let resumingExistingIncomplete = false;
@@ -7268,7 +7525,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
           importAbort.signal.aborted && sessionEpochRef.current === startEpoch && unlockedRef.current;
         const displayErr = wasUserCancelled ? "已取消导入" : err instanceof Error ? err.message : String(err);
         if (targetState) {
-          const st = targetState as IncomingEntry;
+          const st = targetState as IncomingFileEntry;
           if (!resumingExistingIncomplete) {
             incomingFilesRef.current.delete(st.storageId);
             await tauri.fileTransferDelete(st.storageId).catch(() => {});
@@ -7299,7 +7556,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       } finally {
         fileAbortersRef.current.delete(abortKey);
         if (targetState) {
-          const st = targetState as IncomingEntry;
+          const st = targetState as IncomingFileEntry;
           fileAbortersRef.current.delete(st.storageId);
           fileAbortersRef.current.delete(st.manifest.fileId);
         }
@@ -7313,7 +7570,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         throw new Error("未能在加密文件中读取有效清单");
       }
 
-      const st = targetState as IncomingEntry;
+      const st = targetState as IncomingFileEntry;
       const info = await tauri.attachmentInfo(st.storageId);
       if (receivedChunkCount < st.manifest.totalChunks || !info.exists || info.verified === false) {
         if (!resumingExistingIncomplete) {
@@ -7411,6 +7668,8 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
     initState,
     initError,
     retryInit,
+    pendingWipeUnbound,
+    dismissStalePendingWipe,
     hasIdentity: gateStatus.exists,
     gateHasPassphrase: gateStatus.hasPassphrase,
     demoMode,

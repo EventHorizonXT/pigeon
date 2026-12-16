@@ -292,4 +292,95 @@ describe("Cloudflare DurableObjectSqliteStore + RoomEngine", () => {
     expect(fbTinyTomb.messages[0].oversized).toBe(true);
     expect(fbTinyTomb.messages[0].blocks).toEqual([]);
   });
+
+  it("NEW5-P0-02: DurableObjectSqliteStore 在 1,499,969/1,499,970/1,499,990/1,500,000 B 精确上限原样交付，1,500,001 B 才墓碑化", async () => {
+    const enc = new TextEncoder();
+    const fixedNow = 1_797_400_000_000;
+    const targets = [1_499_969, 1_499_970, 1_499_990, 1_500_000, 1_500_001];
+
+    for (const targetBytes of targets) {
+      const sql = createSqliteAdapter();
+      migrateRoomSchema(sql);
+      const store = new DurableObjectSqliteStore(sql);
+      const engine = new RoomEngine({
+        config: parseRoomConfig({
+          ROOM_MODE: "group",
+          ROOM_NAME: "密鸽房间",
+          MAX_MEMBERS: "2",
+          ROOM_SECRET: "sq-edge",
+          SYNC_MAX_BYTES: "1500000",
+        }),
+        store,
+        transports: ["http", "ws"],
+        now: () => fixedNow,
+      });
+      for (const u of [alice, bob]) {
+        const ch = await engine.issueChallenge();
+        await engine.join({
+          fingerprint: u.fpr,
+          public_key: u.pub,
+          sig_b64: await sign(u, "pigeon-room-join", ch.nonce),
+          nonce: ch.nonce,
+          secret: "sq-edge",
+        });
+      }
+      const baseBlocks = [...Array.from({ length: 93 }, () => "S".repeat(16_000)), ""];
+      const probe = await store.queuePush(
+        {
+          toFpr: bob.fpr,
+          fromFpr: alice.fpr,
+          msgId: "edge",
+          blocks: baseBlocks,
+          createdAt: fixedNow,
+          expiresAt: fixedNow + 60_000,
+        },
+        100,
+        fixedNow,
+      );
+      const nextIdStr = String(Number(probe.id!) + 1);
+      await store.queueAck(bob.fpr, [probe.id!]);
+      const basePageBytes = enc.encode(
+        JSON.stringify({
+          room: { mode: "group", name: "密鸽房间", max_members: 2, members: [] },
+          online: [],
+          messages: [{ queue_id: nextIdStr, from: alice.fpr, msg_id: "edge", blocks: baseBlocks, created_at: fixedNow }],
+          has_more: false,
+          bundle_hash: null,
+          members_omitted: true,
+          online_omitted: true,
+          members_total: 2,
+        }),
+      ).byteLength;
+
+      const tailLen = targetBytes - basePageBytes;
+      const exactBlocks = [...Array.from({ length: 93 }, () => "S".repeat(16_000)), "X".repeat(tailLen)];
+      const pushed = await store.queuePush(
+        {
+          toFpr: bob.fpr,
+          fromFpr: alice.fpr,
+          msgId: "edge",
+          blocks: exactBlocks,
+          createdAt: fixedNow,
+          expiresAt: fixedNow + 60_000,
+        },
+        100,
+        fixedNow,
+      );
+      expect(pushed.ok).toBe(true);
+      expect(pushed.id).toBe(nextIdStr);
+
+      const page = await engine.sync(bob.fpr, { omitMembers: true });
+      const actualBytes = enc.encode(JSON.stringify(page)).byteLength;
+      expect(actualBytes).toBeLessThanOrEqual(1_500_000);
+      expect(page.messages).toHaveLength(1);
+      if (targetBytes <= 1_500_000) {
+        expect(actualBytes).toBe(targetBytes);
+        expect(page.messages[0].oversized).toBeUndefined();
+        expect(page.messages[0].blocks).toEqual(exactBlocks);
+      } else {
+        expect(page.messages[0].oversized).toBe(true);
+        expect(page.messages[0].blocks).toEqual([]);
+      }
+    }
+  });
 });

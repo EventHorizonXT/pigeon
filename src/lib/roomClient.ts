@@ -1007,6 +1007,9 @@ export class RoomClient {
     const nextCursor = typeof frame.members_next_cursor === "number" ? frame.members_next_cursor : null;
 
     if (membersHasMore && nextCursor !== null && this.ws && this.status === "online") {
+      if (!onlineOmitted) {
+        this.lastOnlineCache = online;
+      }
       const mapped = mapRoomState(rawRoom, online);
       this.wsMemberAcc = this.wsMemberAcc ? mergeRoomMembers(this.wsMemberAcc, mapped.members) : [...mapped.members];
       this.wsSyncInFlight = true;
@@ -1021,11 +1024,19 @@ export class RoomClient {
 
     let finalState: RoomStateEvent;
     if (this.wsMemberAcc && !membersOmitted) {
-      const mapped = mapRoomState(rawRoom, online);
-      const fullMembers = mergeRoomMembers(this.wsMemberAcc, mapped.members);
+      const effectiveOnline = onlineOmitted && online.length === 0 ? this.lastOnlineCache : online;
+      if (!onlineOmitted) {
+        this.lastOnlineCache = effectiveOnline;
+      }
+      const mapped = mapRoomState(rawRoom, effectiveOnline);
+      const onlineSet = new Set(effectiveOnline);
+      const fullMembers = mergeRoomMembers(this.wsMemberAcc, mapped.members).map((m) => ({
+        ...m,
+        online: onlineSet.has(m.fingerprint),
+      }));
       this.wsMemberAcc = null;
       this.lastMembersCache = fullMembers;
-      finalState = { ...mapped, members: fullMembers };
+      finalState = { ...mapped, members: fullMembers, online: effectiveOnline };
     } else {
       this.wsMemberAcc = null;
       finalState = this.normalizeRoomState(rawRoom, online, membersOmitted, onlineOmitted);
@@ -1327,6 +1338,7 @@ export class RoomClient {
       messages?: RawWireMessage[];
       has_more?: boolean;
       members_omitted?: boolean;
+      online_omitted?: boolean;
       members_has_more?: boolean;
       members_next_cursor?: number | null;
     },
@@ -1376,7 +1388,7 @@ export class RoomClient {
     if (res.members_has_more === true && typeof res.members_next_cursor === "number") {
       let accMembers = [...firstState.members];
       const allMsgs: RawWireMessage[] = [...(res.messages ?? [])];
-      let latestOnline = res.online ?? [];
+      let latestOnline = [...firstState.online];
       let latestRoom = firstState;
       let hasMoreMsgs = res.has_more === true;
       let cursor: number | null = res.members_next_cursor;
@@ -1389,21 +1401,28 @@ export class RoomClient {
           messages: RawWireMessage[];
           has_more?: boolean;
           members_omitted?: boolean;
+          online_omitted?: boolean;
           members_has_more?: boolean;
           members_next_cursor?: number | null;
         };
         const nextPage: SyncPageResp = await this.httpPost<SyncPageResp>("/api/sync", { members_cursor: cursor }, token);
         if (this.isStale(gen) || this.fatalStopped) return false;
+        const pageOnline =
+          nextPage.online_omitted === true && (!nextPage.online || nextPage.online.length === 0)
+            ? latestOnline
+            : (nextPage.online ?? []);
         let nextMapped: RoomStateEvent;
         try {
-          nextMapped = mapRoomState(nextPage.room, nextPage.online ?? []);
+          nextMapped = mapRoomState(nextPage.room, pageOnline);
         } catch (e) {
           this.failFatal("invalid_response", e instanceof Error ? e.message : String(e));
           return false;
         }
         if (!this.assertModeMatches(nextMapped.mode)) return false;
         accMembers = mergeRoomMembers(accMembers, nextMapped.members);
-        latestOnline = nextPage.online ?? latestOnline;
+        if (nextPage.online_omitted !== true) {
+          latestOnline = nextPage.online ?? [];
+        }
         latestRoom = nextMapped;
         if (nextPage.messages?.length) allMsgs.push(...nextPage.messages);
         hasMoreMsgs = nextPage.has_more === true;
@@ -1421,6 +1440,7 @@ export class RoomClient {
       const onlineSet = new Set(latestOnline);
       const finalMembers = accMembers.map((m) => ({ ...m, online: onlineSet.has(m.fingerprint) }));
       this.lastMembersCache = finalMembers;
+      this.lastOnlineCache = [...latestOnline];
       const combinedState: RoomStateEvent = {
         ...latestRoom,
         members: finalMembers,
@@ -1472,10 +1492,11 @@ export class RoomClient {
     online: string[],
     msgs: RawWireMessage[],
     membersOmitted?: boolean,
+    onlineOmitted?: boolean,
   ): Promise<boolean> {
     let roomState: RoomStateEvent;
     try {
-      roomState = this.normalizeRoomState(rawRoom, online, membersOmitted);
+      roomState = this.normalizeRoomState(rawRoom, online, membersOmitted, onlineOmitted);
     } catch (e) {
       this.failFatal("invalid_response", e instanceof Error ? e.message : String(e));
       return false;
@@ -1510,6 +1531,7 @@ export class RoomClient {
         messages: RawWireMessage[];
         has_more?: boolean;
         members_omitted?: boolean;
+        online_omitted?: boolean;
       }>("/api/sync", { omit_members: this.lastMembersCache.length > 0 }, token);
       if (this.isStale(gen) || this.fatalStopped) return;
       const ok = await this.deliverBatchSequential(
@@ -1517,7 +1539,8 @@ export class RoomClient {
         synced.room,
         synced.online ?? [],
         synced.messages ?? [],
-        synced.members_omitted,
+        synced.members_omitted === true,
+        synced.online_omitted === true,
       );
       if (!ok || !synced.has_more || !synced.messages?.length) break;
     }
@@ -1535,6 +1558,7 @@ export class RoomClient {
         messages: RawWireMessage[];
         has_more?: boolean;
         members_omitted?: boolean;
+        online_omitted?: boolean;
         members_has_more?: boolean;
         members_next_cursor?: number | null;
       }>("/api/sync", { bundle: this.identity.getBundle() }, token);

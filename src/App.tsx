@@ -76,7 +76,7 @@ function MainArea({ onJoin, onAddContact }: { onJoin: () => void; onAddContact: 
 type Panel = "add" | "group" | "server" | "deploy" | { join: Partial<ParsedRoomInvite> } | null;
 
 function AppInner() {
-  const { ready, initState, initError, retryInit, hasIdentity, unlocked, view, setView } = useStore();
+  const { ready, initState, initError, retryInit, pendingWipeUnbound, dismissStalePendingWipe, hasIdentity, unlocked, view, setView } = useStore();
   const [panel, setPanel] = useState<Panel>(null);
   const close = () => setPanel(null);
   const join = () => setPanel({ join: {} });
@@ -103,10 +103,15 @@ function AppInner() {
             本机数据库暂时不可访问，为防止误覆盖已有身份，已暂停进入引导页。
           </p>
           {initError && <p className="error mt-3 text-left">{initError}</p>}
-          <div className="mt-6 flex justify-center">
+          <div className="mt-6 flex flex-wrap justify-center gap-3">
             <button type="button" className="button primary" onClick={retryInit}>
               <Icon name="refresh" size={16} />重新读取
             </button>
+            {pendingWipeUnbound && (
+              <button type="button" className="button" onClick={dismissStalePendingWipe}>
+                忽略旧清理标记并继续打开
+              </button>
+            )}
           </div>
         </div>
       </main>
