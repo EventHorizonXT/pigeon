@@ -4,6 +4,7 @@ import { useStore } from "../lib/store";
 import { fingerprintGroups } from "../lib/types";
 import { Avatar, BackButton, ConfirmDialog, CopyButton, Field, Icon, Modal, inputCls, primaryBtnCls, secondaryBtnCls } from "./common";
 import { saveTextFile } from "../lib/platform";
+import { ALLOWED_FAILED_WIPE_LIMITS } from "../lib/wipeProtection";
 
 const APP_VERSION = typeof __APP_VERSION__ !== "undefined" ? __APP_VERSION__ : "26.12.15";
 
@@ -102,6 +103,7 @@ export default function SettingsView() {
     setPassError("");
     if (newPass !== newPass2) return setPassError("两次输入的新口令不一致");
     if (!newPass) return setConfirmRemovePass(true);
+    if (newPass.length < 6) return setPassError("新访问口令至少需要 6 位字符");
     setChangingPass(true);
     try {
       await changePass(oldPass, newPass);
@@ -165,10 +167,14 @@ export default function SettingsView() {
     }
   }
 
+  const securityBusy = changingPass || savingWipePass || clearingWipePass || savingFailLimit;
   const removePass = identity.hasPassphrase && !newPass && !newPass2;
-  const canChangePass = !changingPass && (identity.hasPassphrase ? !!oldPass : !!newPass);
+  const canChangePass = !securityBusy && (identity.hasPassphrase ? !!oldPass : !!newPass);
   const blockSize = Number(blockSizeDraft);
   const validSize = Number.isInteger(blockSize) && blockSize >= 64 && blockSize <= 8000;
+  const failLimitOptions = ALLOWED_FAILED_WIPE_LIMITS.includes(protection.failedWipeLimit as (typeof ALLOWED_FAILED_WIPE_LIMITS)[number])
+    ? [...ALLOWED_FAILED_WIPE_LIMITS]
+    : [...ALLOWED_FAILED_WIPE_LIMITS, protection.failedWipeLimit].sort((a, b) => a - b);
 
   return (
     <div className="flex h-full flex-col">
@@ -231,7 +237,7 @@ export default function SettingsView() {
             {backingUp && (
               <div className="mt-3 rounded-lg bg-linen p-3 ring-1 ring-line">
                 <div className="flex flex-wrap items-end gap-2">
-                  <Field label="完整备份加密口令（至少 6 位）" hint="建议与本机身份口令保持一致，恢复时需输入此口令">
+                  <Field label="完整备份加密口令（至少 6 位）" hint="将使用此口令独立封装整个备份，新设备恢复时仅需输入此备份口令">
                     <input
                       type="password"
                       className={inputCls + " w-60"}
@@ -261,15 +267,15 @@ export default function SettingsView() {
               <div className="flex-1 space-y-2">
                 {identity.hasPassphrase && (
                   <Field label="当前口令">
-                    <input type="password" autoComplete="current-password" readOnly={changingPass} className={inputCls} value={oldPass} onChange={(e) => setOldPass(e.target.value)} />
+                    <input type="password" autoComplete="current-password" readOnly={securityBusy} className={inputCls} value={oldPass} onChange={(e) => setOldPass(e.target.value)} />
                   </Field>
                 )}
                 <div className="flex gap-2">
-                  <Field label="新口令">
-                    <input type="password" autoComplete="new-password" readOnly={changingPass} className={inputCls} value={newPass} onChange={(e) => setNewPass(e.target.value)} />
+                  <Field label="新口令（至少 6 位）">
+                    <input type="password" autoComplete="new-password" readOnly={securityBusy} className={inputCls} value={newPass} onChange={(e) => setNewPass(e.target.value)} />
                   </Field>
                   <Field label="确认新口令">
-                    <input type="password" autoComplete="new-password" readOnly={changingPass} className={inputCls} value={newPass2} onChange={(e) => setNewPass2(e.target.value)} />
+                    <input type="password" autoComplete="new-password" readOnly={securityBusy} className={inputCls} value={newPass2} onChange={(e) => setNewPass2(e.target.value)} />
                   </Field>
                 </div>
               </div>
@@ -406,10 +412,10 @@ export default function SettingsView() {
                     </div>
                     {wipePassError && <p role="alert" className="error">{wipePassError}</p>}
                     <div className="flex flex-wrap gap-2">
-                      <button type="submit" className={primaryBtnCls} disabled={savingWipePass || !wipeMainPass || wipeNewPass.length < 6}>
+                      <button type="submit" className={primaryBtnCls} disabled={securityBusy || !wipeMainPass || wipeNewPass.length < 6}>
                         {savingWipePass ? "保存中…" : "保存备用抹除口令"}
                       </button>
-                      <button type="button" className={secondaryBtnCls} onClick={() => setEditingWipePass(false)}>
+                      <button type="button" className={secondaryBtnCls} disabled={securityBusy} onClick={() => setEditingWipePass(false)}>
                         取消
                       </button>
                     </div>
@@ -493,15 +499,17 @@ export default function SettingsView() {
                       <select
                         className={inputCls + " w-44"}
                         value={failLimitDraft}
-                        disabled={savingFailLimit}
+                        disabled={securityBusy}
                         onChange={(e) => {
                           setFailLimitDraft(e.target.value);
                           setFailLimitError("");
                         }}
                       >
-                        <option value="0">关闭</option>
-                        <option value="5">5 次</option>
-                        <option value="10">10 次（推荐）</option>
+                        {failLimitOptions.map((n) => (
+                          <option key={n} value={String(n)}>
+                            {n === 0 ? "关闭" : n === 10 ? "10 次（推荐）" : `${n} 次`}
+                          </option>
+                        ))}
                       </select>
                     </Field>
                     {Number(failLimitDraft) !== protection.failedWipeLimit && (
@@ -511,7 +519,7 @@ export default function SettingsView() {
                             type="password"
                             autoComplete="current-password"
                             className={inputCls + " w-48"}
-                            readOnly={savingFailLimit}
+                            readOnly={securityBusy}
                             value={failLimitMainPass}
                             onChange={(e) => {
                               setFailLimitMainPass(e.target.value);
@@ -520,7 +528,7 @@ export default function SettingsView() {
                             placeholder="输入访问口令确认"
                           />
                         </Field>
-                        <button type="submit" className={primaryBtnCls} disabled={savingFailLimit || !failLimitMainPass}>
+                        <button type="submit" className={primaryBtnCls} disabled={securityBusy || !failLimitMainPass}>
                           {savingFailLimit ? "保存中…" : "保存"}
                         </button>
                       </>

@@ -9,6 +9,8 @@ import { Avatar, CopyButton, Field, Icon, Modal, inputCls, primaryBtnCls } from 
 import { pasteText } from "../lib/platform";
 import ServerModal from "./ServerModal";
 
+const MAX_PUBLIC_KEY_FILE_BYTES = 5 * 1024 * 1024;
+
 export default function AddContactModal({ onClose, onAdded }: { onClose: () => void; onAdded: (c: Contact) => void }) {
   const { addContactFromKey, addContactByFingerprint, identity, pqAnchor, relayStatus } = useStore();
   const [mode, setMode] = useState<"paste" | "lookup">("paste");
@@ -21,6 +23,7 @@ export default function AddContactModal({ onClose, onAdded }: { onClose: () => v
   const [busy, setBusy] = useState(false);
   const [showServer, setShowServer] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const readSeqRef = useRef(0);
 
   async function parse(fromClipboard = false, overrideText?: string) {
     if (busy || !identity) return;
@@ -150,20 +153,32 @@ export default function AddContactModal({ onClose, onAdded }: { onClose: () => v
                 <input
                   ref={fileInputRef}
                   type="file"
-                  className="sr-only"
+                  hidden
                   aria-label="选择联系人公钥文件"
                   accept=".asc,.json,.txt,.pub,.key,.pgp"
                   onChange={async (e) => {
                     const f = e.target.files?.[0];
                     e.target.value = "";
                     if (!f) return;
+                    if (f.size > MAX_PUBLIC_KEY_FILE_BYTES) {
+                      setError("所选公钥文件超过 5 MiB 上限，请确认选择了正确的文件");
+                      return;
+                    }
+                    const seq = ++readSeqRef.current;
                     try {
-                      const content = await f.text();
+                      const buf = new Uint8Array(await f.arrayBuffer());
+                      if (seq !== readSeqRef.current) return;
+                      const decoded = new TextDecoder("utf-8", { fatal: false }).decode(buf);
+                      const looksText =
+                        decoded.trimStart().startsWith("{") || decoded.includes("BEGIN PGP PUBLIC KEY BLOCK");
+                      const content = looksText ? decoded : await pgp.binaryPublicKeyToArmored(buf);
+                      if (seq !== readSeqRef.current) return;
                       setArmored(content);
                       setInfo(null);
                       await parse(false, content);
                     } catch {
-                      setError("无法读取所选公钥文件");
+                      if (seq !== readSeqRef.current) return;
+                      setError("无法读取或解析所选公钥文件（支持 JSON 密钥束、ASCII .asc 或二进制 .pgp 公钥）");
                     }
                   }}
                 />

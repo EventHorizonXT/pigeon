@@ -20,7 +20,7 @@
 | `src/lib/wipeProtection.ts`、`src/lib/decoyTemplates.ts` | 后端（主线程） | 中性抹除口令 PBKDF2 常量时间校验、错误次数门限、拟真日常中文身份与 3–4 组无害模板会话生成器 |
 | `src/lib/types.ts`、`src/lib/store.tsx` | 后端（主线程） | 零预加载锁屏门禁、自动上锁、紧急抹除触发与拟真重置、文件发送/接收/进度/取消/离线导入导出状态与方法 |
 | `scripts/bump-version.mjs`、`vite.config.ts`、`src/vite-env.d.ts`、`RELEASE.md`、`.github/workflows/release.yml` | 架构/发版（主线程） | `YY.M.D` / `-fixN` 日期版本同步脚本与每日一发守卫、前端 `__APP_VERSION__` 注入、6 平台发布配置 |
-| `src/components/UnlockModal.tsx`、`Onboarding.tsx`、`AddContactModal.tsx`、`SettingsView.tsx`、`Sidebar.tsx`、`ChatView.tsx`、`MessageBubble.tsx`、`common.tsx`、`App.tsx`、`styles.css` | UI/UX（GPT-6.3 Astra Xhigh） | 极简安全锁屏页、锁定与数据保护设置（无「胁迫」字样）、文件/图片上传与气泡预览下载、选文件导入、动态版本展示 |
+| `src/components/UnlockModal.tsx`、`Onboarding.tsx`、`AddContactModal.tsx`、`SettingsView.tsx`、`Sidebar.tsx`、`ChatView.tsx`、`MessageBubble.tsx`、`common.tsx`、`App.tsx`、`styles.css` | UI/UX（GPT-6.3 Astra Xhigh） | 极简安全锁屏页、锁定与数据保护设置（中性克制表述）、文件/图片上传与气泡预览下载、选文件导入、动态版本展示 |
 | `src/__tests__/fileTransfer.test.ts`、`src/__tests__/wipeProtection.test.ts`、`src/__tests__/webDb.test.ts`、`src/__tests__/store.test.tsx`、`src/__tests__/interactions.test.tsx` | 后端 + GPT | 全链路单元与集成回归测试 |
 
 ---
@@ -28,7 +28,7 @@
 ## 任务分解
 
 ### 任务 1：提交 GPT 新 Logo/UI 改动与规格/计划文档
-- [ ] 将当前工作区 GPT 的 Logo 与 UI 增量改动 + `docs/specs/2026-12-15-files-duress-calver-design.md` + `docs/plans/2026-12-15-files-duress-calver-plan.md` 提交到 `main`。
+- [ ] 将当前工作区 GPT 的 Logo 与 UI 增量改动 + `docs/specs/2026-12-15-files-lock-calver-design.md` + `docs/plans/2026-12-15-files-lock-calver-plan.md` 提交到 `main`。
 
 ### 任务 2：Tauri Rust & Web IndexedDB v2 独立二进制附件存储 + 安全覆写销毁
 - [ ] 在 `src-tauri/src/db.rs` 新增：
@@ -96,7 +96,7 @@
   - 极简安全锁屏页 `UnlockModal.tsx`（无昵称/头像泄露）
   - `Onboarding.tsx` 强制访问口令 + 可选备用抹除口令 + 选文件导入
   - `AddContactModal.tsx` 选文件导入公钥/密钥束
-  - `SettingsView.tsx`「锁定与数据保护」区块（Apple 风格中性文案，严禁出现「胁迫」字样）+ 动态 `__APP_VERSION__`
+  - `SettingsView.tsx`「锁定与数据保护」区块（Apple 风格中性文案，统一使用「备用抹除口令」「抹掉数据」）+ 动态 `__APP_VERSION__`
   - `Sidebar.tsx` 一键锁定按钮
   - `ChatView.tsx` & `MessageBubble.tsx` 无上限加密文件/图片上传（选文件 + 拖拽 + 进度条/取消 + 图片预览 + 原文件保存 + 离线密文文件导入导出）
   - 补充 `src/__tests__/interactions.test.tsx` 新 UI 交互测试

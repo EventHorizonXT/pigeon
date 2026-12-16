@@ -6,15 +6,24 @@ export const WIPE_VERIFIER_KEY = "wipe_pass_verifier_v1";
 export const FAILED_WIPE_LIMIT_KEY = "failed_wipe_limit";
 export const FAILED_UNLOCK_COUNT_KEY = "failed_unlock_count";
 export const DEFAULT_FAILED_WIPE_LIMIT = 10;
+export const ALLOWED_FAILED_WIPE_LIMITS = [0, 3, 5, 10, 15, 20] as const;
 
+export const MIN_WIPE_PBKDF2_ITERS = 10_000;
+export const MAX_WIPE_PBKDF2_ITERS = 1_000_000;
 const DEFAULT_PBKDF2_ITERS = 310_000;
 
 export interface WipeVerifierRecord {
   v: 1;
+  alg?: "PBKDF2-SHA256";
   iters: number;
   saltB64: string;
   hashB64: string;
 }
+
+export type WipeVerifierInspection =
+  | { state: "absent" }
+  | { state: "valid"; record: WipeVerifierRecord; salt: Uint8Array; expectedHash: Uint8Array }
+  | { state: "corrupted"; reason: string };
 
 async function deriveVerifierBytes(passphrase: string, salt: Uint8Array, iters: number): Promise<Uint8Array> {
   const raw = new TextEncoder().encode(passphrase);
@@ -41,10 +50,14 @@ export async function createWipeVerifier(passphrase: string, iters = DEFAULT_PBK
   if (!passphrase || passphrase.length < 6) {
     throw new Error("备用抹除口令至少需要 6 位字符");
   }
+  if (!Number.isInteger(iters) || iters < MIN_WIPE_PBKDF2_ITERS || iters > MAX_WIPE_PBKDF2_ITERS) {
+    throw new Error("KDF 迭代次数超出安全边界");
+  }
   const salt = randomSeed(16);
   const hash = await deriveVerifierBytes(passphrase, salt, iters);
   const record: WipeVerifierRecord = {
     v: 1,
+    alg: "PBKDF2-SHA256",
     iters,
     saltB64: b64(salt),
     hashB64: b64(hash),
@@ -52,39 +65,70 @@ export async function createWipeVerifier(passphrase: string, iters = DEFAULT_PBK
   return JSON.stringify(record);
 }
 
-export function parseWipeVerifier(raw: string | null | undefined): WipeVerifierRecord | null {
-  if (!raw) return null;
+/** 严格检查备用口令验证器的版本、算法、KDF 成本边界与盐/摘要字节长度（P1-28） */
+export function inspectWipeVerifier(raw: string | null | undefined): WipeVerifierInspection {
+  if (!raw || !raw.trim()) return { state: "absent" };
+  if (raw.length > 4096) return { state: "corrupted", reason: "验证器数据异常过大" };
+  let obj: Partial<WipeVerifierRecord>;
   try {
-    const obj = JSON.parse(raw) as Partial<WipeVerifierRecord>;
-    if (
-      obj.v !== 1 ||
-      typeof obj.iters !== "number" ||
-      obj.iters < 10_000 ||
-      typeof obj.saltB64 !== "string" ||
-      typeof obj.hashB64 !== "string"
-    ) {
-      return null;
-    }
-    return obj as WipeVerifierRecord;
+    obj = JSON.parse(raw) as Partial<WipeVerifierRecord>;
   } catch {
-    return null;
+    return { state: "corrupted", reason: "验证器 JSON 损坏" };
   }
+  if (!obj || typeof obj !== "object") {
+    return { state: "corrupted", reason: "验证器结构无效" };
+  }
+  if (obj.v !== 1) {
+    return { state: "corrupted", reason: "不支持的验证器版本" };
+  }
+  if (obj.alg !== undefined && obj.alg !== "PBKDF2-SHA256") {
+    return { state: "corrupted", reason: "不支持的验证器算法" };
+  }
+  if (
+    typeof obj.iters !== "number" ||
+    !Number.isInteger(obj.iters) ||
+    obj.iters < MIN_WIPE_PBKDF2_ITERS ||
+    obj.iters > MAX_WIPE_PBKDF2_ITERS
+  ) {
+    return { state: "corrupted", reason: "验证器迭代次数超出安全边界" };
+  }
+  if (typeof obj.saltB64 !== "string" || typeof obj.hashB64 !== "string") {
+    return { state: "corrupted", reason: "验证器缺少盐值或摘要字段" };
+  }
+  let salt: Uint8Array;
+  let expectedHash: Uint8Array;
+  try {
+    salt = unb64(obj.saltB64);
+    expectedHash = unb64(obj.hashB64);
+  } catch {
+    return { state: "corrupted", reason: "验证器 Base64 解码失败" };
+  }
+  if (salt.byteLength < 8 || salt.byteLength > 64) {
+    return { state: "corrupted", reason: "验证器盐长度非法" };
+  }
+  if (expectedHash.byteLength !== 32) {
+    return { state: "corrupted", reason: "验证器摘要长度非法" };
+  }
+  return {
+    state: "valid",
+    record: obj as WipeVerifierRecord,
+    salt,
+    expectedHash,
+  };
+}
+
+export function parseWipeVerifier(raw: string | null | undefined): WipeVerifierRecord | null {
+  const res = inspectWipeVerifier(raw);
+  return res.state === "valid" ? res.record : null;
 }
 
 /** 常量时间校验输入口令是否命中备用抹除口令 */
 export async function verifyWipePassphrase(passphrase: string, storedRaw: string | null | undefined): Promise<boolean> {
   if (!passphrase) return false;
-  const record = parseWipeVerifier(storedRaw);
-  if (!record) return false;
-  try {
-    const salt = unb64(record.saltB64);
-    const expected = unb64(record.hashB64);
-    if (salt.byteLength < 8 || expected.byteLength !== 32) return false;
-    const actual = await deriveVerifierBytes(passphrase, salt, record.iters);
-    return constantTimeEqual(actual, expected);
-  } catch {
-    return false;
-  }
+  const inspected = inspectWipeVerifier(storedRaw);
+  if (inspected.state !== "valid") return false;
+  const actual = await deriveVerifierBytes(passphrase, inspected.salt, inspected.record.iters);
+  return constantTimeEqual(actual, inspected.expectedHash);
 }
 
 export function parseFailedWipeLimit(raw: string | null | undefined): number {

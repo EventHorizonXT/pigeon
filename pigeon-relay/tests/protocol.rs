@@ -181,19 +181,41 @@ async fn full_protocol_flow() {
     let err = b.expect_type("error").await;
     assert_eq!(err["code"], json!("unknown_account"));
 
-    // 10. B 离线后 A 发消息 → 入队；B 重连 auth → 冲刷离线消息
+    // 10. B 离线后 A 发消息 → 入队；B 重连 auth 收到后未 ACK 即断连 → 再次重连仍可收到（P0-11）；显式 ACK 后队列清空
     b.close().await;
     tokio::time::sleep(Duration::from_millis(300)).await;
     a.send_json(json!({ "type": "send", "to": b_fpr, "msg_id": "M3", "blocks": ["queued-block"] })).await;
     let ack = a.expect_type("sent_ack").await;
     assert_eq!(ack["queued"], json!(true));
 
+    {
+        let mut b_drop = TestClient::connect(port).await;
+        let queued_count = b_drop.auth(&b_fpr).await;
+        assert_eq!(queued_count, 1);
+        let queued_msg = b_drop.expect_type("message").await;
+        assert_eq!(queued_msg["msg_id"], json!("M3"));
+        assert!(queued_msg["queue_id"].as_i64().is_some());
+        // 未发送 ack 直接断连
+        b_drop.close().await;
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
     let mut b2 = TestClient::connect(port).await;
     let queued_count = b2.auth(&b_fpr).await;
-    assert_eq!(queued_count, 1);
+    assert_eq!(queued_count, 1, "未 ACK 断连后离线消息必须保留");
     let queued_msg = b2.expect_type("message").await;
     assert_eq!(queued_msg["msg_id"], json!("M3"));
     assert_eq!(queued_msg["blocks"], json!(["queued-block"]));
+    let qid = queued_msg["queue_id"].as_i64().unwrap();
+    b2.send_json(json!({ "type": "ack", "ids": [qid] })).await;
+    let ack_ok = b2.expect_type("ack_ok").await;
+    assert_eq!(ack_ok["deleted"], json!(1));
+
+    // ACK 后再重连应为空队列
+    b2.close().await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let mut b2 = TestClient::connect(port).await;
+    assert_eq!(b2.auth(&b_fpr).await, 0);
 
     // 11. B 退群 → 剩余成员收到新状态（离开者自己也收到最终状态确认）
     b2.send_json(json!({ "type": "group_leave", "group_id": group_id })).await;

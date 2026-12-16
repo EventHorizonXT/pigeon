@@ -88,14 +88,14 @@ redis.call('HSET', KEYS[1], ARGV[1], encoded)
 return {'updated', encoded}
 `;
 
-// 原子删除成员、在线心跳、待收队列与该成员名下全部会话
+// 原子删除成员、在线心跳、待收队列（含索引/去重/字节统计）与该成员名下全部会话
 const LUA_MEMBER_DELETE = `
 -- TAG:MEMBER_DELETE
 local fpr = ARGV[1]
 local sessionPrefix = ARGV[2]
 redis.call('HDEL', KEYS[1], fpr)
 redis.call('ZREM', KEYS[2], fpr)
-redis.call('DEL', KEYS[3], KEYS[4])
+redis.call('DEL', KEYS[3], KEYS[4], KEYS[6], KEYS[7], KEYS[8])
 local hashes = redis.call('SMEMBERS', KEYS[5])
 for i = 1, #hashes do
   redis.call('DEL', sessionPrefix .. hashes[i])
@@ -118,134 +118,220 @@ redis.call('EXPIRE', KEYS[3], ttl)
 return 1
 `;
 
-// 单脚本内清理过期 → (from, msg_id) 去重 → 统计有效条数 → 写入，并保持不缩短 key TTL
+// P2-07 & P0-12: O(log n) 过期索引 + O(1) 去重哈希 + 字节上限校验，严禁在每次入队时全量反序列化密文负载
 const LUA_QUEUE_PUSH = `
 -- TAG:QUEUE_PUSH
 local ordKey = KEYS[1]
 local dataKey = KEYS[2]
 local seqKey = KEYS[3]
-local payloadRaw = ARGV[1]
-local fromFpr = ARGV[2]
-local msgId = ARGV[3]
-local maxQueue = tonumber(ARGV[4])
-local now = tonumber(ARGV[5])
-local ttlMs = tonumber(ARGV[6])
+local expKey = KEYS[4]
+local dedupKey = KEYS[5]
+local metaKey = KEYS[6]
 
-local ids = redis.call('ZRANGE', ordKey, 0, -1)
-local validCount = 0
-for i = 1, #ids do
-  local id = ids[i]
-  local raw = redis.call('HGET', dataKey, id)
-  if not raw then
-    redis.call('ZREM', ordKey, id)
-  else
-    local item = cjson.decode(raw)
-    if (tonumber(item.expiresAt) or 0) < now then
-      redis.call('ZREM', ordKey, id)
-      redis.call('HDEL', dataKey, id)
-    else
-      validCount = validCount + 1
-      if item.from == fromFpr and item.msg_id == msgId then
-        return {'dup', id}
+local payloadRaw = ARGV[1]
+local dedupField = ARGV[2]
+local maxQueue = tonumber(ARGV[3])
+local now = tonumber(ARGV[4])
+local ttlMs = tonumber(ARGV[5])
+local expiresAt = tonumber(ARGV[6])
+local byteSize = tonumber(ARGV[7])
+local maxQueueBytes = tonumber(ARGV[8])
+
+-- 1. 仅按过期索引 ZRANGEBYSCORE 清理最多 64 条已过期项（O(log n + k)，不扫描未过期重负载）
+local expired = redis.call('ZRANGEBYSCORE', expKey, '-inf', now - 1, 'LIMIT', 0, 64)
+local curBytes = tonumber(redis.call('HGET', metaKey, '__bytes') or '0') or 0
+for i = 1, #expired do
+  local eid = expired[i]
+  redis.call('ZREM', ordKey, eid)
+  redis.call('ZREM', expKey, eid)
+  redis.call('HDEL', dataKey, eid)
+  local mval = redis.call('HGET', metaKey, eid)
+  if mval then
+    local sep = string.find(mval, '|', 1, true)
+    if sep then
+      local esz = tonumber(string.sub(mval, 1, sep - 1)) or 0
+      local ededup = string.sub(mval, sep + 1)
+      curBytes = math.max(0, curBytes - esz)
+      if ededup ~= '' and redis.call('HGET', dedupKey, ededup) == eid then
+        redis.call('HDEL', dedupKey, ededup)
       end
     end
+    redis.call('HDEL', metaKey, eid)
   end
 end
 
-if validCount >= maxQueue then
+-- 2. O(1) 幂等去重检查
+local existingId = redis.call('HGET', dedupKey, dedupField)
+if existingId then
+  local existingExp = tonumber(redis.call('ZSCORE', expKey, existingId) or '0') or 0
+  if existingExp >= now and redis.call('HEXISTS', dataKey, existingId) == 1 then
+    redis.call('HSET', metaKey, '__bytes', tostring(curBytes))
+    return {'dup', existingId}
+  end
+  redis.call('HDEL', dedupKey, dedupField)
+end
+
+-- 3. O(1) 条数与总字节预算检查
+local validCount = redis.call('ZCARD', ordKey)
+if validCount >= maxQueue or (curBytes + byteSize) > maxQueueBytes then
+  redis.call('HSET', metaKey, '__bytes', tostring(curBytes))
   return {'full', ''}
 end
 
+-- 4. 原子写入
 local seq = redis.call('INCR', seqKey)
 local id = tostring(seq)
+curBytes = curBytes + byteSize
 redis.call('ZADD', ordKey, seq, id)
+redis.call('ZADD', expKey, expiresAt, id)
 redis.call('HSET', dataKey, id, payloadRaw)
+redis.call('HSET', dedupKey, dedupField, id)
+redis.call('HSET', metaKey, id, tostring(byteSize) .. '|' .. dedupField, '__bytes', tostring(curBytes))
 
 local curPttl = redis.call('PTTL', ordKey)
 if curPttl < ttlMs then
   redis.call('PEXPIRE', ordKey, ttlMs)
+  redis.call('PEXPIRE', expKey, ttlMs)
   redis.call('PEXPIRE', dataKey, ttlMs)
+  redis.call('PEXPIRE', dedupKey, ttlMs)
+  redis.call('PEXPIRE', metaKey, ttlMs)
 end
 return {'ok', id}
 `;
 
-// 清理过期并按字节预算分页读取（不删除）
+// P2-07: 先按过期索引清理，再按页读取，绝不解码超预算后的负载
 const LUA_QUEUE_PEEK = `
 -- TAG:QUEUE_PEEK
 local ordKey = KEYS[1]
 local dataKey = KEYS[2]
+local expKey = KEYS[3]
+local dedupKey = KEYS[4]
+local metaKey = KEYS[5]
 local now = tonumber(ARGV[1])
 local maxBytes = tonumber(ARGV[2])
 
-local ids = redis.call('ZRANGE', ordKey, 0, -1)
+local expired = redis.call('ZRANGEBYSCORE', expKey, '-inf', now - 1, 'LIMIT', 0, 128)
+local curBytes = tonumber(redis.call('HGET', metaKey, '__bytes') or '0') or 0
+for i = 1, #expired do
+  local eid = expired[i]
+  redis.call('ZREM', ordKey, eid)
+  redis.call('ZREM', expKey, eid)
+  redis.call('HDEL', dataKey, eid)
+  local mval = redis.call('HGET', metaKey, eid)
+  if mval then
+    local sep = string.find(mval, '|', 1, true)
+    if sep then
+      local esz = tonumber(string.sub(mval, 1, sep - 1)) or 0
+      local ededup = string.sub(mval, sep + 1)
+      curBytes = math.max(0, curBytes - esz)
+      if ededup ~= '' and redis.call('HGET', dedupKey, ededup) == eid then
+        redis.call('HDEL', dedupKey, ededup)
+      end
+    end
+    redis.call('HDEL', metaKey, eid)
+  end
+end
+redis.call('HSET', metaKey, '__bytes', tostring(curBytes))
+
+local ids = redis.call('ZRANGE', ordKey, 0, 127)
+local totalPending = redis.call('ZCARD', ordKey)
 local out = {}
 local usedBytes = 0
 local hasMore = '0'
+local included = 0
 
 for i = 1, #ids do
   local id = ids[i]
   local raw = redis.call('HGET', dataKey, id)
   if not raw then
     redis.call('ZREM', ordKey, id)
+    redis.call('ZREM', expKey, id)
   else
-    local item = cjson.decode(raw)
-    if (tonumber(item.expiresAt) or 0) < now then
-      redis.call('ZREM', ordKey, id)
-      redis.call('HDEL', dataKey, id)
-    else
-      local sz = #raw + #id + 32
-      if #out > 0 and (usedBytes + sz) > maxBytes then
-        hasMore = '1'
-        break
-      end
-      table.insert(out, id)
-      table.insert(out, raw)
-      usedBytes = usedBytes + sz
+    local sz = #raw + #id + 32
+    if included > 0 and (usedBytes + sz) > maxBytes then
+      hasMore = '1'
+      break
     end
+    table.insert(out, id)
+    table.insert(out, raw)
+    usedBytes = usedBytes + sz
+    included = included + 1
   end
+end
+
+if hasMore == '0' and totalPending > included then
+  hasMore = '1'
 end
 
 return {hasMore, out}
 `;
 
-// 统计未过期队列长度（顺带清理过期）
+// O(log n) 过期清理并直接返回 ZCARD
 const LUA_QUEUE_COUNT = `
 -- TAG:QUEUE_COUNT
 local ordKey = KEYS[1]
 local dataKey = KEYS[2]
+local expKey = KEYS[3]
+local dedupKey = KEYS[4]
+local metaKey = KEYS[5]
 local now = tonumber(ARGV[1])
-local ids = redis.call('ZRANGE', ordKey, 0, -1)
-local valid = 0
-for i = 1, #ids do
-  local id = ids[i]
-  local raw = redis.call('HGET', dataKey, id)
-  if not raw then
-    redis.call('ZREM', ordKey, id)
-  else
-    local item = cjson.decode(raw)
-    if (tonumber(item.expiresAt) or 0) < now then
-      redis.call('ZREM', ordKey, id)
-      redis.call('HDEL', dataKey, id)
-    else
-      valid = valid + 1
+
+local expired = redis.call('ZRANGEBYSCORE', expKey, '-inf', now - 1, 'LIMIT', 0, 128)
+local curBytes = tonumber(redis.call('HGET', metaKey, '__bytes') or '0') or 0
+for i = 1, #expired do
+  local eid = expired[i]
+  redis.call('ZREM', ordKey, eid)
+  redis.call('ZREM', expKey, eid)
+  redis.call('HDEL', dataKey, eid)
+  local mval = redis.call('HGET', metaKey, eid)
+  if mval then
+    local sep = string.find(mval, '|', 1, true)
+    if sep then
+      local esz = tonumber(string.sub(mval, 1, sep - 1)) or 0
+      local ededup = string.sub(mval, sep + 1)
+      curBytes = math.max(0, curBytes - esz)
+      if ededup ~= '' and redis.call('HGET', dedupKey, ededup) == eid then
+        redis.call('HDEL', dedupKey, ededup)
+      end
     end
+    redis.call('HDEL', metaKey, eid)
   end
 end
-return valid
+redis.call('HSET', metaKey, '__bytes', tostring(curBytes))
+return redis.call('ZCARD', ordKey)
 `;
 
-// 幂等确认并删除指定 queue_ids
+// 幂等确认并删除指定 queue_ids（同步维护索引与字节预算）
 const LUA_QUEUE_ACK = `
 -- TAG:QUEUE_ACK
 local ordKey = KEYS[1]
 local dataKey = KEYS[2]
+local expKey = KEYS[3]
+local dedupKey = KEYS[4]
+local metaKey = KEYS[5]
 local removed = 0
+local curBytes = tonumber(redis.call('HGET', metaKey, '__bytes') or '0') or 0
 for i = 1, #ARGV do
   local id = ARGV[i]
   local r1 = redis.call('ZREM', ordKey, id)
+  redis.call('ZREM', expKey, id)
   redis.call('HDEL', dataKey, id)
+  local mval = redis.call('HGET', metaKey, id)
+  if mval then
+    local sep = string.find(mval, '|', 1, true)
+    if sep then
+      local esz = tonumber(string.sub(mval, 1, sep - 1)) or 0
+      local ededup = string.sub(mval, sep + 1)
+      curBytes = math.max(0, curBytes - esz)
+      if ededup ~= '' and redis.call('HGET', dedupKey, ededup) == id then
+        redis.call('HDEL', dedupKey, ededup)
+      end
+    end
+    redis.call('HDEL', metaKey, id)
+  end
   if r1 > 0 then removed = removed + 1 end
 end
+redis.call('HSET', metaKey, '__bytes', tostring(curBytes))
 return removed
 `;
 
@@ -382,12 +468,15 @@ export class UpstashRedisStore implements RoomStore {
     await this.cmd([
       "EVAL",
       LUA_MEMBER_DELETE,
-      5,
+      8,
       this.k("members"),
       this.k("presence"),
       this.k(`queue_ord:${fpr}`),
       this.k(`queue_data:${fpr}`),
       this.k(`user_sessions:${fpr}`),
+      this.k(`queue_exp:${fpr}`),
+      this.k(`queue_dedup:${fpr}`),
+      this.k(`queue_meta:${fpr}`),
       fpr,
       this.k("session:"),
     ]);
@@ -429,15 +518,23 @@ export class UpstashRedisStore implements RoomStore {
     const cnt = await this.cmd<number>([
       "EVAL",
       LUA_QUEUE_COUNT,
-      2,
+      5,
       this.k(`queue_ord:${toFpr}`),
       this.k(`queue_data:${toFpr}`),
+      this.k(`queue_exp:${toFpr}`),
+      this.k(`queue_dedup:${toFpr}`),
+      this.k(`queue_meta:${toFpr}`),
       String(now),
     ]);
     return Number(cnt ?? 0);
   }
 
-  async queuePush(msg: Omit<QueuedMessage, "id">, maxQueue: number, now: number): Promise<QueuePushResult> {
+  async queuePush(
+    msg: Omit<QueuedMessage, "id">,
+    maxQueue: number,
+    now: number,
+    maxQueueBytes = 16 * 1024 * 1024,
+  ): Promise<QueuePushResult> {
     const entry: StoredQueueEntry = {
       from: msg.fromFpr,
       msg_id: msg.msgId,
@@ -445,20 +542,28 @@ export class UpstashRedisStore implements RoomStore {
       created_at: msg.createdAt,
       expiresAt: msg.expiresAt,
     };
+    const payloadRaw = JSON.stringify(entry);
+    const byteSize = new TextEncoder().encode(payloadRaw).byteLength;
     const ttlMs = Math.max(60_000, msg.expiresAt - now);
+    const dedupField = `${msg.fromFpr}:${msg.msgId}`;
     const reply = await this.cmd<[string, string]>([
       "EVAL",
       LUA_QUEUE_PUSH,
-      3,
+      6,
       this.k(`queue_ord:${msg.toFpr}`),
       this.k(`queue_data:${msg.toFpr}`),
       this.k("queue_seq"),
-      JSON.stringify(entry),
-      msg.fromFpr,
-      msg.msgId,
+      this.k(`queue_exp:${msg.toFpr}`),
+      this.k(`queue_dedup:${msg.toFpr}`),
+      this.k(`queue_meta:${msg.toFpr}`),
+      payloadRaw,
+      dedupField,
       String(maxQueue),
       String(now),
       String(ttlMs),
+      String(msg.expiresAt),
+      String(byteSize),
+      String(maxQueueBytes),
     ]);
     const status = Array.isArray(reply) ? reply[0] : "full";
     const id = Array.isArray(reply) ? reply[1] : "";
@@ -471,9 +576,12 @@ export class UpstashRedisStore implements RoomStore {
     const reply = await this.cmd<[string, string[]]>([
       "EVAL",
       LUA_QUEUE_PEEK,
-      2,
+      5,
       this.k(`queue_ord:${toFpr}`),
       this.k(`queue_data:${toFpr}`),
+      this.k(`queue_exp:${toFpr}`),
+      this.k(`queue_dedup:${toFpr}`),
+      this.k(`queue_meta:${toFpr}`),
       String(now),
       String(maxBytes),
     ]);
@@ -504,9 +612,12 @@ export class UpstashRedisStore implements RoomStore {
     const removed = await this.cmd<number>([
       "EVAL",
       LUA_QUEUE_ACK,
-      2,
+      5,
       this.k(`queue_ord:${toFpr}`),
       this.k(`queue_data:${toFpr}`),
+      this.k(`queue_exp:${toFpr}`),
+      this.k(`queue_dedup:${toFpr}`),
+      this.k(`queue_meta:${toFpr}`),
       ...queueIds.map(String),
     ]);
     return Number(removed ?? 0);

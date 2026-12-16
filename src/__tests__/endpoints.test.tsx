@@ -1,9 +1,9 @@
 // @vitest-environment jsdom
 // 端到端多端点集成测试：StoreProvider + EndpointManager + Serverless RoomEngine（含 PQ BundleV2 自动同步与消息加解密）
 import React from "react";
-import { describe, expect, it, vi, beforeEach } from "vitest";
-import { act, render, waitFor } from "@testing-library/react";
-import type { Contact, Group, Identity, Message, PartialMessage } from "../lib/types";
+import { describe, expect, it, vi, beforeEach, afterEach } from "vitest";
+import { act, cleanup, render, waitFor } from "@testing-library/react";
+import { createMockTauriDb } from "./mockTauriDb";
 import { MemoryRoomStore, RoomEngine, RoomError, authPayload, parseRoomConfig } from "../../pigeon-room/core/src/index";
 import * as openpgp from "openpgp";
 import { buildSignedBundle, createKeyring } from "../lib/bundle";
@@ -12,61 +12,9 @@ import { sealToBytes } from "../lib/km";
 import { randomMsgId, splitMessage } from "../lib/envelope";
 import * as pgp from "../lib/pgp";
 
-function createFakeDb() {
-  let identity: Identity | null = null;
-  let contacts: Contact[] = [];
-  let groups: Group[] = [];
-  let messages: Message[] = [];
-  let partials: PartialMessage[] = [];
-  const settings = new Map<string, string>();
-  let nextId = 1;
-  return async (cmd: string, args: Record<string, unknown> = {}): Promise<unknown> => {
-    switch (cmd) {
-      case "identity_get": return identity;
-      case "identity_save": identity = { ...(args.identity as Identity) }; return identity;
-      case "contacts_list": return contacts.map((c) => ({ ...c }));
-      case "contact_add": { const c = { ...(args.contact as Contact), id: nextId++ }; contacts.push(c); return { ...c }; }
-      case "contact_update": {
-        const c = args.contact as Contact;
-        const i = contacts.findIndex((x) => x.id === c.id);
-        contacts[i] = { ...c };
-        return { ...c };
-      }
-      case "contact_delete": contacts = contacts.filter((c) => c.id !== args.id); return null;
-      case "groups_list": return groups.map((g) => ({ ...g }));
-      case "group_upsert": {
-        const g = args.group as Group;
-        const i = groups.findIndex((x) => x.id === g.id);
-        if (i >= 0) groups[i] = { ...g };
-        else groups.push({ ...g });
-        return { ...g };
-      }
-      case "group_delete": groups = groups.filter((g) => g.id !== args.id); return null;
-      case "messages_list": return messages.filter((m) => (args.contactId == null ? m.contactId == null : m.contactId === args.contactId));
-      case "messages_list_by_group": return messages.filter((m) => m.groupId === args.groupId);
-      case "message_add": { const m = { ...(args.message as Message), id: nextId++ }; messages.push(m); return { ...m }; }
-      case "message_set_status": { const t = messages.find((x) => x.id === args.id); if (t) t.status = args.status as Message["status"]; return null; }
-      case "message_exists_by_msg_id": return messages.some((m) => m.msgId === args.msgId);
-      case "partial_list": return partials.map((p) => ({ ...p }));
-      case "partial_upsert": {
-        const p = args.partial as PartialMessage;
-        partials = [...partials.filter((x) => x.msgId !== p.msgId), p];
-        return null;
-      }
-      case "partial_delete": partials = partials.filter((p) => p.msgId !== args.msgId); return null;
-      case "settings_get": return settings.get(args.key as string) ?? null;
-      case "settings_set": settings.set(args.key as string, args.value as string); return null;
-      case "wipe_all":
-        identity = null; contacts = []; groups = []; messages = []; partials = []; settings.clear();
-        return null;
-      default: return null;
-    }
-  };
-}
-
-let invokeImpl = createFakeDb();
+let activeMock = createMockTauriDb();
 vi.mock("@tauri-apps/api/core", () => ({
-  invoke: (cmd: string, args?: Record<string, unknown>) => invokeImpl(cmd, args),
+  invoke: (cmd: string, args?: Record<string, unknown>) => activeMock.invoke(cmd, args),
 }));
 
 import { StoreProvider, useStore } from "../lib/store";
@@ -165,8 +113,14 @@ async function preRegisterPeer(engine: RoomEngine, name: string, secret: string,
 
 describe("StoreProvider multi-endpoint serverless rooms", () => {
   beforeEach(() => {
-    invokeImpl = createFakeDb();
+    activeMock = createMockTauriDb();
+    pgp.lockIdentity();
     localStorage.clear();
+  });
+
+  afterEach(() => {
+    cleanup();
+    pgp.lockIdentity();
   });
 
   it("joins both a DM room and a Group room simultaneously, auto-syncs PQ bundles, and routes E2EE messages per endpoint", async () => {

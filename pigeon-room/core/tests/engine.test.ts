@@ -261,6 +261,7 @@ describe("pigeon-room core", () => {
         ROOM_MODE: "group",
         ROOM_NAME: "核心研发群",
         QUEUE_TTL_SECS: "60",
+        ALLOW_PUBLIC_ROOM: "true",
       }),
       store: new MemoryRoomStore(),
       transports: ["ws", "http"],
@@ -353,7 +354,7 @@ describe("pigeon-room core", () => {
     // 存量 3 成员后将 ALLOWED_FPRS 收紧为 2 人 -> 快照自动剔除 Charlie 且触发 disconnectMember
     const sharedStore = new MemoryRoomStore();
     const openEngine = new RoomEngine({
-      config: parseRoomConfig({ ROOM_MODE: "group" }),
+      config: parseRoomConfig({ ROOM_MODE: "group", ALLOW_PUBLIC_ROOM: "true" }),
       store: sharedStore,
       transports: ["ws", "http"],
     });
@@ -383,7 +384,7 @@ describe("pigeon-room core", () => {
 
   it("P1-2: v2 挑战签名绑定 room_scope 与 bundleHash，错作用域或改 bundle 均拒绝", async () => {
     const engine = new RoomEngine({
-      config: parseRoomConfig({ ROOM_MODE: "dm", ROOM_ID: "https://room-a.workers.dev" }),
+      config: parseRoomConfig({ ROOM_MODE: "dm", ROOM_ID: "https://room-a.workers.dev", ALLOW_PUBLIC_ROOM: "true" }),
       store: new MemoryRoomStore(),
       transports: ["http"],
     });
@@ -455,7 +456,7 @@ describe("pigeon-room core", () => {
   it("P1-3 & P1-4 & P0-5: 退出成员不可被晚到更新复活；部分队列满不中断群发且支持幂等重试与字节分页", async () => {
     const store = new MemoryRoomStore();
     const engine = new RoomEngine({
-      config: parseRoomConfig({ ROOM_MODE: "group", QUEUE_MAX: "10", SYNC_MAX_BYTES: "65536" }),
+      config: parseRoomConfig({ ROOM_MODE: "group", QUEUE_MAX: "10", SYNC_MAX_BYTES: "65536", ALLOW_PUBLIC_ROOM: "true" }),
       store,
       transports: ["http"],
     });
@@ -508,5 +509,58 @@ describe("pigeon-room core", () => {
     const lateUpdate = await store.memberUpdateIfExists(charlie.fpr, { bundle: "late", updatedAt: Date.now() }, 1);
     expect(lateUpdate.status).toBe("not_found");
     expect(await store.memberGet(charlie.fpr)).toBeNull();
+  });
+
+  it("P1-19 & P1-20 & P1-22: 默认 fail-closed；sync 超大 bundle 明确报 bundle_too_large；响应预算计入成员快照并支持 omitMembers", async () => {
+    // P1-22: 未配置 ROOM_SECRET 且未配置 ALLOWED_FPRS 且未显式 ALLOW_PUBLIC_ROOM=true -> 必须 fail-closed
+    expect(() => parseRoomConfig({ ROOM_MODE: "dm" })).toThrow(RoomError);
+    expect(() => parseRoomConfig({ ROOM_MODE: "group", ROOM_SECRET: "   " })).toThrow(RoomError);
+
+    const store = new MemoryRoomStore();
+    const engine = new RoomEngine({
+      config: parseRoomConfig({
+        ROOM_MODE: "group",
+        ROOM_SECRET: "strict-secret",
+        SYNC_MAX_BYTES: "65536",
+      }),
+      store,
+      transports: ["http"],
+    });
+
+    const c1 = await engine.issueChallenge();
+    await engine.join({
+      fingerprint: alice.fpr,
+      public_key: alice.pub,
+      bundle: '{"v":2,"owner":"alice"}',
+      sig_b64: await signChallenge(alice, "pigeon-room-join", c1.nonce),
+      nonce: c1.nonce,
+      secret: "strict-secret",
+    });
+
+    // P1-22: 即使已加入成员，无 secret 调用 /join 仍应拒绝（应走 /auth）
+    const c1Again = await engine.issueChallenge();
+    await expect(
+      engine.join({
+        fingerprint: alice.fpr,
+        public_key: alice.pub,
+        sig_b64: await signChallenge(alice, "pigeon-room-join", c1Again.nonce),
+        nonce: c1Again.nonce,
+      }),
+    ).rejects.toMatchObject({ code: "bad_secret", httpStatus: 403 });
+
+    // P1-19: sync 上传超过 65536 字节的 bundle 必须显式返回 bundle_too_large，绝不静默跳过
+    await expect(
+      engine.sync(alice.fpr, { bundle: "A".repeat(70_000) }),
+    ).rejects.toMatchObject({ code: "bundle_too_large", httpStatus: 413 });
+
+    // P1-19: 合法 bundle 更新返回准确 bundle_hash 回执
+    const nextBundle = '{"v":2,"owner":"alice","gen":2}';
+    const syncOk = await engine.sync(alice.fpr, { bundle: nextBundle });
+    expect(syncOk.bundle_hash).toBe(await sha256Hex(nextBundle));
+
+    // P1-20: omitMembers=true 时不回传成员列表，节省字节预算
+    const syncCompact = await engine.sync(alice.fpr, { omitMembers: true });
+    expect(syncCompact.members_omitted).toBe(true);
+    expect(syncCompact.room.members).toHaveLength(0);
   });
 });

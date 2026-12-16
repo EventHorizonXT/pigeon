@@ -225,16 +225,11 @@ export class RoomEngine {
     }
 
     const existing = await this.store.memberGet(parsed.fingerprint);
+    // P1-22: 凡配置了 ROOM_SECRET，/join 一律校验口令（既有成员无口令重连请走签名 /auth）
     if (this.config.roomSecret !== null) {
       const provided = typeof req.secret === "string" ? req.secret : "";
-      if (!existing) {
-        if (!provided || !(await constantTimeSecretEqual(provided, this.config.roomSecret))) {
-          throw new RoomError("bad_secret", "房间口令错误", 403);
-        }
-      } else if (provided.length > 0) {
-        if (!(await constantTimeSecretEqual(provided, this.config.roomSecret))) {
-          throw new RoomError("bad_secret", "房间口令错误", 403);
-        }
+      if (!provided || !(await constantTimeSecretEqual(provided, this.config.roomSecret))) {
+        throw new RoomError("bad_secret", "房间口令错误", 403);
       }
     }
 
@@ -286,11 +281,14 @@ export class RoomEngine {
     await this.store.presenceTouch(parsed.fingerprint, now + this.config.presenceTtlSecs * 1000);
     const token = await this.issueSessionForMember(parsed.fingerprint, joined.member.gen, now);
     const queued = await this.store.queueCount(parsed.fingerprint, now);
-    const shouldPeek = opts.peekQueue ?? opts.drainQueue ?? false;
-    const peeked = shouldPeek
-      ? await this.store.queuePeek(parsed.fingerprint, this.config.syncMaxBytes, now)
-      : undefined;
     const { room, online } = await this.buildSnapshot(now);
+    const shouldPeek = opts.peekQueue ?? opts.drainQueue ?? false;
+    // P1-20: 将房间快照体积计入响应总预算，防止 128 人群超过 Vercel 4.5MB 限制
+    const overheadBytes = encoder.encode(JSON.stringify({ token, fingerprint: parsed.fingerprint, room, online, queued })).byteLength + 128;
+    const msgBudget = Math.max(4096, this.config.syncMaxBytes - overheadBytes);
+    const peeked = shouldPeek
+      ? await this.store.queuePeek(parsed.fingerprint, msgBudget, now)
+      : undefined;
 
     this.live?.broadcastRoomState?.(room, online, parsed.fingerprint);
 
@@ -362,11 +360,13 @@ export class RoomEngine {
     await this.store.presenceTouch(fpr, now + this.config.presenceTtlSecs * 1000);
     const token = await this.issueSessionForMember(fpr, currentGen, now);
     const queued = await this.store.queueCount(fpr, now);
-    const shouldPeek = opts.peekQueue ?? opts.drainQueue ?? false;
-    const peeked = shouldPeek
-      ? await this.store.queuePeek(fpr, this.config.syncMaxBytes, now)
-      : undefined;
     const { room, online } = await this.buildSnapshot(now);
+    const shouldPeek = opts.peekQueue ?? opts.drainQueue ?? false;
+    const overheadBytes = encoder.encode(JSON.stringify({ token, fingerprint: fpr, room, online, queued })).byteLength + 128;
+    const msgBudget = Math.max(4096, this.config.syncMaxBytes - overheadBytes);
+    const peeked = shouldPeek
+      ? await this.store.queuePeek(fpr, msgBudget, now)
+      : undefined;
 
     this.live?.broadcastRoomState?.(room, online, fpr);
 
@@ -408,11 +408,13 @@ export class RoomEngine {
     const fpr = await this.authenticateToken(token);
     await this.store.presenceTouch(fpr, now + this.config.presenceTtlSecs * 1000);
     const queued = await this.store.queueCount(fpr, now);
-    const shouldPeek = opts.peekQueue ?? opts.drainQueue ?? false;
-    const peeked = shouldPeek
-      ? await this.store.queuePeek(fpr, this.config.syncMaxBytes, now)
-      : undefined;
     const { room, online } = await this.buildSnapshot(now);
+    const shouldPeek = opts.peekQueue ?? opts.drainQueue ?? false;
+    const overheadBytes = encoder.encode(JSON.stringify({ token: token.trim(), fingerprint: fpr, room, online, queued })).byteLength + 128;
+    const msgBudget = Math.max(4096, this.config.syncMaxBytes - overheadBytes);
+    const peeked = shouldPeek
+      ? await this.store.queuePeek(fpr, msgBudget, now)
+      : undefined;
     this.live?.broadcastRoomState?.(room, online, fpr);
     return {
       token: token.trim(),
@@ -470,6 +472,7 @@ export class RoomEngine {
         },
         this.config.queueMax,
         now,
+        this.config.maxQueueBytesPerRecipient,
       );
       if (!pushed.ok || !pushed.id) {
         failedRecipients.push({ fpr: toFpr, code: "queue_full" });
@@ -504,8 +507,11 @@ export class RoomEngine {
     };
   }
 
-  /** 分页读取待确认消息（不删除） + 刷新在线心跳 + 仅更新既有成员密钥束 + 返回成员快照 */
-  async sync(fpr: string, opts?: { bundle?: string | null; maxBytes?: number }): Promise<SyncResult> {
+  /** 分页读取待确认消息（不删除） + 刷新在线心跳 + 仅更新既有成员密钥束 + 返回成员快照（P1-19, P1-20） */
+  async sync(
+    fpr: string,
+    opts?: { bundle?: string | null; maxBytes?: number; omitMembers?: boolean },
+  ): Promise<SyncResult> {
     const now = this.now();
     this.assertAllowed(fpr);
     const existing = await this.store.memberGet(fpr);
@@ -514,27 +520,64 @@ export class RoomEngine {
     }
 
     let bundleChanged = false;
+    let effectiveBundle = existing.bundle;
     if (typeof opts?.bundle === "string" && opts.bundle.trim().length > 0) {
       const next = opts.bundle.trim();
-      if (encoder.encode(next).byteLength <= 65536 && next !== existing.bundle) {
+      // P1-19: 拒绝超大密钥束并显式报错，绝不静默跳过导致吊销/轮换未生效
+      if (encoder.encode(next).byteLength > 65536) {
+        throw new RoomError("bundle_too_large", "密钥束体积超过 65,536 字节上限，请精简历史证书或吊销列表后重试", 413);
+      }
+      if (next !== existing.bundle) {
         const upd = await this.store.memberUpdateIfExists(fpr, { bundle: next, updatedAt: now }, existing.gen);
         if (upd.status === "not_found") {
           throw new RoomError("not_member", "成员已离开房间", 403);
         }
+        if (upd.status === "conflict") {
+          throw new RoomError("conflict", "成员密钥束正在并发更新，请重试", 409);
+        }
         if (upd.status === "updated") {
           bundleChanged = true;
+          effectiveBundle = next;
         }
       }
     }
 
     await this.store.presenceTouch(fpr, now + this.config.presenceTtlSecs * 1000);
-    const budget = Math.min(this.config.syncMaxBytes, Math.max(65536, opts?.maxBytes ?? this.config.syncMaxBytes));
-    const peeked = await this.store.queuePeek(fpr, budget, now);
-    const { room, online } = await this.buildSnapshot(now);
+    const { room: fullRoom, online } = await this.buildSnapshot(now);
     if (bundleChanged) {
-      this.live?.broadcastRoomState?.(room, online, fpr);
+      this.live?.broadcastRoomState?.(fullRoom, online, fpr);
     }
-    return { room, online, messages: peeked.messages, has_more: peeked.hasMore };
+
+    const budget = Math.min(this.config.syncMaxBytes, Math.max(65536, opts?.maxBytes ?? this.config.syncMaxBytes));
+    const omitMembers = opts?.omitMembers === true;
+    const responseRoom: RoomSnapshot = omitMembers
+      ? { mode: fullRoom.mode, name: fullRoom.name, max_members: fullRoom.max_members, members: [] }
+      : fullRoom;
+
+    const bundleHash = effectiveBundle ? await sha256Hex(effectiveBundle) : null;
+    // P1-20: 将完整响应 JSON 头（含 room.members、online、bundle_hash）计入字节预算，确保不超出 syncMaxBytes / Vercel 4.5MB 上限
+    const envelopeOverhead =
+      encoder.encode(
+        JSON.stringify({
+          room: responseRoom,
+          online,
+          messages: [],
+          has_more: true,
+          bundle_hash: bundleHash,
+          ...(omitMembers ? { members_omitted: true } : {}),
+        }),
+      ).byteLength + 128;
+    const msgBudget = Math.max(4096, budget - envelopeOverhead);
+    const peeked = await this.store.queuePeek(fpr, msgBudget, now);
+
+    return {
+      room: responseRoom,
+      online,
+      messages: peeked.messages,
+      has_more: peeked.hasMore,
+      bundle_hash: bundleHash,
+      ...(omitMembers ? { members_omitted: true } : {}),
+    };
   }
 
   /** 客户端本地持久化成功后显式幂等确认删除待收消息 */

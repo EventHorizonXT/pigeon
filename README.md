@@ -70,17 +70,17 @@ harmony/                鸿蒙 HarmonyOS NEXT（API 12+）ArkTS + ArkWeb 容器�
 - **经典层**：Ed25519（签名）+ X25519（加密）ECC 密钥，可选 NIST P-256；口令保护（s2k + AES-256 / 24 字节 XChaCha20-Poly1305）；标准 `.asc` 导入导出
 - **抗量子层（PigeonPQ v1 / PigeonSeal v2）**：混合加密 **X25519 + ML-KEM-768**（FIPS 203）→ XChaCha20-Poly1305；签名 **Ed25519 + ML-DSA-65**（FIPS 204）双签 AND 组合——经典与抗量子两类算法任一存活即安全
 - **密钥滚动与吊销**：封装预钥一键滚动（14 天旧钥解密宽限期），自吊销与上级吊销双签广播
-- **组织信任链与防中间人**：root → admin → member 证书链、稳定身份锚 `pqFpr`（SHA3-256）、60 位安全码 v2 核验、房间绑定 `room_scope` + `bundleHash` 防重放 v2 挑战签名
+- **组织信任链与防中间人**：root → admin → member 证书链、稳定抗量子身份锚 `pqAnchor`（`pqIdentityAnchor`，SHA3-256）、60 位安全码 v2 核验、房间绑定 `room_scope` + `bundleHash` 防重放 v2 挑战签名
 
 **零服务器分块传输 & 端到端加密文件 & Serverless 单房间**
-- **无上限端到端加密文件与图片（PigeonFile v1）**：支持发送任意大小的文件与图片（流式分片 XChaCha20-Poly1305 AEAD 加密 + AAD 防篡改绑定 + 整文件 SHA-256 校验），在线经 Cloudflare / Vercel / 经典中继逐片直投并实时显示进度，离线自动导出 `.pigeon-file` 密文文件通过任意渠道转发导入
+- **端到端加密文件与图片（PigeonFile v1）**：192 KiB 流式分片 XChaCha20-Poly1305 AEAD 加密 + AAD 防篡改绑定 + 整文件 SHA-256 校验，支持跨重启断点续收与本地静态加密；在线经 Cloudflare / Vercel / 经典中继逐片直投（受房间单收件人队列配额与节点容量限制），离线流式导出/导入 `.pigeon-file` 密文文件（受本机可用磁盘空间限制）
 - **无服务器密文块**：自动分块、序号与 CRC32 校验，乱序/重复/缺块可检测与补发
-- **Serverless 单房间**：`ROOM_MODE=dm` 满 2 人自动锁房、`ROOM_MODE=group` 群聊、`ROOM_SECRET` 常量时间校验、`ALLOWED_FPRS` 指纹白名单、显式 `ack` 防丢消息与字节分页同步
-- **经典多房间中继（`pigeon-relay`）**：Rust 单二进制，支持 WebSocket 实时直投、离线 7 天队列与群聊
+- **Serverless 单房间**：`ROOM_MODE=dm` 满 2 人自动锁房、`ROOM_MODE=group` 群聊、默认 fail-closed 访问控制（必须配置 `ROOM_SECRET` 或 `ALLOWED_FPRS`）、显式 `ack` 防丢消息与字节分页同步
+- **经典多房间中继（`pigeon-relay`）**：Rust 单二进制，支持 WebSocket 实时直投、有界通道背压、离线 7 天队列（显式 `ack` 防断连丢信）与群聊
 
 **锁屏门禁与数据保护**
-- **零信息泄露锁屏门禁**：创建身份强制设置访问口令，锁屏界面不暴露昵称、头像、邮箱、指纹与任何会话内容；支持闲置超时锁定与切后台立即锁定
-- **本地数据抹除保护**：支持配置备用抹除口令与连续输错次数阈值（类似 iPhone 抹掉数据机制），触发时彻底销毁本机私钥、SQLite/IndexedDB 消息记录与附件文件（`PRAGMA secure_delete = ON; VACUUM;`）并重置为全新初始状态
+- **零信息泄露锁屏门禁**：创建身份强制设置访问口令，锁屏界面零外部网络请求、不读取昵称/头像/邮箱/指纹与任何会话内容；支持闲置超时锁定与切后台立即锁定
+- **本地数据抹除保护**：支持配置备用抹除口令与连续输错次数阈值（类似 iPhone 抹掉数据机制），触发时彻底销毁本机私钥、SQLite（`PRAGMA secure_delete = ON; VACUUM; PRAGMA wal_checkpoint(TRUNCATE);`）/IndexedDB 消息记录与本地附件文件，并无缝重置为初始演示态工作区
 
 **版本发行规则（CalVer）**
 - 常规功能更新按日期编号（如 `26.12.15`），同日功能合并发行一次；紧急安全性修复使用 `-fixN` 后缀（如 `26.12.15-fix1`）即时发布。
@@ -118,7 +118,7 @@ npm run dev
 ## 安全模型
 
 - 服务器不可信：仅转发客户端加密好的密文块；身份指纹从公钥派生；挑战签名绑定 `room_scope` 与 `bundleHash`；会话令牌只存 SHA-256 哈希
-- 群消息对每位成员独立封装加密；群成员列表是服务端唯一可见的元数据
-- 解锁后的私钥仅驻内存；客户端桌面/移动端用本地 SQLite 存储，Web/PWA 用 IndexedDB 持久化（无内置演示私钥，设置页可一键清空）
+- 服务端可见的元数据范围：连接 IP/时间、房间成员指纹列表、离线队列消息条数与密文体积（无法读取任何消息明文、文件名或附件内容）
+- 本地静态保护：解锁后的私钥仅驻内存；消息正文、房间节点配置、会话令牌与本地附件均通过抗量子身份私钥 HKDF 派生的本机数据密钥加密存储（锁屏立即覆零内存密钥，清空/抹除同步粉碎 SQLite WAL 与 IndexedDB；Web/PWA 支持首访离线冷启动，设置页可一键清空）
 
 详见 [RELEASE.md](RELEASE.md) 了解各平台安装包签名说明与自建编译步骤。

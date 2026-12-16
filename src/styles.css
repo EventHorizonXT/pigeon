@@ -27,7 +27,7 @@
   --color-online: #788c5d;
   --color-sage: #eef2e8;
   --color-safe: #486134;
-  --color-danger: #b8443a;
+  --color-danger: #9e2c22;
   --color-blush: #faeae8;
 }
 
@@ -90,7 +90,7 @@
     font-size: 13px;
     line-height: 1.6;
   }
-  .notice.danger { color: #a0392f; background: var(--color-blush); }
+  .notice.danger { color: var(--color-danger); background: var(--color-blush); }
   .pigeon-icon { display: block; flex: none; width: 128px; margin: 0 auto 12px; }
   .pigeon-icon svg { display: block; width: 100%; height: auto; overflow: visible; }
   .pigeon-icon .ol { fill: none; stroke-width: 2; }
@@ -533,16 +533,16 @@
   }
   .attachment-progress-wrap { margin-top: 10px; }
   .attachment-progress {
-    height: 5px;
+    height: 6px;
     width: 100%;
     border-radius: 999px;
-    background: rgb(20 20 19 / 10%);
+    background: rgb(20 20 19 / 18%);
     overflow: hidden;
   }
   .attachment-progress-bar {
     height: 100%;
     border-radius: 999px;
-    background: var(--color-accent);
+    background: #b84f2e;
     transition: width 160ms ease-out;
   }
   .attachment-caption {

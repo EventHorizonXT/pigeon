@@ -22,6 +22,11 @@ on:
         description: "可选平台筛选（all 或逗号分隔，如 android,macos）"
         required: false
         default: "all"
+      require_release_signing:
+        description: "是否强制要求正式 Android 签名密钥（true 时未配置 ANDROID_KEYSTORE_B64 直接失败）"
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: write
@@ -31,9 +36,12 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       tag: ${{ steps.meta.outputs.tag }}
+      target_sha: ${{ steps.meta.outputs.target_sha }}
       platforms: ${{ steps.meta.outputs.platforms }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - id: meta
         run: |
           if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
@@ -46,12 +54,48 @@ jobs:
             fi
             PLATFORMS="${{ github.event.inputs.platforms }}"
             [[ -z "$PLATFORMS" ]] && PLATFORMS="all"
+            # 若目标 tag 已存在则固定检出该 tag 指向的不可变提交 SHA，防止构建与标签漂移（P1-23）
+            if git rev-parse --verify "refs/tags/${TAG}^{commit}" >/dev/null 2>&1; then
+              TARGET_SHA="$(git rev-parse "refs/tags/${TAG}^{commit}")"
+            else
+              TARGET_SHA="${{ github.sha }}"
+            fi
           else
             TAG="${{ github.ref_name }}"
             PLATFORMS="all"
+            TARGET_SHA="$(git rev-parse "${TAG}^{commit}")"
           fi
+          git checkout --detach "$TARGET_SHA"
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "target_sha=${TARGET_SHA}" >> "$GITHUB_OUTPUT"
           echo "platforms=${PLATFORMS}" >> "$GITHUB_OUTPUT"
+
+      - name: 校验 6 处版本清单与目标标签严格一致（P1-23 / P1-25）
+        run: |
+          TAG="${{ steps.meta.outputs.tag }}"
+          EXPECTED_VER="${TAG#v}"
+          node -e '
+            const fs = require("node:fs");
+            const want = process.argv[1];
+            const pkg = JSON.parse(fs.readFileSync("package.json", "utf8")).version;
+            const lock = JSON.parse(fs.readFileSync("package-lock.json", "utf8")).version;
+            const tauri = JSON.parse(fs.readFileSync("src-tauri/tauri.conf.json", "utf8"));
+            const cargo = fs.readFileSync("src-tauri/Cargo.toml", "utf8").match(/^version\s*=\s*"([^"]+)"/m)?.[1];
+            const cargoLock = fs.readFileSync("src-tauri/Cargo.lock", "utf8").match(/\[\[package\]\]\r?\nname = "pigeon"\r?\nversion = "([^"]+)"/)?.[1];
+            const harmony = fs.readFileSync("harmony/AppScope/app.json5", "utf8").match(/"versionName"\s*:\s*"([^"]+)"/)?.[1];
+            const checks = { "package.json": pkg, "package-lock.json": lock, "tauri.conf.json": tauri.version, "Cargo.toml": cargo, "Cargo.lock": cargoLock, "harmony/app.json5": harmony };
+            for (const [k, v] of Object.entries(checks)) {
+              if (v !== want) {
+                console.error(`[release] 版本漂移: ${k} = ${v}, 期望 ${want}`);
+                process.exit(1);
+              }
+            }
+            if (!tauri.bundle?.android?.versionCode || !tauri.bundle?.iOS?.bundleVersion || !tauri.bundle?.macOS?.bundleVersion) {
+              console.error("[release] 缺少单调平台构建号 (android.versionCode / iOS.bundleVersion / macOS.bundleVersion)");
+              process.exit(1);
+            }
+            console.log("[release] 全部 6 处版本清单校验通过:", want);
+          ' "$EXPECTED_VER"
 
       - name: 生成发布说明
         run: |
@@ -64,10 +108,10 @@ jobs:
           端到端抗量子加密聊天工具（**X25519 + ML-KEM-768 / Ed25519 + ML-DSA-65**）· 服务器不可信设计 · **一部署一房间**。
 
           ### 核心能力
-          - **无限大小端到端加密文件与图片（PigeonFile v1）**：流式分片 XChaCha20-Poly1305 AEAD 加密、整文件 SHA-256 校验，在线逐片直投（支持取消与实时进度），离线自动导出/导入 \`.pigeon-file\` 密文文件
-          - **全屏零泄露锁屏门禁与本地数据保护**：强制访问口令、锁屏态零信息泄露、闲置/切后台自动锁定，支持备用抹除口令与连续输错自动抹掉数据（彻底清理私钥、SQLite/IndexedDB 与附件文件）
-          - **新版陶土橙信鸽视觉与全平台图标**：Anthropic 暖纸编辑部双栏/移动单栏设计，支持本地文件选择器导入密钥与备份
-          - **CalVer 日期版本号**：功能更新按日期发行（如 \`26.12.15\`，同日一次），紧急安全修复使用 \`-fixN\` 后缀即时发布
+          - **端到端加密文件与图片（PigeonFile v1）**：192 KiB 流式分片 XChaCha20-Poly1305 AEAD 加密、整文件 SHA-256 校验、跨重启断点续收与本地静态加密；在线逐片直投（受节点存储配额约束），离线流式导出/导入 \`.pigeon-file\` 密文文件
+          - **全屏零泄露锁屏门禁与本地数据保护**：强制访问口令、锁屏态零网络请求与零 PII 读取、闲置/切后台自动锁定，支持备用抹除口令与连续输错自动抹掉数据（彻底粉碎私钥、SQLite WAL/IndexedDB 与附件文件）
+          - **新版陶土橙信鸽视觉与全平台图标**：Anthropic 暖纸编辑部双栏/移动单栏设计，支持本地文件选择器导入密钥与完整加密备份
+          - **CalVer 日期版本号**：功能更新按日期发行（如 \`26.12.16\`，同日一次），紧急安全修复使用 \`-fixN\` 后缀即时发布
 
           ### 一键部署你自己的私聊 / 群聊节点
 
@@ -81,26 +125,55 @@ jobs:
           | **Windows** | \`Pigeon_${TAG}_windows_x64.msi\` / \`_setup.exe\` | Windows 10/11 x64 安装包 |
           | **Linux** | \`Pigeon_${TAG}_linux_x64.deb\` / \`.rpm\` / \`.AppImage\` | Ubuntu / Debian / Fedora / 通用 Linux |
           | **macOS** | \`Pigeon_${TAG}_macos_universal.dmg\` / \`_arm64.dmg\` | macOS 13.0+（当前测试版未公证，首次运行右键「打开」） |
-          | **Android** | \`Pigeon_${TAG}_android_arm64.apk\` | Android arm64 安装包（已签名可直接安装） |
+          | **Android** | \`Pigeon_${TAG}_android_arm64.apk\`（或 \`_test_signed.apk\`） | Android arm64 安装包（\`_test_signed.apk\` 为临时测试签，升级需先备份后卸载重装） |
           | **iOS** | \`Pigeon_${TAG}_ios_arm64_unsigned.ipa\` | iOS 16.4+ 未签名测试包（可用 AltStore / Sideloadly / Xcode 个人证书重签安装） |
-          | **鸿蒙 HarmonyOS & Web PWA** | \`Pigeon_${TAG}_harmony_project.zip\` & \`Pigeon_${TAG}_web_pwa.zip\` | 鸿蒙工程已内置最新 \`rawfile/dist\`，DevEco Studio 打开即可签出 \`.hap\`；Web PWA 支持离线与 IndexedDB 持久化 |
+          | **鸿蒙 HarmonyOS & Web PWA** | \`Pigeon_${TAG}_harmony_project.zip\` & \`Pigeon_${TAG}_web_pwa.zip\` | 鸿蒙工程已内置最新 \`rawfile/dist\`，DevEco Studio 打开即可签出 \`.hap\`；Web PWA 支持首次访问后完整离线冷启动 |
+          | **完整性校验** | \`SHA256SUMS.txt\` | 所有发行产物的 SHA-256 校验和 |
           EOF
 
-      - name: 创建或更新 GitHub Release
+      - name: 创建或更新草稿 GitHub Release（仅在全平台构建与测试通过后再公开发布，P1-23）
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.meta.outputs.tag }}
+          target_commitish: ${{ steps.meta.outputs.target_sha }}
           name: "密鸽 Pigeon ${{ steps.meta.outputs.tag }}"
           body_path: release-notes.md
-          draft: false
+          draft: true
           prerelease: false
 
-  windows:
+  verify-gate:
     needs: prepare-release
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare-release.outputs.target_sha }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - uses: dtolnay/rust-toolchain@stable
+      - name: 安装 Linux 桌面库依赖以运行 src-tauri 测试
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev libssl-dev pkg-config
+      - name: 前端类型检查、全量测试与生产构建
+        run: npm ci && npm run typecheck && npm test && npm run build
+      - name: Serverless 房间同步校验、类型检查与全量测试
+        run: cd pigeon-room && npm ci && npm run check:sync && npm run typecheck && npm test
+      - name: Rust 客户端与经典中继服务端测试
+        run: |
+          (cd src-tauri && cargo test)
+          (cd pigeon-relay && cargo test --features testing)
+
+  windows:
+    needs: [prepare-release, verify-gate]
     if: ${{ needs.prepare-release.outputs.platforms == 'all' || contains(format(',{0},', needs.prepare-release.outputs.platforms), ',windows,') }}
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare-release.outputs.target_sha }}
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-pc-windows-msvc
@@ -114,19 +187,22 @@ jobs:
       - run: npm ci
       - name: 构建 Windows 安装包 (.msi + .exe)
         run: npm run tauri -- build --target x86_64-pc-windows-msvc
-      - name: 整理发行产物
+      - name: 整理并断言 Windows 发行产物
         shell: pwsh
         run: |
           $tag = "${{ needs.prepare-release.outputs.tag }}"
           New-Item -ItemType Directory -Force -Path release-out | Out-Null
-          $msi = Get-ChildItem -Path src-tauri/target/x86_64-pc-windows-msvc/release/bundle/msi -Filter *.msi | Select-Object -First 1
-          if ($msi) { Copy-Item $msi.FullName "release-out/Pigeon_${tag}_windows_x64.msi" }
-          $exe = Get-ChildItem -Path src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis -Filter *.exe | Select-Object -First 1
-          if ($exe) { Copy-Item $exe.FullName "release-out/Pigeon_${tag}_windows_x64_setup.exe" }
+          $msi = Get-ChildItem -Path src-tauri/target/x86_64-pc-windows-msvc/release/bundle/msi -Filter *.msi -ErrorAction SilentlyContinue | Select-Object -First 1
+          $exe = Get-ChildItem -Path src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis -Filter *.exe -ErrorAction SilentlyContinue | Select-Object -First 1
+          if (-not $msi) { throw "缺少 Windows .msi 产物" }
+          if (-not $exe) { throw "缺少 Windows .exe 产物" }
+          Copy-Item $msi.FullName "release-out/Pigeon_${tag}_windows_x64.msi"
+          Copy-Item $exe.FullName "release-out/Pigeon_${tag}_windows_x64_setup.exe"
           Get-ChildItem release-out
       - uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ needs.prepare-release.outputs.tag }}
+          draft: true
           files: release-out/*
       - uses: actions/upload-artifact@v4
         with:
@@ -134,11 +210,13 @@ jobs:
           path: release-out/*
 
   linux:
-    needs: prepare-release
+    needs: [prepare-release, verify-gate]
     if: ${{ needs.prepare-release.outputs.platforms == 'all' || contains(format(',{0},', needs.prepare-release.outputs.platforms), ',linux,') }}
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare-release.outputs.target_sha }}
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-unknown-linux-gnu
@@ -162,20 +240,24 @@ jobs:
           APPIMAGE_EXTRACT_AND_RUN: "1"
           NO_STRIP: "true"
         run: npm run tauri -- build --target x86_64-unknown-linux-gnu
-      - name: 整理发行产物
+      - name: 整理并断言 Linux 发行产物
         run: |
           TAG="${{ needs.prepare-release.outputs.tag }}"
           mkdir -p release-out
           DEB=$(find src-tauri/target/x86_64-unknown-linux-gnu/release/bundle/deb -name "*.deb" | head -n 1 || true)
           RPM=$(find src-tauri/target/x86_64-unknown-linux-gnu/release/bundle/rpm -name "*.rpm" | head -n 1 || true)
           APPIMG=$(find src-tauri/target/x86_64-unknown-linux-gnu/release/bundle/appimage -name "*.AppImage" | head -n 1 || true)
-          [[ -n "$DEB" ]] && cp "$DEB" "release-out/Pigeon_${TAG}_linux_x64.deb"
-          [[ -n "$RPM" ]] && cp "$RPM" "release-out/Pigeon_${TAG}_linux_x64.rpm"
-          [[ -n "$APPIMG" ]] && cp "$APPIMG" "release-out/Pigeon_${TAG}_linux_x64.AppImage"
+          [[ -n "$DEB" ]] || { echo "缺少 Linux .deb 产物" >&2; exit 1; }
+          [[ -n "$RPM" ]] || { echo "缺少 Linux .rpm 产物" >&2; exit 1; }
+          [[ -n "$APPIMG" ]] || { echo "缺少 Linux .AppImage 产物" >&2; exit 1; }
+          cp "$DEB" "release-out/Pigeon_${TAG}_linux_x64.deb"
+          cp "$RPM" "release-out/Pigeon_${TAG}_linux_x64.rpm"
+          cp "$APPIMG" "release-out/Pigeon_${TAG}_linux_x64.AppImage"
           ls -lh release-out
       - uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ needs.prepare-release.outputs.tag }}
+          draft: true
           files: release-out/*
       - uses: actions/upload-artifact@v4
         with:
@@ -183,11 +265,13 @@ jobs:
           path: release-out/*
 
   macos:
-    needs: prepare-release
+    needs: [prepare-release, verify-gate]
     if: ${{ needs.prepare-release.outputs.platforms == 'all' || contains(format(',{0},', needs.prepare-release.outputs.platforms), ',macos,') }}
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare-release.outputs.target_sha }}
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-apple-darwin,x86_64-apple-darwin
@@ -224,6 +308,7 @@ jobs:
       - uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ needs.prepare-release.outputs.tag }}
+          draft: true
           files: release-out/*
       - uses: actions/upload-artifact@v4
         with:
@@ -231,11 +316,13 @@ jobs:
           path: release-out/*
 
   android:
-    needs: prepare-release
+    needs: [prepare-release, verify-gate]
     if: ${{ needs.prepare-release.outputs.platforms == 'all' || contains(format(',{0},', needs.prepare-release.outputs.platforms), ',android,') }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare-release.outputs.target_sha }}
       - uses: actions/setup-java@v5
         with:
           distribution: temurin
@@ -270,12 +357,13 @@ jobs:
         run: |
           npm run tauri -- android init --ci
           npm run tauri -- android build --apk --target aarch64 --ci
-      - name: 对齐并签名 APK（优先使用正式签名 Secret，未配置时用测试密钥签名确保可直接安装）
+      - name: 对齐并签名 APK（正式密钥与测试签产物显式区分，P1-24）
         env:
           ANDROID_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
           ANDROID_KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASS }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASS: ${{ secrets.ANDROID_KEY_PASS }}
+          REQUIRE_RELEASE_SIGNING: ${{ inputs.require_release_signing || false }}
         run: |
           TAG="${{ needs.prepare-release.outputs.tag }}"
           mkdir -p release-out
@@ -286,9 +374,9 @@ jobs:
           fi
           BT="${ANDROID_HOME}/build-tools/34.0.0"
           ALIGNED="/tmp/pigeon-aligned.apk"
-          OUT_APK="release-out/Pigeon_${TAG}_android_arm64.apk"
           "${BT}/zipalign" -f -p 4 "$RAW_APK" "$ALIGNED"
           if [[ -n "${ANDROID_KEYSTORE_B64}" ]]; then
+            OUT_APK="release-out/Pigeon_${TAG}_android_arm64.apk"
             echo "${ANDROID_KEYSTORE_B64}" | base64 -d > /tmp/release.keystore
             "${BT}/apksigner" sign \
               --ks /tmp/release.keystore \
@@ -298,6 +386,12 @@ jobs:
               --out "$OUT_APK" "$ALIGNED"
             rm -f /tmp/release.keystore
           else
+            if [[ "${REQUIRE_RELEASE_SIGNING}" == "true" ]]; then
+              echo "已启用 require_release_signing，但未配置 ANDROID_KEYSTORE_B64，拒绝使用临时测试密钥！" >&2
+              exit 1
+            fi
+            echo "::warning::未配置 ANDROID_KEYSTORE_B64，产出标记为 _test_signed.apk（临时测试密钥无法覆盖升级旧版）"
+            OUT_APK="release-out/Pigeon_${TAG}_android_arm64_test_signed.apk"
             keytool -genkeypair -v -keystore /tmp/pigeon-test.keystore \
               -storepass pigeon-test-pass -alias pigeon -keypass pigeon-test-pass \
               -keyalg RSA -keysize 2048 -validity 3650 \
@@ -316,6 +410,7 @@ jobs:
       - uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ needs.prepare-release.outputs.tag }}
+          draft: true
           files: release-out/*
       - uses: actions/upload-artifact@v4
         with:
@@ -323,11 +418,13 @@ jobs:
           path: release-out/*
 
   ios:
-    needs: prepare-release
+    needs: [prepare-release, verify-gate]
     if: ${{ needs.prepare-release.outputs.platforms == 'all' || contains(format(',{0},', needs.prepare-release.outputs.platforms), ',ios,') }}
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare-release.outputs.target_sha }}
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-apple-ios
@@ -374,6 +471,7 @@ jobs:
       - uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ needs.prepare-release.outputs.tag }}
+          draft: true
           files: release-out/*
       - uses: actions/upload-artifact@v4
         with:
@@ -381,11 +479,13 @@ jobs:
           path: release-out/*
 
   web-and-harmony:
-    needs: prepare-release
+    needs: [prepare-release, verify-gate]
     if: ${{ needs.prepare-release.outputs.platforms == 'all' || contains(format(',{0},', needs.prepare-release.outputs.platforms), ',web-and-harmony,') }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare-release.outputs.target_sha }}
       - uses: actions/setup-node@v4
         with:
           node-version: 22
@@ -427,8 +527,36 @@ jobs:
       - uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ needs.prepare-release.outputs.tag }}
+          draft: true
           files: release-out/*
       - uses: actions/upload-artifact@v4
         with:
           name: pigeon-web-and-harmony
           path: release-out/*
+
+  publish-release:
+    needs: [prepare-release, verify-gate, windows, linux, macos, android, ios, web-and-harmony]
+    if: ${{ !failure() && !cancelled() }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: all-artifacts
+          merge-multiple: true
+      - name: 生成全平台 SHA256SUMS.txt 并校验产物非空
+        run: |
+          cd all-artifacts
+          FILES=(*)
+          if [[ ${#FILES[@]} -eq 0 ]]; then
+            echo "未收集到任何发行产物，拒绝公开发布" >&2
+            exit 1
+          fi
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - name: 上传 SHA256SUMS.txt 并正式发布 Release（从 draft 转为公开）
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.prepare-release.outputs.tag }}
+          target_commitish: ${{ needs.prepare-release.outputs.target_sha }}
+          draft: false
+          files: all-artifacts/SHA256SUMS.txt

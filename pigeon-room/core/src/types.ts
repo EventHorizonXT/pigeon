@@ -11,9 +11,13 @@ export interface RoomConfig {
   roomId: string | null;
   /** 归一化后的小写指纹集合；null 表示未启用白名单 */
   allowedFprs: Set<string> | null;
+  /** 是否显式允许开放公开房间（既无 ROOM_SECRET 也无 ALLOWED_FPRS，默认 false 强制 fail-closed，P1-22） */
+  allowPublicRoom: boolean;
   maxMembers: number;
   queueTtlSecs: number;
   queueMax: number;
+  /** 单收件人离线队列总字节上限（默认 16 MiB，P0-12） */
+  maxQueueBytesPerRecipient: number;
   maxBlocks: number;
   maxBlockBytes: number;
   maxBodyBytes: number;
@@ -28,9 +32,11 @@ export interface RoomEnvVars {
   ROOM_SECRET?: string;
   ROOM_ID?: string;
   ALLOWED_FPRS?: string;
+  ALLOW_PUBLIC_ROOM?: string;
   MAX_MEMBERS?: string;
   QUEUE_TTL_SECS?: string;
   QUEUE_MAX?: string;
+  MAX_QUEUE_BYTES_PER_RECIPIENT?: string;
   MAX_BLOCKS?: string;
   MAX_BLOCK_BYTES?: string;
   MAX_BODY_BYTES?: string;
@@ -163,6 +169,10 @@ export interface SyncResult {
   online: string[];
   messages: WireMessage[];
   has_more?: boolean;
+  /** P1-19: 服务端当前持久化生效的调用方 bundle SHA-256 哈希回执 */
+  bundle_hash?: string | null;
+  /** P1-20: 当分页拉取请求省略成员列表以节省字节预算时置 true */
+  members_omitted?: boolean;
 }
 
 export interface LeaveResult {
@@ -249,8 +259,13 @@ export interface RoomStore {
 
   /** 查询用户未过期离线消息数量 */
   queueCount(toFpr: string, now: number): Promise<number>;
-  /** 原子压入一条离线消息（含过期清理、同 (toFpr,fromFpr,msgId) 幂等去重与上限检查） */
-  queuePush(msg: Omit<QueuedMessage, "id">, maxQueue: number, now: number): Promise<QueuePushResult>;
+  /** 原子压入一条离线消息（含过期清理、同 (toFpr,fromFpr,msgId) 幂等去重、条数与总字节上限检查，P0-12） */
+  queuePush(
+    msg: Omit<QueuedMessage, "id">,
+    maxQueue: number,
+    now: number,
+    maxQueueBytes?: number,
+  ): Promise<QueuePushResult>;
   /** 按字节预算分页读取未过期待确认消息（不删除！需等客户端落库后显式 queueAck） */
   queuePeek(toFpr: string, maxBytes: number, now: number): Promise<QueuePeekResult>;
   /** 幂等确认并删除已落库的待收消息 ID 列表 */

@@ -15,23 +15,39 @@ export function buildCloudflareDeployUrl(): string {
   return `https://deploy.workers.cloudflare.com/?url=${PIGEON_CLOUDFLARE_TEMPLATE_URL}`;
 }
 
-/** 官方 Vercel 一键部署链接（克隆独立的 pigeon-room/vercel 子目录并预填所需环境变量清单） */
-export function buildVercelDeployUrl(opts: { projectName?: string } = {}): string {
+/** 官方 Vercel 一键部署链接（克隆独立的 pigeon-room/vercel 子目录并预填所需环境变量清单；受限模式自动附带 ALLOWED_FPRS，P1-22） */
+export function buildVercelDeployUrl(opts: { projectName?: string; restricted?: boolean } = {}): string {
   const project =
     (opts.projectName ?? "pigeon-room")
       .toLowerCase()
       .replace(/[^a-z0-9-]+/g, "-")
       .replace(/^-+|-+$/g, "")
       .slice(0, 48) || "pigeon-room";
+  const envKeys = [
+    "ROOM_MODE",
+    "ROOM_NAME",
+    "ROOM_SECRET",
+    ...(opts.restricted ? ["ALLOWED_FPRS"] : []),
+    "UPSTASH_REDIS_REST_URL",
+    "UPSTASH_REDIS_REST_TOKEN",
+    "REDIS_KEY_PREFIX",
+  ];
   const params = new URLSearchParams({
     "repository-url": PIGEON_VERCEL_TEMPLATE_URL,
     "project-name": project,
     "repository-name": project,
-    env: "ROOM_MODE,ROOM_NAME,ROOM_SECRET,UPSTASH_REDIS_REST_URL,UPSTASH_REDIS_REST_TOKEN,REDIS_KEY_PREFIX",
-    envDescription: "配置房间类型（dm 或 group）、名称、高熵加入口令，以及 Upstash Redis REST 凭证",
+    env: envKeys.join(","),
+    envDescription: opts.restricted
+      ? "配置房间类型（dm 或 group）、名称、高熵口令、指纹白名单 ALLOWED_FPRS 以及 Upstash Redis REST 凭证"
+      : "配置房间类型（dm 或 group）、名称、高熵加入口令，以及 Upstash Redis REST 凭证",
     envLink: `${PIGEON_GITHUB_REPO}/blob/main/pigeon-room/vercel/README.md`,
   });
   return `https://vercel.com/new/clone?${params.toString()}`;
+}
+
+function isLoopbackHost(hostname: string): boolean {
+  const h = hostname.toLowerCase();
+  return h === "localhost" || h === "127.0.0.1" || h === "::1" || h === "[::1]";
 }
 
 export interface ParsedRoomInvite {
@@ -42,15 +58,15 @@ export interface ParsedRoomInvite {
   peer?: string;
 }
 
-/** 由标准化房间 URL 派生稳定的本地群组 ID（重加同一房间自动衔接历史记录，不孤立归档） */
+/** 由标准化房间 URL 派生稳定的本地群组 ID（仅规范化协议和主机大小写，保留路径大小写语义，P1-29） */
 export function stableGroupIdForRoomUrl(url: string): string {
-  const normalized = normalizeRoomHttpUrl(url).toLowerCase();
+  const normalized = normalizeRoomHttpUrl(url);
   const hash = toHex(sha256(new TextEncoder().encode(`pigeon-room-group:${normalized}`))).slice(0, 16);
   return `sr_${hash}`;
 }
 
-/** 标准化 Serverless 房间基础 HTTP(S) URL */
-export function normalizeRoomHttpUrl(input: string): string {
+/** 标准化 Serverless 房间基础 HTTP(S) URL：非本机地址强制 HTTPS（P1-06），保留路径大小写（P1-29） */
+export function normalizeRoomHttpUrl(input: string, opts?: { allowInsecure?: boolean }): string {
   let s = input.trim();
   if (!s) throw new Error("请输入房间地址");
   if (/^wss:\/\//i.test(s)) s = "https://" + s.slice(6);
@@ -66,7 +82,10 @@ export function normalizeRoomHttpUrl(input: string): string {
     throw new Error("房间地址格式无效");
   }
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-    throw new Error("房间地址必须为 http(s) 或 ws(s)");
+    throw new Error("房间地址必须为 https:// 或 wss://（本机开发允许 http://localhost）");
+  }
+  if (parsed.protocol === "http:" && !isLoopbackHost(parsed.hostname) && !opts?.allowInsecure) {
+    throw new Error("禁止向非本机房间使用明文 http:// 传输口令与凭据，请改用 https://");
   }
   let pathname = parsed.pathname.replace(/\/+$/, "");
   pathname = pathname.replace(/\/(ws|health|api\/health|api\/room)$/i, "");
@@ -74,8 +93,8 @@ export function normalizeRoomHttpUrl(input: string): string {
 }
 
 /** 将 HTTP(S) 房间地址转为 WebSocket /ws 地址 */
-export function toRoomWsUrl(httpBaseUrl: string): string {
-  const base = normalizeRoomHttpUrl(httpBaseUrl);
+export function toRoomWsUrl(httpBaseUrl: string, opts?: { allowInsecure?: boolean }): string {
+  const base = normalizeRoomHttpUrl(httpBaseUrl, opts);
   if (base.startsWith("https://")) return "wss://" + base.slice(8) + "/ws";
   return "ws://" + base.slice(7) + "/ws";
 }

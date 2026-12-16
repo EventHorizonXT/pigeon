@@ -3,10 +3,13 @@ import React, { useRef, useState } from "react";
 import { useStore } from "../lib/store";
 import { Field, Icon, PigeonIcon, inputCls, primaryBtnCls, secondaryBtnCls } from "./common";
 import { DEFAULT_FAILED_WIPE_LIMIT } from "../lib/wipeProtection";
+import * as pgp from "../lib/pgp";
 import type { CurveId } from "../lib/pgp";
 
+const MAX_KEY_FILE_BYTES = 5 * 1024 * 1024;
+
 export default function Onboarding() {
-  const { createIdentity, importIdentityFlow } = useStore();
+  const { createIdentity, importIdentityFlow, importFullBackup } = useStore();
   const [mode, setMode] = useState<"create" | "import">("create");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -24,8 +27,11 @@ export default function Onboarding() {
   // 导入
   const [armored, setArmored] = useState("");
   const [importPass, setImportPass] = useState("");
+  const [legacyPgpPass, setLegacyPgpPass] = useState("");
+  const [newLocalPass, setNewLocalPass] = useState("");
   const [importedFileName, setImportedFileName] = useState("");
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const readSeqRef = useRef(0);
 
   async function submitCreate() {
     if (!name.trim()) return setError("请输入昵称");
@@ -60,10 +66,17 @@ export default function Onboarding() {
     if (!isFullBackup && !trimmed.includes("PRIVATE KEY")) {
       return setError("请选择或粘贴完整加密备份 JSON 或 PGP 私钥（BEGIN PGP PRIVATE KEY BLOCK）");
     }
+    if (!isFullBackup && newLocalPass && newLocalPass.length < 6) {
+      return setError("新本机访问口令至少需要 6 位字符");
+    }
     setBusy(true);
     setError("");
     try {
-      await importIdentityFlow(trimmed, importPass);
+      if (isFullBackup) {
+        await importFullBackup(trimmed, importPass, legacyPgpPass || undefined);
+      } else {
+        await importIdentityFlow(trimmed, importPass, newLocalPass || undefined);
+      }
     } catch (e) {
       setError(String(e).replace(/^Error:\s*/, ""));
     } finally {
@@ -75,13 +88,25 @@ export default function Onboarding() {
     const file = event.target.files?.[0];
     event.target.value = "";
     if (!file) return;
+    if (file.size > MAX_KEY_FILE_BYTES) {
+      setError("所选密钥或备份文件超过 5 MiB 上限，请确认选择了正确的文件");
+      return;
+    }
+    const seq = ++readSeqRef.current;
     try {
-      const content = await file.text();
+      const buf = new Uint8Array(await file.arrayBuffer());
+      if (seq !== readSeqRef.current) return;
+      const decoded = new TextDecoder("utf-8", { fatal: false }).decode(buf);
+      const looksText =
+        decoded.trimStart().startsWith("{") || decoded.includes("BEGIN PGP PRIVATE KEY BLOCK");
+      const content = looksText ? decoded : await pgp.binaryPrivateKeyToArmored(buf);
+      if (seq !== readSeqRef.current) return;
       setArmored(content);
       setImportedFileName(file.name);
       setError("");
     } catch {
-      setError("无法读取所选文件，请确认文件权限后重试");
+      if (seq !== readSeqRef.current) return;
+      setError("无法读取或解析所选密钥文件（支持 JSON 备份、ASCII .asc 或二进制 .pgp 私钥）");
     }
   }
 
@@ -215,7 +240,7 @@ export default function Onboarding() {
                       <input
                         ref={fileInputRef}
                         type="file"
-                        className="sr-only"
+                        hidden
                         aria-label="选择密钥或备份文件"
                         accept=".json,.asc,.txt,.key,.pgp"
                         onChange={onPickImportFile}
@@ -241,7 +266,7 @@ export default function Onboarding() {
                     />
                     <p className="hint mt-1.5">密鸽的 JSON 备份包含抗量子密钥。仅导入 PGP 私钥时会生成新的抗量子密钥。</p>
                   </div>
-                  <Field label="备份 / 私钥口令" hint="若导入无口令的 PGP 私钥且填写了口令，将为本机私钥与抗量子密钥统一设置该口令">
+                  <Field label="备份 / 私钥口令" hint="若为新版完整加密备份，仅输入此备份口令即可直接恢复">
                     <input
                       type="password"
                       autoComplete="current-password"
@@ -250,6 +275,36 @@ export default function Onboarding() {
                       onChange={(e) => setImportPass(e.target.value)}
                     />
                   </Field>
+                  {armored.trim().startsWith("{") && armored.includes("pigeon-full-backup") ? (
+                    <details className="deploy-details rounded-xl border border-line bg-linen/60 px-3.5 py-2">
+                      <summary>旧版备份兼容选项（原身份口令与备份口令不同时展开）</summary>
+                      <div className="mt-2.5">
+                        <Field label="原身份私钥口令（可选）" hint="仅恢复早期版本中主口令与备份口令不一致的备份时填写">
+                          <input
+                            type="password"
+                            autoComplete="off"
+                            className={inputCls}
+                            value={legacyPgpPass}
+                            onChange={(e) => setLegacyPgpPass(e.target.value)}
+                          />
+                        </Field>
+                      </div>
+                    </details>
+                  ) : (
+                    <Field
+                      label="设置新的本机访问口令（可选，至少 6 位）"
+                      hint="导入无口令或需改密的 PGP 私钥时，可单独指定本机锁屏口令；留空则沿用上方私钥口令"
+                    >
+                      <input
+                        type="password"
+                        autoComplete="new-password"
+                        className={inputCls}
+                        value={newLocalPass}
+                        onChange={(e) => setNewLocalPass(e.target.value)}
+                        placeholder="留空则沿用原私钥口令"
+                      />
+                    </Field>
+                  )}
                 </>
               )}
               {error && <p role="alert" className="error">{error}</p>}

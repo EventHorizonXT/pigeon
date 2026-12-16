@@ -17,21 +17,27 @@
         "height": 720,
         "minWidth": 880,
         "minHeight": 560,
-        "center": true
+        "center": true,
+        "dragDropEnabled": false
       }
     ],
     "security": {
-      "csp": null
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' https: wss: http://localhost:* http://127.0.0.1:* ws://localhost:* ws://127.0.0.1:*; object-src 'none'; base-uri 'self'; frame-ancestors 'none'"
     }
   },
   "bundle": {
     "active": true,
     "targets": "all",
     "macOS": {
-      "minimumSystemVersion": "13.0"
+      "minimumSystemVersion": "13.0",
+      "bundleVersion": "26121500"
     },
     "iOS": {
-      "minimumSystemVersion": "16.4"
+      "minimumSystemVersion": "16.4",
+      "bundleVersion": "26121500"
+    },
+    "android": {
+      "versionCode": 26121500
     },
     "icon": [
       "icons/32x32.png",

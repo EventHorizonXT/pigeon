@@ -126,6 +126,25 @@ fn migrate(conn: &Connection) -> Result<(), String> {
         conn.execute_batch("ALTER TABLE messages ADD COLUMN sender_fpr TEXT;")
             .map_err(|e| e.to_string())?;
     }
+
+    // file_transfers 表（持久化加密文件传输状态，支持锁屏/重启断点恢复）
+    conn.execute_batch(
+        r#"
+        CREATE TABLE IF NOT EXISTS file_transfers (
+            storage_id TEXT PRIMARY KEY,
+            file_id TEXT NOT NULL,
+            sender_fpr TEXT NOT NULL DEFAULT '',
+            direction TEXT NOT NULL,
+            contact_id INTEGER,
+            group_id TEXT,
+            status TEXT NOT NULL,
+            verified INTEGER NOT NULL DEFAULT 0,
+            payload TEXT NOT NULL,
+            updated_at INTEGER NOT NULL
+        );
+        "#,
+    )
+    .map_err(|e| e.to_string())?;
     Ok(())
 }
 
@@ -197,6 +216,43 @@ pub struct PartialMessage {
     pub created_at: i64,
 }
 
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct IdentityGateStatus {
+    pub exists: bool,
+    pub has_passphrase: bool,
+    pub workspace_epoch: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct IdentityGuardResult {
+    pub identity: Identity,
+    pub workspace_epoch: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct FailedUnlockResult {
+    pub count: i64,
+    pub reached_limit: bool,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct PersistedFileTransfer {
+    pub storage_id: String,
+    pub file_id: String,
+    pub sender_fpr: String,
+    pub direction: String,
+    pub contact_id: Option<i64>,
+    pub group_id: Option<String>,
+    pub status: String,
+    pub verified: bool,
+    pub payload: String,
+    pub updated_at: i64,
+}
+
 // ---------- 内部读取辅助 ----------
 
 fn row_identity(row: &Row) -> rusqlite::Result<Identity> {
@@ -247,6 +303,46 @@ const MSG_COLS: &str =
 
 // ---------- 命令实现 ----------
 
+const WORKSPACE_EPOCH_KEY: &str = "workspace_epoch_v1";
+const FAILED_UNLOCK_COUNT_KEY: &str = "failed_unlock_count";
+
+fn next_epoch_token(prev: Option<&str>) -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let seq = prev
+        .and_then(|s| s.split('-').next())
+        .and_then(|n| n.parse::<u64>().ok())
+        .unwrap_or(0)
+        .wrapping_add(1);
+    format!("{seq}-{nanos:x}")
+}
+
+fn read_workspace_epoch(conn: &Connection) -> Result<String, String> {
+    Ok(settings_get(conn, WORKSPACE_EPOCH_KEY)?.unwrap_or_default())
+}
+
+pub fn identity_gate_status(conn: &Connection) -> Result<IdentityGateStatus, String> {
+    let row: Option<i64> = conn
+        .query_row("SELECT has_passphrase FROM identity WHERE id = 1", [], |r| r.get(0))
+        .optional()
+        .map_err(|e| e.to_string())?;
+    let epoch = read_workspace_epoch(conn)?;
+    match row {
+        Some(hp) => Ok(IdentityGateStatus {
+            exists: true,
+            has_passphrase: hp != 0,
+            workspace_epoch: epoch,
+        }),
+        None => Ok(IdentityGateStatus {
+            exists: false,
+            has_passphrase: false,
+            workspace_epoch: epoch,
+        }),
+    }
+}
+
 pub fn identity_get(conn: &Connection) -> Result<Option<Identity>, String> {
     conn.query_row(
         "SELECT name, email, public_key, private_key, fingerprint, curve, has_passphrase, created_at, pq_keys, revoked_at FROM identity WHERE id = 1",
@@ -258,24 +354,196 @@ pub fn identity_get(conn: &Connection) -> Result<Option<Identity>, String> {
 }
 
 pub fn identity_save(conn: &Connection, identity: &Identity) -> Result<Identity, String> {
-    conn.execute(
-        "INSERT OR REPLACE INTO identity (id, name, email, public_key, private_key, fingerprint, curve, has_passphrase, created_at, pq_keys, revoked_at)
-         VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-        params![
-            identity.name,
-            identity.email,
-            identity.public_key,
-            identity.private_key,
-            identity.fingerprint,
-            identity.curve,
-            identity.has_passphrase as i64,
-            identity.created_at,
-            identity.pq_keys,
-            identity.revoked_at
-        ],
-    )
-    .map_err(|e| e.to_string())?;
-    Ok(identity.clone())
+    conn.execute_batch("BEGIN IMMEDIATE;").map_err(|e| e.to_string())?;
+    let res = (|| -> Result<Identity, String> {
+        // 防御性保护：已有 PQ 密钥环的身份绝不允许被静默覆写为空
+        let prev_pq: Option<Option<String>> = conn
+            .query_row("SELECT pq_keys FROM identity WHERE id = 1", [], |r| r.get(0))
+            .optional()
+            .map_err(|e| e.to_string())?;
+        if let Some(Some(existing)) = prev_pq {
+            if !existing.is_empty() && identity.pq_keys.as_deref().unwrap_or("").is_empty() {
+                return Err("拒绝清除已有抗量子密钥环（pqKeys 不能为空）".into());
+            }
+        }
+        conn.execute(
+            "INSERT OR REPLACE INTO identity (id, name, email, public_key, private_key, fingerprint, curve, has_passphrase, created_at, pq_keys, revoked_at)
+             VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                identity.name,
+                identity.email,
+                identity.public_key,
+                identity.private_key,
+                identity.fingerprint,
+                identity.curve,
+                identity.has_passphrase as i64,
+                identity.created_at,
+                identity.pq_keys,
+                identity.revoked_at
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+        let prev_epoch = read_workspace_epoch(conn)?;
+        let next_epoch = next_epoch_token(if prev_epoch.is_empty() { None } else { Some(&prev_epoch) });
+        settings_set(conn, WORKSPACE_EPOCH_KEY, &next_epoch)?;
+        Ok(identity.clone())
+    })();
+    match res {
+        Ok(saved) => {
+            conn.execute_batch("COMMIT;").map_err(|e| e.to_string())?;
+            Ok(saved)
+        }
+        Err(e) => {
+            let _ = conn.execute_batch("ROLLBACK;");
+            Err(e)
+        }
+    }
+}
+
+pub fn identity_create_if_empty(conn: &Connection, identity: &Identity) -> Result<IdentityGuardResult, String> {
+    conn.execute_batch("BEGIN IMMEDIATE;").map_err(|e| e.to_string())?;
+    let res = (|| -> Result<IdentityGuardResult, String> {
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM identity", [], |r| r.get(0))
+            .map_err(|e| e.to_string())?;
+        if count > 0 {
+            return Err("本机已存在身份，已阻止覆盖。如需替换请先显式清空原数据。".into());
+        }
+        conn.execute(
+            "INSERT INTO identity (id, name, email, public_key, private_key, fingerprint, curve, has_passphrase, created_at, pq_keys, revoked_at)
+             VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                identity.name,
+                identity.email,
+                identity.public_key,
+                identity.private_key,
+                identity.fingerprint,
+                identity.curve,
+                identity.has_passphrase as i64,
+                identity.created_at,
+                identity.pq_keys,
+                identity.revoked_at
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+        let prev_epoch = read_workspace_epoch(conn)?;
+        let next_epoch = next_epoch_token(if prev_epoch.is_empty() { None } else { Some(&prev_epoch) });
+        settings_set(conn, WORKSPACE_EPOCH_KEY, &next_epoch)?;
+        Ok(IdentityGuardResult {
+            identity: identity.clone(),
+            workspace_epoch: next_epoch,
+        })
+    })();
+    match res {
+        Ok(out) => {
+            conn.execute_batch("COMMIT;").map_err(|e| e.to_string())?;
+            Ok(out)
+        }
+        Err(e) => {
+            let _ = conn.execute_batch("ROLLBACK;");
+            Err(e)
+        }
+    }
+}
+
+pub fn identity_update_guarded(
+    conn: &Connection,
+    identity: &Identity,
+    expected_epoch: &str,
+) -> Result<IdentityGuardResult, String> {
+    conn.execute_batch("BEGIN IMMEDIATE;").map_err(|e| e.to_string())?;
+    let res = (|| -> Result<IdentityGuardResult, String> {
+        let current_epoch = read_workspace_epoch(conn)?;
+        if !expected_epoch.is_empty() && current_epoch != expected_epoch {
+            return Err("身份状态已在其他会话中发生变更，本次写入已中止".into());
+        }
+        let prev_pq: Option<Option<String>> = conn
+            .query_row("SELECT pq_keys FROM identity WHERE id = 1", [], |r| r.get(0))
+            .optional()
+            .map_err(|e| e.to_string())?;
+        let Some(existing_pq) = prev_pq else {
+            return Err("当前身份不存在或已被清理，无法更新".into());
+        };
+        if existing_pq.as_deref().map(|s| !s.is_empty()).unwrap_or(false)
+            && identity.pq_keys.as_deref().unwrap_or("").is_empty()
+        {
+            return Err("拒绝清除已有抗量子密钥环（pqKeys 不能为空）".into());
+        }
+        conn.execute(
+            "UPDATE identity SET name = ?1, email = ?2, public_key = ?3, private_key = ?4, fingerprint = ?5,
+             curve = ?6, has_passphrase = ?7, created_at = ?8, pq_keys = ?9, revoked_at = ?10 WHERE id = 1",
+            params![
+                identity.name,
+                identity.email,
+                identity.public_key,
+                identity.private_key,
+                identity.fingerprint,
+                identity.curve,
+                identity.has_passphrase as i64,
+                identity.created_at,
+                identity.pq_keys,
+                identity.revoked_at
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+        let next_epoch = next_epoch_token(if current_epoch.is_empty() { None } else { Some(&current_epoch) });
+        settings_set(conn, WORKSPACE_EPOCH_KEY, &next_epoch)?;
+        Ok(IdentityGuardResult {
+            identity: identity.clone(),
+            workspace_epoch: next_epoch,
+        })
+    })();
+    match res {
+        Ok(out) => {
+            conn.execute_batch("COMMIT;").map_err(|e| e.to_string())?;
+            Ok(out)
+        }
+        Err(e) => {
+            let _ = conn.execute_batch("ROLLBACK;");
+            Err(e)
+        }
+    }
+}
+
+pub fn failed_unlock_increment(conn: &Connection, limit: i64) -> Result<FailedUnlockResult, String> {
+    conn.execute_batch("BEGIN IMMEDIATE;").map_err(|e| e.to_string())?;
+    let res = (|| -> Result<FailedUnlockResult, String> {
+        let cur: i64 = settings_get(conn, FAILED_UNLOCK_COUNT_KEY)?
+            .and_then(|v| v.trim().parse::<i64>().ok())
+            .filter(|&n| n >= 0)
+            .unwrap_or(0);
+        let next = cur.saturating_add(1);
+        settings_set(conn, FAILED_UNLOCK_COUNT_KEY, &next.to_string())?;
+        Ok(FailedUnlockResult {
+            count: next,
+            reached_limit: limit > 0 && next >= limit,
+        })
+    })();
+    match res {
+        Ok(out) => {
+            conn.execute_batch("COMMIT;").map_err(|e| e.to_string())?;
+            Ok(out)
+        }
+        Err(e) => {
+            let _ = conn.execute_batch("ROLLBACK;");
+            Err(e)
+        }
+    }
+}
+
+pub fn failed_unlock_reset(conn: &Connection) -> Result<(), String> {
+    conn.execute_batch("BEGIN IMMEDIATE;").map_err(|e| e.to_string())?;
+    let res = settings_set(conn, FAILED_UNLOCK_COUNT_KEY, "0");
+    match res {
+        Ok(()) => {
+            conn.execute_batch("COMMIT;").map_err(|e| e.to_string())?;
+            Ok(())
+        }
+        Err(e) => {
+            let _ = conn.execute_batch("ROLLBACK;");
+            Err(e)
+        }
+    }
 }
 
 pub fn contacts_list(conn: &Connection) -> Result<Vec<Contact>, String> {
@@ -339,7 +607,7 @@ pub fn messages_list(conn: &Connection, contact_id: Option<i64>) -> Result<Vec<M
         }
         None => {
             let mut stmt = conn
-                .prepare(&format!("SELECT {MSG_COLS} FROM messages WHERE contact_id IS NULL ORDER BY created_at"))
+                .prepare(&format!("SELECT {MSG_COLS} FROM messages WHERE contact_id IS NULL AND group_id IS NULL ORDER BY created_at"))
                 .map_err(|e| e.to_string())?;
             let rows = stmt
                 .query_map([], row_message as fn(&Row) -> rusqlite::Result<Message>)
@@ -395,6 +663,12 @@ pub fn message_set_status(conn: &Connection, id: i64, status: &str) -> Result<()
     Ok(())
 }
 
+pub fn message_delete(conn: &Connection, id: i64) -> Result<(), String> {
+    conn.execute("DELETE FROM messages WHERE id = ?1", params![id])
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 // ---------- 群组 ----------
 
 fn row_group(row: &Row) -> rusqlite::Result<Group> {
@@ -435,6 +709,7 @@ pub fn group_upsert(conn: &Connection, g: &Group) -> Result<Group, String> {
     Ok(g.clone())
 }
 
+#[cfg(test)]
 pub fn group_get(conn: &Connection, id: &str) -> Result<Option<Group>, String> {
     conn.query_row(
         &format!("SELECT {GROUP_COLS} FROM groups WHERE id = ?1"),
@@ -492,6 +767,7 @@ pub fn partial_upsert(conn: &Connection, p: &PartialMessage) -> Result<(), Strin
     Ok(())
 }
 
+#[cfg(test)]
 pub fn partial_get(conn: &Connection, msg_id: &str) -> Result<Option<PartialMessage>, String> {
     conn.query_row(
         "SELECT msg_id, total, received, context_contact_id, created_at FROM partial_messages WHERE msg_id = ?1",
@@ -508,6 +784,70 @@ pub fn partial_get(conn: &Connection, msg_id: &str) -> Result<Option<PartialMess
     )
     .optional()
     .map_err(|e| e.to_string())
+}
+
+// ---------- 持久化文件传输状态（支持锁屏/重启恢复） ----------
+
+pub fn file_transfer_list(conn: &Connection) -> Result<Vec<PersistedFileTransfer>, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT storage_id, file_id, sender_fpr, direction, contact_id, group_id, status, verified, payload, updated_at
+             FROM file_transfers ORDER BY updated_at",
+        )
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok(PersistedFileTransfer {
+                storage_id: r.get(0)?,
+                file_id: r.get(1)?,
+                sender_fpr: r.get(2)?,
+                direction: r.get(3)?,
+                contact_id: r.get(4)?,
+                group_id: r.get(5)?,
+                status: r.get(6)?,
+                verified: r.get::<_, i64>(7)? != 0,
+                payload: r.get(8)?,
+                updated_at: r.get(9)?,
+            })
+        })
+        .map_err(|e| e.to_string())?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r.map_err(|e| e.to_string())?);
+    }
+    Ok(out)
+}
+
+pub fn file_transfer_upsert(conn: &Connection, t: &PersistedFileTransfer) -> Result<(), String> {
+    conn.execute(
+        "INSERT INTO file_transfers (storage_id, file_id, sender_fpr, direction, contact_id, group_id, status, verified, payload, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+         ON CONFLICT(storage_id) DO UPDATE SET
+           status = excluded.status,
+           verified = excluded.verified,
+           payload = excluded.payload,
+           updated_at = excluded.updated_at",
+        params![
+            t.storage_id,
+            t.file_id,
+            t.sender_fpr,
+            t.direction,
+            t.contact_id,
+            t.group_id,
+            t.status,
+            t.verified as i64,
+            t.payload,
+            t.updated_at
+        ],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+pub fn file_transfer_delete(conn: &Connection, storage_id: &str) -> Result<(), String> {
+    conn.execute("DELETE FROM file_transfers WHERE storage_id = ?1", params![storage_id])
+        .map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 pub fn partial_delete(conn: &Connection, msg_id: &str) -> Result<(), String> {
@@ -539,6 +879,7 @@ pub fn wipe_all(conn: &Connection) -> Result<(), String> {
          DELETE FROM groups;
          DELETE FROM messages;
          DELETE FROM partial_messages;
+         DELETE FROM file_transfers;
          DELETE FROM settings;
          COMMIT;",
     )
@@ -547,7 +888,7 @@ pub fn wipe_all(conn: &Connection) -> Result<(), String> {
 }
 
 /// 将 `file://...` URI 解码为本地文件系统路径（兼容 iOS/macOS 文件对话框返回的 URL）
-fn normalize_fs_path(raw: &str) -> String {
+pub fn normalize_fs_path(raw: &str) -> String {
     let trimmed = raw.trim();
     if let Some(rest) = trimmed.strip_prefix("file://") {
         let path_part = rest.strip_prefix("localhost").unwrap_or(rest);
@@ -555,6 +896,58 @@ fn normalize_fs_path(raw: &str) -> String {
     } else {
         trimmed.to_string()
     }
+}
+
+pub fn is_content_uri(raw: &str) -> bool {
+    raw.trim().starts_with("content://")
+}
+
+pub fn make_atomic_temp_path(dest: &std::path::Path) -> Result<std::path::PathBuf, String> {
+    let parent = dest
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    let fname = dest
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("pigeon-export");
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let pid = std::process::id();
+    Ok(parent.join(format!(".{fname}.pigeon-tmp.{pid}.{nanos:x}")))
+}
+
+fn is_same_existing_file(a: &std::path::Path, b: &std::path::Path) -> bool {
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => false,
+    }
+}
+
+fn commit_atomic_temp(temp: &std::path::Path, dest: &std::path::Path) -> Result<(), String> {
+    // Windows 上 rename 覆盖既有文件可能返回 AlreadyExists，此时先安全尝试 rename，再仅当目标存在时替换
+    if let Err(err) = std::fs::rename(temp, dest) {
+        #[cfg(target_os = "windows")]
+        {
+            if dest.exists() {
+                let backup = make_atomic_temp_path(dest)?;
+                std::fs::rename(dest, &backup)
+                    .map_err(|e| format!("替换目标文件前备份失败: {e}"))?;
+                if let Err(e2) = std::fs::rename(temp, dest) {
+                    let _ = std::fs::rename(&backup, dest);
+                    let _ = std::fs::remove_file(temp);
+                    return Err(format!("替换目标文件失败: {e2}"));
+                }
+                let _ = std::fs::remove_file(&backup);
+                return Ok(());
+            }
+        }
+        let _ = std::fs::remove_file(temp);
+        return Err(format!("原子落盘目标文件失败: {err}"));
+    }
+    Ok(())
 }
 
 fn percent_decode_path(s: &str) -> String {
@@ -590,27 +983,36 @@ pub fn write_text_file(path: &str, contents: &str) -> Result<(), String> {
     if resolved.is_empty() {
         return Err("导出文件路径为空".into());
     }
+    let dest = std::path::PathBuf::from(&resolved);
+    let temp = make_atomic_temp_path(&dest)?;
     let bytes = contents.as_bytes();
-    let mut file = std::fs::OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(true)
-        .open(&resolved)
-        .map_err(|e| format!("无法打开导出文件 ({resolved}): {e}"))?;
-    file.write_all(bytes)
-        .map_err(|e| format!("写入导出文件失败: {e}"))?;
-    file.sync_all()
-        .map_err(|e| format!("刷新导出文件到磁盘失败: {e}"))?;
-    let meta = std::fs::metadata(&resolved)
-        .map_err(|e| format!("校验导出文件失败: {e}"))?;
-    if meta.len() != bytes.len() as u64 {
-        return Err(format!(
-            "导出文件校验失败：预期 {} 字节，实际 {} 字节",
-            bytes.len(),
-            meta.len()
-        ));
+    let write_res = (|| -> Result<(), String> {
+        let mut file = std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&temp)
+            .map_err(|e| format!("无法创建临时导出文件 ({resolved}): {e}"))?;
+        file.write_all(bytes)
+            .map_err(|e| format!("写入导出文件失败: {e}"))?;
+        file.sync_all()
+            .map_err(|e| format!("刷新导出文件到磁盘失败: {e}"))?;
+        drop(file);
+        let meta = std::fs::metadata(&temp)
+            .map_err(|e| format!("校验临时导出文件失败: {e}"))?;
+        if meta.len() != bytes.len() as u64 {
+            return Err(format!(
+                "导出文件校验失败：预期 {} 字节，实际 {} 字节",
+                bytes.len(),
+                meta.len()
+            ));
+        }
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&temp);
+        return Err(err);
     }
-    Ok(())
+    commit_atomic_temp(&temp, &dest)
 }
 
 // ---------- 二进制附件流式存储与安全覆写销毁 ----------
@@ -620,6 +1022,7 @@ pub fn write_text_file(path: &str, contents: &str) -> Result<(), String> {
 pub struct AttachmentInfo {
     pub exists: bool,
     pub size: u64,
+    pub verified: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -676,7 +1079,7 @@ fn b64_encode(input: &[u8]) -> String {
     out
 }
 
-fn b64_decode(input: &str) -> Result<Vec<u8>, String> {
+pub fn b64_decode(input: &str) -> Result<Vec<u8>, String> {
     let bytes: Vec<u8> = input
         .bytes()
         .filter(|b| !b.is_ascii_whitespace())
@@ -719,15 +1122,26 @@ fn b64_decode(input: &str) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
+/// 仅在非符号链接常规文件上执行覆盖并删除；若为符号链接则只删除链接自身绝不跟随（P0-07）
 fn shred_file(path: &std::path::Path) -> Result<(), String> {
     use std::io::{Seek, SeekFrom, Write};
-    if !path.is_file() {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("读取附件元信息失败 ({}): {e}", path.display())),
+    };
+    if meta.file_type().is_symlink() {
+        return std::fs::remove_file(path)
+            .map_err(|e| format!("移除符号链接失败 ({}): {e}", path.display()));
+    }
+    if !meta.file_type().is_file() {
         return Ok(());
     }
-    if let Ok(meta) = std::fs::metadata(path) {
-        let len = meta.len();
-        if len > 0 {
-            if let Ok(mut f) = std::fs::OpenOptions::new().write(true).open(path) {
+    let mut errs: Vec<String> = Vec::new();
+    let len = meta.len();
+    if len > 0 {
+        match std::fs::OpenOptions::new().write(true).open(path) {
+            Ok(mut f) => {
                 let mut state: u64 = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .map(|d| d.as_nanos() as u64)
@@ -737,44 +1151,101 @@ fn shred_file(path: &std::path::Path) -> Result<(), String> {
                     state = 0xa076_1d64_78bd_642f;
                 }
                 let mut buf = vec![0u8; STREAM_BUF_BYTES];
-                let _ = f.seek(SeekFrom::Start(0));
-                let mut rem = len;
-                while rem > 0 {
-                    let take = (rem as usize).min(buf.len());
-                    for byte in &mut buf[..take] {
-                        state ^= state << 13;
-                        state ^= state >> 7;
-                        state ^= state << 17;
-                        *byte = (state & 0xff) as u8;
+                if let Err(e) = f.seek(SeekFrom::Start(0)) {
+                    errs.push(format!("覆写定位失败 ({}): {e}", path.display()));
+                } else {
+                    let mut rem = len;
+                    while rem > 0 {
+                        let take = (rem as usize).min(buf.len());
+                        for byte in &mut buf[..take] {
+                            state ^= state << 13;
+                            state ^= state >> 7;
+                            state ^= state << 17;
+                            *byte = (state & 0xff) as u8;
+                        }
+                        if let Err(e) = f.write_all(&buf[..take]) {
+                            errs.push(format!("覆写写入失败 ({}): {e}", path.display()));
+                            break;
+                        }
+                        rem -= take as u64;
                     }
-                    if f.write_all(&buf[..take]).is_err() {
-                        break;
+                    if let Err(e) = f.sync_all() {
+                        errs.push(format!("覆写落盘失败 ({}): {e}", path.display()));
                     }
-                    rem -= take as u64;
                 }
-                let _ = f.sync_all();
             }
+            Err(e) => errs.push(format!("打开附件覆写失败 ({}): {e}", path.display())),
         }
     }
-    std::fs::remove_file(path).map_err(|e| format!("删除附件文件失败: {e}"))
+    if let Err(e) = std::fs::remove_file(path) {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            errs.push(format!("删除附件文件失败 ({}): {e}", path.display()));
+        }
+    }
+    if errs.is_empty() {
+        Ok(())
+    } else {
+        Err(errs.join("；"))
+    }
 }
 
+/// 递归销毁目录内全部文件与子目录，严格禁止跟随符号链接或越界（P0-07）
 fn shred_dir_recursive(dir: &std::path::Path) -> Result<(), String> {
-    if !dir.exists() {
-        return Ok(());
+    let meta = match std::fs::symlink_metadata(dir) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("检查目录元信息失败 ({}): {e}", dir.display())),
+    };
+    if meta.file_type().is_symlink() {
+        // 绝不跟随指向外部路径的目录符号链接，仅移除链接自身
+        return std::fs::remove_file(dir)
+            .or_else(|_| std::fs::remove_dir(dir))
+            .map_err(|e| format!("移除目录符号链接失败 ({}): {e}", dir.display()));
+    }
+    if !meta.file_type().is_dir() {
+        return shred_file(dir);
     }
     let entries = std::fs::read_dir(dir).map_err(|e| format!("遍历附件目录失败: {e}"))?;
-    for entry in entries {
-        let entry = entry.map_err(|e| format!("读取目录项失败: {e}"))?;
+    let mut errs: Vec<String> = Vec::new();
+    for entry_res in entries {
+        let entry = match entry_res {
+            Ok(e) => e,
+            Err(e) => {
+                errs.push(format!("读取目录项失败: {e}"));
+                continue;
+            }
+        };
         let path = entry.path();
-        if path.is_dir() {
-            shred_dir_recursive(&path)?;
-            let _ = std::fs::remove_dir(&path);
-        } else {
-            shred_file(&path)?;
+        let ft = match std::fs::symlink_metadata(&path) {
+            Ok(m) => m.file_type(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                errs.push(format!("读取子项元信息失败 ({}): {e}", path.display()));
+                continue;
+            }
+        };
+        if ft.is_symlink() {
+            if let Err(e) = std::fs::remove_file(&path).or_else(|_| std::fs::remove_dir(&path)) {
+                errs.push(format!("移除符号链接失败 ({}): {e}", path.display()));
+            }
+        } else if ft.is_dir() {
+            if let Err(e) = shred_dir_recursive(&path) {
+                errs.push(e);
+            }
+            if let Err(e) = std::fs::remove_dir(&path) {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    errs.push(format!("删除空目录失败 ({}): {e}", path.display()));
+                }
+            }
+        } else if let Err(e) = shred_file(&path) {
+            errs.push(e);
         }
     }
-    Ok(())
+    if errs.is_empty() {
+        Ok(())
+    } else {
+        Err(errs.join("；"))
+    }
 }
 
 pub fn attachment_put_chunk(
@@ -844,18 +1315,92 @@ pub fn attachment_assemble(
     drop(out);
 
     std::fs::rename(&staging, &final_path).map_err(|e| format!("重命名附件失败: {e}"))?;
+    // 组装完成时尚未完成整文件 SHA-256 校验，先清除旧 verified 标记，待校验通过后再显式调用 attachment_mark_verified
+    let _ = std::fs::remove_file(root.join(format!("{fid}.verified")));
     let _ = shred_dir_recursive(&tmp_dir);
     let _ = std::fs::remove_dir(&tmp_dir);
     Ok(total_bytes)
 }
 
+pub fn attachment_mark_verified(app_dir: &std::path::Path, file_id: &str) -> Result<(), String> {
+    use std::io::Write;
+    let fid = validate_file_id(file_id)?;
+    let root = attachments_root(app_dir);
+    let bin = root.join(format!("{fid}.bin"));
+    let meta = std::fs::symlink_metadata(&bin).map_err(|_| "附件尚未组装完成，无法标记已校验".to_string())?;
+    if !meta.file_type().is_file() {
+        return Err("附件路径不是常规文件".into());
+    }
+    let marker = root.join(format!("{fid}.verified"));
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(&marker)
+        .map_err(|e| format!("写入附件校验标记失败: {e}"))?;
+    f.write_all(b"v1").map_err(|e| format!("写入附件校验标记失败: {e}"))?;
+    f.sync_all().map_err(|e| format!("同步附件校验标记失败: {e}"))?;
+    Ok(())
+}
+
 pub fn attachment_info(app_dir: &std::path::Path, file_id: &str) -> Result<AttachmentInfo, String> {
     let fid = validate_file_id(file_id)?;
-    let path = attachments_root(app_dir).join(format!("{fid}.bin"));
-    match std::fs::metadata(&path) {
-        Ok(m) if m.is_file() => Ok(AttachmentInfo { exists: true, size: m.len() }),
-        _ => Ok(AttachmentInfo { exists: false, size: 0 }),
+    let root = attachments_root(app_dir);
+    let path = root.join(format!("{fid}.bin"));
+    let verified = std::fs::symlink_metadata(root.join(format!("{fid}.verified")))
+        .map(|m| m.file_type().is_file())
+        .unwrap_or(false);
+    match std::fs::symlink_metadata(&path) {
+        Ok(m) if m.file_type().is_file() => Ok(AttachmentInfo {
+            exists: true,
+            size: m.len(),
+            verified,
+        }),
+        _ => Ok(AttachmentInfo {
+            exists: false,
+            size: 0,
+            verified: false,
+        }),
     }
+}
+
+pub fn attachment_cleanup_unverified(
+    app_dir: &std::path::Path,
+    keep_storage_ids: &[String],
+) -> Result<u64, String> {
+    let root = attachments_root(app_dir);
+    let meta = match std::fs::symlink_metadata(&root) {
+        Ok(m) if m.file_type().is_dir() => m,
+        _ => return Ok(0),
+    };
+    let _ = meta;
+    let keep: std::collections::HashSet<&str> = keep_storage_ids.iter().map(|s| s.as_str()).collect();
+    let entries = std::fs::read_dir(&root).map_err(|e| format!("读取附件目录失败: {e}"))?;
+    let mut removed = 0u64;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else { continue };
+        let path = entry.path();
+        if name_str.ends_with(".bin.assembling") {
+            if shred_file(&path).is_ok() {
+                removed += 1;
+            }
+        } else if let Some(fid) = name_str.strip_prefix(".tmp_") {
+            if !keep.contains(fid) {
+                let _ = shred_dir_recursive(&path);
+                let _ = std::fs::remove_dir(&path);
+                removed += 1;
+            }
+        } else if let Some(fid) = name_str.strip_suffix(".bin") {
+            let has_marker = root.join(format!("{fid}.verified")).is_file();
+            if !has_marker && !keep.contains(fid) {
+                if shred_file(&path).is_ok() {
+                    removed += 1;
+                }
+            }
+        }
+    }
+    Ok(removed)
 }
 
 pub fn attachment_read_chunk(
@@ -900,60 +1445,135 @@ pub fn attachment_save_to_path(
         return Err("导出文件路径为空".into());
     }
     let src_path = attachments_root(app_dir).join(format!("{fid}.bin"));
+    let dest = std::path::PathBuf::from(&resolved);
+    if is_same_existing_file(&src_path, &dest) {
+        return Err("目标路径不能与内部附件文件相同".into());
+    }
     let mut src = std::fs::File::open(&src_path).map_err(|_| "本地附件文件不存在".to_string())?;
     let expected = src.metadata().map_err(|e| format!("读取附件大小失败: {e}"))?.len();
-    let mut dst = std::fs::OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(true)
-        .open(&resolved)
-        .map_err(|e| format!("无法创建目标文件 ({resolved}): {e}"))?;
-    let mut buf = vec![0u8; STREAM_BUF_BYTES];
-    let mut written: u64 = 0;
-    loop {
-        let n = src.read(&mut buf).map_err(|e| format!("读取附件流失败: {e}"))?;
-        if n == 0 {
-            break;
+    let temp = make_atomic_temp_path(&dest)?;
+    let write_res = (|| -> Result<u64, String> {
+        let mut dst = std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&temp)
+            .map_err(|e| format!("无法创建临时目标文件 ({resolved}): {e}"))?;
+        let mut buf = vec![0u8; STREAM_BUF_BYTES];
+        let mut written: u64 = 0;
+        loop {
+            let n = src.read(&mut buf).map_err(|e| format!("读取附件流失败: {e}"))?;
+            if n == 0 {
+                break;
+            }
+            dst.write_all(&buf[..n]).map_err(|e| format!("写入导出文件失败: {e}"))?;
+            written += n as u64;
         }
-        dst.write_all(&buf[..n]).map_err(|e| format!("写入导出文件失败: {e}"))?;
-        written += n as u64;
+        dst.sync_all().map_err(|e| format!("刷新导出文件失败: {e}"))?;
+        if written != expected {
+            return Err(format!("导出校验失败：预期 {expected} 字节，实际 {written} 字节"));
+        }
+        Ok(written)
+    })();
+    match write_res {
+        Ok(written) => {
+            commit_atomic_temp(&temp, &dest)?;
+            Ok(written)
+        }
+        Err(err) => {
+            let _ = std::fs::remove_file(&temp);
+            Err(err)
+        }
     }
-    dst.sync_all().map_err(|e| format!("刷新导出文件失败: {e}"))?;
-    if written != expected {
-        return Err(format!("导出校验失败：预期 {expected} 字节，实际 {written} 字节"));
-    }
-    Ok(written)
 }
 
 pub fn attachment_delete(app_dir: &std::path::Path, file_id: &str) -> Result<(), String> {
     let fid = validate_file_id(file_id)?;
     let root = attachments_root(app_dir);
-    let bin = root.join(format!("{fid}.bin"));
-    let _ = shred_file(&bin);
+    let mut errs: Vec<String> = Vec::new();
+    for name in [
+        format!("{fid}.bin"),
+        format!("{fid}.verified"),
+        format!("{fid}.bin.assembling"),
+    ] {
+        if let Err(e) = shred_file(&root.join(name)) {
+            errs.push(e);
+        }
+    }
     let tmp_dir = root.join(format!(".tmp_{fid}"));
-    let _ = shred_dir_recursive(&tmp_dir);
-    let _ = std::fs::remove_dir(&tmp_dir);
-    Ok(())
+    if let Err(e) = shred_dir_recursive(&tmp_dir) {
+        errs.push(e);
+    }
+    if let Err(e) = std::fs::remove_dir(&tmp_dir) {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            errs.push(format!("删除暂存目录失败: {e}"));
+        }
+    }
+    if errs.is_empty() {
+        Ok(())
+    } else {
+        Err(errs.join("；"))
+    }
 }
 
-/// 不可逆加密销毁：先覆盖敏感字段、删除全部记录、覆写并删空所有附件，最后执行 secure_delete + VACUUM
+/// 不可逆销毁：覆盖全部表敏感字段 -> 删除记录 -> secure_delete + VACUUM -> 校验 WAL TRUNCATE checkpoint；
+/// 并独立执行不跟随符号链接的附件目录覆写清理，任何阶段错误均汇总上报（P0-06, P0-07）
 pub fn secure_shred_all(conn: &Connection, app_dir: &std::path::Path) -> Result<(), String> {
-    let noise = "0".repeat(4096);
-    conn.execute_batch("PRAGMA secure_delete = ON;").map_err(|e| e.to_string())?;
-    conn.execute("UPDATE identity SET private_key = ?1, pq_keys = ?1, public_key = ''", params![noise])
-        .map_err(|e| e.to_string())?;
-    conn.execute("UPDATE messages SET body = '', blocks = '[]'", [])
-        .map_err(|e| e.to_string())?;
-    conn.execute("UPDATE partial_messages SET received = '{}'", [])
-        .map_err(|e| e.to_string())?;
-    conn.execute("UPDATE settings SET value = ''", [])
-        .map_err(|e| e.to_string())?;
-    wipe_all(conn)?;
-    conn.execute_batch("VACUUM;").map_err(|e| e.to_string())?;
+    let mut errs: Vec<String> = Vec::new();
+
+    // 阶段 1：SQLite 逻辑清零 + secure_delete + VACUUM + WAL TRUNCATE checkpoint 强校验
+    let db_res = (|| -> Result<(), String> {
+        let noise = "0".repeat(4096);
+        conn.execute_batch("PRAGMA secure_delete = ON;").map_err(|e| e.to_string())?;
+        conn.execute("UPDATE identity SET name = '', email = '', private_key = ?1, pq_keys = ?1, public_key = '', fingerprint = ''", params![noise])
+            .map_err(|e| e.to_string())?;
+        conn.execute("UPDATE contacts SET name = '', public_key = NULL, fingerprint = NULL", [])
+            .map_err(|e| e.to_string())?;
+        conn.execute("UPDATE groups SET name = '', creator = '', members = '[]'", [])
+            .map_err(|e| e.to_string())?;
+        conn.execute("UPDATE messages SET body = '', blocks = '[]', sender_fpr = NULL", [])
+            .map_err(|e| e.to_string())?;
+        conn.execute("UPDATE partial_messages SET received = '{}'", [])
+            .map_err(|e| e.to_string())?;
+        conn.execute("UPDATE file_transfers SET payload = '', sender_fpr = ''", [])
+            .map_err(|e| e.to_string())?;
+        conn.execute("UPDATE settings SET value = ''", [])
+            .map_err(|e| e.to_string())?;
+        wipe_all(conn)?;
+        conn.execute_batch("VACUUM;").map_err(|e| e.to_string())?;
+
+        // 显式执行并校验 WAL TRUNCATE checkpoint，避免连接存活期间 -wal 文件继续残留旧明文（P0-06）
+        let (busy, log_frames, checkpointed): (i64, i64, i64) = conn
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE);", [], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .map_err(|e| format!("WAL checkpoint 失败: {e}"))?;
+        if busy != 0 || (log_frames > 0 && checkpointed < log_frames) {
+            return Err(format!(
+                "WAL checkpoint 未完全截断 (busy={busy}, log={log_frames}, checkpointed={checkpointed})"
+            ));
+        }
+        Ok(())
+    })();
+    if let Err(e) = db_res {
+        errs.push(format!("数据库清理阶段失败: {e}"));
+    }
+
+    // 阶段 2：附件目录销毁独立执行，不受 DB 阶段失败影响，且严格禁止跟随符号链接
     let att_root = attachments_root(app_dir);
-    shred_dir_recursive(&att_root)?;
-    let _ = std::fs::remove_dir(&att_root);
-    Ok(())
+    if let Err(e) = shred_dir_recursive(&att_root) {
+        errs.push(format!("附件目录清理阶段失败: {e}"));
+    }
+    if let Err(e) = std::fs::remove_dir(&att_root) {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            errs.push(format!("移除附件根目录失败: {e}"));
+        }
+    }
+
+    if errs.is_empty() {
+        Ok(())
+    } else {
+        Err(errs.join("；"))
+    }
 }
 
 #[cfg(test)]
@@ -1223,6 +1843,110 @@ mod tests {
         assert!(!attachment_info(&dir, fid).unwrap().exists);
         let raw_db = std::fs::read(dir.join("test.db")).unwrap();
         assert!(!raw_db.windows(16).any(|w| w == b"TOP-SECRET-PRIV-"));
+        // P0-06: 在连接仍然打开时检查 WAL 文件同样不可残留任何旧明文
+        let wal_path = dir.join("test.db-wal");
+        if wal_path.exists() {
+            let raw_wal = std::fs::read(&wal_path).unwrap();
+            assert_eq!(raw_wal.len(), 0, "WAL 应被 TRUNCATE 清空");
+            assert!(!raw_wal.windows(16).any(|w| w == b"TOP-SECRET-PRIV-"));
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wal_shred_and_symlink_safety_and_identity_guards() {
+        let dir = std::env::temp_dir().join(format!(
+            "pigeon-hardening-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("mock.db");
+        let conn = open(&db_path).unwrap();
+
+        // P1-01 & P0-04: 空库门禁 + 条件创建阻止覆盖 + 保护 pqKeys 不被清空
+        let gate0 = identity_gate_status(&conn).unwrap();
+        assert!(!gate0.exists);
+        let id = Identity {
+            name: "Alice".into(),
+            email: "a@example.com".into(),
+            public_key: "PUB".into(),
+            private_key: "PRIV-MARKER-987654321".into(),
+            fingerprint: "a".repeat(40),
+            curve: "curve25519".into(),
+            has_passphrase: true,
+            pq_keys: Some("PQ-KEYRING-JSON".into()),
+            revoked_at: None,
+            created_at: 100,
+        };
+        let created = identity_create_if_empty(&conn, &id).unwrap();
+        assert!(!created.workspace_epoch.is_empty());
+        assert!(identity_create_if_empty(&conn, &id).is_err());
+
+        let gate1 = identity_gate_status(&conn).unwrap();
+        assert!(gate1.exists && gate1.has_passphrase);
+        assert_eq!(gate1.workspace_epoch, created.workspace_epoch);
+
+        // P0-02: 拒绝将已有 pq_keys 置空，拒绝过期 workspace_epoch 覆盖
+        assert!(identity_update_guarded(
+            &conn,
+            &Identity { pq_keys: None, ..id.clone() },
+            &created.workspace_epoch
+        ).is_err());
+        assert!(identity_update_guarded(&conn, &id, "stale-epoch").is_err());
+        let updated = identity_update_guarded(
+            &conn,
+            &Identity { name: "Alice2".into(), ..id.clone() },
+            &created.workspace_epoch,
+        )
+        .unwrap();
+        assert_ne!(updated.workspace_epoch, created.workspace_epoch);
+
+        // P0-08: 原子计数增一与清零
+        let r1 = failed_unlock_increment(&conn, 3).unwrap();
+        assert_eq!((r1.count, r1.reached_limit), (1, false));
+        let r2 = failed_unlock_increment(&conn, 3).unwrap();
+        assert_eq!((r2.count, r2.reached_limit), (2, false));
+        let r3 = failed_unlock_increment(&conn, 3).unwrap();
+        assert_eq!((r3.count, r3.reached_limit), (3, true));
+        failed_unlock_reset(&conn).unwrap();
+        assert_eq!(settings_get(&conn, FAILED_UNLOCK_COUNT_KEY).unwrap().as_deref(), Some("0"));
+
+        // P1-10: verified 标记区分已组装未校验与已校验
+        let fid = "fedcba9876543210fedcba9876543210";
+        attachment_put_chunk(&dir, fid, 0, &b64_encode(b"payload")).unwrap();
+        attachment_assemble(&dir, fid, 1).unwrap();
+        assert!(!attachment_info(&dir, fid).unwrap().verified);
+        attachment_mark_verified(&dir, fid).unwrap();
+        assert!(attachment_info(&dir, fid).unwrap().verified);
+
+        // P0-06 & P0-07: WAL 明文标记与目录外符号链接保护
+        let marker = "WAL-UNIQUE-PLAINTEXT-MARKER-20261216";
+        settings_set(&conn, "probe_key", marker).unwrap();
+        let outside_file = dir.join("outside_precious.txt");
+        std::fs::write(&outside_file, "DO-NOT-TOUCH").unwrap();
+        #[cfg(unix)]
+        {
+            let evil_link = attachments_root(&dir).join("escape_link.bin");
+            std::os::unix::fs::symlink(&outside_file, &evil_link).unwrap();
+        }
+
+        secure_shred_all(&conn, &dir).unwrap();
+
+        // 连接仍然打开，检查主库和 WAL 均无明文残留
+        let raw_main = std::fs::read(&db_path).unwrap();
+        assert!(!raw_main.windows(marker.len()).any(|w| w == marker.as_bytes()));
+        let wal_path = dir.join("mock.db-wal");
+        if wal_path.exists() {
+            let raw_wal = std::fs::read(&wal_path).unwrap();
+            assert_eq!(raw_wal.len(), 0);
+            assert!(!raw_wal.windows(marker.len()).any(|w| w == marker.as_bytes()));
+        }
+        // 目录外被符号链接指向的文件必须毫发无损
+        assert_eq!(std::fs::read_to_string(&outside_file).unwrap(), "DO-NOT-TOUCH");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

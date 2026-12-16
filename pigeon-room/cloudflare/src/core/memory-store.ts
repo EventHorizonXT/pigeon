@@ -126,7 +126,12 @@ export class MemoryRoomStore implements RoomStore {
     return this.queue.filter((m) => m.toFpr === toFpr && m.expiresAt >= now).length;
   }
 
-  async queuePush(msg: Omit<QueuedMessage, "id">, maxQueue: number, now: number): Promise<QueuePushResult> {
+  async queuePush(
+    msg: Omit<QueuedMessage, "id">,
+    maxQueue: number,
+    now: number,
+    maxQueueBytes = 16 * 1024 * 1024,
+  ): Promise<QueuePushResult> {
     this.queue = this.queue.filter((m) => m.expiresAt >= now);
     const existing = this.queue.find(
       (m) => m.toFpr === msg.toFpr && m.fromFpr === msg.fromFpr && m.msgId === msg.msgId,
@@ -134,8 +139,11 @@ export class MemoryRoomStore implements RoomStore {
     if (existing) {
       return { ok: true, id: existing.id, duplicate: true };
     }
-    const count = this.queue.filter((m) => m.toFpr === msg.toFpr).length;
-    if (count >= maxQueue) return { ok: false };
+    const mine = this.queue.filter((m) => m.toFpr === msg.toFpr);
+    if (mine.length >= maxQueue) return { ok: false };
+    const incomingBytes = encoder.encode(JSON.stringify(msg.blocks)).byteLength;
+    const currentBytes = mine.reduce((acc, m) => acc + encoder.encode(JSON.stringify(m.blocks)).byteLength, 0);
+    if (currentBytes + incomingBytes > maxQueueBytes) return { ok: false };
     const id = String(++this.seq);
     this.queue.push({ ...msg, id });
     return { ok: true, id };

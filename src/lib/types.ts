@@ -84,14 +84,46 @@ export interface WipeProtectionStatus {
 
 export interface FileTransferState {
   fileId: string;
+  /** 本地隔离存储 ID（按发送者 + fileId 派生，防止跨发送者碰撞，P1-10） */
+  storageId?: string;
   name: string;
   mime: string;
   size: number;
   direction: Direction;
   completedChunks: number;
   totalChunks: number;
+  stage?: "hashing" | "transferring" | "verifying" | "ready" | "error" | "cancelled";
   status: "sending" | "receiving" | "ready" | "error" | "cancelled";
   error?: string | null;
+}
+
+export interface IdentityGateStatus {
+  exists: boolean;
+  hasPassphrase: boolean;
+  workspaceEpoch: string;
+}
+
+export interface IdentityGuardResult {
+  identity: Identity;
+  workspaceEpoch: string;
+}
+
+export interface FailedUnlockResult {
+  count: number;
+  reachedLimit: boolean;
+}
+
+export interface PersistedFileTransfer {
+  storageId: string;
+  fileId: string;
+  senderFpr: string;
+  direction: Direction;
+  contactId: number | null;
+  groupId: string | null;
+  status: string;
+  verified: boolean;
+  payload: string;
+  updatedAt: number;
 }
 
 // ---------- Serverless 单房间端点（Cloudflare Workers / Vercel） ----------

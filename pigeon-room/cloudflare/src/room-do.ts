@@ -268,8 +268,15 @@ export class PigeonRoomDO extends DurableObject<CloudflareRoomEnv> {
 
       if (path === "/api/sync") {
         const fpr = await engine.authenticateToken(extractBearerToken(request));
-        const body = await readJsonBody<{ bundle?: string | null; max_bytes?: number }>(request, maxBodyBytes);
-        const res = await engine.sync(fpr, { bundle: body.bundle, maxBytes: body.max_bytes });
+        const body = await readJsonBody<{ bundle?: string | null; max_bytes?: number; omit_members?: boolean }>(
+          request,
+          maxBodyBytes,
+        );
+        const res = await engine.sync(fpr, {
+          bundle: body.bundle,
+          maxBytes: body.max_bytes,
+          omitMembers: body.omit_members === true,
+        });
         return jsonResponse(res);
       }
 
@@ -370,11 +377,19 @@ export class PigeonRoomDO extends DurableObject<CloudflareRoomEnv> {
               online: res.online,
               queued: res.queued,
               has_more: res.has_more ?? false,
+              page_end_supported: true,
             }),
           );
           for (const m of res.messages ?? []) {
             ws.send(JSON.stringify({ type: "message", ...m }));
           }
+          ws.send(
+            JSON.stringify({
+              type: "page_end",
+              has_more: res.has_more ?? false,
+              count: (res.messages ?? []).length,
+            }),
+          );
           return;
         }
         case "auth": {
@@ -398,11 +413,19 @@ export class PigeonRoomDO extends DurableObject<CloudflareRoomEnv> {
               online: res.online,
               queued: res.queued,
               has_more: res.has_more ?? false,
+              page_end_supported: true,
             }),
           );
           for (const m of res.messages ?? []) {
             ws.send(JSON.stringify({ type: "message", ...m }));
           }
+          ws.send(
+            JSON.stringify({
+              type: "page_end",
+              has_more: res.has_more ?? false,
+              count: (res.messages ?? []).length,
+            }),
+          );
           return;
         }
         case "resume": {
@@ -416,11 +439,19 @@ export class PigeonRoomDO extends DurableObject<CloudflareRoomEnv> {
               online: res.online,
               queued: res.queued,
               has_more: res.has_more ?? false,
+              page_end_supported: true,
             }),
           );
           for (const m of res.messages ?? []) {
             ws.send(JSON.stringify({ type: "message", ...m }));
           }
+          ws.send(
+            JSON.stringify({
+              type: "page_end",
+              has_more: res.has_more ?? false,
+              count: (res.messages ?? []).length,
+            }),
+          );
           return;
         }
         case "send": {
@@ -450,6 +481,7 @@ export class PigeonRoomDO extends DurableObject<CloudflareRoomEnv> {
           const res = await engine.sync(att.fpr, {
             bundle: typeof frame.bundle === "string" ? frame.bundle : null,
             maxBytes: typeof frame.max_bytes === "number" ? frame.max_bytes : undefined,
+            omitMembers: frame.omit_members === true,
           });
           ws.send(
             JSON.stringify({
@@ -457,11 +489,21 @@ export class PigeonRoomDO extends DurableObject<CloudflareRoomEnv> {
               room: res.room,
               online: res.online,
               has_more: res.has_more ?? false,
+              bundle_hash: res.bundle_hash ?? null,
+              ...(res.members_omitted ? { members_omitted: true } : {}),
+              page_end_supported: true,
             }),
           );
           for (const m of res.messages) {
             ws.send(JSON.stringify({ type: "message", ...m }));
           }
+          ws.send(
+            JSON.stringify({
+              type: "page_end",
+              has_more: res.has_more ?? false,
+              count: res.messages.length,
+            }),
+          );
           return;
         }
         case "ack": {

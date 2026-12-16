@@ -189,6 +189,9 @@ function createMockUpstashFetch(): typeof fetch {
           zsets.get(keys[1])?.delete(fpr);
           zsets.delete(keys[2]);
           hashes.delete(keys[3]);
+          zsets.delete(keys[5]);
+          hashes.delete(keys[6]);
+          hashes.delete(keys[7]);
           const sess = sets.get(keys[4]);
           if (sess) {
             for (const h of sess) strings.delete(`${sessionPrefix}${h}`);
@@ -206,98 +209,151 @@ function createMockUpstashFetch(): typeof fetch {
           sets.get(keys[2])!.add(argv[2]);
           return 1;
         }
+        const pruneExpired = (
+          ord: Map<string, number>,
+          data: Map<string, string>,
+          exp: Map<string, number>,
+          dedup: Map<string, string>,
+          meta: Map<string, string>,
+          now: number,
+          limit: number,
+        ): number => {
+          let curBytes = Number(meta.get("__bytes") ?? "0") || 0;
+          const expired = [...exp.entries()]
+            .filter(([, score]) => score < now)
+            .sort((a, b) => a[1] - b[1])
+            .slice(0, limit);
+          for (const [eid] of expired) {
+            ord.delete(eid);
+            exp.delete(eid);
+            data.delete(eid);
+            const mval = meta.get(eid);
+            if (mval) {
+              const sep = mval.indexOf("|");
+              if (sep >= 0) {
+                const esz = Number(mval.slice(0, sep)) || 0;
+                const ededup = mval.slice(sep + 1);
+                curBytes = Math.max(0, curBytes - esz);
+                if (ededup && dedup.get(ededup) === eid) dedup.delete(ededup);
+              }
+              meta.delete(eid);
+            }
+          }
+          meta.set("__bytes", String(curBytes));
+          return curBytes;
+        };
         if (script.includes("TAG:QUEUE_PUSH")) {
           const ord = getZset(keys[0]);
           const data = getHash(keys[1]);
           const seqKey = keys[2];
+          const exp = getZset(keys[3]);
+          const dedup = getHash(keys[4]);
+          const meta = getHash(keys[5]);
+
           const payloadRaw = argv[0];
-          const fromFpr = argv[1];
-          const msgId = argv[2];
-          const maxQueue = Number(argv[3]);
-          const now = Number(argv[4]);
-          let validCount = 0;
-          for (const id of zrangeAsc(keys[0])) {
-            const raw = data.get(id);
-            if (!raw) {
-              ord.delete(id);
-              continue;
+          const dedupField = argv[1];
+          const maxQueue = Number(argv[2]);
+          const now = Number(argv[3]);
+          const expiresAt = Number(argv[5]);
+          const byteSize = Number(argv[6]);
+          const maxQueueBytes = Number(argv[7]);
+
+          let curBytes = pruneExpired(ord, data, exp, dedup, meta, now, 64);
+
+          const existingId = dedup.get(dedupField);
+          if (existingId) {
+            const existingExp = exp.get(existingId) ?? 0;
+            if (existingExp >= now && data.has(existingId)) {
+              return ["dup", existingId];
             }
-            const item = JSON.parse(raw) as { expiresAt: number; from: string; msg_id: string };
-            if (item.expiresAt < now) {
-              ord.delete(id);
-              data.delete(id);
-            } else {
-              validCount += 1;
-              if (item.from === fromFpr && item.msg_id === msgId) return ["dup", id];
-            }
+            dedup.delete(dedupField);
           }
-          if (validCount >= maxQueue) return ["full", ""];
+
+          if (ord.size >= maxQueue || curBytes + byteSize > maxQueueBytes) {
+            return ["full", ""];
+          }
+
           const seq = (counters.get(seqKey) ?? 0) + 1;
           counters.set(seqKey, seq);
           const id = String(seq);
+          curBytes += byteSize;
           ord.set(id, seq);
+          exp.set(id, expiresAt);
           data.set(id, payloadRaw);
+          dedup.set(dedupField, id);
+          meta.set(id, `${byteSize}|${dedupField}`);
+          meta.set("__bytes", String(curBytes));
           return ["ok", id];
         }
         if (script.includes("TAG:QUEUE_PEEK")) {
           const ord = getZset(keys[0]);
           const data = getHash(keys[1]);
+          const exp = getZset(keys[2]);
+          const dedup = getHash(keys[3]);
+          const meta = getHash(keys[4]);
           const now = Number(argv[0]);
           const maxBytes = Number(argv[1]);
+
+          pruneExpired(ord, data, exp, dedup, meta, now, 128);
+          const ids = zrangeAsc(keys[0]).slice(0, 128);
           const out: string[] = [];
           let usedBytes = 0;
           let hasMore = "0";
-          for (const id of zrangeAsc(keys[0])) {
+          let included = 0;
+          for (const id of ids) {
             const raw = data.get(id);
             if (!raw) {
               ord.delete(id);
+              exp.delete(id);
               continue;
             }
-            const item = JSON.parse(raw) as { expiresAt: number };
-            if (item.expiresAt < now) {
-              ord.delete(id);
-              data.delete(id);
-            } else {
-              const sz = raw.length + id.length + 32;
-              if (out.length > 0 && usedBytes + sz > maxBytes) {
-                hasMore = "1";
-                break;
-              }
-              out.push(id, raw);
-              usedBytes += sz;
+            const sz = raw.length + id.length + 32;
+            if (included > 0 && usedBytes + sz > maxBytes) {
+              hasMore = "1";
+              break;
             }
+            out.push(id, raw);
+            usedBytes += sz;
+            included += 1;
           }
+          if (hasMore === "0" && ord.size > included) hasMore = "1";
           return [hasMore, out];
         }
         if (script.includes("TAG:QUEUE_COUNT")) {
           const ord = getZset(keys[0]);
           const data = getHash(keys[1]);
+          const exp = getZset(keys[2]);
+          const dedup = getHash(keys[3]);
+          const meta = getHash(keys[4]);
           const now = Number(argv[0]);
-          let valid = 0;
-          for (const id of zrangeAsc(keys[0])) {
-            const raw = data.get(id);
-            if (!raw) {
-              ord.delete(id);
-              continue;
-            }
-            const item = JSON.parse(raw) as { expiresAt: number };
-            if (item.expiresAt < now) {
-              ord.delete(id);
-              data.delete(id);
-            } else {
-              valid += 1;
-            }
-          }
-          return valid;
+          pruneExpired(ord, data, exp, dedup, meta, now, 128);
+          return ord.size;
         }
         if (script.includes("TAG:QUEUE_ACK")) {
           const ord = zsets.get(keys[0]);
           const data = hashes.get(keys[1]);
+          const exp = zsets.get(keys[2]);
+          const dedup = hashes.get(keys[3]);
+          const meta = hashes.get(keys[4]);
+          let curBytes = Number(meta?.get("__bytes") ?? "0") || 0;
           let removed = 0;
           for (const id of argv) {
             if (ord?.delete(id)) removed += 1;
+            exp?.delete(id);
             data?.delete(id);
+            const mval = meta?.get(id);
+            if (mval) {
+              const sep = mval.indexOf("|");
+              if (sep >= 0) {
+                const esz = Number(mval.slice(0, sep)) || 0;
+                const ededup = mval.slice(sep + 1);
+                curBytes = Math.max(0, curBytes - esz);
+                if (ededup && dedup?.get(ededup) === id) dedup.delete(ededup);
+              }
+              meta?.delete(id);
+            }
           }
+          meta?.set("__bytes", String(curBytes));
           return removed;
         }
         throw new Error(`Unknown Lua script: ${script}`);
@@ -479,7 +535,7 @@ describe("Vercel Serverless Room Handler + UpstashRedisStore", () => {
 
     // 生产环境禁止 ALLOW_MEMORY_STORE=1
     const prodMemHandler = createVercelRoomHandler({
-      env: { ROOM_MODE: "group", VERCEL_ENV: "production", ALLOW_MEMORY_STORE: "1" },
+      env: { ROOM_MODE: "group", ROOM_SECRET: "prod-sec", VERCEL_ENV: "production", ALLOW_MEMORY_STORE: "1" },
     });
     const healthRes = await prodMemHandler(new Request("https://room.vercel.app/health", { method: "GET" }));
     expect(healthRes.status).toBe(200);
@@ -490,7 +546,7 @@ describe("Vercel Serverless Room Handler + UpstashRedisStore", () => {
   });
 
   it("returns 503 storage_not_configured if Redis env vars are missing", async () => {
-    const handler = createVercelRoomHandler({ env: { ROOM_MODE: "group" } });
+    const handler = createVercelRoomHandler({ env: { ROOM_MODE: "group", ROOM_SECRET: "vc-sec" } });
     const res = await handler(new Request("https://room.vercel.app/api/challenge", { method: "POST" }));
     expect(res.status).toBe(503);
     expect((await res.json()).error.code).toBe("storage_not_configured");
@@ -498,7 +554,7 @@ describe("Vercel Serverless Room Handler + UpstashRedisStore", () => {
 
   it("health works even without Redis env vars configured yet", async () => {
     const handler = createVercelRoomHandler({
-      env: { ROOM_MODE: "group", ROOM_NAME: "预检群" },
+      env: { ROOM_MODE: "group", ROOM_NAME: "预检群", ROOM_SECRET: "precheck-sec" },
       store: new MemoryRoomStore(),
     });
     const res = await handler(new Request("https://room.vercel.app/health", { method: "GET" }));

@@ -185,11 +185,37 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
   setTimeout(() => { try { persist(); } catch { /* 忽略 */ } }, 0);
   const delay = <X,>(v: X): Promise<X> => new Promise((r) => setTimeout(() => r(v), 60));
   switch (cmd) {
+    case "identity_gate_status":
+      return delay({
+        exists: !!s.identity,
+        hasPassphrase: !!s.identity?.hasPassphrase,
+        workspaceEpoch: s.settings.get("workspace_epoch_v1") ?? "demo-1",
+      } as unknown as T);
     case "identity_get":
       return delay(s.identity as unknown as T);
     case "identity_save":
       s.identity = { ...(args.identity as unknown as Identity) };
       return delay(s.identity as unknown as T);
+    case "identity_create_if_empty":
+      if (s.identity) throw new Error("本机已存在身份，已阻止覆盖");
+      s.identity = { ...(args.identity as unknown as Identity) };
+      s.settings.set("workspace_epoch_v1", `demo-${Date.now()}`);
+      return delay({ identity: s.identity, workspaceEpoch: s.settings.get("workspace_epoch_v1")! } as unknown as T);
+    case "identity_update_guarded":
+      s.identity = { ...(args.identity as unknown as Identity) };
+      s.settings.set("workspace_epoch_v1", `demo-${Date.now()}`);
+      return delay({ identity: s.identity, workspaceEpoch: s.settings.get("workspace_epoch_v1")! } as unknown as T);
+    case "failed_unlock_increment": {
+      const next = Number(s.settings.get("failed_unlock_count") ?? "0") + 1;
+      s.settings.set("failed_unlock_count", String(next));
+      const limit = Number(args.limit ?? 0);
+      return delay({ count: next, reachedLimit: limit > 0 && next >= limit } as unknown as T);
+    }
+    case "failed_unlock_reset":
+      s.settings.set("failed_unlock_count", "0");
+      return delay(null as unknown as T);
+    case "file_transfer_list":
+      return delay([] as unknown as T);
     case "contacts_list":
       return delay(s.contacts.map((c) => ({ ...c })) as unknown as T);
     case "contact_add": {

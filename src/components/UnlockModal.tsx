@@ -4,12 +4,12 @@ import { useStore } from "../lib/store";
 import { Icon, PigeonIcon } from "./common";
 
 export default function UnlockModal() {
-  const { identity, unlock } = useStore();
+  const { gateHasPassphrase, unlock } = useStore();
   const [pass, setPass] = useState("");
   const [showPass, setShowPass] = useState(false);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
-  const needsPassphrase = identity?.hasPassphrase !== false;
+  const needsPassphrase = gateHasPassphrase !== false;
 
   async function submit() {
     if (busy || (needsPassphrase && !pass)) return;
@@ -57,8 +57,8 @@ export default function UnlockModal() {
               type="button"
               className="password-toggle"
               aria-label={showPass ? "隐藏口令" : "显示口令"}
+              aria-pressed={showPass}
               onClick={() => setShowPass((v) => !v)}
-              tabIndex={-1}
             >
               <Icon name={showPass ? "eyeOff" : "eye"} size={17} />
             </button>

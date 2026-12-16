@@ -67,6 +67,8 @@ pub enum ClientFrame {
     /// 在线状态查询
     Presence { fprs: Vec<String> },
     KeyLookup { fingerprint: String },
+    /// P0-11: 显式确认离线队列消息已本地可靠落库，服务端据此删除队列行
+    Ack { ids: Vec<i64> },
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -77,7 +79,15 @@ pub enum ServerFrame {
     AuthOk { token: String, queued: usize },
     Error { code: String, message: String },
     SentAck { msg_id: String, to: String, queued: bool },
-    Message { from: String, group_id: Option<String>, msg_id: String, blocks: Vec<String> },
+    Message {
+        from: String,
+        group_id: Option<String>,
+        msg_id: String,
+        blocks: Vec<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        queue_id: Option<i64>,
+    },
+    AckOk { deleted: usize },
     GroupState { group_id: String, name: String, creator: String, members: Vec<String> },
     Presence { online: Vec<String> },
     Key { fingerprint: String, public_key: Option<String>, #[serde(skip_serializing_if = "Option::is_none")] bundle: Option<String> },
@@ -91,9 +101,12 @@ pub enum Verifier {
     AcceptAll,
 }
 
-// ---------- 会话路由 ----------
+// ---------- 会话路由（P0-11: 有界通道背压，写满自动转离线持久化队列） ----------
 
-type Sink = mpsc::UnboundedSender<Outbound>;
+const OUTBOUND_CHANNEL_CAP: usize = 256;
+const QUEUE_PAGE_SIZE: usize = 64;
+
+type Sink = mpsc::Sender<Outbound>;
 
 #[derive(Debug, Clone)]
 pub enum Outbound {
@@ -138,7 +151,7 @@ impl AppState {
         if let Some(sinks) = sessions.get(fpr) {
             let mut delivered = false;
             for s in sinks {
-                if s.send(out.clone()).is_ok() {
+                if s.try_send(out.clone()).is_ok() {
                     delivered = true;
                 }
             }
@@ -336,6 +349,7 @@ pub fn handle_frame(state: &AppState, ctx: &mut ConnCtx, raw: &str, sink: &Sink)
                     group_id: group_members.as_ref().map(|_| to_norm.clone()),
                     msg_id: msg_id.clone(),
                     blocks: blocks.clone(),
+                    queue_id: None,
                 };
                 if !state.route(recipient, Outbound::Frame(msg)) {
                     // 离线 → 入队
@@ -501,6 +515,24 @@ pub fn handle_frame(state: &AppState, ctx: &mut ConnCtx, raw: &str, sink: &Sink)
                 Err(e) => FrameOutcome::Reply(err("internal", e)),
             }
         }
+        ClientFrame::Ack { ids } => {
+            let Some(from) = ctx.authed_fpr.clone() else {
+                return FrameOutcome::Reply(err("not_authed", "请先认证"));
+            };
+            let (deleted, remaining) = {
+                let db = state.0.db.lock().unwrap();
+                match db.queue_ack(&from, &ids) {
+                    Ok(d) => (d, db.queue_count(&from).unwrap_or(0)),
+                    Err(e) => return FrameOutcome::Reply(err("internal", e)),
+                }
+            };
+            let reply = ServerFrame::AckOk { deleted };
+            if deleted > 0 && remaining > 0 {
+                FrameOutcome::ReplyWithFlush(reply)
+            } else {
+                FrameOutcome::Reply(reply)
+            }
+        }
     }
 }
 
@@ -540,24 +572,28 @@ fn mark_authed(state: &AppState, ctx: &mut ConnCtx, fpr: &str, sink: &Sink) -> u
     queued
 }
 
-/// 认证完成后冲刷离线队列（在发送 AuthOk 之后调用）
-pub fn flush_queue(state: &AppState, fpr: &str, sink: &Sink) {
-    let drained = {
+/// P0-11: 分页读取并背压投递离线消息（不删除；等待客户端显式 Ack 后才删除，连接中断绝不丢消息）
+pub async fn flush_queue(state: &AppState, fpr: &str, sink: &Sink) -> bool {
+    let peeked = {
         let db = state.0.db.lock().unwrap();
-        db.queue_drain(fpr)
+        db.queue_peek(fpr, QUEUE_PAGE_SIZE)
     };
-    if let Ok(messages) = drained {
-        for (from, group_id, msg_id, blocks_json) in messages {
+    if let Ok(messages) = peeked {
+        for (queue_id, from, group_id, msg_id, blocks_json) in messages {
             let blocks: Vec<String> = serde_json::from_str(&blocks_json).unwrap_or_default();
             let frame = ServerFrame::Message {
-                from: from.clone(),
+                from,
                 group_id,
                 msg_id,
                 blocks,
+                queue_id: Some(queue_id),
             };
-            let _ = sink.send(Outbound::Frame(frame));
+            if sink.send(Outbound::Frame(frame)).await.is_err() {
+                return false;
+            }
         }
     }
+    true
 }
 
 // ---------- HTTP/WS 服务 ----------
@@ -629,7 +665,7 @@ async fn handle_socket(
     use futures_util::{SinkExt, StreamExt};
 
     let (mut sink, mut stream) = socket.split();
-    let (tx, mut rx) = mpsc::unbounded_channel::<Outbound>();
+    let (tx, mut rx) = mpsc::channel::<Outbound>(OUTBOUND_CHANNEL_CAP);
 
     let nonce = state.new_nonce();
     let mut ctx = ConnCtx {
@@ -642,9 +678,9 @@ async fn handle_socket(
         server_name: state.0.config.server_name.clone(),
         nonce,
     };
-    let _ = tx.send(Outbound::Frame(hello));
+    let _ = tx.send(Outbound::Frame(hello)).await;
 
-    // 写任务
+    // 写任务：写入失败立即结束并释放 rx，促使读循环感知连接断开
     let writer = tokio::spawn(async move {
         while let Some(out) = rx.recv().await {
             let msg = match out {
@@ -668,7 +704,7 @@ async fn handle_socket(
         tick.tick().await; // 首个立即返回，跳过
         loop {
             tick.tick().await;
-            if keepalive_tx.send(Outbound::Ping).is_err() {
+            if keepalive_tx.send(Outbound::Ping).await.is_err() {
                 break;
             }
         }
@@ -680,23 +716,33 @@ async fn handle_socket(
             Message::Text(text) => {
                 match handle_frame(&state, &mut ctx, text.as_str(), &tx) {
                     FrameOutcome::Reply(f) => {
-                        let _ = tx.send(Outbound::Frame(f));
+                        if tx.send(Outbound::Frame(f)).await.is_err() {
+                            break;
+                        }
                     }
                     FrameOutcome::ReplyWithFlush(f) => {
                         let fpr = ctx.authed_fpr.clone();
-                        let _ = tx.send(Outbound::Frame(f));
+                        if tx.send(Outbound::Frame(f)).await.is_err() {
+                            break;
+                        }
                         if let Some(fpr) = fpr {
-                            flush_queue(&state, &fpr, &tx);
+                            if !flush_queue(&state, &fpr, &tx).await {
+                                break;
+                            }
                         }
                     }
                     FrameOutcome::None => {}
                 }
             }
             Message::Ping(payload) => {
-                let _ = tx.send(Outbound::Pong(payload.to_vec()));
+                if tx.send(Outbound::Pong(payload.to_vec())).await.is_err() {
+                    break;
+                }
             }
             Message::Binary(_) => {
-                let _ = tx.send(Outbound::Frame(err("bad_frame", "仅支持 JSON 文本帧")));
+                if tx.send(Outbound::Frame(err("bad_frame", "仅支持 JSON 文本帧"))).await.is_err() {
+                    break;
+                }
             }
             Message::Close(_) => break,
             _ => {}

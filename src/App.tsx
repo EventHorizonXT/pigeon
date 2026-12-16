@@ -76,15 +76,36 @@ function MainArea({ onJoin, onAddContact }: { onJoin: () => void; onAddContact: 
 type Panel = "add" | "group" | "server" | "deploy" | { join: Partial<ParsedRoomInvite> } | null;
 
 function AppInner() {
-  const { ready, identity, unlocked, view, setView } = useStore();
+  const { ready, initState, initError, retryInit, hasIdentity, unlocked, view, setView } = useStore();
   const [panel, setPanel] = useState<Panel>(null);
   const close = () => setPanel(null);
   const join = () => setPanel({ join: {} });
   const add = () => setPanel("add");
   const server = () => setPanel("server");
 
-  if (!ready) return <div className="landing items-center justify-center text-muted" role="status">正在打开密鸽…</div>;
-  if (!identity) return <Onboarding />;
+  if (!ready || initState === "loading") {
+    return <div className="landing items-center justify-center text-muted" role="status">正在打开密鸽…</div>;
+  }
+  if (initState === "error") {
+    return (
+      <main className="landing items-center justify-center" aria-label="本机存储读取异常">
+        <div className="mx-auto my-auto max-w-md text-center" role="alert">
+          <PigeonIcon />
+          <h1>无法读取本机身份存储</h1>
+          <p className="prose-copy mt-2">
+            本机数据库暂时不可访问，为防止误覆盖已有身份，已暂停进入引导页。
+          </p>
+          {initError && <p className="error mt-3 text-left">{initError}</p>}
+          <div className="mt-6 flex justify-center">
+            <button type="button" className="button primary" onClick={retryInit}>
+              <Icon name="refresh" size={16} />重新读取
+            </button>
+          </div>
+        </div>
+      </main>
+    );
+  }
+  if (!hasIdentity) return <Onboarding />;
   if (!unlocked) return <UnlockModal />;
 
   return (

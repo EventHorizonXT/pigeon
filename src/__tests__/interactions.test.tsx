@@ -124,29 +124,27 @@ describe("密鸽交互", () => {
     expect(close).toHaveBeenCalledOnce();
   });
 
-  it("锁屏门禁页不暴露昵称、邮箱与指纹，并提交解锁口令", async () => {
+  it("锁屏门禁页不暴露昵称、邮箱与指纹（identity 为空时仅凭 gateHasPassphrase 工作），支持键盘切换明文并提交解锁", async () => {
     const unlock = vi.fn().mockResolvedValue(undefined);
     mockStore({
-      identity: {
-        name: "机密代号九号",
-        email: "secret9@example.com",
-        fingerprint: "deadbeef".repeat(5),
-        hasPassphrase: true,
-      },
+      identity: null,
+      gateHasPassphrase: true,
       unlock,
     });
     const { container } = render(<UnlockModal />);
     expect(container.textContent).toContain("密鸽已锁定");
-    expect(container.textContent).not.toContain("机密代号九号");
-    expect(container.textContent).not.toContain("secret9@example.com");
-    expect(container.textContent).not.toContain("DEADBEEF");
+    const toggleBtn = screen.getByRole("button", { name: "显示口令" });
+    expect(toggleBtn.getAttribute("tabindex")).not.toBe("-1");
+    expect(toggleBtn.getAttribute("aria-pressed")).toBe("false");
+    fireEvent.click(toggleBtn);
+    expect(screen.getByRole("button", { name: "隐藏口令" }).getAttribute("aria-pressed")).toBe("true");
     const input = screen.getByLabelText("访问口令");
     fireEvent.change(input, { target: { value: "my-secret-pass" } });
     fireEvent.click(screen.getByRole("button", { name: "解锁" }));
     await waitFor(() => expect(unlock).toHaveBeenCalledWith("my-secret-pass"));
   });
 
-  it("首次创建身份强制至少 6 位访问口令，导入页支持本地文件选择", async () => {
+  it("首次创建身份强制至少 6 位访问口令，导入页支持本地文件选择且隐藏原生 file 焦点陷阱", async () => {
     const createIdentity = vi.fn().mockResolvedValue(undefined);
     const importIdentityFlow = vi.fn().mockResolvedValue(undefined);
     mockStore({ createIdentity, importIdentityFlow });
@@ -169,8 +167,10 @@ describe("密鸽交互", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "导入已有身份" }));
     const fileInput = screen.getByLabelText("选择密钥或备份文件") as HTMLInputElement;
-    const backupFile = new File(['{"kind":"pigeon-full-backup"}'], "backup.pigeon.json", { type: "application/json" });
-    Object.defineProperty(backupFile, "text", { value: () => Promise.resolve('{"kind":"pigeon-full-backup"}') });
+    expect(fileInput.hidden).toBe(true);
+    const jsonBytes = new TextEncoder().encode('{"kind":"pigeon-full-backup"}');
+    const backupFile = new File([jsonBytes], "backup.pigeon.json", { type: "application/json" });
+    Object.defineProperty(backupFile, "arrayBuffer", { value: () => Promise.resolve(jsonBytes.buffer) });
     fireEvent.change(fileInput, { target: { files: [backupFile] } });
     expect(await screen.findByText(/已载入文件：backup\.pigeon\.json/)).toBeTruthy();
   });
@@ -243,6 +243,8 @@ describe("密鸽交互", () => {
     mockStore({
       toast,
       cancelFileTransfer,
+      saveAttachmentFile: saveBinaryAttachment,
+      loadAttachmentPreviewUrl: loadAttachmentBlobUrl,
       fileTransfers: {
         "0123456789abcdef0123456789abcdef": {
           fileId: "0123456789abcdef0123456789abcdef",
@@ -252,6 +254,7 @@ describe("密鸽交互", () => {
           direction: "out",
           completedChunks: 6,
           totalChunks: 12,
+          stage: "transferring",
           status: "sending",
         },
       },
@@ -274,12 +277,17 @@ describe("密鸽交互", () => {
     expect(container.textContent).toContain("6/12 · 50%");
     expect(container.textContent).toContain("请查收");
     expect(container.textContent).not.toContain("__PIGEON_ATTACHMENT_V1__");
+    // P2-02: 进度条必须提供语义化 progressbar role 与 aria-valuenow
+    const bar = screen.getByRole("progressbar");
+    expect(bar.getAttribute("aria-valuenow")).toBe("50");
     fireEvent.click(screen.getByRole("button", { name: "取消" }));
     expect(cancelFileTransfer).toHaveBeenCalledWith("0123456789abcdef0123456789abcdef");
 
     mockStore({
       toast,
       cancelFileTransfer,
+      saveAttachmentFile: saveBinaryAttachment,
+      loadAttachmentPreviewUrl: loadAttachmentBlobUrl,
       fileTransfers: {
         "0123456789abcdef0123456789abcdef": {
           fileId: "0123456789abcdef0123456789abcdef",
@@ -289,6 +297,7 @@ describe("密鸽交互", () => {
           direction: "out",
           completedChunks: 12,
           totalChunks: 12,
+          stage: "ready",
           status: "ready",
         },
       },

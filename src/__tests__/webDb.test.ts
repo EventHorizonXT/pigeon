@@ -57,6 +57,7 @@ function installMockIndexedDB() {
                 return {
                   get: (k: unknown) => makeReq(() => st.data.get(k)),
                   getAll: () => makeReq(() => [...st.data.values()]),
+                  getAllKeys: () => makeReq(() => [...st.data.keys()]),
                   put: (v: Record<string, unknown>, k?: unknown) =>
                     makeReq(() => {
                       const key = st.keyPath ? v[st.keyPath] : k;
@@ -189,8 +190,10 @@ describe("Web/PWA IndexedDB 持久化存储（P0-1 & P1-13）", () => {
     const size = await webDbInvoke<number>("attachment_assemble", { fileId: fid, totalChunks: 2 });
     expect(size).toBe(13);
 
-    const info = await webDbInvoke<{ exists: boolean; size: number }>("attachment_info", { fileId: fid });
-    expect(info).toEqual({ exists: true, size: 13 });
+    const info = await webDbInvoke<{ exists: boolean; size: number; verified: boolean }>("attachment_info", { fileId: fid });
+    expect(info).toEqual({ exists: true, size: 13, verified: false });
+    await webDbInvoke("attachment_mark_verified", { fileId: fid });
+    expect(await webDbInvoke("attachment_info", { fileId: fid })).toEqual({ exists: true, size: 13, verified: true });
 
     // 跨分片边界读取（offset=6, length=5 -> [7, 8, 9, 10, 11]）
     const slice = await webDbInvoke<{ dataB64: string; totalSize: number; eof: boolean }>("attachment_read_chunk", {
@@ -203,8 +206,14 @@ describe("Web/PWA IndexedDB 持久化存储（P0-1 & P1-13）", () => {
     const decoded = Uint8Array.from(atob(slice.dataB64), (c) => c.charCodeAt(0));
     expect([...decoded]).toEqual([7, 8, 9, 10, 11]);
 
+    // P1-07: 未组装的分片通过 attachment_delete 按前缀彻底清除
+    const orphanFid = "11111111111111111111111111111111";
+    await webDbInvoke("attachment_put_chunk", { fileId: orphanFid, index: 0, dataB64: enc(p0) });
+    await webDbInvoke("attachment_delete", { fileId: orphanFid });
+    await expect(webDbInvoke("attachment_assemble", { fileId: orphanFid, totalChunks: 1 })).rejects.toThrow();
+
     // secure_shred_all 彻底擦除附件
     await webDbInvoke("secure_shred_all");
-    expect(await webDbInvoke("attachment_info", { fileId: fid })).toEqual({ exists: false, size: 0 });
+    expect(await webDbInvoke("attachment_info", { fileId: fid })).toEqual({ exists: false, size: 0, verified: false });
   });
 });

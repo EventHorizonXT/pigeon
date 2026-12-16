@@ -24,11 +24,11 @@
 cd pigeon-room/cloudflare
 npm install
 
-# 设置房间加入口令（加密 Secret，不写入代码）
-npx wrangler secret put ROOM_SECRET
-
-# 部署上线（可按房间自定义 --name 与 --var）
+# 部署上线（可按房间自定义 --name 与 --var；未配置 ROOM_SECRET 与 ALLOWED_FPRS 前房间默认拒绝加入）
 npx wrangler deploy --name pigeon-dm-alice --var ROOM_MODE:dm --var "ROOM_NAME:Alice 私聊"
+
+# 为同一个自定义 Worker 名称设置加密加入口令（必须带一致的 --name）
+npx wrangler secret put ROOM_SECRET --name pigeon-dm-alice
 ```
 
 ## 环境变量
@@ -37,8 +37,9 @@ npx wrangler deploy --name pigeon-dm-alice --var ROOM_MODE:dm --var "ROOM_NAME:A
 | --- | --- | --- |
 | `ROOM_MODE` | `dm`（限 2 人自动锁房）或 `group`（群聊） | `dm` |
 | `ROOM_NAME` | 房间显示名 | `密鸽加密房间` |
-| `ROOM_SECRET` | 首次加入口令（通过 Dashboard Secret 或 `wrangler secret put` 设置） | 空（不校验） |
+| `ROOM_SECRET` | 加入口令（通过 Dashboard Secret 或 `wrangler secret put --name <worker>` 设置）；与 `ALLOWED_FPRS` 至少配置一项，否则默认 fail-closed 拒绝开放 | 必填（除非配置 `ALLOWED_FPRS`） |
 | `ALLOWED_FPRS` | 可选，逗号或换行分隔的允许加入的 PGP 指纹白名单（支持 4 位分组空格，非法项拒绝启动） | 空（不限） |
+| `ALLOW_PUBLIC_ROOM` | 仅当确需无口令且无白名单的公开演示房间时设为 `true` | `false`（强制开启访问控制） |
 | `MAX_MEMBERS` | 群聊成员上限（`dm` 强制为 2） | `128` |
 | `QUEUE_TTL_SECS` | 离线密文块保留时间（秒） | `604800`（7 天） |
 | `QUEUE_MAX` | 单人离线队列最大条数 | `500` |

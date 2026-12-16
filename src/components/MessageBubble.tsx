@@ -8,7 +8,7 @@ import {
   type AttachmentDescriptor,
 } from "../lib/fileTransfer";
 import { tauri } from "../lib/db";
-import { loadAttachmentBlobUrl, saveBinaryAttachment } from "../lib/platform";
+import { revokeTrackedPreviewUrl } from "../lib/platform";
 import { CopyButton, Icon, Modal } from "./common";
 
 function CiphertextPanel({ blocks, quickCopy }: { blocks: string[]; quickCopy: boolean }) {
@@ -54,45 +54,71 @@ function AttachmentCard({
   att,
   transfer,
   onCancel,
+  onSaveFile,
+  onLoadPreview,
   toast,
 }: {
   att: AttachmentDescriptor;
   transfer?: FileTransferState;
   onCancel?: (fileId: string) => void;
+  onSaveFile: (storageId: string, name: string, mime: string) => Promise<string | null>;
+  onLoadPreview: (storageId: string, mime: string) => Promise<string | null>;
   toast?: (text: string, kind?: "info" | "success" | "error") => void;
 }) {
   const [diskReady, setDiskReady] = useState(false);
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
   const [lightboxOpen, setLightboxOpen] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [inView, setInView] = useState(() => typeof IntersectionObserver === "undefined");
+  const cardRef = useRef<HTMLDivElement>(null);
+  const storageId = att.storageId ?? att.fileId;
   const isImage = isImageMime(att.mime, att.name);
 
   const inProgress = transfer?.status === "sending" || transfer?.status === "receiving";
   const failed = transfer?.status === "error" || transfer?.status === "cancelled";
   const ready = transfer?.status === "ready" || (!transfer && diskReady);
 
+  // P2-03: 视口懒加载图片缩略图，避免长会话一次性解码全部附件
+  useEffect(() => {
+    if (!isImage || inView || typeof IntersectionObserver === "undefined") return;
+    const node = cardRef.current;
+    if (!node) return;
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((e) => e.isIntersecting)) {
+          setInView(true);
+          observer.disconnect();
+        }
+      },
+      { rootMargin: "200px" },
+    );
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [isImage, inView]);
+
   useEffect(() => {
     if (transfer && transfer.status !== "ready") return;
     let alive = true;
     tauri
-      .attachmentInfo(att.fileId)
+      .attachmentInfo(storageId)
       .then((info) => {
-        if (alive && info.exists) setDiskReady(true);
+        // P1-10: 仅允许已通过整文件 SHA-256 校验的附件显示为可预览/可保存
+        if (alive && info.exists && info.verified !== false) setDiskReady(true);
       })
       .catch(() => {});
     return () => {
       alive = false;
     };
-  }, [att.fileId, transfer?.status]);
+  }, [storageId, transfer?.status]);
 
   useEffect(() => {
-    if (!isImage || !ready) return;
+    if (!isImage || !ready || !inView) return;
     let alive = true;
     let createdUrl: string | null = null;
-    loadAttachmentBlobUrl(att.fileId, att.mime)
+    onLoadPreview(storageId, att.mime)
       .then((url) => {
         if (!alive) {
-          if (url) URL.revokeObjectURL(url);
+          revokeTrackedPreviewUrl(url);
           return;
         }
         createdUrl = url;
@@ -101,15 +127,15 @@ function AttachmentCard({
       .catch(() => {});
     return () => {
       alive = false;
-      if (createdUrl) URL.revokeObjectURL(createdUrl);
+      revokeTrackedPreviewUrl(createdUrl);
     };
-  }, [att.fileId, att.mime, isImage, ready]);
+  }, [storageId, att.mime, isImage, ready, inView, onLoadPreview]);
 
   async function handleSave() {
     if (saving) return;
     setSaving(true);
     try {
-      const saved = await saveBinaryAttachment(att.fileId, att.name, att.mime);
+      const saved = await onSaveFile(storageId, att.name, att.mime);
       if (saved) toast?.(`已保存文件：${saved}`, "success");
     } catch (e) {
       toast?.(`保存文件失败：${e instanceof Error ? e.message : String(e)}`, "error");
@@ -121,9 +147,17 @@ function AttachmentCard({
   const completed = transfer?.completedChunks ?? 0;
   const total = Math.max(1, transfer?.totalChunks ?? att.totalChunks);
   const pct = Math.min(100, Math.round((completed / total) * 100));
+  const stageLabel =
+    transfer?.stage === "hashing"
+      ? "正在计算文件校验和"
+      : transfer?.stage === "verifying"
+        ? "正在组装并校验完整性"
+        : transfer?.status === "sending"
+          ? "端到端加密上传中"
+          : "正在流式接收并加密落盘";
 
   return (
-    <div className="letter attachment-letter">
+    <div className="letter attachment-letter" ref={cardRef}>
       {isImage && previewUrl && (
         <button
           type="button"
@@ -160,7 +194,7 @@ function AttachmentCard({
             {saving ? "保存中…" : "保存文件"}
           </button>
         )}
-        {transfer?.status === "sending" && onCancel && (
+        {inProgress && onCancel && (
           <button
             type="button"
             className="quiet-action shrink-0 text-clay"
@@ -173,11 +207,18 @@ function AttachmentCard({
 
       {inProgress && (
         <div className="attachment-progress-wrap" role="status" aria-live="polite">
-          <div className="attachment-progress">
+          <div
+            className="attachment-progress"
+            role="progressbar"
+            aria-label={stageLabel}
+            aria-valuemin={0}
+            aria-valuemax={100}
+            aria-valuenow={pct}
+          >
             <div className="attachment-progress-bar" style={{ width: `${pct}%` }} />
           </div>
           <div className="mt-1 flex items-center justify-between text-[11px] text-muted">
-            <span>{transfer.status === "sending" ? "端到端加密上传中" : "正在流式接收并校验分片"}</span>
+            <span>{stageLabel}</span>
             <span className="font-mono">{completed}/{total} · {pct}%</span>
           </div>
         </div>
@@ -228,12 +269,15 @@ const delivery: Record<Message["status"], { label: string; title: string; icon: 
 };
 
 export default function MessageBubble({ message, sender }: { message: Message; sender?: string | null }) {
-  const { retryMessage, toast, fileTransfers, cancelFileTransfer } = useStore();
+  const { retryMessage, toast, fileTransfers, cancelFileTransfer, saveAttachmentFile, loadAttachmentPreviewUrl } = useStore();
   const [retrying, setRetrying] = useState(false);
   const outgoing = message.direction === "out";
   const att = parseAttachmentMessage(message.body);
+  const transfer = att ? fileTransfers?.[att.fileId] : undefined;
   const status = att && message.status === "local"
-    ? { label: "已导出密文文件", title: "已生成离线 .pigeon-file 密文文件，可通过任意渠道发给对方", icon: "lock" }
+    ? transfer?.status === "sending"
+      ? { label: "正在生成密文文件…", title: "正在流式加密并导出离线 .pigeon-file 文件", icon: "refresh" }
+      : { label: "已导出密文文件", title: "已生成离线 .pigeon-file 密文文件，可通过任意渠道发给对方", icon: "lock" }
     : (delivery[message.status] ?? delivery.local);
   const canRetry = !att && outgoing && (message.status === "failed" || message.status === "partial") && message.blocks.length > 0;
 
@@ -255,8 +299,10 @@ export default function MessageBubble({ message, sender }: { message: Message; s
       {att ? (
         <AttachmentCard
           att={att}
-          transfer={fileTransfers?.[att.fileId]}
+          transfer={transfer}
           onCancel={cancelFileTransfer}
+          onSaveFile={saveAttachmentFile}
+          onLoadPreview={loadAttachmentPreviewUrl}
           toast={toast}
         />
       ) : (

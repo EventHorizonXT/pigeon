@@ -50,6 +50,18 @@ export function parseRoomConfig(env: RoomEnvVars): RoomConfig {
     allowedFprs = parsed;
   }
 
+  const allowPublicRaw = (env.ALLOW_PUBLIC_ROOM ?? "").trim().toLowerCase();
+  const allowPublicRoom = allowPublicRaw === "true" || allowPublicRaw === "1";
+
+  // P1-22: 默认 fail-closed —— 必须至少配置 ROOM_SECRET 或 ALLOWED_FPRS，除非显式声明 ALLOW_PUBLIC_ROOM=true
+  if (roomSecret === null && allowedFprs === null && !allowPublicRoom) {
+    throw new RoomError(
+      "bad_config",
+      "房间未配置访问控制：请至少设置 ROOM_SECRET 或 ALLOWED_FPRS（若确需公开开放请显式设置 ALLOW_PUBLIC_ROOM=true）",
+      500,
+    );
+  }
+
   const maxMembers =
     mode === "dm" ? 2 : parsePositiveInt(env.MAX_MEMBERS, 128, 2, 256);
 
@@ -59,9 +71,16 @@ export function parseRoomConfig(env: RoomEnvVars): RoomConfig {
     roomSecret,
     roomId,
     allowedFprs,
+    allowPublicRoom,
     maxMembers,
     queueTtlSecs: parsePositiveInt(env.QUEUE_TTL_SECS, 7 * 24 * 3600, 60, 30 * 24 * 3600),
     queueMax: parsePositiveInt(env.QUEUE_MAX, 500, 10, 5000),
+    maxQueueBytesPerRecipient: parsePositiveInt(
+      env.MAX_QUEUE_BYTES_PER_RECIPIENT,
+      16 * 1024 * 1024,
+      65536,
+      64 * 1024 * 1024,
+    ),
     // 默认容量覆盖 128 人群 PQ 密封消息（127 收件人约 230KB）
     maxBlocks: parsePositiveInt(env.MAX_BLOCKS, 512, 1, 2048),
     maxBlockBytes: parsePositiveInt(env.MAX_BLOCK_BYTES, 16384, 256, 65536),

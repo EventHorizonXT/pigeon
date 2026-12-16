@@ -4,181 +4,49 @@ import React from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, render, waitFor } from "@testing-library/react";
 import { MemoryRoomStore, RoomEngine, parseRoomConfig } from "../../pigeon-room/core/src/index";
-import type { Contact, Group, Identity, Message, PartialMessage } from "../lib/types";
-import { parseAttachmentMessage } from "../lib/fileTransfer";
+import { deriveLocalStorageId, parseAttachmentMessage } from "../lib/fileTransfer";
+import { LOCAL_ENC_PREFIX, deriveLocalDek, streamDecryptLocalAttachment } from "../lib/localCrypto";
+import { createMockTauriDb } from "./mockTauriDb";
 
-interface MemDb {
-  identity: Identity | null;
-  contacts: Contact[];
-  groups: Group[];
-  messages: Message[];
-  partials: PartialMessage[];
-  settings: Map<string, string>;
-  attChunks: Map<string, Uint8Array>;
-  attFiles: Map<string, Uint8Array>;
-  nextContactId: number;
-  nextMsgId: number;
-}
-
-function makeMemDb(): MemDb {
-  return {
-    identity: null,
-    contacts: [],
-    groups: [],
-    messages: [],
-    partials: [],
-    settings: new Map(),
-    attChunks: new Map(),
-    attFiles: new Map(),
-    nextContactId: 1,
-    nextMsgId: 1,
-  };
-}
-
-let activeDb: MemDb = makeMemDb();
-
-function b64ToU8(raw: string): Uint8Array {
-  if (!raw) return new Uint8Array(0);
-  const bin = atob(raw);
-  const out = new Uint8Array(bin.length);
-  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
-  return out;
-}
-
-function u8ToB64(bytes: Uint8Array): string {
-  let bin = "";
-  for (let i = 0; i < bytes.length; i += 0x8000) {
-    bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
-  }
-  return btoa(bin);
-}
+let activeMock = createMockTauriDb();
 
 vi.mock("@tauri-apps/api/core", () => ({
-  invoke: vi.fn(async (cmd: string, args: Record<string, unknown> = {}) => {
-    const db = activeDb;
-    switch (cmd) {
-      case "identity_get":
-        return db.identity;
-      case "identity_save":
-        db.identity = { ...(args.identity as Identity) };
-        return db.identity;
-      case "contacts_list":
-        return [...db.contacts];
-      case "contact_add": {
-        const c = { ...(args.contact as Contact), id: db.nextContactId++ };
-        db.contacts.push(c);
-        return c;
-      }
-      case "contact_update": {
-        const c = args.contact as Contact;
-        db.contacts = db.contacts.map((x) => (x.id === c.id ? c : x));
-        return c;
-      }
-      case "contact_delete":
-        db.contacts = db.contacts.filter((x) => x.id !== args.id);
-        return null;
-      case "messages_list": {
-        const cid = args.contactId as number | null;
-        return db.messages.filter((m) => (cid === null ? m.contactId === null && m.groupId === null : m.contactId === cid));
-      }
-      case "messages_list_by_group":
-        return db.messages.filter((m) => m.groupId === args.groupId);
-      case "message_add": {
-        const m = { ...(args.message as Message), id: db.nextMsgId++ };
-        db.messages.push(m);
-        return m;
-      }
-      case "message_set_status": {
-        const m = db.messages.find((x) => x.id === args.id);
-        if (m) m.status = args.status as Message["status"];
-        return null;
-      }
-      case "message_exists_by_msg_id":
-        return db.messages.some((m) => m.msgId === args.msgId);
-      case "groups_list":
-        return [...db.groups];
-      case "group_upsert": {
-        const g = args.group as Group;
-        db.groups = [...db.groups.filter((x) => x.id !== g.id), g];
-        return g;
-      }
-      case "group_delete":
-        db.groups = db.groups.filter((x) => x.id !== args.id);
-        return null;
-      case "partial_list":
-        return [...db.partials];
-      case "partial_upsert": {
-        const p = args.partial as PartialMessage;
-        db.partials = [...db.partials.filter((x) => x.msgId !== p.msgId), p];
-        return null;
-      }
-      case "partial_delete":
-        db.partials = db.partials.filter((x) => x.msgId !== args.msgId);
-        return null;
-      case "settings_get":
-        return db.settings.get(String(args.key)) ?? null;
-      case "settings_set":
-        db.settings.set(String(args.key), String(args.value));
-        return null;
-      case "wipe_all":
-      case "secure_shred_all":
-        db.identity = null;
-        db.contacts = [];
-        db.groups = [];
-        db.messages = [];
-        db.partials = [];
-        db.settings.clear();
-        db.attChunks.clear();
-        db.attFiles.clear();
-        return null;
-      case "attachment_put_chunk":
-        db.attChunks.set(`${args.fileId}:${args.index}`, b64ToU8(String(args.dataB64 ?? "")));
-        return null;
-      case "attachment_assemble": {
-        const fid = String(args.fileId);
-        const total = Number(args.totalChunks);
-        const parts: Uint8Array[] = [];
-        let sum = 0;
-        for (let i = 0; i < total; i++) {
-          const p = db.attChunks.get(`${fid}:${i}`);
-          if (!p) throw new Error(`missing chunk ${i}`);
-          parts.push(p);
-          sum += p.byteLength;
-        }
-        const merged = new Uint8Array(sum);
-        let off = 0;
-        for (const p of parts) {
-          merged.set(p, off);
-          off += p.byteLength;
-          db.attChunks.delete(`${fid}:${parts.indexOf(p)}`);
-        }
-        db.attFiles.set(fid, merged);
-        return sum;
-      }
-      case "attachment_info": {
-        const buf = db.attFiles.get(String(args.fileId));
-        return buf ? { exists: true, size: buf.byteLength } : { exists: false, size: 0 };
-      }
-      case "attachment_read_chunk": {
-        const buf = db.attFiles.get(String(args.fileId));
-        if (!buf) throw new Error("not found");
-        const off = Number(args.offset ?? 0);
-        const len = Number(args.length ?? 262144);
-        const slice = buf.subarray(off, Math.min(buf.byteLength, off + len));
-        return { dataB64: u8ToB64(slice), totalSize: buf.byteLength, eof: off + slice.byteLength >= buf.byteLength };
-      }
-      case "attachment_delete":
-        db.attFiles.delete(String(args.fileId));
-        return null;
-      default:
-        throw new Error(`Unexpected invoke: ${cmd}`);
-    }
-  }),
+  invoke: vi.fn(async (cmd: string, args: Record<string, unknown> = {}) => activeMock.invoke(cmd, args)),
 }));
 
 import { StoreProvider, useStore } from "../lib/store";
 import * as pgp from "../lib/pgp";
-import { buildSignedBundle, createKeyring } from "../lib/bundle";
+import { buildSignedBundle, createKeyring, unb64 } from "../lib/bundle";
+
+async function readDecryptedMockAttachment(
+  dbObj: ReturnType<typeof createMockTauriDb>["db"],
+  storageId: string,
+  dek: Uint8Array | null,
+): Promise<Uint8Array> {
+  const raw = dbObj.attFiles.get(storageId);
+  if (!raw) throw new Error(`missing attachment ${storageId}`);
+  const parts: Uint8Array[] = [];
+  let total = 0;
+  await streamDecryptLocalAttachment(
+    storageId,
+    dek,
+    async (offset, length) => {
+      const slice = raw.subarray(offset, Math.min(raw.byteLength, offset + length));
+      return { bytes: slice, totalSize: raw.byteLength, eof: offset + slice.byteLength >= raw.byteLength };
+    },
+    (plain) => {
+      parts.push(new Uint8Array(plain));
+      total += plain.byteLength;
+    },
+  );
+  const out = new Uint8Array(total);
+  let pos = 0;
+  for (const p of parts) {
+    out.set(p, pos);
+    pos += p.byteLength;
+  }
+  return out;
+}
 
 function createEngineFetch(engine: RoomEngine): typeof fetch {
   const json = (data: unknown, status = 200) =>
@@ -228,7 +96,7 @@ describe("安全门禁、抹除保护与无限大小加密文件集成", () => {
   afterEach(() => {
     cleanup();
     pgp.lockIdentity();
-    activeDb = makeMemDb();
+    activeMock = createMockTauriDb();
   });
 
   it("启动门禁零预加载，输入备用抹除口令后销毁真实私钥与历史并无缝进入拟真日常模板工作区", async () => {
@@ -260,23 +128,30 @@ describe("安全门禁、抹除保护与无限大小加密文件集成", () => {
       await store.sendMessage(c, "绝密行动代号 ALPHA-7");
     });
     expect(store.contacts).toHaveLength(1);
-    expect(activeDb.messages.some((m) => m.body.includes("ALPHA-7"))).toBe(true);
+    // P1-05: 数据库静态落盘正文已加密，绝不留存明文 "ALPHA-7"，而内存态可正常展示明文
+    expect(activeMock.db.messages[0]?.body.startsWith(LOCAL_ENC_PREFIX)).toBe(true);
+    expect(activeMock.db.messages.some((m) => m.body.includes("ALPHA-7"))).toBe(false);
+    expect(store.messages[String(store.contacts[0].id)]?.[0]?.body).toBe("绝密行动代号 ALPHA-7");
 
-    // 1. 锁定立即清空内存态业务数据
+    // 1. 锁定立即清空内存态业务数据与身份 PII（P1-01）
     act(() => store.lock());
     expect(store.unlocked).toBe(false);
+    expect(store.identity).toBeNull();
+    expect(store.hasIdentity).toBe(true);
     expect(store.contacts).toEqual([]);
     expect(store.messages).toEqual({});
 
-    // 2. 模拟冷启动重新挂载：未解锁前业务数据严格为空（零预加载泄露）
+    // 2. 模拟冷启动重新挂载：未解锁前身份 PII 与业务数据严格为空（零预加载泄露）
     r1.unmount();
     render(<StoreProvider><Probe /></StoreProvider>);
     await waitFor(() => expect(store.ready).toBe(true));
     expect(store.unlocked).toBe(false);
+    expect(store.hasIdentity).toBe(true);
+    expect(store.identity).toBeNull();
     expect(store.contacts).toEqual([]);
     expect(store.messages).toEqual({});
 
-    // 3. 输入备用抹除口令 -> 真实数据不可逆销毁，无缝进入含 3–4 位普通日常联系人的新工作区
+    // 3. 输入备用抹除口令 -> 真实数据不可逆销毁，无缝进入含 3–4 位普通日常联系人（真实 Curve25519 公钥且未核验）的新工作区
     await act(async () => {
       await store.unlock("wipe-pass-999");
     });
@@ -286,8 +161,9 @@ describe("安全门禁、抹除保护与无限大小加密文件集成", () => {
     expect(store.wipeProtection.hasWipePassphrase).toBe(false);
     expect(store.contacts.length).toBeGreaterThanOrEqual(3);
     expect(store.contacts.length).toBeLessThanOrEqual(4);
-    expect(activeDb.messages.some((m) => m.body.includes("ALPHA-7"))).toBe(false);
-    expect(activeDb.contacts.some((c) => c.name === "机密联系人")).toBe(false);
+    expect(store.contacts.every((c) => c.verified === false && (c.publicKey ?? "").includes("BEGIN PGP PUBLIC KEY BLOCK"))).toBe(true);
+    expect(activeMock.db.messages.some((m) => m.body.includes("ALPHA-7"))).toBe(false);
+    expect(activeMock.db.contacts.some((c) => c.name === "机密联系人")).toBe(false);
   });
 
   it("开启连续输错自动抹除（阈值 3 次）后，第 3 次输错立即销毁数据并重置为日常模板", async () => {
@@ -314,11 +190,11 @@ describe("安全门禁、抹除保护与无限大小加密文件集成", () => {
 
     await expect(store.unlock("wrong-1")).rejects.toThrow("再输错 2 次");
     expect(store.unlocked).toBe(false);
-    expect(activeDb.identity?.fingerprint).toBe(realFpr);
+    expect(activeMock.db.identity?.fingerprint).toBe(realFpr);
 
     await expect(store.unlock("wrong-2")).rejects.toThrow("再输错 1 次");
     expect(store.unlocked).toBe(false);
-    expect(activeDb.identity?.fingerprint).toBe(realFpr);
+    expect(activeMock.db.identity?.fingerprint).toBe(realFpr);
 
     // 第 3 次输错自动抹除并切入日常模板工作区
     await act(async () => {
@@ -394,6 +270,7 @@ describe("安全门禁、抹除保护与无限大小加密文件集成", () => {
     for (let i = 0; i < payloadBytes.length; i++) payloadBytes[i] = (i * 19 + (i >> 7)) & 0xff;
 
     let sentFileId = "";
+    let sentStorageId = "";
     await act(async () => {
       const res = await aliceStore.sendFile(
         { contact: bobContact },
@@ -401,16 +278,21 @@ describe("安全门禁、抹除保护与无限大小加密文件集成", () => {
         { caption: "高清架构图" },
       );
       sentFileId = res.fileId;
+      sentStorageId = res.storageId ?? deriveLocalStorageId(aliceStore.identity!.fingerprint, sentFileId);
     });
     expect(aliceStore.fileTransfers[sentFileId]?.status).toBe("ready");
-    expect(activeDb.attFiles.get(sentFileId)?.byteLength).toBe(600_000);
+    // P1-05 & P1-10: 本地附件按发送者命名空间静态加密存储并标记 verified
+    expect(activeMock.db.attVerified.has(sentStorageId)).toBe(true);
+    const aliceRawStored = activeMock.db.attFiles.get(sentStorageId);
+    expect(aliceRawStored).toBeDefined();
+    expect(String.fromCharCode(...aliceRawStored!.subarray(0, 4))).toBe("PGA1");
 
     // 验证 Bob 在房间队列里已收到 manifest + 4 个分片（总计 5 条，因单页 1.5MB 字节分页可能分两页）
     const bobPage1 = await engine.sync(bobJoined.fingerprint);
     expect(bobPage1.messages.length).toBeGreaterThanOrEqual(3);
     expect(bobPage1.has_more).toBe(true);
 
-    // 额外测试离线密文 .pigeon-file：断开房间后发送 300 KB 文件生成离线包
+    // 额外测试离线密文 .pigeon-file：断开房间后发送 300 KB 文件生成新版流式 NDJSON 离线包
     await act(async () => {
       await aliceStore.removeRoomEndpoint(aliceStore.roomEndpoints[0].id, { leaveServer: false });
     });
@@ -418,6 +300,7 @@ describe("安全门禁、抹除保护与无限大小加密文件集成", () => {
     for (let i = 0; i < offlineBytes.length; i++) offlineBytes[i] = (i * 13) & 0xff;
     let offlineFileText = "";
     let offlineFileId = "";
+    const aliceFpr = aliceStore.identity!.fingerprint;
     await act(async () => {
       const offRes = await aliceStore.sendFile(
         { contact: bobContact },
@@ -427,12 +310,12 @@ describe("安全门禁、抹除保护与无限大小加密文件集成", () => {
       offlineFileId = offRes.fileId;
       offlineFileText = await offRes.offlineBlob!.text();
     });
-    expect(offlineFileText).toContain("pigeon-offline-file");
+    expect(offlineFileText).toContain("pigeon-offline-stream");
 
     // 2. 切换至 Bob 端：拉取房间内 600KB 加密文件 + 导入 300KB 离线 .pigeon-file
     aliceUi.unmount();
-    const bobDb = makeMemDb();
-    activeDb = bobDb;
+    const bobMock = createMockTauriDb();
+    activeMock = bobMock;
     pgp.lockIdentity();
 
     let bobStore!: ReturnType<typeof useStore>;
@@ -441,7 +324,7 @@ describe("安全门禁、抹除保护与无限大小加密文件集成", () => {
       return null;
     }
     const { protectKeyring } = await import("../lib/bundle");
-    bobDb.identity = {
+    bobMock.db.identity = {
       name: "Bob",
       email: "bob@example.com",
       publicKey: bobId.publicKey,
@@ -464,12 +347,15 @@ describe("安全门禁、抹除保护与无限大小加密文件集成", () => {
       },
       { timeout: 8000 },
     );
-    const bobFile = bobDb.attFiles.get(sentFileId);
-    expect(bobFile?.byteLength).toBe(600_000);
-    expect(bobFile?.[0]).toBe(payloadBytes[0]);
-    expect(bobFile?.[599_999]).toBe(payloadBytes[599_999]);
+    const bobDek = deriveLocalDek(bobKr);
+    const bobStorageId = deriveLocalStorageId(aliceFpr, sentFileId);
+    expect(bobMock.db.attVerified.has(bobStorageId)).toBe(true);
+    const bobFile = await readDecryptedMockAttachment(bobMock.db, bobStorageId, bobDek);
+    expect(bobFile.byteLength).toBe(600_000);
+    expect(bobFile[0]).toBe(payloadBytes[0]);
+    expect(bobFile[599_999]).toBe(payloadBytes[599_999]);
 
-    // 验证 Bob 会话里只有 1 条干净的附件消息气泡（3 条分片控制帧未污染消息列表）
+    // 验证 Bob 会话里只有 1 条干净的附件消息气泡（分片控制帧未污染消息列表）
     const aliceContactInBob = bobStore.contacts[0];
     const bobMsgs = bobStore.messages[String(aliceContactInBob.id)] ?? [];
     expect(bobMsgs).toHaveLength(1);
@@ -483,8 +369,9 @@ describe("安全门禁、抹除保护与无限大小加密文件集成", () => {
       await bobStore.importOfflineEncryptedFile(offlineFileText, aliceContactInBob.id);
     });
     expect(bobStore.fileTransfers[offlineFileId]?.status).toBe("ready");
-    const bobOffFile = bobDb.attFiles.get(offlineFileId);
-    expect(bobOffFile?.byteLength).toBe(300_000);
-    expect(bobOffFile?.[299_999]).toBe(offlineBytes[299_999]);
+    const bobOffStorageId = deriveLocalStorageId(aliceFpr, offlineFileId);
+    const bobOffFile = await readDecryptedMockAttachment(bobMock.db, bobOffStorageId, bobDek);
+    expect(bobOffFile.byteLength).toBe(300_000);
+    expect(bobOffFile[299_999]).toBe(offlineBytes[299_999]);
   });
 });

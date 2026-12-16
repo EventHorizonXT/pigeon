@@ -4,7 +4,17 @@
 // - 演示数据 mock.ts 仅允许在开发模式显式带 ?demo=1 访问，生产包完全 tree-shake 移除，绝不包含共享演示私钥
 import { invoke } from "@tauri-apps/api/core";
 import { webDbInvoke } from "./webDb";
-import type { Contact, Group, Identity, Message, PartialMessage } from "./types";
+import type {
+  Contact,
+  FailedUnlockResult,
+  Group,
+  Identity,
+  IdentityGateStatus,
+  IdentityGuardResult,
+  Message,
+  PartialMessage,
+  PersistedFileTransfer,
+} from "./types";
 
 export function inTauri(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
@@ -40,8 +50,14 @@ async function call<T>(cmd: string, args?: Record<string, unknown>): Promise<T> 
 }
 
 export const tauri = {
+  identityGateStatus: () => call<IdentityGateStatus>("identity_gate_status"),
   identityGet: () => call<Identity | null>("identity_get"),
   identitySave: (identity: Identity) => call<Identity>("identity_save", { identity }),
+  identityCreateIfEmpty: (identity: Identity) => call<IdentityGuardResult>("identity_create_if_empty", { identity }),
+  identityUpdateGuarded: (identity: Identity, expectedEpoch: string) =>
+    call<IdentityGuardResult>("identity_update_guarded", { identity, expectedEpoch }),
+  failedUnlockIncrement: (limit: number) => call<FailedUnlockResult>("failed_unlock_increment", { limit }),
+  failedUnlockReset: () => call<void>("failed_unlock_reset"),
 
   contactsList: () => call<Contact[]>("contacts_list"),
   contactAdd: (contact: Omit<Contact, "id">) => call<Contact>("contact_add", { contact: { id: 0, ...contact } }),
@@ -52,6 +68,7 @@ export const tauri = {
   messagesListByGroup: (groupId: string) => call<Message[]>("messages_list_by_group", { groupId }),
   messageAdd: (message: Omit<Message, "id">) => call<Message>("message_add", { message: { id: 0, ...message } }),
   messageSetStatus: (id: number, status: Message["status"]) => call<void>("message_set_status", { id, status }),
+  messageDelete: (id: number) => call<void>("message_delete", { id }),
   messageExists: (msgId: string) => call<boolean>("message_exists_by_msg_id", { msgId }),
 
   groupsList: () => call<Group[]>("groups_list"),
@@ -62,6 +79,10 @@ export const tauri = {
   partialUpsert: (partial: PartialMessage) => call<void>("partial_upsert", { partial }),
   partialDelete: (msgId: string) => call<void>("partial_delete", { msgId }),
 
+  fileTransferList: () => call<PersistedFileTransfer[]>("file_transfer_list"),
+  fileTransferUpsert: (transfer: PersistedFileTransfer) => call<void>("file_transfer_upsert", { transfer }),
+  fileTransferDelete: (storageId: string) => call<void>("file_transfer_delete", { storageId }),
+
   settingsGet: (key: string) => call<string | null>("settings_get", { key }),
   settingsSet: (key: string, value: string) => call<void>("settings_set", { key, value }),
 
@@ -69,11 +90,21 @@ export const tauri = {
   secureShredAll: () => call<void>("secure_shred_all"),
   writeTextFile: (path: string, contents: string) => call<void>("write_text_file", { path, contents }),
 
+  exportStreamOpen: (destPath: string) => call<number>("export_stream_open", { destPath }),
+  exportStreamWrite: (handleId: number, dataB64: string) => call<number>("export_stream_write", { handleId, dataB64 }),
+  exportStreamFinish: (handleId: number, expectedBytes?: number) =>
+    call<number>("export_stream_finish", { handleId, expectedBytes: expectedBytes ?? null }),
+  exportStreamAbort: (handleId: number) => call<void>("export_stream_abort", { handleId }),
+
   attachmentPutChunk: (fileId: string, index: number, dataB64: string) =>
     call<void>("attachment_put_chunk", { fileId, index, dataB64 }),
   attachmentAssemble: (fileId: string, totalChunks: number) =>
     call<number>("attachment_assemble", { fileId, totalChunks }),
-  attachmentInfo: (fileId: string) => call<{ exists: boolean; size: number }>("attachment_info", { fileId }),
+  attachmentMarkVerified: (fileId: string) => call<void>("attachment_mark_verified", { fileId }),
+  attachmentCleanupUnverified: (keepStorageIds: string[]) =>
+    call<number>("attachment_cleanup_unverified", { keepStorageIds }),
+  attachmentInfo: (fileId: string) =>
+    call<{ exists: boolean; size: number; verified?: boolean }>("attachment_info", { fileId }),
   attachmentReadChunk: (fileId: string, offset: number, length: number) =>
     call<{ dataB64: string; totalSize: number; eof: boolean }>("attachment_read_chunk", { fileId, offset, length }),
   attachmentSaveToPath: (fileId: string, destPath: string) =>

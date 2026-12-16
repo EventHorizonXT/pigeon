@@ -205,27 +205,58 @@ impl Store {
         Ok(())
     }
 
-    /// 取出并删除某用户全部离线消息（按时间序）
-    pub fn queue_drain(&self, fpr: &str) -> Result<Vec<(String, Option<String>, String, String)>, String> {
+    /// P0-11: 分页查看某用户待投递离线消息（不删除，等待客户端本地可靠落库后显式 ACK 再删）
+    pub fn queue_peek(
+        &self,
+        fpr: &str,
+        limit: usize,
+    ) -> Result<Vec<(i64, String, Option<String>, String, String)>, String> {
+        let cap = limit.clamp(1, 256) as i64;
         let mut stmt = self
             .0
-            .prepare("SELECT id, from_fpr, group_id, msg_id, blocks FROM queue WHERE to_fpr = ?1 AND expires_at >= ?2 ORDER BY id")
+            .prepare(
+                "SELECT id, from_fpr, group_id, msg_id, blocks
+                 FROM queue
+                 WHERE to_fpr = ?1 AND expires_at >= ?2
+                 ORDER BY id ASC
+                 LIMIT ?3",
+            )
             .map_err(|e| e.to_string())?;
         let rows = stmt
-            .query_map(params![fpr, now_ms()], |r| {
-                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?, r.get::<_, String>(3)?, r.get::<_, String>(4)?))
+            .query_map(params![fpr, now_ms(), cap], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                ))
             })
             .map_err(|e| e.to_string())?;
         let mut out = Vec::new();
         for r in rows {
-            let (id, from, group, msg_id, blocks) = r.map_err(|e| e.to_string())?;
-            out.push((from, group, msg_id, blocks));
-            let _ = id;
+            out.push(r.map_err(|e| e.to_string())?);
         }
-        self.0
-            .execute("DELETE FROM queue WHERE to_fpr = ?1", params![fpr])
-            .map_err(|e| e.to_string())?;
         Ok(out)
+    }
+
+    /// P0-11: 仅删除属于该接收者且被客户端显式确认（ACK）的队列项
+    pub fn queue_ack(&self, fpr: &str, ids: &[i64]) -> Result<usize, String> {
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        let tx = self.0.unchecked_transaction().map_err(|e| e.to_string())?;
+        let mut deleted = 0usize;
+        for &id in ids {
+            deleted += tx
+                .execute(
+                    "DELETE FROM queue WHERE to_fpr = ?1 AND id = ?2",
+                    params![fpr, id],
+                )
+                .map_err(|e| e.to_string())?;
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(deleted)
     }
 
     // ---------- 会话令牌 ----------
@@ -294,15 +325,27 @@ mod tests {
     }
 
     #[test]
-    fn queue_push_and_drain() {
+    fn queue_push_peek_and_ack() {
         let s = mem_store();
         s.queue_push("bb", "aa", None, "M1", r#"["b1"]"#, 86400).unwrap();
         s.queue_push("bb", "aa", Some("g_1"), "M2", r#"["b2","b3"]"#, 86400).unwrap();
         assert_eq!(s.queue_count("bb").unwrap(), 2);
-        let drained = s.queue_drain("bb").unwrap();
-        assert_eq!(drained.len(), 2);
-        assert_eq!(drained[0].1, None); // group_id
-        assert_eq!(drained[1].1, Some("g_1".into()));
+
+        // peek 不删除
+        let peeked = s.queue_peek("bb", 10).unwrap();
+        assert_eq!(peeked.len(), 2);
+        assert_eq!(peeked[0].2, None); // group_id
+        assert_eq!(peeked[1].2, Some("g_1".into()));
+        assert_eq!(s.queue_count("bb").unwrap(), 2);
+
+        // 他人不能 ACK 删除 bb 的队列
+        assert_eq!(s.queue_ack("aa", &[peeked[0].0]).unwrap(), 0);
+        assert_eq!(s.queue_count("bb").unwrap(), 2);
+
+        // bb 显式 ACK 逐条删除
+        assert_eq!(s.queue_ack("bb", &[peeked[0].0]).unwrap(), 1);
+        assert_eq!(s.queue_count("bb").unwrap(), 1);
+        assert_eq!(s.queue_ack("bb", &[peeked[1].0]).unwrap(), 1);
         assert_eq!(s.queue_count("bb").unwrap(), 0);
 
         // TTL 过期即被清理

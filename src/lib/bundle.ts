@@ -670,9 +670,50 @@ export async function safetyNumberV2(
 // ---------- PQ 私钥落盘保护（口令 → PBKDF2 → XChaCha20-Poly1305） ----------
 
 const PBKDF2_ITERS = 310_000;
+const MIN_KEYRING_PBKDF2_ITERS = 10_000;
+const MAX_KEYRING_PBKDF2_ITERS = 1_000_000;
+
+/** 区分“本地密钥环数据损坏”与“口令不匹配”（P0-01, P1-28） */
+export class KeyringCorruptedError extends Error {
+  constructor(message = "PQ 密钥数据损坏") {
+    super(message);
+    this.name = "KeyringCorruptedError";
+  }
+}
+
+export function validatePqKeyringStructure(kr: unknown): PqKeyring {
+  if (!kr || typeof kr !== "object") {
+    throw new KeyringCorruptedError("PQ 密钥环结构无效");
+  }
+  const obj = kr as Partial<PqKeyring>;
+  const topFields = ["edSk", "edPk", "mldsaSk", "mldsaPk"] as const;
+  for (const field of topFields) {
+    const v = obj[field];
+    if (typeof v !== "string" || v.length < 16) {
+      throw new KeyringCorruptedError(`PQ 密钥环缺少或损坏字段：${field}`);
+    }
+  }
+  const kem = obj.kem;
+  if (!kem || typeof kem !== "object") {
+    throw new KeyringCorruptedError("PQ 密钥环缺少封装钥组 kem");
+  }
+  for (const f of ["pk", "sk", "xPk", "xSk"] as const) {
+    if (typeof kem[f] !== "string" || kem[f].length < 16) {
+      throw new KeyringCorruptedError(`PQ 密钥环封装钥字段损坏：kem.${f}`);
+    }
+  }
+  if (obj.gen !== undefined && (typeof obj.gen !== "number" || !Number.isInteger(obj.gen) || obj.gen < 1)) {
+    throw new KeyringCorruptedError("PQ 密钥环代次无效");
+  }
+  if (obj.kemRetiringList !== undefined && !Array.isArray(obj.kemRetiringList)) {
+    throw new KeyringCorruptedError("PQ 密钥环历史列表损坏");
+  }
+  return obj as PqKeyring;
+}
 
 /** 口令加密 PQ 私钥环；无口令时返回明文 JSON（调用方需提示风险） */
 export async function protectKeyring(keyring: PqKeyring, passphrase: string): Promise<string> {
+  validatePqKeyringStructure(keyring);
   const json = JSON.stringify(keyring);
   if (!passphrase) return json;
   const salt = randomSeed(16);
@@ -693,17 +734,55 @@ export async function unprotectKeyring(stored: string, passphrase: string): Prom
   try {
     parsed = JSON.parse(stored);
   } catch {
-    throw new Error("PQ 密钥数据损坏");
+    throw new KeyringCorruptedError("PQ 密钥数据损坏");
   }
-  if (!parsed.enc) return parsed as unknown as PqKeyring;
-  if (!passphrase) throw new Error("PQ 私钥受口令保护，请输入口令");
-  const keyMaterial = await pbkdf2Key(passphrase, unb64(parsed.salt!), parsed.iters ?? PBKDF2_ITERS);
+  if (!parsed || typeof parsed !== "object") {
+    throw new KeyringCorruptedError("PQ 密钥数据损坏");
+  }
+  if (!parsed.enc) return validatePqKeyringStructure(parsed);
+  if (parsed.enc !== "PBKDF2-SHA256/XChaCha20-Poly1305") {
+    throw new KeyringCorruptedError("不支持的 PQ 密钥封装算法");
+  }
+  const iters = parsed.iters ?? PBKDF2_ITERS;
+  if (
+    typeof iters !== "number" ||
+    !Number.isInteger(iters) ||
+    iters < MIN_KEYRING_PBKDF2_ITERS ||
+    iters > MAX_KEYRING_PBKDF2_ITERS
+  ) {
+    throw new KeyringCorruptedError("PQ 密钥迭代参数超出安全边界");
+  }
+  if (typeof parsed.salt !== "string" || typeof parsed.nonce !== "string" || typeof parsed.ct !== "string") {
+    throw new KeyringCorruptedError("PQ 密钥封装字段不完整");
+  }
+  let salt: Uint8Array;
+  let nonce: Uint8Array;
+  let ct: Uint8Array;
   try {
-    const plain = aeadDecrypt(keyMaterial, unb64(parsed.nonce!), unb64(parsed.ct!));
-    return JSON.parse(new TextDecoder().decode(plain)) as PqKeyring;
+    salt = unb64(parsed.salt);
+    nonce = unb64(parsed.nonce);
+    ct = unb64(parsed.ct);
+  } catch {
+    throw new KeyringCorruptedError("PQ 密钥 Base64 数据损坏");
+  }
+  if (salt.byteLength < 8 || salt.byteLength > 64 || nonce.byteLength !== 24 || ct.byteLength < 16) {
+    throw new KeyringCorruptedError("PQ 密钥盐值或 nonce 长度非法");
+  }
+  if (!passphrase) throw new Error("PQ 私钥受口令保护，请输入口令");
+  const keyMaterial = await pbkdf2Key(passphrase, salt, iters);
+  let plain: Uint8Array;
+  try {
+    plain = aeadDecrypt(keyMaterial, nonce, ct);
   } catch {
     throw new Error("口令错误，无法解锁 PQ 私钥");
   }
+  let decoded: unknown;
+  try {
+    decoded = JSON.parse(new TextDecoder().decode(plain));
+  } catch {
+    throw new KeyringCorruptedError("PQ 密钥明文 JSON 损坏");
+  }
+  return validatePqKeyringStructure(decoded);
 }
 
 async function pbkdf2Key(passphrase: string, salt: Uint8Array, iters = PBKDF2_ITERS): Promise<Uint8Array> {

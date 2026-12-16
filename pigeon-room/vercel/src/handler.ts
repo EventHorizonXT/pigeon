@@ -234,8 +234,17 @@ export function createVercelRoomHandler(opts: { env?: VercelRoomEnv; store?: Roo
 
       if (route === "sync") {
         const fpr = await engine.authenticateToken(extractBearerToken(request));
-        const body = await readJsonBody<{ bundle?: string | null; max_bytes?: number }>(request, maxBodyBytes);
-        return jsonResponse(await engine.sync(fpr, { bundle: body.bundle, maxBytes: body.max_bytes }));
+        const body = await readJsonBody<{ bundle?: string | null; max_bytes?: number; omit_members?: boolean }>(
+          request,
+          maxBodyBytes,
+        );
+        return jsonResponse(
+          await engine.sync(fpr, {
+            bundle: body.bundle,
+            maxBytes: body.max_bytes,
+            omitMembers: body.omit_members === true,
+          }),
+        );
       }
 
       if (route === "ack") {

@@ -1,19 +1,23 @@
-// 密鸽 PWA Service Worker（v4）：
-// - 仅处理本源 GET 静态资源与页面导航；严格跳过非 GET、/api/*、/health 与带 Authorization 的请求
+// 密鸽 PWA Service Worker（v5）：
+// - 构建时自动注入全部哈希 JS/CSS/HTML 静态产物，首次安装即可离线冷启动（P1-27）
+// - 仅处理本源 GET 静态资源与页面导航；严格跳过非 GET、/api/*、/health、/ws 与带 Authorization 的请求
 // - 导航采用 network-first（防长期滞留旧入口），仅导航失败时回退应用壳
 // - 激活时仅清理 pigeon-pwa-* 前缀的旧缓存，避免误删同源其他应用缓存
 const CACHE_PREFIX = "pigeon-pwa-";
-const CACHE = `${CACHE_PREFIX}v4`;
+const PRECACHE_VERSION = /*__PRECACHE_VERSION__*/"v5";
+const CACHE = `${CACHE_PREFIX}${PRECACHE_VERSION}`;
 const SHELL = [
   "./", "./index.html", "./manifest.webmanifest", "./icons/pigeon.svg",
   "./icons/icon-192.png", "./icons/icon-512.png", "./icons/icon-maskable.png", "./icons/apple-touch-icon.png",
 ];
+const PRECACHE_ASSETS = /*__PRECACHE_ASSETS__*/[];
+const ALL_PRECACHE = Array.from(new Set([...SHELL, ...PRECACHE_ASSETS]));
 
 self.addEventListener("install", (event) => {
   event.waitUntil(
     caches
       .open(CACHE)
-      .then((c) => c.addAll(SHELL))
+      .then((c) => c.addAll(ALL_PRECACHE))
       .then(() => self.skipWaiting()),
   );
 });

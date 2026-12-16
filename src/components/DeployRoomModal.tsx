@@ -60,7 +60,9 @@ export default function DeployRoomModal({ onClose, onJoin }: DeployRoomProps) {
   const name = buildRoomEnvPairs(config).find((item) => item.key === "ROOM_NAME")!.value;
   const envBlock = buildVercelEnvBlock(config);
   const cliSnippet = cloudflareScript(config, name);
-  const deployUrl = cloudflare ? buildCloudflareDeployUrl() : buildVercelDeployUrl({ projectName: workerName });
+  const deployUrl = cloudflare
+    ? buildCloudflareDeployUrl()
+    : buildVercelDeployUrl({ projectName: workerName, restricted: allowedFprs.length > 0 });
 
   async function launchUrl(url: string, label: string) {
     try {

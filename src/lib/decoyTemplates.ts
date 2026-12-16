@@ -158,7 +158,8 @@ export function generateMundaneWorkspaceSeed(rng: () => number = defaultRng): Mu
     return {
       name: tpl.name,
       fingerprint: toHex(randomSeed(20)),
-      verified: tpl.verified,
+      // P1-04: 绝不给未经过当面核验的初始模板联系人打上“已验证”安全印章
+      verified: false,
       createdMinsAgo: oldest + 120 + randomInt(600, rng),
       messages: msgs,
     };

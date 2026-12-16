@@ -16,6 +16,7 @@ export type SqlStorageValueLike = ArrayBuffer | string | number | null;
 export interface SqlCursorLike<T extends Record<string, SqlStorageValueLike> = Record<string, SqlStorageValueLike>> {
   toArray(): T[];
   one(): T;
+  [Symbol.iterator]?(): Iterator<T>;
 }
 
 export interface SqlStorageLike {
@@ -71,6 +72,7 @@ export function migrateRoomSchema(sql: SqlStorageLike): void {
         from_fpr TEXT NOT NULL,
         msg_id TEXT NOT NULL,
         blocks TEXT NOT NULL,
+        byte_size INTEGER NOT NULL DEFAULT 0,
         created_at INTEGER NOT NULL,
         expires_at INTEGER NOT NULL
       );
@@ -78,11 +80,18 @@ export function migrateRoomSchema(sql: SqlStorageLike): void {
       CREATE INDEX IF NOT EXISTS idx_queue_exp ON queue(expires_at);
       CREATE UNIQUE INDEX IF NOT EXISTS idx_queue_dedup ON queue(to_fpr, from_fpr, msg_id);
     `);
-    sql.exec("INSERT INTO _sql_schema_migrations (id, applied_at) VALUES (2, ?)", Date.now());
-  } else if (currentVersion < 2) {
-    sql.exec("ALTER TABLE members ADD COLUMN gen INTEGER NOT NULL DEFAULT 1");
-    sql.exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_queue_dedup ON queue(to_fpr, from_fpr, msg_id)");
-    sql.exec("INSERT INTO _sql_schema_migrations (id, applied_at) VALUES (2, ?)", Date.now());
+    sql.exec("INSERT INTO _sql_schema_migrations (id, applied_at) VALUES (3, ?)", Date.now());
+  } else {
+    if (currentVersion < 2) {
+      sql.exec("ALTER TABLE members ADD COLUMN gen INTEGER NOT NULL DEFAULT 1");
+      sql.exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_queue_dedup ON queue(to_fpr, from_fpr, msg_id)");
+      sql.exec("INSERT INTO _sql_schema_migrations (id, applied_at) VALUES (2, ?)", Date.now());
+    }
+    if (currentVersion < 3) {
+      sql.exec("ALTER TABLE queue ADD COLUMN byte_size INTEGER NOT NULL DEFAULT 0");
+      sql.exec("UPDATE queue SET byte_size = LENGTH(CAST(blocks AS BLOB)) WHERE byte_size = 0");
+      sql.exec("INSERT INTO _sql_schema_migrations (id, applied_at) VALUES (3, ?)", Date.now());
+    }
   }
 }
 
@@ -271,8 +280,13 @@ export class DurableObjectSqliteStore implements RoomStore {
     return Number(row?.cnt ?? 0);
   }
 
-  async queuePush(msg: Omit<QueuedMessage, "id">, maxQueue: number, now: number): Promise<QueuePushResult> {
-    // 单次同步帧完成：清理过期 → 幂等去重 → 容量检查 → 插入，中间无 await
+  async queuePush(
+    msg: Omit<QueuedMessage, "id">,
+    maxQueue: number,
+    now: number,
+    maxQueueBytes = 16 * 1024 * 1024,
+  ): Promise<QueuePushResult> {
+    // 单次同步帧完成：清理过期 → 幂等去重 → 条数与总字节上限检查（P0-12） → 插入，中间无 await
     this.sql.exec("DELETE FROM queue WHERE expires_at < ?", now);
     const dupRows = this.sql
       .exec<{ id: number }>(
@@ -285,20 +299,25 @@ export class DurableObjectSqliteStore implements RoomStore {
     if (dupRows.length > 0) {
       return { ok: true, id: String(dupRows[0].id), duplicate: true };
     }
-    const cntRow = this.sql
-      .exec<{ cnt: number }>(
-        "SELECT COUNT(*) AS cnt FROM queue WHERE to_fpr = ? AND expires_at >= ?",
+    const blocksJson = JSON.stringify(msg.blocks);
+    const byteSize = encoder.encode(blocksJson).byteLength;
+    const statsRow = this.sql
+      .exec<{ cnt: number; total_bytes: number }>(
+        "SELECT COUNT(*) AS cnt, COALESCE(SUM(byte_size), 0) AS total_bytes FROM queue WHERE to_fpr = ? AND expires_at >= ?",
         msg.toFpr,
         now,
       )
       .one();
-    if (Number(cntRow?.cnt ?? 0) >= maxQueue) return { ok: false };
+    if (Number(statsRow?.cnt ?? 0) >= maxQueue) return { ok: false };
+    if (Number(statsRow?.total_bytes ?? 0) + byteSize > maxQueueBytes) return { ok: false };
+
     this.sql.exec(
-      "INSERT INTO queue (to_fpr, from_fpr, msg_id, blocks, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?)",
+      "INSERT INTO queue (to_fpr, from_fpr, msg_id, blocks, byte_size, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
       msg.toFpr,
       msg.fromFpr,
       msg.msgId,
-      JSON.stringify(msg.blocks),
+      blocksJson,
+      byteSize,
       msg.createdAt,
       msg.expiresAt,
     );
@@ -315,23 +334,37 @@ export class DurableObjectSqliteStore implements RoomStore {
 
   async queuePeek(toFpr: string, maxBytes: number, now: number): Promise<QueuePeekResult> {
     this.sql.exec("DELETE FROM queue WHERE expires_at < ?", now);
-    const rows = this.sql
-      .exec<{
-        id: number;
-        from_fpr: string;
-        msg_id: string;
-        blocks: string;
-        created_at: number;
-      }>(
-        "SELECT id, from_fpr, msg_id, blocks, created_at FROM queue WHERE to_fpr = ? AND expires_at >= ? ORDER BY id ASC",
-        toFpr,
-        now,
-      )
-      .toArray();
+    // P0-12: 流式游标按行读取，严禁调用 .toArray() 整表加载到 128 MB DO 堆内存；超出字节预算立即停读
+    const cursor = this.sql.exec<{
+      id: number;
+      from_fpr: string;
+      msg_id: string;
+      blocks: string;
+      byte_size: number;
+      created_at: number;
+    }>(
+      "SELECT id, from_fpr, msg_id, blocks, byte_size, created_at FROM queue WHERE to_fpr = ? AND expires_at >= ? ORDER BY id ASC",
+      toFpr,
+      now,
+    );
+    const iterable: Iterable<{
+      id: number;
+      from_fpr: string;
+      msg_id: string;
+      blocks: string;
+      byte_size: number;
+      created_at: number;
+    }> = typeof cursor[Symbol.iterator] === "function" ? (cursor as Iterable<never>) : cursor.toArray();
+
     const messages: WireMessage[] = [];
     let usedBytes = 0;
     let hasMore = false;
-    for (const r of rows) {
+    for (const r of iterable) {
+      const approxSz = Number(r.byte_size ?? 0) + 128;
+      if (messages.length > 0 && usedBytes + approxSz > maxBytes) {
+        hasMore = true;
+        break;
+      }
       const wire: WireMessage = {
         queue_id: String(r.id),
         from: r.from_fpr,

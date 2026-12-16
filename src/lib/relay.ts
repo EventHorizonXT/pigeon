@@ -6,12 +6,12 @@ export type RelayStatus = "disconnected" | "connecting" | "online";
 
 export interface RelayHandlers {
   onStatus?: (status: RelayStatus, serverName?: string) => void;
-  onMessage?: (from: string, groupId: string | null, msgId: string, blocks: string[]) => void;
+  onMessage?: (from: string, groupId: string | null, msgId: string, blocks: string[], queueId?: number) => void;
   onGroupState?: (g: { groupId: string; name: string; creator: string; members: string[] }) => void;
   onPresence?: (online: string[]) => void;
   onSentAck?: (msgId: string, to: string, queued: boolean) => void;
   onError?: (code: string, message: string) => void;
-  onKey?: (fingerprint: string, publicKey: string | null) => void;
+  onKey?: (fingerprint: string, publicKey: string | null, bundle?: string | null) => void;
 }
 
 export interface RelayIdentitySource {
@@ -34,13 +34,35 @@ export interface WebSocketLike {
   onerror: (() => void) | null;
 }
 
-export function normalizeRelayUrl(input: string): string {
+function isLoopbackHost(hostname: string): boolean {
+  const h = hostname.toLowerCase();
+  return h === "localhost" || h === "127.0.0.1" || h === "::1" || h === "[::1]";
+}
+
+/** 标准化中继地址：默认使用 wss://，非本机回环地址严禁明文 ws://（P1-06） */
+export function normalizeRelayUrl(input: string, opts?: { allowInsecure?: boolean }): string {
   let s = input.trim();
   if (!s) throw new Error("请输入服务器地址");
-  if (/^https:\/\//.test(s)) s = "wss://" + s.slice(8);
-  else if (/^http:\/\//.test(s)) s = "ws://" + s.slice(7);
-  else if (!/^wss?:\/\//.test(s)) s = "ws://" + s;
-  return s.replace(/\/+$/, "");
+  if (/^https:\/\//i.test(s)) s = "wss://" + s.slice(8);
+  else if (/^http:\/\//i.test(s)) s = "ws://" + s.slice(7);
+  else if (!/^wss?:\/\//i.test(s)) {
+    const isLocal = /^(localhost|127\.0\.0\.1|\[::1\])(?::|\/|$)/i.test(s);
+    s = (isLocal ? "ws://" : "wss://") + s;
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(s);
+  } catch {
+    throw new Error("服务器地址格式无效");
+  }
+  if (parsed.protocol !== "wss:" && parsed.protocol !== "ws:") {
+    throw new Error("中继地址必须使用 wss://（本机开发允许 ws://localhost）");
+  }
+  if (parsed.protocol === "ws:" && !isLoopbackHost(parsed.hostname) && !opts?.allowInsecure) {
+    throw new Error("禁止向非本机中继使用明文 ws:// 传输凭据，请改用 wss://");
+  }
+  const pathname = parsed.pathname.replace(/\/+$/, "");
+  return `${parsed.protocol}//${parsed.host}${pathname}`;
 }
 
 type PendingAuth = "none" | "resume" | "auth" | "register";
@@ -52,6 +74,7 @@ export class RelayClient {
   private getToken: () => string | null;
   private setToken: (t: string) => void;
   private socketFactory: (url: string) => WebSocketLike;
+  private usingCustomSocketFactory: boolean;
 
   url = "";
   status: RelayStatus = "disconnected";
@@ -72,6 +95,7 @@ export class RelayClient {
     this.identity = opts.identity;
     this.getToken = opts.getToken;
     this.setToken = opts.setToken;
+    this.usingCustomSocketFactory = Boolean(opts.socketFactory);
     this.socketFactory = opts.socketFactory ?? ((u) => new WebSocket(u) as unknown as WebSocketLike);
   }
 
@@ -84,7 +108,7 @@ export class RelayClient {
   connect(urlInput: string) {
     this.disconnectInternal();
     this.closedByUser = false;
-    this.url = normalizeRelayUrl(urlInput);
+    this.url = normalizeRelayUrl(urlInput, { allowInsecure: this.usingCustomSocketFactory });
     this.openSocket();
   }
 
@@ -178,11 +202,14 @@ export class RelayClient {
         break;
       }
       case "message": {
+        const rawQueueId = frame["queue_id"];
+        const queueId = typeof rawQueueId === "number" && Number.isInteger(rawQueueId) ? rawQueueId : undefined;
         this.handlers.onMessage?.(
           frame["from"] as string,
           (frame["group_id"] as string | null) ?? null,
           frame["msg_id"] as string,
           (frame["blocks"] as string[]) ?? [],
+          queueId,
         );
         break;
       }
@@ -208,10 +235,12 @@ export class RelayClient {
         break;
       }
       case "key": {
-        const fpr = frame["fingerprint"] as string;
+        const fpr = String(frame["fingerprint"] ?? "").trim().toLowerCase();
         const publicKey = (frame["public_key"] as string | null) ?? null;
-        this.keyWaiters.get(fpr)?.(publicKey);
-        this.handlers.onKey?.(fpr, publicKey);
+        const bundle = typeof frame["bundle"] === "string" && frame["bundle"].trim() ? frame["bundle"].trim() : null;
+        // P1-15: 优先返回包含抗量子公钥的 bundle，避免经典中继按指纹添加时静默降级为纯 PGP
+        this.keyWaiters.get(fpr)?.(bundle ?? publicKey);
+        this.handlers.onKey?.(fpr, publicKey, bundle);
         break;
       }
       case "error": {
@@ -293,6 +322,12 @@ export class RelayClient {
   }
 
   // ---------- 认证后的操作 ----------
+
+  /** 显式确认离线队列消息已持久化落库（P0-11：服务端仅在收到 ack 后才删除队列项） */
+  ack(ids: number[]): boolean {
+    if (!ids.length) return true;
+    return this.sendRaw({ type: "ack", ids });
+  }
 
   /** 发送密文块；返回是否已提交（未在线返回 false） */
   send(to: string, msgId: string, blocks: string[]): boolean {

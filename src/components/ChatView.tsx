@@ -214,16 +214,21 @@ export default function ChatView({ contact, group, preferredEndpointId, input, s
     }
 
     const captionDraft = input.trim();
-    if (captionDraft) setInput((draft) => (draft === input ? "" : draft));
 
     setSending(true);
     try {
+      let captionUsed = false;
       for (let i = 0; i < normalFiles.length; i++) {
-        await sendFile(
+        const res = await sendFile(
           { contact, group, preferredEndpointId: endpoint?.id },
           normalFiles[i],
-          { caption: i === 0 && captionDraft ? captionDraft : undefined },
+          { caption: !captionUsed && captionDraft ? captionDraft : undefined },
         );
+        // P1-13: 仅在真正发出或导出离线文件后才清空附言，用户取消离线保存对话框时保留输入草稿
+        if (res.exportedPath !== null && !captionUsed && captionDraft) {
+          captionUsed = true;
+          setInput((draft) => (draft === input ? "" : draft));
+        }
       }
     } catch (e) {
       toast(String(e).replace(/^Error:\s*/, ""), "error");
@@ -306,7 +311,7 @@ export default function ChatView({ contact, group, preferredEndpointId, input, s
           <div className="drop-overlay-card">
             <Icon name="paperclip" size={26} className="text-clay" />
             <p className="text-[16px] font-semibold text-ink">松开以端到端加密发送文件</p>
-            <p className="text-[13px] text-muted">支持任意图片或大文件（流式分片加密，无大小上限）；拖入 .pigeon-file 将自动解密导入</p>
+            <p className="text-[13px] text-muted">流式分片加密传输（受房间存储配额与本机磁盘空间约束）；拖入 .pigeon-file 将自动解密导入</p>
           </div>
         </div>
       )}
@@ -439,7 +444,7 @@ export default function ChatView({ contact, group, preferredEndpointId, input, s
               className="quiet-action"
               onClick={() => fileInputRef.current?.click()}
               disabled={!canEncrypt || sending}
-              title="选择文件或图片端到端加密发送（无大小上限）"
+              title="选择文件或图片端到端加密发送（流式分片传输）"
             >
               <Icon name="paperclip" size={16} />发送文件
             </button>
@@ -447,7 +452,7 @@ export default function ChatView({ contact, group, preferredEndpointId, input, s
               ref={fileInputRef}
               type="file"
               multiple
-              className="sr-only"
+              hidden
               aria-label="选择要加密发送的文件"
               onChange={onPickFiles}
             />
@@ -467,7 +472,7 @@ export default function ChatView({ contact, group, preferredEndpointId, input, s
               ref={offlineInputRef}
               type="file"
               accept=".pigeon-file,.json"
-              className="sr-only"
+              hidden
               aria-label="导入离线密文文件"
               onChange={onPickOfflineFile}
             />

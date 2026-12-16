@@ -15,13 +15,14 @@ const { DatabaseSync } = createRequire(import.meta.url)("node:sqlite") as {
     exec(sql: string): void;
     prepare(sql: string): {
       all(...params: unknown[]): unknown[];
+      iterate(...params: unknown[]): IterableIterator<unknown>;
       run(...params: unknown[]): void;
     };
   };
 };
 
-/** 用 Node 22 内置 SQLite 驱动完整模拟 Cloudflare Durable Object SqlStorage 语义 */
-function createSqliteAdapter(): SqlStorageLike {
+/** 用 Node 22 内置 SQLite 驱动完整模拟 Cloudflare Durable Object SqlStorage 语义（含流式游标迭代与计数） */
+function createSqliteAdapter(stats?: { toArrayCalls: number; rowsIterated: number }): SqlStorageLike {
   const db = new DatabaseSync(":memory:");
   return {
     exec<T extends Record<string, SqlStorageValueLike> = Record<string, SqlStorageValueLike>>(
@@ -36,17 +37,27 @@ function createSqliteAdapter(): SqlStorageLike {
         return {
           toArray: () => [],
           one: () => ({}) as T,
+          *[Symbol.iterator]() {},
         };
       }
       const stmt = db.prepare(trimmed);
       const isQuery = upper.startsWith("SELECT ");
       if (isQuery) {
-        const rows = stmt.all(...(bindings as Array<string | number | null | Uint8Array>)) as T[];
         return {
-          toArray: () => rows,
+          toArray: () => {
+            if (stats) stats.toArrayCalls += 1;
+            return stmt.all(...(bindings as Array<string | number | null | Uint8Array>)) as T[];
+          },
           one: () => {
+            const rows = stmt.all(...(bindings as Array<string | number | null | Uint8Array>)) as T[];
             if (rows.length === 0) throw new Error("Expected one row");
             return rows[0];
+          },
+          *[Symbol.iterator]() {
+            for (const row of stmt.iterate(...(bindings as Array<string | number | null | Uint8Array>))) {
+              if (stats) stats.rowsIterated += 1;
+              yield row as T;
+            }
           },
         };
       }
@@ -54,6 +65,7 @@ function createSqliteAdapter(): SqlStorageLike {
       return {
         toArray: () => [],
         one: () => ({}) as T,
+        *[Symbol.iterator]() {},
       };
     },
   };
@@ -197,5 +209,41 @@ describe("Cloudflare DurableObjectSqliteStore + RoomEngine", () => {
     const resurrect = await store.memberUpdateIfExists(alice.fpr, { bundle: "ghost", updatedAt: Date.now() }, 1);
     expect(resurrect.status).toBe("not_found");
     expect(await store.memberGet(alice.fpr)).toBeNull();
+  });
+
+  it("P0-12: queuePeek 流式迭代绝不调用 toArray() 整表加载，并强制单收件人总字节配额", async () => {
+    const stats = { toArrayCalls: 0, rowsIterated: 0 };
+    const sql = createSqliteAdapter(stats);
+    migrateRoomSchema(sql);
+    const store = new DurableObjectSqliteStore(sql);
+    const now = Date.now();
+
+    // 每条 10KB，总字节上限 45KB → 最多压入 4 条，第 5 条应被字节上限拒绝
+    for (let i = 0; i < 6; i++) {
+      const r = await store.queuePush(
+        {
+          toFpr: bob.fpr,
+          fromFpr: alice.fpr,
+          msgId: `BIG_${i}`,
+          blocks: ["B".repeat(10_000)],
+          createdAt: now + i,
+          expiresAt: now + 60_000,
+        },
+        500,
+        now,
+        45_000,
+      );
+      if (i < 4) expect(r.ok).toBe(true);
+      else expect(r.ok).toBe(false);
+    }
+
+    // 重置统计后仅以 15KB 预算 peek：必须走流式游标且在读到第 2 条时提前停止，绝不调用 toArray()
+    stats.toArrayCalls = 0;
+    stats.rowsIterated = 0;
+    const page = await store.queuePeek(bob.fpr, 15_000, now);
+    expect(stats.toArrayCalls).toBe(0);
+    expect(page.messages).toHaveLength(1);
+    expect(page.hasMore).toBe(true);
+    expect(stats.rowsIterated).toBeLessThanOrEqual(2);
   });
 });

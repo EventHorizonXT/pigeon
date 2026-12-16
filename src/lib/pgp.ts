@@ -4,6 +4,18 @@ import * as openpgp from "openpgp";
 
 export type CurveId = "curve25519" | "p256";
 
+/** 专用于精确区分“口令不匹配”与“数据库/密钥损坏/系统 I/O 异常”（P0-01） */
+export class PassphraseMismatchError extends Error {
+  constructor(message = "口令错误") {
+    super(message);
+    this.name = "PassphraseMismatchError";
+  }
+}
+
+export function isPassphraseMismatchError(err: unknown): boolean {
+  return err instanceof PassphraseMismatchError || (err instanceof Error && err.name === "PassphraseMismatchError");
+}
+
 /** openpgp.js 6.x 的 KeyID 只带原始字节，转成大写十六进制 */
 function keyIdHex(kid: unknown): string | null {
   if (!kid) return null;
@@ -99,6 +111,21 @@ export async function inspectPublicKey(armored: string): Promise<KeyInfo> {
   };
 }
 
+/** 支持从二进制 OpenPGP 公钥文件（.pgp / .gpg）转换为 ASCII Armored 公钥（P2-05） */
+export async function binaryPublicKeyToArmored(bytes: Uint8Array): Promise<string> {
+  const key = await openpgp.readKey({ binaryKey: bytes });
+  if (key.isPrivate()) {
+    throw new Error("检测到二进制私钥文件，请仅提供公钥");
+  }
+  return key.armor();
+}
+
+/** 支持从二进制 OpenPGP 私钥文件（.pgp / .gpg）转换为 ASCII Armored 私钥（P2-05） */
+export async function binaryPrivateKeyToArmored(bytes: Uint8Array): Promise<string> {
+  const key = await openpgp.readPrivateKey({ binaryKey: bytes });
+  return key.armor();
+}
+
 export interface ImportedIdentity {
   publicKey: string;
   privateKey: string;
@@ -116,11 +143,11 @@ export async function importIdentity(
   const key = await openpgp.readPrivateKey({ armoredKey: armoredPrivateKey });
   const hasPassphrase = !key.isDecrypted();
   if (hasPassphrase) {
-    if (!passphrase) throw new Error("该私钥受口令保护，请输入口令");
+    if (!passphrase) throw new PassphraseMismatchError("该私钥受口令保护，请输入口令");
     try {
       await openpgp.decryptKey({ privateKey: key, passphrase });
     } catch {
-      throw new Error("口令错误，无法解锁私钥");
+      throw new PassphraseMismatchError("口令错误，无法解锁私钥");
     }
   }
   const uid = key.users.find((u) => u.userID)?.userID ?? { name: "", email: "" };
@@ -134,7 +161,38 @@ export async function importIdentity(
   };
 }
 
-/** 修改身份口令：先解锁旧口令，再以新口令重新加密私钥包 */
+/** 纯验证私钥口令并返回局部解密密钥对象，绝不污染全局解锁状态（P0-02） */
+export async function decryptPrivateKeyLocal(
+  privateKeyArmored: string,
+  passphrase: string,
+): Promise<openpgp.PrivateKey> {
+  const key = await openpgp.readPrivateKey({ armoredKey: privateKeyArmored });
+  if (!key.isDecrypted()) {
+    if (!passphrase) throw new PassphraseMismatchError("口令错误");
+    try {
+      return await openpgp.decryptKey({ privateKey: key, passphrase });
+    } catch {
+      throw new PassphraseMismatchError("口令错误");
+    }
+  }
+  return key;
+}
+
+/** 仅验证私钥口令是否正确，不改变全局内存状态 */
+export async function verifyPassphraseLocal(
+  privateKeyArmored: string,
+  passphrase: string,
+): Promise<void> {
+  await decryptPrivateKeyLocal(privateKeyArmored, passphrase);
+}
+
+/** 将已通过全链路校验的局部解密密钥提交到全局会话缓存（P0-02, P1-02） */
+export function commitUnlockedPrivateKey(decrypted: openpgp.PrivateKey): void {
+  unlockedPrivate = decrypted;
+  unlockedFingerprint = decrypted.getFingerprint();
+}
+
+/** 修改身份口令：先解锁旧口令，再以新口令重新加密私钥包（纯局部对象，不修改全局状态） */
 export async function changePassphrase(
   armoredPrivateKey: string,
   oldPass: string,
@@ -147,7 +205,7 @@ export async function changePassphrase(
       // 注意：decryptKey 返回新对象，不修改原对象
       decrypted = await openpgp.decryptKey({ privateKey: key, passphrase: oldPass });
     } catch {
-      throw new Error("原口令错误");
+      throw new PassphraseMismatchError("原口令错误");
     }
   }
   const reEncrypted = newPass
@@ -162,18 +220,8 @@ export async function unlockIdentity(
   privateKeyArmored: string,
   passphrase: string,
 ): Promise<void> {
-  const key = await openpgp.readPrivateKey({ armoredKey: privateKeyArmored });
-  if (!key.isDecrypted()) {
-    try {
-      const decrypted = await openpgp.decryptKey({ privateKey: key, passphrase });
-      unlockedPrivate = decrypted;
-    } catch {
-      throw new Error("口令错误");
-    }
-  } else {
-    unlockedPrivate = key;
-  }
-  unlockedFingerprint = key.getFingerprint();
+  const decrypted = await decryptPrivateKeyLocal(privateKeyArmored, passphrase);
+  commitUnlockedPrivateKey(decrypted);
 }
 
 // ---------- 加解密（加密 + 签名 / 解密 + 验签） ----------
