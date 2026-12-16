@@ -145,6 +145,18 @@ fn migrate(conn: &Connection) -> Result<(), String> {
         "#,
     )
     .map_err(|e| e.to_string())?;
+
+    // P0-02：旧库（v26.12.15）若已存在身份但尚未写入 workspace_epoch_v1，则立即补齐非空初始代次
+    let has_identity: i64 = conn
+        .query_row("SELECT COUNT(*) FROM identity", [], |r| r.get(0))
+        .map_err(|e| e.to_string())?;
+    if has_identity > 0 {
+        let cur_epoch = read_workspace_epoch(conn)?;
+        if cur_epoch.is_empty() {
+            let init_epoch = next_epoch_token(None);
+            settings_set(conn, WORKSPACE_EPOCH_KEY, &init_epoch)?;
+        }
+    }
     Ok(())
 }
 
@@ -236,6 +248,33 @@ pub struct IdentityGuardResult {
 pub struct FailedUnlockResult {
     pub count: i64,
     pub reached_limit: bool,
+    pub workspace_epoch: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct SettingEntry {
+    pub key: String,
+    pub value: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct SettingsGuardResult {
+    pub workspace_epoch: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct AttachmentVerifiedMeta {
+    #[serde(default)]
+    pub format: Option<String>,
+    #[serde(default)]
+    pub plain_size: Option<u64>,
+    #[serde(default)]
+    pub sha256: Option<String>,
+    #[serde(default)]
+    pub total_chunks: Option<u32>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -305,6 +344,7 @@ const MSG_COLS: &str =
 
 const WORKSPACE_EPOCH_KEY: &str = "workspace_epoch_v1";
 const FAILED_UNLOCK_COUNT_KEY: &str = "failed_unlock_count";
+const FAILED_WIPE_LIMIT_KEY: &str = "failed_wipe_limit";
 
 fn next_epoch_token(prev: Option<&str>) -> String {
     let nanos = std::time::SystemTime::now()
@@ -321,6 +361,23 @@ fn next_epoch_token(prev: Option<&str>) -> String {
 
 fn read_workspace_epoch(conn: &Connection) -> Result<String, String> {
     Ok(settings_get(conn, WORKSPACE_EPOCH_KEY)?.unwrap_or_default())
+}
+
+fn check_expected_epoch(conn: &Connection, expected_epoch: Option<&str>) -> Result<String, String> {
+    let cur = read_workspace_epoch(conn)?;
+    if let Some(exp) = expected_epoch {
+        if !exp.is_empty() && cur != exp {
+            return Err("身份状态已在其他会话中发生变更，本次写入已中止".into());
+        }
+    }
+    Ok(cur)
+}
+
+fn parse_wipe_limit_str(raw: &str) -> i64 {
+    match raw.trim().parse::<i64>() {
+        Ok(n) if n > 0 => n.clamp(3, 20),
+        _ => 0,
+    }
 }
 
 pub fn identity_gate_status(conn: &Connection) -> Result<IdentityGateStatus, String> {
@@ -353,16 +410,28 @@ pub fn identity_get(conn: &Connection) -> Result<Option<Identity>, String> {
     .map_err(|e| e.to_string())
 }
 
-pub fn identity_save(conn: &Connection, identity: &Identity) -> Result<Identity, String> {
+pub fn identity_save(
+    conn: &Connection,
+    identity: &Identity,
+    expected_epoch: Option<&str>,
+) -> Result<Identity, String> {
     conn.execute_batch("BEGIN IMMEDIATE;").map_err(|e| e.to_string())?;
     let res = (|| -> Result<Identity, String> {
-        // 防御性保护：已有 PQ 密钥环的身份绝不允许被静默覆写为空
-        let prev_pq: Option<Option<String>> = conn
-            .query_row("SELECT pq_keys FROM identity WHERE id = 1", [], |r| r.get(0))
+        let cur_epoch = check_expected_epoch(conn, expected_epoch)?;
+        // 防御性保护：拒绝静默覆盖另一份不同指纹的非空密钥环，也绝不允许清除已有 PQ 密钥环（P0-05）
+        let prev_row: Option<(String, Option<String>)> = conn
+            .query_row("SELECT fingerprint, pq_keys FROM identity WHERE id = 1", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
             .optional()
             .map_err(|e| e.to_string())?;
-        if let Some(Some(existing)) = prev_pq {
-            if !existing.is_empty() && identity.pq_keys.as_deref().unwrap_or("").is_empty() {
+        if let Some((existing_fpr, existing_pq)) = prev_row {
+            if existing_fpr != identity.fingerprint {
+                return Err("本机已存在其他身份，拒绝覆盖不同密钥环（请先显式清空原数据）".into());
+            }
+            if existing_pq.as_deref().map(|s| !s.is_empty()).unwrap_or(false)
+                && identity.pq_keys.as_deref().unwrap_or("").is_empty()
+            {
                 return Err("拒绝清除已有抗量子密钥环（pqKeys 不能为空）".into());
             }
         }
@@ -383,8 +452,7 @@ pub fn identity_save(conn: &Connection, identity: &Identity) -> Result<Identity,
             ],
         )
         .map_err(|e| e.to_string())?;
-        let prev_epoch = read_workspace_epoch(conn)?;
-        let next_epoch = next_epoch_token(if prev_epoch.is_empty() { None } else { Some(&prev_epoch) });
+        let next_epoch = next_epoch_token(if cur_epoch.is_empty() { None } else { Some(&cur_epoch) });
         settings_set(conn, WORKSPACE_EPOCH_KEY, &next_epoch)?;
         Ok(identity.clone())
     })();
@@ -454,7 +522,8 @@ pub fn identity_update_guarded(
     conn.execute_batch("BEGIN IMMEDIATE;").map_err(|e| e.to_string())?;
     let res = (|| -> Result<IdentityGuardResult, String> {
         let current_epoch = read_workspace_epoch(conn)?;
-        if !expected_epoch.is_empty() && current_epoch != expected_epoch {
+        // P0-02：强制要求非空且精确匹配持久代次，杜绝旧库空代次跳过检查
+        if expected_epoch.is_empty() || current_epoch != expected_epoch {
             return Err("身份状态已在其他会话中发生变更，本次写入已中止".into());
         }
         let prev_pq: Option<Option<String>> = conn
@@ -505,18 +574,47 @@ pub fn identity_update_guarded(
     }
 }
 
-pub fn failed_unlock_increment(conn: &Connection, limit: i64) -> Result<FailedUnlockResult, String> {
+/// 单事务原子恢复完整身份备份（身份 + 证书 + 吊销记录），拒绝覆盖非空身份，任意失败全事务回滚（P0-05）
+pub fn restore_full_backup_atomic(
+    conn: &Connection,
+    identity: &Identity,
+    settings_entries: &[SettingEntry],
+) -> Result<IdentityGuardResult, String> {
     conn.execute_batch("BEGIN IMMEDIATE;").map_err(|e| e.to_string())?;
-    let res = (|| -> Result<FailedUnlockResult, String> {
-        let cur: i64 = settings_get(conn, FAILED_UNLOCK_COUNT_KEY)?
-            .and_then(|v| v.trim().parse::<i64>().ok())
-            .filter(|&n| n >= 0)
-            .unwrap_or(0);
-        let next = cur.saturating_add(1);
-        settings_set(conn, FAILED_UNLOCK_COUNT_KEY, &next.to_string())?;
-        Ok(FailedUnlockResult {
-            count: next,
-            reached_limit: limit > 0 && next >= limit,
+    let res = (|| -> Result<IdentityGuardResult, String> {
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM identity", [], |r| r.get(0))
+            .map_err(|e| e.to_string())?;
+        if count > 0 {
+            return Err("本机已存在身份，无法覆盖恢复完整备份。请先显式清空原数据。".into());
+        }
+        conn.execute(
+            "INSERT INTO identity (id, name, email, public_key, private_key, fingerprint, curve, has_passphrase, created_at, pq_keys, revoked_at)
+             VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                identity.name,
+                identity.email,
+                identity.public_key,
+                identity.private_key,
+                identity.fingerprint,
+                identity.curve,
+                identity.has_passphrase as i64,
+                identity.created_at,
+                identity.pq_keys,
+                identity.revoked_at
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+        for entry in settings_entries {
+            settings_set(conn, &entry.key, &entry.value)?;
+        }
+        settings_set(conn, FAILED_UNLOCK_COUNT_KEY, "0")?;
+        let prev_epoch = read_workspace_epoch(conn)?;
+        let next_epoch = next_epoch_token(if prev_epoch.is_empty() { None } else { Some(&prev_epoch) });
+        settings_set(conn, WORKSPACE_EPOCH_KEY, &next_epoch)?;
+        Ok(IdentityGuardResult {
+            identity: identity.clone(),
+            workspace_epoch: next_epoch,
         })
     })();
     match res {
@@ -531,13 +629,109 @@ pub fn failed_unlock_increment(conn: &Connection, limit: i64) -> Result<FailedUn
     }
 }
 
-pub fn failed_unlock_reset(conn: &Connection) -> Result<(), String> {
+pub fn failed_unlock_increment(
+    conn: &Connection,
+    fallback_limit: i64,
+    expected_epoch: Option<&str>,
+) -> Result<FailedUnlockResult, String> {
     conn.execute_batch("BEGIN IMMEDIATE;").map_err(|e| e.to_string())?;
-    let res = settings_set(conn, FAILED_UNLOCK_COUNT_KEY, "0");
+    let res = (|| -> Result<FailedUnlockResult, String> {
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM identity", [], |r| r.get(0))
+            .map_err(|e| e.to_string())?;
+        if count == 0 {
+            return Err("身份已不存在，停止递增失败次数".into());
+        }
+        let cur_epoch = check_expected_epoch(conn, expected_epoch)?;
+        let effective_limit = match settings_get(conn, FAILED_WIPE_LIMIT_KEY)? {
+            Some(raw) => parse_wipe_limit_str(&raw),
+            None => fallback_limit,
+        };
+        let cur: i64 = settings_get(conn, FAILED_UNLOCK_COUNT_KEY)?
+            .and_then(|v| v.trim().parse::<i64>().ok())
+            .filter(|&n| n >= 0)
+            .unwrap_or(0);
+        let next = cur.saturating_add(1);
+        settings_set(conn, FAILED_UNLOCK_COUNT_KEY, &next.to_string())?;
+        Ok(FailedUnlockResult {
+            count: next,
+            reached_limit: effective_limit > 0 && next >= effective_limit,
+            workspace_epoch: cur_epoch,
+        })
+    })();
+    match res {
+        Ok(out) => {
+            conn.execute_batch("COMMIT;").map_err(|e| e.to_string())?;
+            Ok(out)
+        }
+        Err(e) => {
+            let _ = conn.execute_batch("ROLLBACK;");
+            Err(e)
+        }
+    }
+}
+
+pub fn failed_unlock_reset(conn: &Connection, expected_epoch: Option<&str>) -> Result<(), String> {
+    conn.execute_batch("BEGIN IMMEDIATE;").map_err(|e| e.to_string())?;
+    let res = (|| -> Result<(), String> {
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM identity", [], |r| r.get(0))
+            .map_err(|e| e.to_string())?;
+        if count == 0 {
+            return Err("身份已不存在，跳过重置失败次数".into());
+        }
+        let _ = check_expected_epoch(conn, expected_epoch)?;
+        settings_set(conn, FAILED_UNLOCK_COUNT_KEY, "0")
+    })();
     match res {
         Ok(()) => {
             conn.execute_batch("COMMIT;").map_err(|e| e.to_string())?;
             Ok(())
+        }
+        Err(e) => {
+            let _ = conn.execute_batch("ROLLBACK;");
+            Err(e)
+        }
+    }
+}
+
+/// 原子批量更新受保护配置并校验持久代次（用于备用抹除口令、阈值+计数同事务更新，P0-03, P0-08, P2-06）
+pub fn settings_batch_set_guarded(
+    conn: &Connection,
+    entries: &[SettingEntry],
+    expected_epoch: &str,
+    advance_epoch: bool,
+) -> Result<SettingsGuardResult, String> {
+    conn.execute_batch("BEGIN IMMEDIATE;").map_err(|e| e.to_string())?;
+    let res = (|| -> Result<SettingsGuardResult, String> {
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM identity", [], |r| r.get(0))
+            .map_err(|e| e.to_string())?;
+        if count == 0 {
+            return Err("当前身份不存在，无法更新安全配置".into());
+        }
+        let current_epoch = read_workspace_epoch(conn)?;
+        if expected_epoch.is_empty() || current_epoch != expected_epoch {
+            return Err("身份状态已在其他会话中发生变更，本次写入已中止".into());
+        }
+        for entry in entries {
+            settings_set(conn, &entry.key, &entry.value)?;
+        }
+        let out_epoch = if advance_epoch {
+            let next = next_epoch_token(if current_epoch.is_empty() { None } else { Some(&current_epoch) });
+            settings_set(conn, WORKSPACE_EPOCH_KEY, &next)?;
+            next
+        } else {
+            current_epoch
+        };
+        Ok(SettingsGuardResult {
+            workspace_epoch: out_epoch,
+        })
+    })();
+    match res {
+        Ok(out) => {
+            conn.execute_batch("COMMIT;").map_err(|e| e.to_string())?;
+            Ok(out)
         }
         Err(e) => {
             let _ = conn.execute_batch("ROLLBACK;");
@@ -663,6 +857,32 @@ pub fn message_set_status(conn: &Connection, id: i64, status: &str) -> Result<()
     Ok(())
 }
 
+/// 原子更新消息正文（用于历史明文消息迁移为静态加密，P1-05）
+pub fn message_update_body(
+    conn: &Connection,
+    id: i64,
+    body: &str,
+    expected_epoch: Option<&str>,
+) -> Result<(), String> {
+    conn.execute_batch("BEGIN IMMEDIATE;").map_err(|e| e.to_string())?;
+    let res = (|| -> Result<(), String> {
+        let _ = check_expected_epoch(conn, expected_epoch)?;
+        conn.execute("UPDATE messages SET body = ?1 WHERE id = ?2", params![body, id])
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    })();
+    match res {
+        Ok(()) => {
+            conn.execute_batch("COMMIT;").map_err(|e| e.to_string())?;
+            Ok(())
+        }
+        Err(e) => {
+            let _ = conn.execute_batch("ROLLBACK;");
+            Err(e)
+        }
+    }
+}
+
 pub fn message_delete(conn: &Connection, id: i64) -> Result<(), String> {
     conn.execute("DELETE FROM messages WHERE id = ?1", params![id])
         .map_err(|e| e.to_string())?;
@@ -728,11 +948,36 @@ pub fn group_delete(conn: &Connection, id: &str) -> Result<(), String> {
     Ok(())
 }
 
-pub fn message_exists_by_msg_id(conn: &Connection, msg_id: &str) -> Result<bool, String> {
-    let n: i64 = conn
-        .query_row("SELECT COUNT(*) FROM messages WHERE msg_id = ?1", params![msg_id], |r| r.get(0))
+pub fn message_exists_by_msg_id(
+    conn: &Connection,
+    msg_id: &str,
+    sender_fpr: Option<&str>,
+    group_id: Option<&str>,
+) -> Result<bool, String> {
+    let mut stmt = conn
+        .prepare("SELECT sender_fpr, group_id FROM messages WHERE msg_id = ?1")
         .map_err(|e| e.to_string())?;
-    Ok(n > 0)
+    let rows = stmt
+        .query_map(params![msg_id], |r| {
+            Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<String>>(1)?))
+        })
+        .map_err(|e| e.to_string())?;
+    let want_sender = sender_fpr.map(|s| s.to_lowercase());
+    for row in rows {
+        let (row_sender, row_group) = row.map_err(|e| e.to_string())?;
+        if let (Some(ws), Some(rs)) = (&want_sender, &row_sender) {
+            if rs.to_lowercase() != *ws {
+                continue;
+            }
+        }
+        if let (Some(wg), Some(rg)) = (group_id, &row_group) {
+            if rg != wg {
+                continue;
+            }
+        }
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 pub fn partial_list(conn: &Connection) -> Result<Vec<PartialMessage>, String> {
@@ -818,30 +1063,48 @@ pub fn file_transfer_list(conn: &Connection) -> Result<Vec<PersistedFileTransfer
     Ok(out)
 }
 
-pub fn file_transfer_upsert(conn: &Connection, t: &PersistedFileTransfer) -> Result<(), String> {
-    conn.execute(
-        "INSERT INTO file_transfers (storage_id, file_id, sender_fpr, direction, contact_id, group_id, status, verified, payload, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
-         ON CONFLICT(storage_id) DO UPDATE SET
-           status = excluded.status,
-           verified = excluded.verified,
-           payload = excluded.payload,
-           updated_at = excluded.updated_at",
-        params![
-            t.storage_id,
-            t.file_id,
-            t.sender_fpr,
-            t.direction,
-            t.contact_id,
-            t.group_id,
-            t.status,
-            t.verified as i64,
-            t.payload,
-            t.updated_at
-        ],
-    )
-    .map_err(|e| e.to_string())?;
-    Ok(())
+pub fn file_transfer_upsert(
+    conn: &Connection,
+    t: &PersistedFileTransfer,
+    expected_epoch: Option<&str>,
+) -> Result<(), String> {
+    conn.execute_batch("BEGIN IMMEDIATE;").map_err(|e| e.to_string())?;
+    let res = (|| -> Result<(), String> {
+        let _ = check_expected_epoch(conn, expected_epoch)?;
+        conn.execute(
+            "INSERT INTO file_transfers (storage_id, file_id, sender_fpr, direction, contact_id, group_id, status, verified, payload, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+             ON CONFLICT(storage_id) DO UPDATE SET
+               status = excluded.status,
+               verified = excluded.verified,
+               payload = excluded.payload,
+               updated_at = excluded.updated_at",
+            params![
+                t.storage_id,
+                t.file_id,
+                t.sender_fpr,
+                t.direction,
+                t.contact_id,
+                t.group_id,
+                t.status,
+                t.verified as i64,
+                t.payload,
+                t.updated_at
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    })();
+    match res {
+        Ok(()) => {
+            conn.execute_batch("COMMIT;").map_err(|e| e.to_string())?;
+            Ok(())
+        }
+        Err(e) => {
+            let _ = conn.execute_batch("ROLLBACK;");
+            Err(e)
+        }
+    }
 }
 
 pub fn file_transfer_delete(conn: &Connection, storage_id: &str) -> Result<(), String> {
@@ -926,8 +1189,8 @@ fn is_same_existing_file(a: &std::path::Path, b: &std::path::Path) -> bool {
     }
 }
 
-fn commit_atomic_temp(temp: &std::path::Path, dest: &std::path::Path) -> Result<(), String> {
-    // Windows 上 rename 覆盖既有文件可能返回 AlreadyExists，此时先安全尝试 rename，再仅当目标存在时替换
+pub fn commit_atomic_temp(temp: &std::path::Path, dest: &std::path::Path) -> Result<(), String> {
+    // Windows 上 rename 覆盖既有文件可能返回 AlreadyExists，此时先安全备份原件，回滚失败必须明确报错并保留备份路径（P1-30）
     if let Err(err) = std::fs::rename(temp, dest) {
         #[cfg(target_os = "windows")]
         {
@@ -936,9 +1199,15 @@ fn commit_atomic_temp(temp: &std::path::Path, dest: &std::path::Path) -> Result<
                 std::fs::rename(dest, &backup)
                     .map_err(|e| format!("替换目标文件前备份失败: {e}"))?;
                 if let Err(e2) = std::fs::rename(temp, dest) {
-                    let _ = std::fs::rename(&backup, dest);
+                    let restore_err = std::fs::rename(&backup, dest).err();
                     let _ = std::fs::remove_file(temp);
-                    return Err(format!("替换目标文件失败: {e2}"));
+                    return match restore_err {
+                        Some(re) => Err(format!(
+                            "替换目标文件失败 ({e2})，且自动恢复原文件失败 ({re})；原件已保留在 {}",
+                            backup.display()
+                        )),
+                        None => Err(format!("替换目标文件失败（原件已恢复）: {e2}")),
+                    };
                 }
                 let _ = std::fs::remove_file(&backup);
                 return Ok(());
@@ -1023,6 +1292,16 @@ pub struct AttachmentInfo {
     pub exists: bool,
     pub size: u64,
     pub verified: bool,
+    #[serde(default)]
+    pub legacy: bool,
+    #[serde(default)]
+    pub format: Option<String>,
+    #[serde(default)]
+    pub plain_size: Option<u64>,
+    #[serde(default)]
+    pub sha256: Option<String>,
+    #[serde(default)]
+    pub total_chunks: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1122,6 +1401,86 @@ pub fn b64_decode(input: &str) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
+/// 校验目录本身绝非符号链接，且路径位于受信任附件根目录下（P0-07）
+fn ensure_safe_attachments_root(root: &std::path::Path) -> Result<Option<std::path::PathBuf>, String> {
+    let meta = match std::fs::symlink_metadata(root) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("检查附件根目录失败: {e}")),
+    };
+    if meta.file_type().is_symlink() {
+        return Err("检测到附件根目录为符号链接，已拒绝越界操作".into());
+    }
+    if !meta.file_type().is_dir() {
+        return Err("附件根目录不是常规目录".into());
+    }
+    let canon = std::fs::canonicalize(root).map_err(|e| format!("解析附件根目录规范路径失败: {e}"))?;
+    Ok(Some(canon))
+}
+
+fn ensure_path_inside_root(canon_root: &std::path::Path, path: &std::path::Path) -> Result<(), String> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| "目标路径缺少父目录".to_string())?;
+    let pmeta = std::fs::symlink_metadata(parent).map_err(|e| format!("检查父目录失败: {e}"))?;
+    if pmeta.file_type().is_symlink() {
+        return Err("目标父目录为符号链接，已拒绝操作".into());
+    }
+    let canon_parent = std::fs::canonicalize(parent).map_err(|e| format!("规范化父目录失败: {e}"))?;
+    if !canon_parent.starts_with(canon_root) {
+        return Err("目标路径越出附件根目录，已拒绝操作".into());
+    }
+    Ok(())
+}
+
+/// 以 O_NOFOLLOW + inode 核对方式打开常规文件，彻底杜绝 symlink TOCTOU 覆写外部文件（P0-07）
+fn open_write_nofollow_same_inode(
+    path: &std::path::Path,
+    expected_meta: &std::fs::Metadata,
+) -> Result<std::fs::File, String> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        #[cfg(target_os = "macos")]
+        const O_NOFOLLOW_FLAG: i32 = 0x0100;
+        #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86")))]
+        const O_NOFOLLOW_FLAG: i32 = 0x20000;
+        #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+        const O_NOFOLLOW_FLAG: i32 = 0x10000;
+        #[cfg(not(any(
+            target_os = "macos",
+            all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64", target_arch = "arm"))
+        )))]
+        const O_NOFOLLOW_FLAG: i32 = 0;
+        if O_NOFOLLOW_FLAG != 0 {
+            opts.custom_flags(O_NOFOLLOW_FLAG);
+        }
+    }
+    let file = opts
+        .open(path)
+        .map_err(|e| format!("安全打开附件覆写失败 ({}): {e}", path.display()))?;
+    let opened_meta = file
+        .metadata()
+        .map_err(|e| format!("校验已打开文件元信息失败 ({}): {e}", path.display()))?;
+    if !opened_meta.file_type().is_file() {
+        return Err(format!("目标已变更为非常规文件，已中止覆写 ({})", path.display()));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if opened_meta.dev() != expected_meta.dev() || opened_meta.ino() != expected_meta.ino() {
+            return Err(format!("检测到文件在打开期间被替换，已中止覆写 ({})", path.display()));
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = expected_meta;
+    }
+    Ok(file)
+}
+
 /// 仅在非符号链接常规文件上执行覆盖并删除；若为符号链接则只删除链接自身绝不跟随（P0-07）
 fn shred_file(path: &std::path::Path) -> Result<(), String> {
     use std::io::{Seek, SeekFrom, Write};
@@ -1140,7 +1499,7 @@ fn shred_file(path: &std::path::Path) -> Result<(), String> {
     let mut errs: Vec<String> = Vec::new();
     let len = meta.len();
     if len > 0 {
-        match std::fs::OpenOptions::new().write(true).open(path) {
+        match open_write_nofollow_same_inode(path, &meta) {
             Ok(mut f) => {
                 let mut state: u64 = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
@@ -1174,7 +1533,7 @@ fn shred_file(path: &std::path::Path) -> Result<(), String> {
                     }
                 }
             }
-            Err(e) => errs.push(format!("打开附件覆写失败 ({}): {e}", path.display())),
+            Err(e) => errs.push(e),
         }
     }
     if let Err(e) = std::fs::remove_file(path) {
@@ -1314,15 +1673,30 @@ pub fn attachment_assemble(
     out.sync_all().map_err(|e| format!("合并落盘失败: {e}"))?;
     drop(out);
 
-    std::fs::rename(&staging, &final_path).map_err(|e| format!("重命名附件失败: {e}"))?;
-    // 组装完成时尚未完成整文件 SHA-256 校验，先清除旧 verified 标记，待校验通过后再显式调用 attachment_mark_verified
+    // 先落盘 .unverified 标记再替换 .bin，明确区分新版未校验半成品与 v26.12.15 历史完整附件（NEW-P0-01）
+    let unverified_marker = root.join(format!("{fid}.unverified"));
+    {
+        let mut mf = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&unverified_marker)
+            .map_err(|e| format!("写入未校验标记失败: {e}"))?;
+        mf.write_all(b"pending").map_err(|e| format!("写入未校验标记失败: {e}"))?;
+        mf.sync_all().map_err(|e| format!("同步未校验标记失败: {e}"))?;
+    }
     let _ = std::fs::remove_file(root.join(format!("{fid}.verified")));
+    std::fs::rename(&staging, &final_path).map_err(|e| format!("重命名附件失败: {e}"))?;
     let _ = shred_dir_recursive(&tmp_dir);
     let _ = std::fs::remove_dir(&tmp_dir);
     Ok(total_bytes)
 }
 
-pub fn attachment_mark_verified(app_dir: &std::path::Path, file_id: &str) -> Result<(), String> {
+pub fn attachment_mark_verified(
+    app_dir: &std::path::Path,
+    file_id: &str,
+    meta_opt: Option<&AttachmentVerifiedMeta>,
+) -> Result<(), String> {
     use std::io::Write;
     let fid = validate_file_id(file_id)?;
     let root = attachments_root(app_dir);
@@ -1332,14 +1706,28 @@ pub fn attachment_mark_verified(app_dir: &std::path::Path, file_id: &str) -> Res
         return Err("附件路径不是常规文件".into());
     }
     let marker = root.join(format!("{fid}.verified"));
-    let mut f = std::fs::OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(true)
-        .open(&marker)
-        .map_err(|e| format!("写入附件校验标记失败: {e}"))?;
-    f.write_all(b"v1").map_err(|e| format!("写入附件校验标记失败: {e}"))?;
-    f.sync_all().map_err(|e| format!("同步附件校验标记失败: {e}"))?;
+    let temp_marker = make_atomic_temp_path(&marker)?;
+    let payload = match meta_opt {
+        Some(m) => serde_json::to_string(m).unwrap_or_else(|_| "{}".into()),
+        None => "{}".into(),
+    };
+    let write_res = (|| -> Result<(), String> {
+        let mut f = std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&temp_marker)
+            .map_err(|e| format!("创建附件校验标记失败: {e}"))?;
+        f.write_all(payload.as_bytes())
+            .map_err(|e| format!("写入附件校验标记失败: {e}"))?;
+        f.sync_all().map_err(|e| format!("同步附件校验标记失败: {e}"))?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&temp_marker);
+        return Err(e);
+    }
+    commit_atomic_temp(&temp_marker, &marker)?;
+    let _ = std::fs::remove_file(root.join(format!("{fid}.unverified")));
     Ok(())
 }
 
@@ -1347,21 +1735,68 @@ pub fn attachment_info(app_dir: &std::path::Path, file_id: &str) -> Result<Attac
     let fid = validate_file_id(file_id)?;
     let root = attachments_root(app_dir);
     let path = root.join(format!("{fid}.bin"));
-    let verified = std::fs::symlink_metadata(root.join(format!("{fid}.verified")))
+    let bin_meta = match std::fs::symlink_metadata(&path) {
+        Ok(m) if m.file_type().is_file() => m,
+        _ => {
+            return Ok(AttachmentInfo {
+                exists: false,
+                size: 0,
+                verified: false,
+                legacy: false,
+                format: None,
+                plain_size: None,
+                sha256: None,
+                total_chunks: None,
+            });
+        }
+    };
+    let verified_path = root.join(format!("{fid}.verified"));
+    let unverified_path = root.join(format!("{fid}.unverified"));
+    if std::fs::symlink_metadata(&verified_path)
         .map(|m| m.file_type().is_file())
-        .unwrap_or(false);
-    match std::fs::symlink_metadata(&path) {
-        Ok(m) if m.file_type().is_file() => Ok(AttachmentInfo {
+        .unwrap_or(false)
+    {
+        let parsed: AttachmentVerifiedMeta = std::fs::read_to_string(&verified_path)
+            .ok()
+            .and_then(|s| serde_json::from_str::<AttachmentVerifiedMeta>(&s).ok())
+            .unwrap_or_default();
+        return Ok(AttachmentInfo {
             exists: true,
-            size: m.len(),
-            verified,
-        }),
-        _ => Ok(AttachmentInfo {
-            exists: false,
-            size: 0,
-            verified: false,
-        }),
+            size: bin_meta.len(),
+            verified: true,
+            legacy: false,
+            format: parsed.format,
+            plain_size: parsed.plain_size,
+            sha256: parsed.sha256,
+            total_chunks: parsed.total_chunks,
+        });
     }
+    if std::fs::symlink_metadata(&unverified_path)
+        .map(|m| m.file_type().is_file())
+        .unwrap_or(false)
+    {
+        return Ok(AttachmentInfo {
+            exists: true,
+            size: bin_meta.len(),
+            verified: false,
+            legacy: false,
+            format: None,
+            plain_size: None,
+            sha256: None,
+            total_chunks: None,
+        });
+    }
+    // 既无 .verified 也无 .unverified：来自 v26.12.15 升级前的历史完整附件（NEW-P0-01）
+    Ok(AttachmentInfo {
+        exists: true,
+        size: bin_meta.len(),
+        verified: true,
+        legacy: true,
+        format: Some("plain".into()),
+        plain_size: Some(bin_meta.len()),
+        sha256: None,
+        total_chunks: None,
+    })
 }
 
 pub fn attachment_cleanup_unverified(
@@ -1369,11 +1804,9 @@ pub fn attachment_cleanup_unverified(
     keep_storage_ids: &[String],
 ) -> Result<u64, String> {
     let root = attachments_root(app_dir);
-    let meta = match std::fs::symlink_metadata(&root) {
-        Ok(m) if m.file_type().is_dir() => m,
-        _ => return Ok(0),
+    let Some(canon_root) = ensure_safe_attachments_root(&root)? else {
+        return Ok(0);
     };
-    let _ = meta;
     let keep: std::collections::HashSet<&str> = keep_storage_ids.iter().map(|s| s.as_str()).collect();
     let entries = std::fs::read_dir(&root).map_err(|e| format!("读取附件目录失败: {e}"))?;
     let mut removed = 0u64;
@@ -1381,8 +1814,11 @@ pub fn attachment_cleanup_unverified(
         let name = entry.file_name();
         let Some(name_str) = name.to_str() else { continue };
         let path = entry.path();
-        if name_str.ends_with(".bin.assembling") {
-            if shred_file(&path).is_ok() {
+        if ensure_path_inside_root(&canon_root, &path).is_err() {
+            continue;
+        }
+        if let Some(fid) = name_str.strip_suffix(".bin.assembling") {
+            if !keep.contains(fid) && shred_file(&path).is_ok() {
                 removed += 1;
             }
         } else if let Some(fid) = name_str.strip_prefix(".tmp_") {
@@ -1392,9 +1828,16 @@ pub fn attachment_cleanup_unverified(
                 removed += 1;
             }
         } else if let Some(fid) = name_str.strip_suffix(".bin") {
-            let has_marker = root.join(format!("{fid}.verified")).is_file();
-            if !has_marker && !keep.contains(fid) {
+            // NEW-P0-01：仅清理带有显式 .unverified 标记且未校验的新版半成品；绝不误删无标记的 v26.12.15 历史完整附件
+            let has_verified = std::fs::symlink_metadata(root.join(format!("{fid}.verified")))
+                .map(|m| m.file_type().is_file())
+                .unwrap_or(false);
+            let has_unverified = std::fs::symlink_metadata(root.join(format!("{fid}.unverified")))
+                .map(|m| m.file_type().is_file())
+                .unwrap_or(false);
+            if has_unverified && !has_verified && !keep.contains(fid) {
                 if shred_file(&path).is_ok() {
+                    let _ = std::fs::remove_file(root.join(format!("{fid}.unverified")));
                     removed += 1;
                 }
             }
@@ -1489,23 +1932,36 @@ pub fn attachment_save_to_path(
 pub fn attachment_delete(app_dir: &std::path::Path, file_id: &str) -> Result<(), String> {
     let fid = validate_file_id(file_id)?;
     let root = attachments_root(app_dir);
+    let Some(canon_root) = ensure_safe_attachments_root(&root)? else {
+        return Ok(());
+    };
     let mut errs: Vec<String> = Vec::new();
     for name in [
         format!("{fid}.bin"),
         format!("{fid}.verified"),
+        format!("{fid}.unverified"),
         format!("{fid}.bin.assembling"),
     ] {
-        if let Err(e) = shred_file(&root.join(name)) {
+        let p = root.join(name);
+        if let Err(e) = ensure_path_inside_root(&canon_root, &p) {
+            errs.push(e);
+            continue;
+        }
+        if let Err(e) = shred_file(&p) {
             errs.push(e);
         }
     }
     let tmp_dir = root.join(format!(".tmp_{fid}"));
-    if let Err(e) = shred_dir_recursive(&tmp_dir) {
+    if let Err(e) = ensure_path_inside_root(&canon_root, &tmp_dir) {
         errs.push(e);
-    }
-    if let Err(e) = std::fs::remove_dir(&tmp_dir) {
-        if e.kind() != std::io::ErrorKind::NotFound {
-            errs.push(format!("删除暂存目录失败: {e}"));
+    } else {
+        if let Err(e) = shred_dir_recursive(&tmp_dir) {
+            errs.push(e);
+        }
+        if let Err(e) = std::fs::remove_dir(&tmp_dir) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                errs.push(format!("删除暂存目录失败: {e}"));
+            }
         }
     }
     if errs.is_empty() {
@@ -1516,8 +1972,17 @@ pub fn attachment_delete(app_dir: &std::path::Path, file_id: &str) -> Result<(),
 }
 
 /// 不可逆销毁：覆盖全部表敏感字段 -> 删除记录 -> secure_delete + VACUUM -> 校验 WAL TRUNCATE checkpoint；
-/// 并独立执行不跟随符号链接的附件目录覆写清理，任何阶段错误均汇总上报（P0-06, P0-07）
-pub fn secure_shred_all(conn: &Connection, app_dir: &std::path::Path) -> Result<(), String> {
+/// 并独立执行不跟随符号链接的附件目录覆写清理，任何阶段错误均汇总上报（P0-06, P0-07, P0-08）
+pub fn secure_shred_all(
+    conn: &Connection,
+    app_dir: &std::path::Path,
+    expected_epoch: Option<&str>,
+) -> Result<(), String> {
+    if let Some(exp) = expected_epoch {
+        if !exp.is_empty() {
+            let _ = check_expected_epoch(conn, Some(exp))?;
+        }
+    }
     let mut errs: Vec<String> = Vec::new();
 
     // 阶段 1：SQLite 逻辑清零 + secure_delete + VACUUM + WAL TRUNCATE checkpoint 强校验
@@ -1600,13 +2065,14 @@ mod tests {
             revoked_at: None,
             created_at: 123,
         };
-        identity_save(&conn, &id).unwrap();
+        identity_save(&conn, &id, None).unwrap();
         let got = identity_get(&conn).unwrap().unwrap();
         assert_eq!(got.name, "测试");
         assert!(got.has_passphrase);
-        // 覆盖保存
-        identity_save(&conn, &Identity { name: "改名".into(), ..id }).unwrap();
+        // 同指纹覆盖保存允许；不同指纹拒绝静默覆盖（P0-05）
+        identity_save(&conn, &Identity { name: "改名".into(), ..id.clone() }, None).unwrap();
         assert_eq!(identity_get(&conn).unwrap().unwrap().name, "改名");
+        assert!(identity_save(&conn, &Identity { fingerprint: "OTHER".into(), ..id }, None).is_err());
     }
 
     #[test]
@@ -1651,7 +2117,7 @@ mod tests {
         contact_delete(&conn, c.id).unwrap();
         assert!(contacts_list(&conn).unwrap().is_empty());
         assert!(messages_list(&conn, Some(c.id)).unwrap().is_empty());
-        assert!(!message_exists_by_msg_id(&conn, "ABCDEFGH").unwrap());
+        assert!(!message_exists_by_msg_id(&conn, "ABCDEFGH", None, None).unwrap());
     }
 
     #[test]
@@ -1836,9 +2302,10 @@ mod tests {
                 revoked_at: None,
                 created_at: 1,
             },
+            None,
         )
         .unwrap();
-        secure_shred_all(&conn, &dir).unwrap();
+        secure_shred_all(&conn, &dir, None).unwrap();
         assert!(identity_get(&conn).unwrap().is_none());
         assert!(!attachment_info(&dir, fid).unwrap().exists);
         let raw_db = std::fs::read(dir.join("test.db")).unwrap();
@@ -1890,12 +2357,13 @@ mod tests {
         assert!(gate1.exists && gate1.has_passphrase);
         assert_eq!(gate1.workspace_epoch, created.workspace_epoch);
 
-        // P0-02: 拒绝将已有 pq_keys 置空，拒绝过期 workspace_epoch 覆盖
+        // P0-02: 拒绝将已有 pq_keys 置空，拒绝空代次或过期 workspace_epoch 覆盖
         assert!(identity_update_guarded(
             &conn,
             &Identity { pq_keys: None, ..id.clone() },
             &created.workspace_epoch
         ).is_err());
+        assert!(identity_update_guarded(&conn, &id, "").is_err());
         assert!(identity_update_guarded(&conn, &id, "stale-epoch").is_err());
         let updated = identity_update_guarded(
             &conn,
@@ -1905,23 +2373,71 @@ mod tests {
         .unwrap();
         assert_ne!(updated.workspace_epoch, created.workspace_epoch);
 
-        // P0-08: 原子计数增一与清零
-        let r1 = failed_unlock_increment(&conn, 3).unwrap();
+        // P0-08: 原子计数增一与清零（绑定代次）
+        assert!(failed_unlock_increment(&conn, 3, Some("stale-epoch")).is_err());
+        let r1 = failed_unlock_increment(&conn, 3, Some(&updated.workspace_epoch)).unwrap();
         assert_eq!((r1.count, r1.reached_limit), (1, false));
-        let r2 = failed_unlock_increment(&conn, 3).unwrap();
+        let r2 = failed_unlock_increment(&conn, 3, Some(&updated.workspace_epoch)).unwrap();
         assert_eq!((r2.count, r2.reached_limit), (2, false));
-        let r3 = failed_unlock_increment(&conn, 3).unwrap();
+        let r3 = failed_unlock_increment(&conn, 3, Some(&updated.workspace_epoch)).unwrap();
         assert_eq!((r3.count, r3.reached_limit), (3, true));
-        failed_unlock_reset(&conn).unwrap();
+        failed_unlock_reset(&conn, Some(&updated.workspace_epoch)).unwrap();
         assert_eq!(settings_get(&conn, FAILED_UNLOCK_COUNT_KEY).unwrap().as_deref(), Some("0"));
 
-        // P1-10: verified 标记区分已组装未校验与已校验
+        // P0-03 & P2-06: 原子批量安全配置更新共享 workspace_epoch
+        let batch_res = settings_batch_set_guarded(
+            &conn,
+            &[
+                SettingEntry { key: FAILED_WIPE_LIMIT_KEY.into(), value: "5".into() },
+                SettingEntry { key: FAILED_UNLOCK_COUNT_KEY.into(), value: "0".into() },
+            ],
+            &updated.workspace_epoch,
+            true,
+        )
+        .unwrap();
+        assert_ne!(batch_res.workspace_epoch, updated.workspace_epoch);
+        assert!(identity_update_guarded(&conn, &id, &updated.workspace_epoch).is_err());
+
+        // NEW-P0-01: 模拟 v26.12.15 升级前遗留 .bin（既无 .verified 也无 .unverified）绝不可被清理误删
+        let legacy_fid = "11112222333344445555666677778888";
+        let att_root = attachments_root(&dir);
+        std::fs::create_dir_all(&att_root).unwrap();
+        std::fs::write(att_root.join(format!("{legacy_fid}.bin")), b"abc").unwrap();
+        let legacy_info = attachment_info(&dir, legacy_fid).unwrap();
+        assert!(legacy_info.exists && legacy_info.verified && legacy_info.legacy);
+
+        // P1-10: 新版组装生成 .unverified，校验通过后写入元数据并移除 .unverified
         let fid = "fedcba9876543210fedcba9876543210";
         attachment_put_chunk(&dir, fid, 0, &b64_encode(b"payload")).unwrap();
         attachment_assemble(&dir, fid, 1).unwrap();
-        assert!(!attachment_info(&dir, fid).unwrap().verified);
-        attachment_mark_verified(&dir, fid).unwrap();
-        assert!(attachment_info(&dir, fid).unwrap().verified);
+        let unverified_info = attachment_info(&dir, fid).unwrap();
+        assert!(unverified_info.exists && !unverified_info.verified && !unverified_info.legacy);
+
+        // 另放一个未完成的新版附件，验证 cleanup 只清它而不删 legacy
+        let abandoned_fid = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        attachment_put_chunk(&dir, abandoned_fid, 0, &b64_encode(b"junk")).unwrap();
+        attachment_assemble(&dir, abandoned_fid, 1).unwrap();
+        let removed = attachment_cleanup_unverified(&dir, &[fid.to_string()]).unwrap();
+        assert_eq!(removed, 1);
+        assert!(attachment_info(&dir, legacy_fid).unwrap().exists, "v26.12.15 旧附件必须保留");
+        assert!(attachment_info(&dir, fid).unwrap().exists, "保留列表内附件必须保留");
+        assert!(!attachment_info(&dir, abandoned_fid).unwrap().exists, "未校验孤立新版半成品应清理");
+
+        attachment_mark_verified(
+            &dir,
+            fid,
+            Some(&AttachmentVerifiedMeta {
+                format: Some("pga2".into()),
+                plain_size: Some(7),
+                sha256: Some("deadbeef".into()),
+                total_chunks: Some(1),
+            }),
+        )
+        .unwrap();
+        let verified_info = attachment_info(&dir, fid).unwrap();
+        assert!(verified_info.verified && !verified_info.legacy);
+        assert_eq!(verified_info.format.as_deref(), Some("pga2"));
+        assert_eq!(verified_info.plain_size, Some(7));
 
         // P0-06 & P0-07: WAL 明文标记与目录外符号链接保护
         let marker = "WAL-UNIQUE-PLAINTEXT-MARKER-20261216";
@@ -1934,7 +2450,21 @@ mod tests {
             std::os::unix::fs::symlink(&outside_file, &evil_link).unwrap();
         }
 
-        secure_shred_all(&conn, &dir).unwrap();
+        // 过期代次抹除必须被拒绝（P0-08）
+        assert!(secure_shred_all(&conn, &dir, Some("stale-epoch")).is_err());
+        secure_shred_all(&conn, &dir, Some(&batch_res.workspace_epoch)).unwrap();
+
+        // P0-05: 原子备份恢复仅允许空库，且同事务落库身份与配置
+        let restored = restore_full_backup_atomic(
+            &conn,
+            &id,
+            &[SettingEntry { key: "pgp_certs_v1".into(), value: "[]".into() }],
+        )
+        .unwrap();
+        assert!(!restored.workspace_epoch.is_empty());
+        assert_eq!(settings_get(&conn, "pgp_certs_v1").unwrap().as_deref(), Some("[]"));
+        assert!(restore_full_backup_atomic(&conn, &id, &[]).is_err(), "非空库必须拒绝覆盖恢复");
+        secure_shred_all(&conn, &dir, None).unwrap();
 
         // 连接仍然打开，检查主库和 WAL 均无明文残留
         let raw_main = std::fs::read(&db_path).unwrap();

@@ -135,6 +135,21 @@ export interface ImportedIdentity {
   hasPassphrase: boolean;
 }
 
+/** 判断 OpenPGP.js 异常是否明确源自“口令不符”，避免将密钥损坏或运行时故障误判为口令错误导致自动抹除（P0-01） */
+function isOpenPgpWrongPassphraseError(err: unknown): boolean {
+  const seen = new Set<unknown>();
+  let cur: unknown = err;
+  while (cur && typeof cur === "object" && !seen.has(cur)) {
+    seen.add(cur);
+    const msg = String((cur as { message?: unknown }).message ?? "").toLowerCase();
+    if (msg.includes("incorrect key passphrase") || msg.includes("incorrect passphrase")) {
+      return true;
+    }
+    cur = (cur as { cause?: unknown }).cause;
+  }
+  return false;
+}
+
 /** 导入（恢复）身份：解析私钥并验证口令是否正确 */
 export async function importIdentity(
   armoredPrivateKey: string,
@@ -146,8 +161,11 @@ export async function importIdentity(
     if (!passphrase) throw new PassphraseMismatchError("该私钥受口令保护，请输入口令");
     try {
       await openpgp.decryptKey({ privateKey: key, passphrase });
-    } catch {
-      throw new PassphraseMismatchError("口令错误，无法解锁私钥");
+    } catch (err) {
+      if (isOpenPgpWrongPassphraseError(err)) {
+        throw new PassphraseMismatchError("口令错误，无法解锁私钥");
+      }
+      throw err instanceof Error ? err : new Error("私钥解密失败（数据损坏或运行环境异常）");
     }
   }
   const uid = key.users.find((u) => u.userID)?.userID ?? { name: "", email: "" };
@@ -161,7 +179,7 @@ export async function importIdentity(
   };
 }
 
-/** 纯验证私钥口令并返回局部解密密钥对象，绝不污染全局解锁状态（P0-02） */
+/** 纯验证私钥口令并返回局部解密密钥对象，绝不污染全局解锁状态（P0-01, P0-02） */
 export async function decryptPrivateKeyLocal(
   privateKeyArmored: string,
   passphrase: string,
@@ -171,8 +189,11 @@ export async function decryptPrivateKeyLocal(
     if (!passphrase) throw new PassphraseMismatchError("口令错误");
     try {
       return await openpgp.decryptKey({ privateKey: key, passphrase });
-    } catch {
-      throw new PassphraseMismatchError("口令错误");
+    } catch (err) {
+      if (isOpenPgpWrongPassphraseError(err)) {
+        throw new PassphraseMismatchError("口令错误");
+      }
+      throw err instanceof Error ? err : new Error("私钥解密失败（数据损坏或运行环境异常）");
     }
   }
   return key;
@@ -204,8 +225,11 @@ export async function changePassphrase(
     try {
       // 注意：decryptKey 返回新对象，不修改原对象
       decrypted = await openpgp.decryptKey({ privateKey: key, passphrase: oldPass });
-    } catch {
-      throw new PassphraseMismatchError("原口令错误");
+    } catch (err) {
+      if (isOpenPgpWrongPassphraseError(err)) {
+        throw new PassphraseMismatchError("原口令错误");
+      }
+      throw err instanceof Error ? err : new Error("私钥解密失败（数据损坏或运行环境异常）");
     }
   }
   const reEncrypted = newPass
@@ -232,6 +256,27 @@ export async function encryptFor(
 ): Promise<Uint8Array> {
   const signingKey = await requireUnlocked();
   const encryptionKey = await openpgp.readKey({ armoredKey: contactPublicKeyArmored });
+  if (encryptionKey.isPrivate()) throw new Error("收件人密钥不能是私钥");
+  const message = await openpgp.createMessage({ text: plaintext });
+  return openpgp.encrypt({
+    message,
+    encryptionKeys: encryptionKey,
+    signingKeys: signingKey,
+    format: "binary",
+  });
+}
+
+/** 使用临时私钥为另一方公钥加密并签名消息（用于重置后模板历史生成真实密文块与有效签名，P1-04） */
+export async function encryptAndSignWithKey(
+  plaintext: string,
+  recipientPublicKeyArmored: string,
+  senderPrivateKey: openpgp.PrivateKey | string,
+): Promise<Uint8Array> {
+  const signingKey =
+    typeof senderPrivateKey === "string"
+      ? await openpgp.readPrivateKey({ armoredKey: senderPrivateKey })
+      : senderPrivateKey;
+  const encryptionKey = await openpgp.readKey({ armoredKey: recipientPublicKeyArmored });
   if (encryptionKey.isPrivate()) throw new Error("收件人密钥不能是私钥");
   const message = await openpgp.createMessage({ text: plaintext });
   return openpgp.encrypt({
@@ -297,9 +342,8 @@ export async function peekSignerKeyId(binary: Uint8Array): Promise<string | null
 
 // ---------- 网络认证（对中继的挑战签名） ----------
 
-/** 对字节数据做分离签名（返回二进制 OpenPGP 签名包的 base64） */
-export async function signDetachedB64(data: Uint8Array): Promise<string> {
-  const signingKey = await requireUnlocked();
+/** 使用已解密的局部私钥对字节数据做分离签名，绝不污染全局解锁态（NEW-P0-03, P0-05） */
+export async function signDetachedB64WithKey(data: Uint8Array, signingKey: openpgp.PrivateKey): Promise<string> {
   const message = await openpgp.createMessage({ binary: data });
   const sig = await openpgp.sign({
     message,
@@ -308,6 +352,12 @@ export async function signDetachedB64(data: Uint8Array): Promise<string> {
     format: "binary",
   });
   return bytesToB64(sig as Uint8Array);
+}
+
+/** 对字节数据做分离签名（返回二进制 OpenPGP 签名包的 base64） */
+export async function signDetachedB64(data: Uint8Array): Promise<string> {
+  const signingKey = await requireUnlocked();
+  return signDetachedB64WithKey(data, signingKey);
 }
 
 export async function signDetachedWithPrivateKeyB64(
@@ -432,7 +482,16 @@ export function decodePgpContext(plaintext: string): { text: string; ctx: PgpMes
   if (trimmed.startsWith("{") && trimmed.includes(PGP_CTX_MAGIC)) {
     try {
       const obj = JSON.parse(trimmed) as Partial<PgpMessageContext>;
-      if (obj.v === 1 && obj.magic === PGP_CTX_MAGIC && typeof obj.text === "string" && typeof obj.from === "string") {
+      if (
+        obj.v === 1 &&
+        obj.magic === PGP_CTX_MAGIC &&
+        typeof obj.text === "string" &&
+        typeof obj.from === "string" &&
+        (obj.msgId === undefined || (typeof obj.msgId === "string" && obj.msgId.length > 0 && obj.msgId.length <= 128)) &&
+        (obj.roomId === undefined || (typeof obj.roomId === "string" && obj.roomId.length <= 256)) &&
+        (obj.recipients === undefined ||
+          (Array.isArray(obj.recipients) && obj.recipients.every((r) => typeof r === "string" && r.length > 0)))
+      ) {
         return { text: obj.text, ctx: obj as PgpMessageContext };
       }
     } catch {

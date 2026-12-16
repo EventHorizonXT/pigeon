@@ -73,13 +73,13 @@ harmony/                鸿蒙 HarmonyOS NEXT（API 12+）ArkTS + ArkWeb 容器�
 - **组织信任链与防中间人**：root → admin → member 证书链、稳定抗量子身份锚 `pqAnchor`（`pqIdentityAnchor`，SHA3-256）、60 位安全码 v2 核验、房间绑定 `room_scope` + `bundleHash` 防重放 v2 挑战签名
 
 **零服务器分块传输 & 端到端加密文件 & Serverless 单房间**
-- **端到端加密文件与图片（PigeonFile v1）**：192 KiB 流式分片 XChaCha20-Poly1305 AEAD 加密 + AAD 防篡改绑定 + 整文件 SHA-256 校验，支持跨重启断点续收与本地静态加密；在线经 Cloudflare / Vercel / 经典中继逐片直投（受房间单收件人队列配额与节点容量限制），离线流式导出/导入 `.pigeon-file` 密文文件（受本机可用磁盘空间限制）
+- **端到端加密文件与图片（PigeonFile v1 / PGA2）**：192 KiB 流式分片 XChaCha20-Poly1305 AEAD 加密 + AAD 防篡改绑定 + 整文件 SHA-256 校验，支持跨重启断点续收与本机 `PGA2` 静态帧加密（单文件上限 1,000,000 分片）；在线经 Cloudflare / Vercel / 经典中继逐片直投（受节点默认队列配额约束：单收件人 500 条 / 16 MiB、单次响应分页 1.5 MiB），离线流式导出/导入 `.pigeon-file` 密文文件（无 File System Access API 的浏览器回退内存导出上限 64 MiB，旧版离线 JSON 格式导入上限 32 MiB）
 - **无服务器密文块**：自动分块、序号与 CRC32 校验，乱序/重复/缺块可检测与补发
-- **Serverless 单房间**：`ROOM_MODE=dm` 满 2 人自动锁房、`ROOM_MODE=group` 群聊、默认 fail-closed 访问控制（必须配置 `ROOM_SECRET` 或 `ALLOWED_FPRS`）、显式 `ack` 防丢消息与字节分页同步
-- **经典多房间中继（`pigeon-relay`）**：Rust 单二进制，支持 WebSocket 实时直投、有界通道背压、离线 7 天队列（显式 `ack` 防断连丢信）与群聊
+- **Serverless 单房间**：`ROOM_MODE=dm` 满 2 人自动锁房、`ROOM_MODE=group` 群聊（支持成员目录与消息双重字节预算分页，响应严格 `<= 1.5 MiB`）、默认 fail-closed 访问控制（必须配置 `ROOM_SECRET` 或 `ALLOWED_FPRS`）、显式 `ack` 防丢消息
+- **经典多房间中继（`pigeon-relay`）**：Rust 单二进制，支持 WebSocket 实时直投、全路径先持久化再直推防断连丢信、有界在途窗口 + 显式批量 `ack` 与离线 7 天队列
 
 **锁屏门禁与数据保护**
-- **零信息泄露锁屏门禁**：创建身份强制设置访问口令，锁屏界面零外部网络请求、不读取昵称/头像/邮箱/指纹与任何会话内容；支持闲置超时锁定与切后台立即锁定
+- **锁屏门禁**：创建身份强制设置访问口令，锁屏界面零外部网络请求、不预读私钥或消息正文；支持闲置超时锁定与切后台立即锁定
 - **本地数据抹除保护**：支持配置备用抹除口令与连续输错次数阈值（类似 iPhone 抹掉数据机制），触发时彻底销毁本机私钥、SQLite（`PRAGMA secure_delete = ON; VACUUM; PRAGMA wal_checkpoint(TRUNCATE);`）/IndexedDB 消息记录与本地附件文件，并无缝重置为初始演示态工作区
 
 **版本发行规则（CalVer）**
@@ -119,6 +119,6 @@ npm run dev
 
 - 服务器不可信：仅转发客户端加密好的密文块；身份指纹从公钥派生；挑战签名绑定 `room_scope` 与 `bundleHash`；会话令牌只存 SHA-256 哈希
 - 服务端可见的元数据范围：连接 IP/时间、房间成员指纹列表、离线队列消息条数与密文体积（无法读取任何消息明文、文件名或附件内容）
-- 本地静态保护：解锁后的私钥仅驻内存；消息正文、房间节点配置、会话令牌与本地附件均通过抗量子身份私钥 HKDF 派生的本机数据密钥加密存储（锁屏立即覆零内存密钥，清空/抹除同步粉碎 SQLite WAL 与 IndexedDB；Web/PWA 支持首访离线冷启动，设置页可一键清空）
+- 本地静态保护范围与升级迁移：解锁后的私钥仅驻内存；消息正文、房间节点配置、会话令牌、文件传输日志与本地附件均通过抗量子身份私钥 HKDF 派生的本机数据密钥加密存储（缺失或锁定时 fail-closed 拒绝明文回退，锁屏立即覆零内存密钥，清空/抹除同步粉碎 SQLite WAL 与 IndexedDB；从 `v26.12.15` 升级时保留存量附件并在解锁后自动迁移为 `PGA2` 静态密文）。联系人昵称、指纹、消息时间戳与投递状态等结构化索引元数据仍以本地数据库字段形式受系统/浏览器沙箱保护，并在抹除时随库一并销毁。Web/PWA 支持首访后离线冷启动。
 
 详见 [RELEASE.md](RELEASE.md) 了解各平台安装包签名说明与自建编译步骤。

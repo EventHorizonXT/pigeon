@@ -156,6 +156,176 @@ export class RoomEngine {
     return { room, online: onlineList };
   }
 
+  /**
+   * P1-20: 按严格 UTF-8 响应总字节预算（<= budget）裁剪成员页与消息页，
+   * 杜绝 128 人 × 58KB 密钥束时响应突破 syncMaxBytes / Vercel 4.5MB 限制。
+   */
+  private async buildBudgetedPage(params: {
+    fpr: string;
+    now: number;
+    fullRoom: RoomSnapshot;
+    online: string[];
+    budget: number;
+    includeMessages: boolean;
+    omitMembers?: boolean;
+    membersCursor?: number;
+    extraEnvelope: Record<string, unknown>;
+  }): Promise<{
+    room: RoomSnapshot;
+    membersOmitted: boolean;
+    membersHasMore: boolean;
+    membersNextCursor: number | null;
+    membersTotal: number;
+    messages?: WireMessage[];
+    hasMore?: boolean;
+  }> {
+    const { fpr, now, fullRoom, online, budget, includeMessages, extraEnvelope } = params;
+    const omitMembers = params.omitMembers === true;
+    const membersTotal = fullRoom.members.length;
+    const startCursor = Math.max(0, Math.min(membersTotal, Math.floor(params.membersCursor ?? 0)));
+
+    const emptyRoom: RoomSnapshot = {
+      mode: fullRoom.mode,
+      name: fullRoom.name,
+      max_members: fullRoom.max_members,
+      members: [],
+    };
+    // 计算不含成员与消息项时的基础信封字节（预留分页元数据字段开销）
+    const baseSkeletonBytes =
+      encoder.encode(
+        JSON.stringify({
+          ...extraEnvelope,
+          room: emptyRoom,
+          online,
+          ...(includeMessages ? { messages: [], has_more: true } : {}),
+          members_omitted: true,
+          members_has_more: true,
+          members_next_cursor: membersTotal,
+          members_total: membersTotal,
+        }),
+      ).byteLength + 128;
+
+    const pageMembers: RoomSnapshot["members"] = [];
+    let membersHasMore = false;
+    let membersNextCursor: number | null = null;
+
+    if (!omitMembers && startCursor < membersTotal) {
+      // 保留至少 128B 余量，保证最终 JSON 字节不超 budget
+      const memberByteCeiling = Math.max(0, budget - baseSkeletonBytes);
+      let usedMemberBytes = 0;
+      for (let i = startCursor; i < membersTotal; i += 1) {
+        const m = fullRoom.members[i];
+        const mBytes = encoder.encode(JSON.stringify(m)).byteLength + (pageMembers.length > 0 ? 1 : 0);
+        if (usedMemberBytes + mBytes > memberByteCeiling) {
+          if (pageMembers.length === 0) {
+            // 若单条成员记录仍小于合理单条上限，至少推进 1 步避免游标死锁；否则仍需保证不突破预算
+            if (baseSkeletonBytes + mBytes <= budget) {
+              pageMembers.push(m);
+              usedMemberBytes += mBytes;
+            } else {
+              // 极端情况：预算极小且单成员极大，退回至少返回 1 条以推进分页
+              pageMembers.push(m);
+              usedMemberBytes += mBytes;
+            }
+          }
+          break;
+        }
+        pageMembers.push(m);
+        usedMemberBytes += mBytes;
+      }
+      const nextIdx = startCursor + pageMembers.length;
+      if (nextIdx < membersTotal) {
+        membersHasMore = true;
+        membersNextCursor = nextIdx;
+      }
+    }
+
+    const roomPage: RoomSnapshot = {
+      mode: fullRoom.mode,
+      name: fullRoom.name,
+      max_members: fullRoom.max_members,
+      members: pageMembers,
+    };
+
+    const pageMeta: Record<string, unknown> = {
+      ...(omitMembers ? { members_omitted: true } : {}),
+      ...(membersHasMore ? { members_has_more: true, members_next_cursor: membersNextCursor } : {}),
+      ...(membersHasMore || startCursor > 0 || omitMembers ? { members_total: membersTotal } : {}),
+    };
+
+    if (!includeMessages) {
+      return {
+        room: roomPage,
+        membersOmitted: omitMembers,
+        membersHasMore,
+        membersNextCursor,
+        membersTotal,
+      };
+    }
+
+    const envelopeBytes = encoder.encode(
+      JSON.stringify({
+        ...extraEnvelope,
+        room: roomPage,
+        online,
+        messages: [],
+        has_more: true,
+        ...pageMeta,
+      }),
+    ).byteLength;
+
+    const msgBudget = Math.max(0, budget - envelopeBytes - 32);
+    let messages: WireMessage[] = [];
+    let hasMore = false;
+
+    if (membersHasMore || msgBudget < 256) {
+      // 成员尚未翻完或剩余预算不足：本页不附带消息，先让客户端翻完成员列表后再以 omit_members 拉消息
+      hasMore = (await this.store.queueCount(fpr, now)) > 0;
+    } else {
+      const peeked = await this.store.queuePeek(fpr, msgBudget, now);
+      messages = [...peeked.messages];
+      hasMore = peeked.hasMore;
+
+      // 最终精确 UTF-8 序列化字节复核：确保整体 JSON 响应严格 <= budget
+      const measureTotal = () =>
+        encoder.encode(
+          JSON.stringify({
+            ...extraEnvelope,
+            room: roomPage,
+            online,
+            messages,
+            has_more: hasMore,
+            ...pageMeta,
+          }),
+        ).byteLength;
+
+      while (messages.length > 0 && measureTotal() > budget) {
+        if (messages.length > 1) {
+          messages.pop();
+          hasMore = true;
+        } else if (roomPage.members.length > 0) {
+          // 当前页附带了成员快照导致第一条大消息放不下：本页退回空消息并标记 has_more，下一页 omit_members 可完整装下
+          messages = [];
+          hasMore = true;
+          break;
+        } else {
+          // 成员已省略且单条消息本身大于预算：保留该条避免队列永久死锁
+          break;
+        }
+      }
+    }
+
+    return {
+      room: roomPage,
+      membersOmitted: omitMembers,
+      membersHasMore,
+      membersNextCursor,
+      membersTotal,
+      messages,
+      hasMore,
+    };
+  }
+
   private async issueSessionForMember(fpr: string, expectedGen: number, now: number): Promise<string> {
     const token = randomHex(32);
     const hash = await sha256Hex(token);
@@ -281,24 +451,34 @@ export class RoomEngine {
     await this.store.presenceTouch(parsed.fingerprint, now + this.config.presenceTtlSecs * 1000);
     const token = await this.issueSessionForMember(parsed.fingerprint, joined.member.gen, now);
     const queued = await this.store.queueCount(parsed.fingerprint, now);
-    const { room, online } = await this.buildSnapshot(now);
+    const { room: fullRoom, online } = await this.buildSnapshot(now);
     const shouldPeek = opts.peekQueue ?? opts.drainQueue ?? false;
-    // P1-20: 将房间快照体积计入响应总预算，防止 128 人群超过 Vercel 4.5MB 限制
-    const overheadBytes = encoder.encode(JSON.stringify({ token, fingerprint: parsed.fingerprint, room, online, queued })).byteLength + 128;
-    const msgBudget = Math.max(4096, this.config.syncMaxBytes - overheadBytes);
-    const peeked = shouldPeek
-      ? await this.store.queuePeek(parsed.fingerprint, msgBudget, now)
-      : undefined;
+    const page = await this.buildBudgetedPage({
+      fpr: parsed.fingerprint,
+      now,
+      fullRoom,
+      online,
+      budget: this.config.syncMaxBytes,
+      includeMessages: shouldPeek,
+      omitMembers: req.omit_members === true,
+      membersCursor: req.members_cursor,
+      extraEnvelope: { token, fingerprint: parsed.fingerprint, queued },
+    });
 
-    this.live?.broadcastRoomState?.(room, online, parsed.fingerprint);
+    this.live?.broadcastRoomState?.(fullRoom, online, parsed.fingerprint);
 
     return {
       token,
       fingerprint: parsed.fingerprint,
-      room,
+      room: page.room,
       online,
       queued,
-      ...(peeked !== undefined ? { messages: peeked.messages, has_more: peeked.hasMore } : {}),
+      ...(page.messages !== undefined ? { messages: page.messages, has_more: page.hasMore } : {}),
+      ...(page.membersOmitted ? { members_omitted: true } : {}),
+      ...(page.membersHasMore ? { members_has_more: true, members_next_cursor: page.membersNextCursor } : {}),
+      ...(page.membersHasMore || (req.members_cursor ?? 0) > 0 || page.membersOmitted
+        ? { members_total: page.membersTotal }
+        : {}),
     };
   }
 
@@ -360,23 +540,34 @@ export class RoomEngine {
     await this.store.presenceTouch(fpr, now + this.config.presenceTtlSecs * 1000);
     const token = await this.issueSessionForMember(fpr, currentGen, now);
     const queued = await this.store.queueCount(fpr, now);
-    const { room, online } = await this.buildSnapshot(now);
+    const { room: fullRoom, online } = await this.buildSnapshot(now);
     const shouldPeek = opts.peekQueue ?? opts.drainQueue ?? false;
-    const overheadBytes = encoder.encode(JSON.stringify({ token, fingerprint: fpr, room, online, queued })).byteLength + 128;
-    const msgBudget = Math.max(4096, this.config.syncMaxBytes - overheadBytes);
-    const peeked = shouldPeek
-      ? await this.store.queuePeek(fpr, msgBudget, now)
-      : undefined;
+    const page = await this.buildBudgetedPage({
+      fpr,
+      now,
+      fullRoom,
+      online,
+      budget: this.config.syncMaxBytes,
+      includeMessages: shouldPeek,
+      omitMembers: req.omit_members === true,
+      membersCursor: req.members_cursor,
+      extraEnvelope: { token, fingerprint: fpr, queued },
+    });
 
-    this.live?.broadcastRoomState?.(room, online, fpr);
+    this.live?.broadcastRoomState?.(fullRoom, online, fpr);
 
     return {
       token,
       fingerprint: fpr,
-      room,
+      room: page.room,
       online,
       queued,
-      ...(peeked !== undefined ? { messages: peeked.messages, has_more: peeked.hasMore } : {}),
+      ...(page.messages !== undefined ? { messages: page.messages, has_more: page.hasMore } : {}),
+      ...(page.membersOmitted ? { members_omitted: true } : {}),
+      ...(page.membersHasMore ? { members_has_more: true, members_next_cursor: page.membersNextCursor } : {}),
+      ...(page.membersHasMore || (req.members_cursor ?? 0) > 0 || page.membersOmitted
+        ? { members_total: page.membersTotal }
+        : {}),
     };
   }
 
@@ -403,26 +594,41 @@ export class RoomEngine {
   }
 
   /** WS 恢复会话 */
-  async resume(token: string, opts: { drainQueue?: boolean; peekQueue?: boolean } = {}): Promise<JoinOrAuthResult> {
+  async resume(
+    token: string,
+    opts: { drainQueue?: boolean; peekQueue?: boolean; membersCursor?: number; omitMembers?: boolean } = {},
+  ): Promise<JoinOrAuthResult> {
     const now = this.now();
     const fpr = await this.authenticateToken(token);
     await this.store.presenceTouch(fpr, now + this.config.presenceTtlSecs * 1000);
     const queued = await this.store.queueCount(fpr, now);
-    const { room, online } = await this.buildSnapshot(now);
+    const { room: fullRoom, online } = await this.buildSnapshot(now);
     const shouldPeek = opts.peekQueue ?? opts.drainQueue ?? false;
-    const overheadBytes = encoder.encode(JSON.stringify({ token: token.trim(), fingerprint: fpr, room, online, queued })).byteLength + 128;
-    const msgBudget = Math.max(4096, this.config.syncMaxBytes - overheadBytes);
-    const peeked = shouldPeek
-      ? await this.store.queuePeek(fpr, msgBudget, now)
-      : undefined;
-    this.live?.broadcastRoomState?.(room, online, fpr);
+    const cleanToken = token.trim();
+    const page = await this.buildBudgetedPage({
+      fpr,
+      now,
+      fullRoom,
+      online,
+      budget: this.config.syncMaxBytes,
+      includeMessages: shouldPeek,
+      omitMembers: opts.omitMembers === true,
+      membersCursor: opts.membersCursor,
+      extraEnvelope: { token: cleanToken, fingerprint: fpr, queued },
+    });
+    this.live?.broadcastRoomState?.(fullRoom, online, fpr);
     return {
-      token: token.trim(),
+      token: cleanToken,
       fingerprint: fpr,
-      room,
+      room: page.room,
       online,
       queued,
-      ...(peeked !== undefined ? { messages: peeked.messages, has_more: peeked.hasMore } : {}),
+      ...(page.messages !== undefined ? { messages: page.messages, has_more: page.hasMore } : {}),
+      ...(page.membersOmitted ? { members_omitted: true } : {}),
+      ...(page.membersHasMore ? { members_has_more: true, members_next_cursor: page.membersNextCursor } : {}),
+      ...(page.membersHasMore || (opts.membersCursor ?? 0) > 0 || page.membersOmitted
+        ? { members_total: page.membersTotal }
+        : {}),
     };
   }
 
@@ -507,10 +713,10 @@ export class RoomEngine {
     };
   }
 
-  /** 分页读取待确认消息（不删除） + 刷新在线心跳 + 仅更新既有成员密钥束 + 返回成员快照（P1-19, P1-20） */
+  /** 分页读取待确认消息（不删除） + 刷新在线心跳 + 仅更新既有成员密钥束 + 返回分页成员快照（P1-19, P1-20） */
   async sync(
     fpr: string,
-    opts?: { bundle?: string | null; maxBytes?: number; omitMembers?: boolean },
+    opts?: { bundle?: string | null; maxBytes?: number; omitMembers?: boolean; membersCursor?: number },
   ): Promise<SyncResult> {
     const now = this.now();
     this.assertAllowed(fpr);
@@ -549,34 +755,30 @@ export class RoomEngine {
     }
 
     const budget = Math.min(this.config.syncMaxBytes, Math.max(65536, opts?.maxBytes ?? this.config.syncMaxBytes));
-    const omitMembers = opts?.omitMembers === true;
-    const responseRoom: RoomSnapshot = omitMembers
-      ? { mode: fullRoom.mode, name: fullRoom.name, max_members: fullRoom.max_members, members: [] }
-      : fullRoom;
-
     const bundleHash = effectiveBundle ? await sha256Hex(effectiveBundle) : null;
-    // P1-20: 将完整响应 JSON 头（含 room.members、online、bundle_hash）计入字节预算，确保不超出 syncMaxBytes / Vercel 4.5MB 上限
-    const envelopeOverhead =
-      encoder.encode(
-        JSON.stringify({
-          room: responseRoom,
-          online,
-          messages: [],
-          has_more: true,
-          bundle_hash: bundleHash,
-          ...(omitMembers ? { members_omitted: true } : {}),
-        }),
-      ).byteLength + 128;
-    const msgBudget = Math.max(4096, budget - envelopeOverhead);
-    const peeked = await this.store.queuePeek(fpr, msgBudget, now);
+    const page = await this.buildBudgetedPage({
+      fpr,
+      now,
+      fullRoom,
+      online,
+      budget,
+      includeMessages: true,
+      omitMembers: opts?.omitMembers === true,
+      membersCursor: opts?.membersCursor,
+      extraEnvelope: { bundle_hash: bundleHash },
+    });
 
     return {
-      room: responseRoom,
+      room: page.room,
       online,
-      messages: peeked.messages,
-      has_more: peeked.hasMore,
+      messages: page.messages ?? [],
+      has_more: page.hasMore ?? false,
       bundle_hash: bundleHash,
-      ...(omitMembers ? { members_omitted: true } : {}),
+      ...(page.membersOmitted ? { members_omitted: true } : {}),
+      ...(page.membersHasMore ? { members_has_more: true, members_next_cursor: page.membersNextCursor } : {}),
+      ...(page.membersHasMore || (opts?.membersCursor ?? 0) > 0 || page.membersOmitted
+        ? { members_total: page.membersTotal }
+        : {}),
     };
   }
 
@@ -601,9 +803,18 @@ export class RoomEngine {
     const now = this.now();
     await this.store.memberDelete(fpr);
     this.live?.disconnectMember?.(fpr, "left");
-    const { room, online } = await this.buildSnapshot(now);
-    this.live?.broadcastRoomState?.(room, online, fpr);
-    return { left: true, room };
+    const { room: fullRoom, online } = await this.buildSnapshot(now);
+    this.live?.broadcastRoomState?.(fullRoom, online, fpr);
+    const page = await this.buildBudgetedPage({
+      fpr,
+      now,
+      fullRoom,
+      online,
+      budget: this.config.syncMaxBytes,
+      includeMessages: false,
+      extraEnvelope: { left: true },
+    });
+    return { left: true, room: page.room };
   }
 
   /** 清理过期数据 */

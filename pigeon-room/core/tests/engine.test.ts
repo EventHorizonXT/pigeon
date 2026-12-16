@@ -563,4 +563,98 @@ describe("pigeon-room core", () => {
     expect(syncCompact.members_omitted).toBe(true);
     expect(syncCompact.room.members).toHaveLength(0);
   });
+
+  it("P1-20 (strict budget + member pagination): 128 人 × 58 KiB 密钥束的 join/auth/sync 响应严格 <= 1,500,000 B 且可翻页收齐全部成员与消息", async () => {
+    const store = new MemoryRoomStore();
+    const budget = 1_500_000;
+    const engine = new RoomEngine({
+      config: parseRoomConfig({
+        ROOM_MODE: "group",
+        MAX_MEMBERS: "128",
+        SYNC_MAX_BYTES: String(budget),
+        ALLOW_PUBLIC_ROOM: "true",
+      }),
+      store,
+      transports: ["http"],
+    });
+
+    const bigBundle = JSON.stringify({ v: 2, pad: "B".repeat(58_000) });
+    const now = Date.now();
+    // 预填充 127 个超大密钥束成员 + Alice（共 128 人，总成员快照约 7.5 MiB）
+    for (let i = 0; i < 127; i += 1) {
+      const fpr = i.toString(16).padStart(40, "0");
+      await store.memberJoinAtomic(
+        {
+          fingerprint: fpr,
+          publicKey: `-----BEGIN PGP PUBLIC KEY BLOCK-----\nFAKE_${i}\n-----END PGP PUBLIC KEY BLOCK-----`,
+          bundle: bigBundle,
+          joinedAt: now + i,
+          updatedAt: now + i,
+        },
+        128,
+      );
+    }
+
+    // 预塞入 2 条发给 Alice 的离线消息
+    for (let m = 0; m < 2; m += 1) {
+      await store.queuePush(
+        {
+          toFpr: alice.fpr,
+          fromFpr: "0".repeat(40),
+          msgId: `HUGE_ROOM_MSG_${m}`,
+          blocks: ["C".repeat(4096)],
+          createdAt: now + m,
+          expiresAt: now + 60_000,
+        },
+        500,
+        now,
+      );
+    }
+
+    const enc = new TextEncoder();
+    const ch = await engine.issueChallenge();
+    const joinRes = await engine.join(
+      {
+        fingerprint: alice.fpr,
+        public_key: alice.pub,
+        bundle: bigBundle,
+        sig_b64: await signChallenge(alice, "pigeon-room-join", ch.nonce),
+        nonce: ch.nonce,
+      },
+      { peekQueue: true },
+    );
+
+    // 首次 join 响应 UTF-8 字节严格 <= 1,500,000 B（此前为 ~7.6 MB 直接爆 Vercel 4.5MB 限制）
+    expect(enc.encode(JSON.stringify(joinRes)).byteLength).toBeLessThanOrEqual(budget);
+    expect(joinRes.members_has_more).toBe(true);
+    expect(typeof joinRes.members_next_cursor).toBe("number");
+    expect(joinRes.members_total).toBe(128);
+    expect(joinRes.has_more).toBe(true);
+
+    // 按游标分页拉齐全部 128 名成员，每一页均严格 <= budget
+    const collectedFprs = new Set<string>(joinRes.room.members.map((m) => m.fingerprint));
+    const collectedMsgIds = new Set<string>((joinRes.messages ?? []).map((m) => m.msg_id));
+    let cursor: number | null = joinRes.members_next_cursor ?? null;
+    let pages = 1;
+    let lastHasMore = joinRes.has_more ?? false;
+    while (cursor !== null && pages < 32) {
+      const page = await engine.sync(alice.fpr, { membersCursor: cursor });
+      expect(enc.encode(JSON.stringify(page)).byteLength).toBeLessThanOrEqual(budget);
+      for (const m of page.room.members) collectedFprs.add(m.fingerprint);
+      for (const msg of page.messages) collectedMsgIds.add(msg.msg_id);
+      lastHasMore = page.has_more ?? false;
+      cursor = page.members_has_more ? (page.members_next_cursor ?? null) : null;
+      pages += 1;
+    }
+    expect(collectedFprs.size).toBe(128);
+    expect(collectedFprs.has(alice.fpr)).toBe(true);
+
+    // 若消息尚未完全收完，以 omitMembers=true 拉完并同样严格 <= budget
+    if (lastHasMore || collectedMsgIds.size < 2) {
+      const msgPage = await engine.sync(alice.fpr, { omitMembers: true });
+      expect(enc.encode(JSON.stringify(msgPage)).byteLength).toBeLessThanOrEqual(budget);
+      for (const msg of msgPage.messages) collectedMsgIds.add(msg.msg_id);
+    }
+    expect(collectedMsgIds.size).toBe(2);
+  });
 });

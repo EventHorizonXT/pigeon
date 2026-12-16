@@ -139,7 +139,7 @@ async fn full_protocol_flow() {
     assert!(online.contains(&json!(a_fpr)) && online.contains(&json!(b_fpr)));
     assert!(!online.contains(&json!(c_fpr)));
 
-    // 4. A → B 在线直投
+    // 4. A → B 在线直投（同样分配持久 queue_id，客户端落库后显式 ACK；若未 ACK 断连则重连可恢复，P0-11）
     a.send_json(json!({ "type": "send", "to": b_fpr, "msg_id": "M1", "blocks": ["block-one"] })).await;
     let ack = a.expect_type("sent_ack").await;
     assert_eq!(ack["queued"], json!(false));
@@ -147,6 +147,9 @@ async fn full_protocol_flow() {
     assert_eq!(msg["from"], json!(a_fpr));
     assert_eq!(msg["msg_id"], json!("M1"));
     assert!(msg["group_id"].is_null());
+    let m1_qid = msg["queue_id"].as_i64().expect("在线消息必须带持久 queue_id");
+    b.send_json(json!({ "type": "ack", "ids": [m1_qid] })).await;
+    assert_eq!(b.expect_type("ack_ok").await["deleted"], json!(1));
 
     // 5. 公钥查询 HTTP
     let key = http_get_json(port, &format!("/keys/{a_fpr}")).await;
@@ -162,13 +165,16 @@ async fn full_protocol_flow() {
     assert_eq!(ga["creator"], json!(a_fpr));
     assert_eq!(ga["members"], json!([a_fpr, b_fpr]));
 
-    // 7. 群消息扇出（A 自己不重复收到，B 收到带 group_id）
+    // 7. 群消息扇出（A 自己不重复收到，B 收到带 group_id 与 queue_id 并 ACK）
     a.send_json(json!({ "type": "send", "to": group_id, "msg_id": "G1", "blocks": ["gb1", "gb2"] })).await;
     let ack = a.expect_type("sent_ack").await;
     assert_eq!(ack["queued"], json!(false));
     let gm = b.expect_type("message").await;
     assert_eq!(gm["group_id"], json!(group_id));
     assert_eq!(gm["blocks"], json!(["gb1", "gb2"]));
+    let g1_qid = gm["queue_id"].as_i64().unwrap();
+    b.send_json(json!({ "type": "ack", "ids": [g1_qid] })).await;
+    assert_eq!(b.expect_type("ack_ok").await["deleted"], json!(1));
 
     // 8. B 拉 C 进群 → 群成员都收到新状态
     b.send_json(json!({ "type": "group_add", "group_id": group_id, "fpr": c_fpr })).await;
@@ -256,5 +262,71 @@ async fn auth_guards_and_bad_frames() {
     a.send_json(json!({ "type": "send", "to": a_fpr, "msg_id": "SELF", "blocks": ["hello-me"] })).await;
     let msg = a.expect_type("message").await;
     assert_eq!(msg["msg_id"], json!("SELF"));
+    assert!(msg["queue_id"].as_i64().is_some());
     a.expect_type("sent_ack").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn online_disconnect_redelivery_and_in_flight_window_no_storm() {
+    let (port, _dir, _handle) = spawn_server().await;
+    let a_fpr = fpr("5555");
+    let b_fpr = fpr("6666");
+
+    let mut a = TestClient::connect(port).await;
+    a.register(&a_fpr).await;
+    let mut b = TestClient::connect(port).await;
+    b.register(&b_fpr).await;
+
+    // P0-11: 在线发送但 B 未 ACK 就断连 -> B 重连必须收到该消息不丢包
+    a.send_json(json!({ "type": "send", "to": b_fpr, "msg_id": "ONLINE_UNACK", "blocks": ["p011"] })).await;
+    assert_eq!(a.expect_type("sent_ack").await["queued"], json!(false));
+    let live_msg = b.expect_type("message").await;
+    assert_eq!(live_msg["msg_id"], json!("ONLINE_UNACK"));
+    b.close().await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let mut b_re = TestClient::connect(port).await;
+    assert_eq!(b_re.auth(&b_fpr).await, 1);
+    let redelivered = b_re.expect_type("message").await;
+    assert_eq!(redelivered["msg_id"], json!("ONLINE_UNACK"));
+    let qid = redelivered["queue_id"].as_i64().unwrap();
+    b_re.send_json(json!({ "type": "ack", "ids": [qid] })).await;
+    assert_eq!(b_re.expect_type("ack_ok").await["deleted"], json!(1));
+    b_re.close().await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    // NEW-P1-01: 离线积压 65 条消息，逐条 ACK 仅补发第 65 条，总计严格 65 帧消息（杜绝 O(N^2) 重发与限速）
+    for i in 0..65usize {
+        if i > 0 && i % 25 == 0 {
+            tokio::time::sleep(Duration::from_millis(1050)).await;
+        }
+        a.send_json(json!({ "type": "send", "to": b_fpr, "msg_id": format!("Q{i}"), "blocks": ["blk"] })).await;
+        assert_eq!(a.expect_type("sent_ack").await["queued"], json!(true));
+    }
+
+    let mut b_drain = TestClient::connect(port).await;
+    assert_eq!(b_drain.auth(&b_fpr).await, 65);
+    let mut first_page_qids = Vec::with_capacity(64);
+    for i in 0..64usize {
+        let m = b_drain.expect_type("message").await;
+        assert_eq!(m["msg_id"], json!(format!("Q{i}")));
+        first_page_qids.push(m["queue_id"].as_i64().unwrap());
+    }
+    // 逐条确认前 64 条：第 1 次 ACK 释放 1 个空位，仅推 1 条 Q64，其余 63 次 ACK 零重发且不触发限速！
+    let mut extra_messages = 0usize;
+    let mut q64_qid = None;
+    for qid in first_page_qids {
+        b_drain.send_json(json!({ "type": "ack", "ids": [qid] })).await;
+        let f1 = b_drain.expect_type("ack_ok").await;
+        assert_eq!(f1["deleted"], json!(1));
+        if q64_qid.is_none() {
+            let m64 = b_drain.expect_type("message").await;
+            assert_eq!(m64["msg_id"], json!("Q64"));
+            q64_qid = Some(m64["queue_id"].as_i64().unwrap());
+            extra_messages += 1;
+        }
+    }
+    assert_eq!(extra_messages, 1, "65 条消息在途窗口只应额外补发第 65 条");
+    b_drain.send_json(json!({ "type": "ack", "ids": [q64_qid.unwrap()] })).await;
+    assert_eq!(b_drain.expect_type("ack_ok").await["deleted"], json!(1));
 }

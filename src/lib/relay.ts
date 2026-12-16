@@ -74,7 +74,9 @@ export class RelayClient {
   private getToken: () => string | null;
   private setToken: (t: string) => void;
   private socketFactory: (url: string) => WebSocketLike;
-  private usingCustomSocketFactory: boolean;
+  private allowInsecure: boolean;
+  private pendingAckIds = new Set<number>();
+  private ackFlushTimer: ReturnType<typeof setTimeout> | null = null;
 
   url = "";
   status: RelayStatus = "disconnected";
@@ -90,12 +92,13 @@ export class RelayClient {
     getToken: () => string | null;
     setToken: (t: string) => void;
     socketFactory?: (url: string) => WebSocketLike;
+    allowInsecure?: boolean;
   }) {
     this.handlers = opts.handlers;
     this.identity = opts.identity;
     this.getToken = opts.getToken;
     this.setToken = opts.setToken;
-    this.usingCustomSocketFactory = Boolean(opts.socketFactory);
+    this.allowInsecure = Boolean(opts.allowInsecure);
     this.socketFactory = opts.socketFactory ?? ((u) => new WebSocket(u) as unknown as WebSocketLike);
   }
 
@@ -108,7 +111,7 @@ export class RelayClient {
   connect(urlInput: string) {
     this.disconnectInternal();
     this.closedByUser = false;
-    this.url = normalizeRelayUrl(urlInput, { allowInsecure: this.usingCustomSocketFactory });
+    this.url = normalizeRelayUrl(urlInput, { allowInsecure: this.allowInsecure });
     this.openSocket();
   }
 
@@ -164,6 +167,12 @@ export class RelayClient {
   }
 
   private disconnectInternal() {
+    this.flushPendingAcks();
+    if (this.ackFlushTimer) {
+      clearTimeout(this.ackFlushTimer);
+      this.ackFlushTimer = null;
+    }
+    this.pendingAckIds.clear();
     if (this.ws) {
       const w = this.ws;
       this.ws = null;
@@ -323,10 +332,33 @@ export class RelayClient {
 
   // ---------- 认证后的操作 ----------
 
-  /** 显式确认离线队列消息已持久化落库（P0-11：服务端仅在收到 ack 后才删除队列项） */
+  private flushPendingAcks(): boolean {
+    if (this.ackFlushTimer) {
+      clearTimeout(this.ackFlushTimer);
+      this.ackFlushTimer = null;
+    }
+    if (this.pendingAckIds.size === 0) return true;
+    const batch = [...this.pendingAckIds];
+    this.pendingAckIds.clear();
+    return this.sendRaw({ type: "ack", ids: batch });
+  }
+
+  /** 批量合并显式确认离线/在线队列消息已持久化落库（P0-11, NEW-P1-01） */
   ack(ids: number[]): boolean {
     if (!ids.length) return true;
-    return this.sendRaw({ type: "ack", ids });
+    if (!this.ws || this.status !== "online") return false;
+    for (const id of ids) {
+      if (Number.isInteger(id)) this.pendingAckIds.add(id);
+    }
+    if (this.pendingAckIds.size >= 32) {
+      return this.flushPendingAcks();
+    }
+    if (!this.ackFlushTimer) {
+      this.ackFlushTimer = setTimeout(() => {
+        this.flushPendingAcks();
+      }, 25);
+    }
+    return true;
   }
 
   /** 发送密文块；返回是否已提交（未在线返回 false） */

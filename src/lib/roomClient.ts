@@ -68,6 +68,10 @@ export interface RoomClientOptions {
   setToken: (token: string) => void;
   fetchImpl?: typeof fetch;
   socketFactory?: (url: string) => WebSocketLike;
+  /** P1-06: 仅测试/显式开关允许非回环明文 http/ws，绝不因注入自定义 fetch/socket 隐式放行 */
+  allowInsecure?: boolean;
+  /** P1-17: 锁定该端点预期房间模式（dm/group），服务端模式不符时立即 fail-closed */
+  expectedMode?: RoomMode;
   pollIntervalMs?: number;
   backgroundPollIntervalMs?: number;
   requestTimeoutMs?: number;
@@ -99,9 +103,15 @@ interface RawWireMessage {
 }
 
 function mapRoomState(rawRoom: RawRoom, online: string[]): RoomStateEvent {
+  // P1-17: 严格校验 mode 字段，绝不把非法或未知模式静默降级为 group
+  if (rawRoom.mode !== "dm" && rawRoom.mode !== "group") {
+    throw Object.assign(new Error(`房间快照包含无效的模式字段: ${String((rawRoom as { mode?: unknown }).mode)}`), {
+      code: "invalid_response",
+    });
+  }
   const onlineSet = new Set(online);
   return {
-    mode: rawRoom.mode === "dm" ? "dm" : "group",
+    mode: rawRoom.mode,
     roomName: rawRoom.name ?? "",
     maxMembers: rawRoom.max_members ?? (rawRoom.mode === "dm" ? 2 : 128),
     members: (rawRoom.members ?? []).map((m) => ({
@@ -113,6 +123,13 @@ function mapRoomState(rawRoom: RawRoom, online: string[]): RoomStateEvent {
     })),
     online,
   };
+}
+
+function mergeRoomMembers(acc: RoomMemberInfo[], incoming: RoomMemberInfo[]): RoomMemberInfo[] {
+  const byFpr = new Map<string, RoomMemberInfo>();
+  for (const m of acc) byFpr.set(m.fingerprint, m);
+  for (const m of incoming) byFpr.set(m.fingerprint, m);
+  return [...byFpr.values()];
 }
 
 function parseLimits(raw: unknown): RoomLimitsInfo | undefined {
@@ -167,7 +184,14 @@ function buildAuthV2Payload(opts: {
   return enc.encode(`${opts.kind}:v2:${scope}:${opts.fpr.toLowerCase()}:${opts.nonce}:${bHash}`);
 }
 
-const FATAL_CODES = new Set(["bad_secret", "not_allowed", "room_full", "bad_config", "storage_not_configured"]);
+const FATAL_CODES = new Set([
+  "bad_secret",
+  "not_allowed",
+  "room_full",
+  "bad_config",
+  "storage_not_configured",
+  "mode_mismatch",
+]);
 
 const defaultFetch: typeof fetch = (input, init) => globalThis.fetch(input, init);
 
@@ -177,7 +201,8 @@ export async function probeRoomEndpoint(
   fetchImpl: typeof fetch = defaultFetch,
   opts?: { allowInsecure?: boolean; signal?: AbortSignal },
 ): Promise<RoomHealthInfo> {
-  const allowInsecure = opts?.allowInsecure ?? fetchImpl !== defaultFetch;
+  // P1-06: 仅由显式 allowInsecure 控制非回环明文放行，绝不因传入包装 fetchImpl 隐式开启
+  const allowInsecure = opts?.allowInsecure ?? false;
   const base = normalizeRoomHttpUrl(urlInput, { allowInsecure });
   const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
   const onExternalAbort = () => controller?.abort();
@@ -209,6 +234,9 @@ export async function probeRoomEndpoint(
     if (data.ok !== true || data.kind !== "pigeon-room") {
       throw new Error("该地址不是有效的密鸽单房间服务（缺少 pigeon-room 标识）");
     }
+    if (data.mode !== "dm" && data.mode !== "group") {
+      throw new Error("该房间节点返回了无效的房间模式（mode）");
+    }
     const transports = Array.isArray(data.transport)
       ? data.transport.filter((t): t is RoomTransport => t === "ws" || t === "http")
       : ["http" as RoomTransport];
@@ -223,7 +251,7 @@ export async function probeRoomEndpoint(
       ok: true,
       kind: "pigeon-room",
       protocol: Number(data.protocol ?? 2),
-      mode: data.mode === "dm" ? "dm" : "group",
+      mode: data.mode,
       roomName: typeof data.room_name === "string" && data.room_name ? data.room_name : "密鸽加密房间",
       requiresSecret: Boolean(data.requires_secret),
       transports: transports.length > 0 ? transports : ["http"],
@@ -260,6 +288,7 @@ export class RoomClient {
   private readonly wsHandshakeTimeoutMs: number;
   private readonly wsPongTimeoutMs: number;
   private readonly allowInsecure: boolean;
+  private readonly expectedMode?: RoomMode;
 
   status: RoomStatus = "disconnected";
   transport: RoomTransport;
@@ -295,6 +324,7 @@ export class RoomClient {
   private wsPageDelivered = 0;
   private wsPageAcked = 0;
   private lastMembersCache: RoomMemberInfo[] = [];
+  private wsMemberAcc: RoomMemberInfo[] | null = null;
   private activeControllers = new Set<AbortController>();
   private deliveryChain: Promise<void> = Promise.resolve();
   private pendingLeave: { resolve: () => void; reject: (err: Error) => void; timer: ReturnType<typeof setTimeout> } | null =
@@ -306,12 +336,14 @@ export class RoomClient {
     timer: ReturnType<typeof setTimeout>;
   } | null = null;
   private pendingWsAck: {
-    resolve: () => void;
+    resolve: (acked: number) => void;
     timer: ReturnType<typeof setTimeout>;
   } | null = null;
 
   constructor(opts: RoomClientOptions) {
-    this.allowInsecure = Boolean(opts.fetchImpl || opts.socketFactory);
+    // P1-06: 禁止根据 fetchImpl / socketFactory 注入隐式放行明文 http/ws
+    this.allowInsecure = opts.allowInsecure ?? false;
+    this.expectedMode = opts.expectedMode;
     this.baseUrl = normalizeRoomHttpUrl(opts.url, { allowInsecure: this.allowInsecure });
     this.secret = opts.secret?.trim() ?? "";
     this.transport = opts.preferredTransport ?? "http";
@@ -395,6 +427,7 @@ export class RoomClient {
         this.failFatal("storage_not_configured", "该房间服务端尚未完成持久化存储配置（如 Upstash Redis）");
         return;
       }
+      if (!this.assertModeMatches(health.mode)) return;
       this.mode = health.mode;
       this.roomName = health.roomName;
       this.supportedTransports = health.transports;
@@ -426,7 +459,8 @@ export class RoomClient {
     this.closeSocketInternal();
     this.rejectPendingLeave(new Error("连接已断开"));
     this.settlePendingBundlePush(false);
-    this.resolvePendingWsAck();
+    this.resolvePendingWsAck(0);
+    this.wsMemberAcc = null;
     this.reconnectAttempt = 0;
     this.wsConsecutiveFailures = 0;
     if (this.status !== "disconnected") {
@@ -544,12 +578,23 @@ export class RoomClient {
     }
   }
 
-  private resolvePendingWsAck() {
+  private assertModeMatches(mode: RoomMode): boolean {
+    if (this.expectedMode && mode !== this.expectedMode) {
+      this.failFatal(
+        "mode_mismatch",
+        `房间模式发生篡改或不匹配：预期 ${this.expectedMode === "dm" ? "私聊" : "群聊"}，服务端返回 ${mode === "dm" ? "私聊" : "群聊"}`,
+      );
+      return false;
+    }
+    return true;
+  }
+
+  private resolvePendingWsAck(acked: number) {
     if (this.pendingWsAck) {
       const p = this.pendingWsAck;
       this.pendingWsAck = null;
       clearTimeout(p.timer);
-      p.resolve();
+      p.resolve(acked);
     }
   }
 
@@ -595,7 +640,7 @@ export class RoomClient {
       this.wsPageDelivered = 0;
       this.wsPageAcked = 0;
       try {
-        this.ws.send(JSON.stringify({ type: "sync" }));
+        this.ws.send(JSON.stringify({ type: "sync", omit_members: this.lastMembersCache.length > 0 }));
       } catch {
         this.wsSyncInFlight = false;
       }
@@ -679,7 +724,8 @@ export class RoomClient {
       }
       this.rejectPendingLeave(new Error("WebSocket 在离房确认前关闭"));
       this.settlePendingBundlePush(false, new Error("WebSocket 在密钥束确认前关闭"));
-      this.resolvePendingWsAck();
+      this.resolvePendingWsAck(0);
+      this.wsMemberAcc = null;
       triggerWsFallbackOrReconnect();
     };
     ws.onerror = () => {};
@@ -711,7 +757,14 @@ export class RoomClient {
         }
         this.nonce = String(frame.nonce ?? "");
         if (typeof frame.room_name === "string" && frame.room_name) this.roomName = frame.room_name;
-        if (frame.mode === "dm" || frame.mode === "group") this.mode = frame.mode;
+        if (frame.mode !== undefined) {
+          if (frame.mode !== "dm" && frame.mode !== "group") {
+            this.failFatal("invalid_response", "服务端 hello 帧包含无效的房间模式");
+            return;
+          }
+          if (!this.assertModeMatches(frame.mode)) return;
+          this.mode = frame.mode;
+        }
         if (typeof frame.room_scope === "string" && frame.room_scope) this.roomScope = frame.room_scope;
         const parsedLimits = parseLimits(frame.limits);
         if (parsedLimits) this.limits = parsedLimits;
@@ -724,6 +777,20 @@ export class RoomClient {
           clearTimeout(this.authTimer);
           this.authTimer = null;
         }
+        if (frame.room) {
+          let initialMapped: RoomStateEvent;
+          try {
+            initialMapped = mapRoomState(
+              frame.room as RawRoom,
+              Array.isArray(frame.online) ? (frame.online as string[]) : [],
+            );
+          } catch (e) {
+            this.failFatal("invalid_response", e instanceof Error ? e.message : String(e));
+            return;
+          }
+          if (!this.assertModeMatches(initialMapped.mode)) return;
+          this.mode = initialMapped.mode;
+        }
         this.wsAuthRetries = 0;
         this.reconnectAttempt = 0;
         const token = typeof frame.token === "string" ? frame.token : "";
@@ -734,16 +801,13 @@ export class RoomClient {
         this.wsSyncHasMore = frame.has_more === true;
         this.wsPageDelivered = 0;
         this.wsPageAcked = 0;
+        this.wsMemberAcc = null;
+        let requestedNextMemberPage = false;
         if (frame.room) {
-          const roomState = this.normalizeRoomState(
-            frame.room as RawRoom,
-            Array.isArray(frame.online) ? (frame.online as string[]) : [],
-            frame.members_omitted === true,
-          );
-          void this.enqueueDelivery(gen, () => this.handlers.onRoomState?.(roomState));
+          requestedNextMemberPage = this.handleWsRoomSnapshotFrame(gen, frame);
         }
-        // P1-21: 仅当服务端未发 page_end（旧版服务端）或页内消息全部处理完后才拉下一页
-        if (frame.has_more === true && frame.page_end_supported !== true) {
+        // P1-21: 仅当无需继续翻成员页且服务端未发 page_end（旧版服务端）或页内消息全部处理完后才拉下一页
+        if (!requestedNextMemberPage && frame.has_more === true && frame.page_end_supported !== true) {
           void this.enqueueDelivery(gen, () => {
             this.scheduleNextWsSync(gen);
           });
@@ -752,22 +816,31 @@ export class RoomClient {
       }
       case "room_state": {
         this.wsSyncInFlight = false;
-        if (typeof frame.bundle_hash === "string" && this.pendingBundlePush) {
+        if (this.pendingBundlePush && typeof frame.bundle_hash === "string") {
           if (frame.bundle_hash === this.pendingBundlePush.expectedHash) {
             this.settlePendingBundlePush(true);
+          } else {
+            this.settlePendingBundlePush(false, new Error("服务端返回的密钥束哈希不匹配（bundle_hash）"));
           }
         }
+        let requestedNextMemberPage = false;
         if (frame.room) {
-          const roomState = this.normalizeRoomState(
-            frame.room as RawRoom,
-            Array.isArray(frame.online) ? (frame.online as string[]) : [],
-            frame.members_omitted === true,
-          );
-          void this.enqueueDelivery(gen, () => this.handlers.onRoomState?.(roomState));
+          let checkedMode: RoomMode;
+          try {
+            checkedMode = mapRoomState(
+              frame.room as RawRoom,
+              Array.isArray(frame.online) ? (frame.online as string[]) : [],
+            ).mode;
+          } catch (e) {
+            this.failFatal("invalid_response", e instanceof Error ? e.message : String(e));
+            return;
+          }
+          if (!this.assertModeMatches(checkedMode)) return;
+          requestedNextMemberPage = this.handleWsRoomSnapshotFrame(gen, frame);
         }
         if (frame.has_more === true) {
           this.wsSyncHasMore = true;
-          if (frame.page_end_supported !== true) {
+          if (!requestedNextMemberPage && frame.page_end_supported !== true) {
             void this.enqueueDelivery(gen, () => {
               this.scheduleNextWsSync(gen);
             });
@@ -777,10 +850,12 @@ export class RoomClient {
       }
       case "page_end": {
         this.wsSyncInFlight = false;
-        this.wsSyncHasMore = frame.has_more === true;
-        void this.enqueueDelivery(gen, () => {
-          this.scheduleNextWsSync(gen);
-        });
+        if (frame.has_more === true) this.wsSyncHasMore = true;
+        if (!this.wsMemberAcc) {
+          void this.enqueueDelivery(gen, () => {
+            this.scheduleNextWsSync(gen);
+          });
+        }
         break;
       }
       case "message": {
@@ -815,7 +890,9 @@ export class RoomClient {
         break;
       }
       case "ack_ok": {
-        this.resolvePendingWsAck();
+        // P1-21: 仅以服务端 ack_ok 确认条数计入页推进进度，严禁在发送前虚增
+        const confirmed = Number(frame.acked ?? 0);
+        this.resolvePendingWsAck(Number.isFinite(confirmed) && confirmed > 0 ? confirmed : 0);
         break;
       }
       case "pong":
@@ -874,6 +951,43 @@ export class RoomClient {
       default:
         break;
     }
+  }
+
+  /** P1-20: 处理 WS 分页成员快照，未翻完前继续按游标拉取，翻完后一次性完整交付 onRoomState */
+  private handleWsRoomSnapshotFrame(gen: number, frame: Record<string, unknown>): boolean {
+    const rawRoom = frame.room as RawRoom;
+    const online = Array.isArray(frame.online) ? (frame.online as string[]) : [];
+    const membersOmitted = frame.members_omitted === true;
+    const membersHasMore = frame.members_has_more === true;
+    const nextCursor = typeof frame.members_next_cursor === "number" ? frame.members_next_cursor : null;
+
+    if (membersHasMore && nextCursor !== null && this.ws && this.status === "online") {
+      const mapped = mapRoomState(rawRoom, online);
+      this.wsMemberAcc = this.wsMemberAcc ? mergeRoomMembers(this.wsMemberAcc, mapped.members) : [...mapped.members];
+      this.wsSyncInFlight = true;
+      try {
+        this.ws.send(JSON.stringify({ type: "sync", members_cursor: nextCursor }));
+        return true;
+      } catch {
+        this.wsSyncInFlight = false;
+        return false;
+      }
+    }
+
+    let finalState: RoomStateEvent;
+    if (this.wsMemberAcc && !membersOmitted) {
+      const mapped = mapRoomState(rawRoom, online);
+      const fullMembers = mergeRoomMembers(this.wsMemberAcc, mapped.members);
+      this.wsMemberAcc = null;
+      this.lastMembersCache = fullMembers;
+      finalState = { ...mapped, members: fullMembers };
+    } else {
+      this.wsMemberAcc = null;
+      finalState = this.normalizeRoomState(rawRoom, online, membersOmitted);
+    }
+
+    void this.enqueueDelivery(gen, () => this.handlers.onRoomState?.(finalState));
+    return false;
   }
 
   private tryWsAuth(gen: number) {
@@ -1167,19 +1281,116 @@ export class RoomClient {
       online: string[];
       messages?: RawWireMessage[];
       has_more?: boolean;
+      members_omitted?: boolean;
+      members_has_more?: boolean;
+      members_next_cursor?: number | null;
     },
   ) {
     this.setToken(res.token);
     this.reconnectAttempt = 0;
     this.everOnline = true;
     this.updateStatus("online");
-    await this.deliverBatchSequential(gen, res.room, res.online ?? [], res.messages ?? []);
-    if (this.isStale(gen)) return;
-    if (res.has_more) {
+    const hasMore = await this.deliverHttpResponseWithMemberPagination(gen, res.token, res);
+    if (this.isStale(gen) || this.fatalStopped) return;
+    if (hasMore) {
       await this.drainAdditionalHttpPages(gen, res.token);
     }
-    if (this.isStale(gen)) return;
+    if (this.isStale(gen) || this.fatalStopped) return;
     this.installHttpPollLoop(gen);
+  }
+
+  /** P1-20 & P1-17: 校验模式并按需翻完所有成员分页，再统一交付完整成员目录与消息 */
+  private async deliverHttpResponseWithMemberPagination(
+    gen: number,
+    token: string,
+    res: {
+      room: RawRoom;
+      online: string[];
+      messages?: RawWireMessage[];
+      has_more?: boolean;
+      members_omitted?: boolean;
+      members_has_more?: boolean;
+      members_next_cursor?: number | null;
+    },
+  ): Promise<boolean> {
+    let firstState: RoomStateEvent;
+    try {
+      firstState = this.normalizeRoomState(res.room, res.online ?? [], res.members_omitted === true);
+    } catch (e) {
+      this.failFatal("invalid_response", e instanceof Error ? e.message : String(e));
+      return false;
+    }
+    if (!this.assertModeMatches(firstState.mode)) return false;
+
+    if (res.members_has_more === true && typeof res.members_next_cursor === "number") {
+      let accMembers = [...firstState.members];
+      const allMsgs: RawWireMessage[] = [...(res.messages ?? [])];
+      let latestOnline = res.online ?? [];
+      let latestRoom = firstState;
+      let hasMoreMsgs = res.has_more === true;
+      let cursor: number | null = res.members_next_cursor;
+
+      for (let pageIdx = 0; pageIdx < 32 && cursor !== null; pageIdx += 1) {
+        if (this.isStale(gen) || this.fatalStopped) return false;
+        type SyncPageResp = {
+          room: RawRoom;
+          online: string[];
+          messages: RawWireMessage[];
+          has_more?: boolean;
+          members_omitted?: boolean;
+          members_has_more?: boolean;
+          members_next_cursor?: number | null;
+        };
+        const nextPage: SyncPageResp = await this.httpPost<SyncPageResp>("/api/sync", { members_cursor: cursor }, token);
+        if (this.isStale(gen) || this.fatalStopped) return false;
+        let nextMapped: RoomStateEvent;
+        try {
+          nextMapped = mapRoomState(nextPage.room, nextPage.online ?? []);
+        } catch (e) {
+          this.failFatal("invalid_response", e instanceof Error ? e.message : String(e));
+          return false;
+        }
+        if (!this.assertModeMatches(nextMapped.mode)) return false;
+        accMembers = mergeRoomMembers(accMembers, nextMapped.members);
+        latestOnline = nextPage.online ?? latestOnline;
+        latestRoom = nextMapped;
+        if (nextPage.messages?.length) allMsgs.push(...nextPage.messages);
+        hasMoreMsgs = nextPage.has_more === true;
+        if (
+          nextPage.members_has_more === true &&
+          typeof nextPage.members_next_cursor === "number" &&
+          nextPage.members_next_cursor > cursor
+        ) {
+          cursor = nextPage.members_next_cursor;
+        } else {
+          cursor = null;
+        }
+      }
+
+      const onlineSet = new Set(latestOnline);
+      const finalMembers = accMembers.map((m) => ({ ...m, online: onlineSet.has(m.fingerprint) }));
+      this.lastMembersCache = finalMembers;
+      const combinedState: RoomStateEvent = {
+        ...latestRoom,
+        members: finalMembers,
+        online: latestOnline,
+      };
+      await this.enqueueDelivery(gen, () => this.handlers.onRoomState?.(combinedState));
+      for (const m of allMsgs) {
+        await this.enqueueDelivery(gen, () =>
+          this.handlers.onMessage?.(m.from, m.msg_id, m.blocks, m.created_at, m.queue_id),
+        );
+      }
+      return hasMoreMsgs;
+    }
+
+    await this.enqueueDelivery(gen, () => this.handlers.onRoomState?.(firstState));
+    for (const m of res.messages ?? []) {
+      await this.enqueueDelivery(gen, () =>
+        this.handlers.onMessage?.(m.from, m.msg_id, m.blocks, m.created_at, m.queue_id),
+      );
+    }
+    return res.has_more === true;
   }
 
   private async deliverBatchSequential(
@@ -1188,19 +1399,27 @@ export class RoomClient {
     online: string[],
     msgs: RawWireMessage[],
     membersOmitted?: boolean,
-  ): Promise<void> {
-    const roomState = this.normalizeRoomState(rawRoom, online, membersOmitted);
+  ): Promise<boolean> {
+    let roomState: RoomStateEvent;
+    try {
+      roomState = this.normalizeRoomState(rawRoom, online, membersOmitted);
+    } catch (e) {
+      this.failFatal("invalid_response", e instanceof Error ? e.message : String(e));
+      return false;
+    }
+    if (!this.assertModeMatches(roomState.mode)) return false;
     await this.enqueueDelivery(gen, () => this.handlers.onRoomState?.(roomState));
     for (const m of msgs) {
       await this.enqueueDelivery(gen, () =>
         this.handlers.onMessage?.(m.from, m.msg_id, m.blocks, m.created_at, m.queue_id),
       );
     }
+    return true;
   }
 
   private async drainAdditionalHttpPages(gen: number, token: string): Promise<void> {
     for (let page = 0; page < 16; page++) {
-      if (this.isStale(gen)) return;
+      if (this.isStale(gen) || this.fatalStopped) return;
       const synced = await this.httpPost<{
         room: RawRoom;
         online: string[];
@@ -1208,9 +1427,15 @@ export class RoomClient {
         has_more?: boolean;
         members_omitted?: boolean;
       }>("/api/sync", { omit_members: this.lastMembersCache.length > 0 }, token);
-      if (this.isStale(gen)) return;
-      await this.deliverBatchSequential(gen, synced.room, synced.online ?? [], synced.messages ?? [], synced.members_omitted);
-      if (!synced.has_more || !synced.messages?.length) break;
+      if (this.isStale(gen) || this.fatalStopped) return;
+      const ok = await this.deliverBatchSequential(
+        gen,
+        synced.room,
+        synced.online ?? [],
+        synced.messages ?? [],
+        synced.members_omitted,
+      );
+      if (!ok || !synced.has_more || !synced.messages?.length) break;
     }
   }
 
@@ -1226,10 +1451,12 @@ export class RoomClient {
         messages: RawWireMessage[];
         has_more?: boolean;
         members_omitted?: boolean;
+        members_has_more?: boolean;
+        members_next_cursor?: number | null;
       }>("/api/sync", { bundle: this.identity.getBundle() }, token);
       if (this.isStale(gen)) return;
-      await this.deliverBatchSequential(gen, synced.room, synced.online ?? [], synced.messages ?? [], synced.members_omitted);
-      if (synced.has_more && !this.isStale(gen)) {
+      const hasMore = await this.deliverHttpResponseWithMemberPagination(gen, token, synced);
+      if (hasMore && !this.isStale(gen) && !this.fatalStopped) {
         await this.drainAdditionalHttpPages(gen, token);
       }
     } finally {
@@ -1290,7 +1517,7 @@ export class RoomClient {
 
   // ---------- 业务发送、显式队列 ACK、主动同步与确认离房 ----------
 
-  /** 主动向服务端同步最新密钥束（如密钥轮换或自吊销后立即发布，P1-19 校验回执） */
+  /** 主动向服务端同步最新密钥束（如密钥轮换或自吊销后立即发布，P1-19 严格校验 bundle_hash 回执） */
   async pushBundleNow(): Promise<boolean> {
     if (this.status !== "online") return false;
     const bundle = this.identity.getBundle();
@@ -1301,9 +1528,9 @@ export class RoomClient {
         this.settlePendingBundlePush(false);
         const timer = setTimeout(() => {
           this.pendingBundlePush = null;
-          // 兼容旧版未回传 bundle_hash 的节点：超时未报错视为已发
-          resolve(true);
-        }, 3000);
+          // P1-19: 未收到匹配 bundle_hash 回执即视为未确认，绝不乐观返回 true
+          resolve(false);
+        }, 4000);
         this.pendingBundlePush = { expectedHash, resolve, reject, timer };
         try {
           this.ws!.send(JSON.stringify({ type: "sync", bundle }));
@@ -1315,8 +1542,8 @@ export class RoomClient {
     const token = this.getToken();
     if (!token) return false;
     const res = await this.httpPost<{ bundle_hash?: string | null }>("/api/sync", { bundle }, token);
-    if (typeof res.bundle_hash === "string" && res.bundle_hash !== expectedHash) {
-      throw new Error("服务端未确认最新密钥束更新（bundle_hash 不匹配）");
+    if (typeof res.bundle_hash !== "string" || res.bundle_hash !== expectedHash) {
+      throw new Error("服务端未确认最新密钥束更新（缺少或不匹配的 bundle_hash）");
     }
     return true;
   }
@@ -1326,19 +1553,21 @@ export class RoomClient {
     const clean = [...new Set(queueIds.filter((id) => typeof id === "string" && id.trim().length > 0))];
     if (clean.length === 0) return;
     if (this.transport === "ws" && this.ws && this.status === "online") {
-      this.wsPageAcked += clean.length;
       try {
-        await new Promise<void>((resolve) => {
-          this.resolvePendingWsAck();
+        const confirmed = await new Promise<number>((resolve) => {
+          this.resolvePendingWsAck(0);
           const timer = setTimeout(() => {
             this.pendingWsAck = null;
-            resolve();
+            resolve(0);
           }, 1500);
           this.pendingWsAck = { resolve, timer };
           this.ws!.send(JSON.stringify({ type: "ack", queue_ids: clean }));
         });
+        if (confirmed > 0) {
+          this.wsPageAcked += confirmed;
+        }
       } catch {
-        this.resolvePendingWsAck();
+        this.resolvePendingWsAck(0);
       }
       return;
     }

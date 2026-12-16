@@ -118,7 +118,98 @@ redis.call('EXPIRE', KEYS[3], ttl)
 return 1
 `;
 
-// P2-07 & P0-12: O(log n) 过期索引 + O(1) 去重哈希 + 字节上限校验，严禁在每次入队时全量反序列化密文负载
+// NEW-P1-03: 升级兼容旧版 v1 Redis 队列（仅有 queue_ord + queue_data，无 queue_exp / queue_dedup / queue_meta.__v）
+// 首次访问时在单次 Lua 事务内一次性回填过期索引、去重哈希与字节计数，并清理已过期旧项；稳态仅一次 O(1) HGET。
+const LUA_MIGRATE_V1_QUEUE_WITH_NOW = `
+if redis.call('HGET', metaKey, '__v') ~= '2' then
+  local allIds = redis.call('ZRANGE', ordKey, 0, -1)
+  local totalB = 0
+  for i = 1, #allIds do
+    local lid = allIds[i]
+    local lraw = redis.call('HGET', dataKey, lid)
+    if not lraw then
+      redis.call('ZREM', ordKey, lid)
+    else
+      local okDec, parsed = pcall(cjson.decode, lraw)
+      if not okDec or type(parsed) ~= 'table' then
+        redis.call('ZREM', ordKey, lid)
+        redis.call('HDEL', dataKey, lid)
+      else
+        local lexp = tonumber(parsed.expiresAt) or 0
+        if lexp < now then
+          redis.call('ZREM', ordKey, lid)
+          redis.call('HDEL', dataKey, lid)
+        else
+          local lsz = #lraw
+          local ldedup = tostring(parsed.from or '') .. ':' .. tostring(parsed.msg_id or '')
+          totalB = totalB + lsz
+          redis.call('ZADD', expKey, lexp, lid)
+          if ldedup ~= ':' then
+            redis.call('HSET', dedupKey, ldedup, lid)
+          end
+          redis.call('HSET', metaKey, lid, tostring(lsz) .. '|' .. ldedup)
+        end
+      end
+    end
+  end
+  redis.call('HSET', metaKey, '__bytes', tostring(totalB), '__v', '2')
+end
+`;
+
+const LUA_MIGRATE_V1_QUEUE_NO_NOW = `
+if redis.call('HGET', metaKey, '__v') ~= '2' then
+  local allIds = redis.call('ZRANGE', ordKey, 0, -1)
+  local totalB = 0
+  for i = 1, #allIds do
+    local lid = allIds[i]
+    local lraw = redis.call('HGET', dataKey, lid)
+    if not lraw then
+      redis.call('ZREM', ordKey, lid)
+    else
+      local okDec, parsed = pcall(cjson.decode, lraw)
+      if not okDec or type(parsed) ~= 'table' then
+        redis.call('ZREM', ordKey, lid)
+        redis.call('HDEL', dataKey, lid)
+      else
+        local lexp = tonumber(parsed.expiresAt) or 0
+        local lsz = #lraw
+        local ldedup = tostring(parsed.from or '') .. ':' .. tostring(parsed.msg_id or '')
+        totalB = totalB + lsz
+        redis.call('ZADD', expKey, lexp, lid)
+        if ldedup ~= ':' then
+          redis.call('HSET', dedupKey, ldedup, lid)
+        end
+        redis.call('HSET', metaKey, lid, tostring(lsz) .. '|' .. ldedup)
+      end
+    end
+  end
+  redis.call('HSET', metaKey, '__bytes', tostring(totalB), '__v', '2')
+end
+`;
+
+const LUA_DELETE_EXPIRED_HELPER = `
+local function removeQueueId(eid, curBytes)
+  redis.call('ZREM', ordKey, eid)
+  redis.call('ZREM', expKey, eid)
+  redis.call('HDEL', dataKey, eid)
+  local mval = redis.call('HGET', metaKey, eid)
+  if mval then
+    local sep = string.find(mval, '|', 1, true)
+    if sep then
+      local esz = tonumber(string.sub(mval, 1, sep - 1)) or 0
+      local ededup = string.sub(mval, sep + 1)
+      curBytes = math.max(0, curBytes - esz)
+      if ededup ~= '' and redis.call('HGET', dedupKey, ededup) == eid then
+        redis.call('HDEL', dedupKey, ededup)
+      end
+    end
+    redis.call('HDEL', metaKey, eid)
+  end
+  return curBytes
+end
+`;
+
+// P2-07 & P0-12 & NEW-P1-03: O(log n) 过期索引 + O(1) 去重哈希 + 字节上限校验 + v1 懒回填 + 大批量过期不误报 queue_full
 const LUA_QUEUE_PUSH = `
 -- TAG:QUEUE_PUSH
 local ordKey = KEYS[1]
@@ -137,27 +228,20 @@ local expiresAt = tonumber(ARGV[6])
 local byteSize = tonumber(ARGV[7])
 local maxQueueBytes = tonumber(ARGV[8])
 
--- 1. 仅按过期索引 ZRANGEBYSCORE 清理最多 64 条已过期项（O(log n + k)，不扫描未过期重负载）
-local expired = redis.call('ZRANGEBYSCORE', expKey, '-inf', now - 1, 'LIMIT', 0, 64)
+${LUA_MIGRATE_V1_QUEUE_WITH_NOW}
+${LUA_DELETE_EXPIRED_HELPER}
+
+-- 1. 按过期索引清理已过期项；若仍触达容量或字节上限则继续清批，防止 >128 条过期项导致误报 full
 local curBytes = tonumber(redis.call('HGET', metaKey, '__bytes') or '0') or 0
-for i = 1, #expired do
-  local eid = expired[i]
-  redis.call('ZREM', ordKey, eid)
-  redis.call('ZREM', expKey, eid)
-  redis.call('HDEL', dataKey, eid)
-  local mval = redis.call('HGET', metaKey, eid)
-  if mval then
-    local sep = string.find(mval, '|', 1, true)
-    if sep then
-      local esz = tonumber(string.sub(mval, 1, sep - 1)) or 0
-      local ededup = string.sub(mval, sep + 1)
-      curBytes = math.max(0, curBytes - esz)
-      if ededup ~= '' and redis.call('HGET', dedupKey, ededup) == eid then
-        redis.call('HDEL', dedupKey, ededup)
-      end
-    end
-    redis.call('HDEL', metaKey, eid)
+for round = 1, 64 do
+  local expired = redis.call('ZRANGEBYSCORE', expKey, '-inf', now - 1, 'LIMIT', 0, 128)
+  if #expired == 0 then break end
+  for i = 1, #expired do
+    curBytes = removeQueueId(expired[i], curBytes)
   end
+  if #expired < 128 then break end
+  local curCnt = redis.call('ZCARD', ordKey)
+  if curCnt < maxQueue and (curBytes + byteSize) <= maxQueueBytes then break end
 end
 
 -- 2. O(1) 幂等去重检查
@@ -165,7 +249,7 @@ local existingId = redis.call('HGET', dedupKey, dedupField)
 if existingId then
   local existingExp = tonumber(redis.call('ZSCORE', expKey, existingId) or '0') or 0
   if existingExp >= now and redis.call('HEXISTS', dataKey, existingId) == 1 then
-    redis.call('HSET', metaKey, '__bytes', tostring(curBytes))
+    redis.call('HSET', metaKey, '__bytes', tostring(curBytes), '__v', '2')
     return {'dup', existingId}
   end
   redis.call('HDEL', dedupKey, dedupField)
@@ -174,7 +258,7 @@ end
 -- 3. O(1) 条数与总字节预算检查
 local validCount = redis.call('ZCARD', ordKey)
 if validCount >= maxQueue or (curBytes + byteSize) > maxQueueBytes then
-  redis.call('HSET', metaKey, '__bytes', tostring(curBytes))
+  redis.call('HSET', metaKey, '__bytes', tostring(curBytes), '__v', '2')
   return {'full', ''}
 end
 
@@ -186,7 +270,7 @@ redis.call('ZADD', ordKey, seq, id)
 redis.call('ZADD', expKey, expiresAt, id)
 redis.call('HSET', dataKey, id, payloadRaw)
 redis.call('HSET', dedupKey, dedupField, id)
-redis.call('HSET', metaKey, id, tostring(byteSize) .. '|' .. dedupField, '__bytes', tostring(curBytes))
+redis.call('HSET', metaKey, id, tostring(byteSize) .. '|' .. dedupField, '__bytes', tostring(curBytes), '__v', '2')
 
 local curPttl = redis.call('PTTL', ordKey)
 if curPttl < ttlMs then
@@ -199,7 +283,7 @@ end
 return {'ok', id}
 `;
 
-// P2-07: 先按过期索引清理，再按页读取，绝不解码超预算后的负载
+// P2-07 & NEW-P1-03: v1 懒回填 + 清理过期 + 逐项复核 expiresAt >= now，严禁在 >128 过期积压时返回任何过期消息
 const LUA_QUEUE_PEEK = `
 -- TAG:QUEUE_PEEK
 local ordKey = KEYS[1]
@@ -210,63 +294,75 @@ local metaKey = KEYS[5]
 local now = tonumber(ARGV[1])
 local maxBytes = tonumber(ARGV[2])
 
-local expired = redis.call('ZRANGEBYSCORE', expKey, '-inf', now - 1, 'LIMIT', 0, 128)
-local curBytes = tonumber(redis.call('HGET', metaKey, '__bytes') or '0') or 0
-for i = 1, #expired do
-  local eid = expired[i]
-  redis.call('ZREM', ordKey, eid)
-  redis.call('ZREM', expKey, eid)
-  redis.call('HDEL', dataKey, eid)
-  local mval = redis.call('HGET', metaKey, eid)
-  if mval then
-    local sep = string.find(mval, '|', 1, true)
-    if sep then
-      local esz = tonumber(string.sub(mval, 1, sep - 1)) or 0
-      local ededup = string.sub(mval, sep + 1)
-      curBytes = math.max(0, curBytes - esz)
-      if ededup ~= '' and redis.call('HGET', dedupKey, ededup) == eid then
-        redis.call('HDEL', dedupKey, ededup)
-      end
-    end
-    redis.call('HDEL', metaKey, eid)
-  end
-end
-redis.call('HSET', metaKey, '__bytes', tostring(curBytes))
+${LUA_MIGRATE_V1_QUEUE_WITH_NOW}
+${LUA_DELETE_EXPIRED_HELPER}
 
-local ids = redis.call('ZRANGE', ordKey, 0, 127)
-local totalPending = redis.call('ZCARD', ordKey)
+local curBytes = tonumber(redis.call('HGET', metaKey, '__bytes') or '0') or 0
+local expired = redis.call('ZRANGEBYSCORE', expKey, '-inf', now - 1, 'LIMIT', 0, 128)
+for i = 1, #expired do
+  curBytes = removeQueueId(expired[i], curBytes)
+end
+
+if maxBytes <= 0 then
+  redis.call('HSET', metaKey, '__bytes', tostring(curBytes), '__v', '2')
+  local validRem = redis.call('ZCOUNT', expKey, now, '+inf')
+  return {validRem > 0 and '1' or '0', {}}
+end
+
 local out = {}
 local usedBytes = 0
 local hasMore = '0'
 local included = 0
+local offset = 0
 
-for i = 1, #ids do
-  local id = ids[i]
-  local raw = redis.call('HGET', dataKey, id)
-  if not raw then
-    redis.call('ZREM', ordKey, id)
-    redis.call('ZREM', expKey, id)
-  else
-    local sz = #raw + #id + 32
-    if included > 0 and (usedBytes + sz) > maxBytes then
-      hasMore = '1'
-      break
+for round = 1, 100 do
+  local ids = redis.call('ZRANGE', ordKey, offset, offset + 63)
+  if #ids == 0 then break end
+  local hitLimit = false
+  for i = 1, #ids do
+    local id = ids[i]
+    local raw = redis.call('HGET', dataKey, id)
+    if not raw then
+      curBytes = removeQueueId(id, curBytes)
+    else
+      local iexp = tonumber(redis.call('ZSCORE', expKey, id) or '0') or 0
+      if iexp < now then
+        -- 即使前面一次仅删 128 条，扫描到任何剩余过期项也当场清理，绝不返回给客户端
+        curBytes = removeQueueId(id, curBytes)
+      else
+        local sz = #raw + #id + 32
+        if included > 0 and (usedBytes + sz) > maxBytes then
+          hasMore = '1'
+          hitLimit = true
+          break
+        end
+        table.insert(out, id)
+        table.insert(out, raw)
+        usedBytes = usedBytes + sz
+        included = included + 1
+        offset = offset + 1
+        if included >= 128 then
+          hitLimit = true
+          break
+        end
+      end
     end
-    table.insert(out, id)
-    table.insert(out, raw)
-    usedBytes = usedBytes + sz
-    included = included + 1
   end
+  if hitLimit then break end
 end
 
-if hasMore == '0' and totalPending > included then
-  hasMore = '1'
+redis.call('HSET', metaKey, '__bytes', tostring(curBytes), '__v', '2')
+if hasMore == '0' then
+  local validTotal = redis.call('ZCOUNT', expKey, now, '+inf')
+  if validTotal > included then
+    hasMore = '1'
+  end
 end
 
 return {hasMore, out}
 `;
 
-// O(log n) 过期清理并直接返回 ZCARD
+// O(log n) 过期清理（循环清批）并按 expKey 返回精确未过期条数
 const LUA_QUEUE_COUNT = `
 -- TAG:QUEUE_COUNT
 local ordKey = KEYS[1]
@@ -276,32 +372,23 @@ local dedupKey = KEYS[4]
 local metaKey = KEYS[5]
 local now = tonumber(ARGV[1])
 
-local expired = redis.call('ZRANGEBYSCORE', expKey, '-inf', now - 1, 'LIMIT', 0, 128)
+${LUA_MIGRATE_V1_QUEUE_WITH_NOW}
+${LUA_DELETE_EXPIRED_HELPER}
+
 local curBytes = tonumber(redis.call('HGET', metaKey, '__bytes') or '0') or 0
-for i = 1, #expired do
-  local eid = expired[i]
-  redis.call('ZREM', ordKey, eid)
-  redis.call('ZREM', expKey, eid)
-  redis.call('HDEL', dataKey, eid)
-  local mval = redis.call('HGET', metaKey, eid)
-  if mval then
-    local sep = string.find(mval, '|', 1, true)
-    if sep then
-      local esz = tonumber(string.sub(mval, 1, sep - 1)) or 0
-      local ededup = string.sub(mval, sep + 1)
-      curBytes = math.max(0, curBytes - esz)
-      if ededup ~= '' and redis.call('HGET', dedupKey, ededup) == eid then
-        redis.call('HDEL', dedupKey, ededup)
-      end
-    end
-    redis.call('HDEL', metaKey, eid)
+for round = 1, 64 do
+  local expired = redis.call('ZRANGEBYSCORE', expKey, '-inf', now - 1, 'LIMIT', 0, 128)
+  if #expired == 0 then break end
+  for i = 1, #expired do
+    curBytes = removeQueueId(expired[i], curBytes)
   end
+  if #expired < 128 then break end
 end
-redis.call('HSET', metaKey, '__bytes', tostring(curBytes))
-return redis.call('ZCARD', ordKey)
+redis.call('HSET', metaKey, '__bytes', tostring(curBytes), '__v', '2')
+return redis.call('ZCOUNT', expKey, now, '+inf')
 `;
 
-// 幂等确认并删除指定 queue_ids（同步维护索引与字节预算）
+// 幂等确认并删除指定 queue_ids（兼容 v1 懒回填，同步维护索引与字节预算）
 const LUA_QUEUE_ACK = `
 -- TAG:QUEUE_ACK
 local ordKey = KEYS[1]
@@ -309,29 +396,19 @@ local dataKey = KEYS[2]
 local expKey = KEYS[3]
 local dedupKey = KEYS[4]
 local metaKey = KEYS[5]
+
+${LUA_MIGRATE_V1_QUEUE_NO_NOW}
+${LUA_DELETE_EXPIRED_HELPER}
+
 local removed = 0
 local curBytes = tonumber(redis.call('HGET', metaKey, '__bytes') or '0') or 0
 for i = 1, #ARGV do
   local id = ARGV[i]
-  local r1 = redis.call('ZREM', ordKey, id)
-  redis.call('ZREM', expKey, id)
-  redis.call('HDEL', dataKey, id)
-  local mval = redis.call('HGET', metaKey, id)
-  if mval then
-    local sep = string.find(mval, '|', 1, true)
-    if sep then
-      local esz = tonumber(string.sub(mval, 1, sep - 1)) or 0
-      local ededup = string.sub(mval, sep + 1)
-      curBytes = math.max(0, curBytes - esz)
-      if ededup ~= '' and redis.call('HGET', dedupKey, ededup) == id then
-        redis.call('HDEL', dedupKey, ededup)
-      end
-    end
-    redis.call('HDEL', metaKey, id)
-  end
-  if r1 > 0 then removed = removed + 1 end
+  local existed = redis.call('ZSCORE', ordKey, id)
+  curBytes = removeQueueId(id, curBytes)
+  if existed then removed = removed + 1 end
 end
-redis.call('HSET', metaKey, '__bytes', tostring(curBytes))
+redis.call('HSET', metaKey, '__bytes', tostring(curBytes), '__v', '2')
 return removed
 `;
 
@@ -593,6 +670,10 @@ export class UpstashRedisStore implements RoomStore {
       const raw = flat[i + 1];
       try {
         const parsed = JSON.parse(raw) as StoredQueueEntry;
+        // 双重防线（NEW-P1-03）：客户端侧同样校验 expiresAt >= now，绝不返回已过期条目
+        if (typeof parsed.expiresAt === "number" && parsed.expiresAt < now) {
+          continue;
+        }
         messages.push({
           queue_id: id,
           from: parsed.from,

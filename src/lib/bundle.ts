@@ -681,32 +681,95 @@ export class KeyringCorruptedError extends Error {
   }
 }
 
+/** 明确标记 PQ 密钥环口令认证失败，避免与结构损坏或运行时错误混淆（P0-01） */
+export class KeyringPassphraseError extends Error {
+  constructor(message = "口令错误，无法解锁 PQ 私钥") {
+    super(message);
+    this.name = "KeyringPassphraseError";
+  }
+}
+
+function bytesEqual(a: Uint8Array, b: Uint8Array): boolean {
+  if (a.byteLength !== b.byteLength) return false;
+  let diff = 0;
+  for (let i = 0; i < a.byteLength; i++) diff |= a[i] ^ b[i];
+  return diff === 0;
+}
+
+function decodeFixedB64(raw: unknown, expectedLen: number, label: string): Uint8Array {
+  if (typeof raw !== "string" || !raw) {
+    throw new KeyringCorruptedError(`PQ 密钥环缺少字段：${label}`);
+  }
+  let bytes: Uint8Array;
+  try {
+    bytes = unb64(raw);
+  } catch {
+    throw new KeyringCorruptedError(`PQ 密钥环字段 Base64 损坏：${label}`);
+  }
+  if (bytes.byteLength !== expectedLen) {
+    throw new KeyringCorruptedError(
+      `PQ 密钥环字段长度无效：${label}（预期 ${expectedLen} 字节，实际 ${bytes.byteLength} 字节）`,
+    );
+  }
+  return bytes;
+}
+
+function validateKemEntry(entry: unknown, label: string): void {
+  if (!entry || typeof entry !== "object") {
+    throw new KeyringCorruptedError(`PQ 密钥环封装钥结构无效：${label}`);
+  }
+  const kem = entry as Partial<PqKeyring["kem"]>;
+  decodeFixedB64(kem.pk, 1184, `${label}.pk`);
+  decodeFixedB64(kem.sk, 2400, `${label}.sk`);
+  const xPk = decodeFixedB64(kem.xPk, 32, `${label}.xPk`);
+  const xSk = decodeFixedB64(kem.xSk, 32, `${label}.xSk`);
+  try {
+    const derivedXPk = x25519Keygen(xSk).publicKey;
+    if (!bytesEqual(derivedXPk, xPk)) {
+      throw new KeyringCorruptedError(`PQ 密钥环 X25519 公私钥不成对：${label}`);
+    }
+  } catch (err) {
+    if (err instanceof KeyringCorruptedError) throw err;
+    throw new KeyringCorruptedError(`PQ 密钥环 X25519 校验失败：${label}`);
+  } finally {
+    xSk.fill(0);
+  }
+}
+
 export function validatePqKeyringStructure(kr: unknown): PqKeyring {
   if (!kr || typeof kr !== "object") {
     throw new KeyringCorruptedError("PQ 密钥环结构无效");
   }
   const obj = kr as Partial<PqKeyring>;
-  const topFields = ["edSk", "edPk", "mldsaSk", "mldsaPk"] as const;
-  for (const field of topFields) {
-    const v = obj[field];
-    if (typeof v !== "string" || v.length < 16) {
-      throw new KeyringCorruptedError(`PQ 密钥环缺少或损坏字段：${field}`);
+  const edSk = decodeFixedB64(obj.edSk, 32, "edSk");
+  const edPk = decodeFixedB64(obj.edPk, 32, "edPk");
+  try {
+    const derivedEdPk = ed.ed25519.getPublicKey(edSk);
+    if (!bytesEqual(derivedEdPk, edPk)) {
+      throw new KeyringCorruptedError("PQ 密钥环 Ed25519 公私钥不成对");
     }
+  } catch (err) {
+    if (err instanceof KeyringCorruptedError) throw err;
+    throw new KeyringCorruptedError("PQ 密钥环 Ed25519 校验失败");
+  } finally {
+    edSk.fill(0);
   }
-  const kem = obj.kem;
-  if (!kem || typeof kem !== "object") {
-    throw new KeyringCorruptedError("PQ 密钥环缺少封装钥组 kem");
-  }
-  for (const f of ["pk", "sk", "xPk", "xSk"] as const) {
-    if (typeof kem[f] !== "string" || kem[f].length < 16) {
-      throw new KeyringCorruptedError(`PQ 密钥环封装钥字段损坏：kem.${f}`);
-    }
-  }
+  decodeFixedB64(obj.mldsaPk, 1952, "mldsaPk");
+  decodeFixedB64(obj.mldsaSk, 4032, "mldsaSk");
+  validateKemEntry(obj.kem, "kem");
   if (obj.gen !== undefined && (typeof obj.gen !== "number" || !Number.isInteger(obj.gen) || obj.gen < 1)) {
     throw new KeyringCorruptedError("PQ 密钥环代次无效");
   }
-  if (obj.kemRetiringList !== undefined && !Array.isArray(obj.kemRetiringList)) {
-    throw new KeyringCorruptedError("PQ 密钥环历史列表损坏");
+  if (obj.kemRetiringList !== undefined) {
+    if (!Array.isArray(obj.kemRetiringList) || obj.kemRetiringList.length > 32) {
+      throw new KeyringCorruptedError("PQ 密钥环历史列表损坏");
+    }
+    for (let i = 0; i < obj.kemRetiringList.length; i++) {
+      validateKemEntry(obj.kemRetiringList[i], `kemRetiringList[${i}]`);
+    }
+  }
+  if (obj.kemRetiring !== undefined && obj.kemRetiring !== null) {
+    validateKemEntry(obj.kemRetiring, "kemRetiring");
   }
   return obj as PqKeyring;
 }
@@ -768,13 +831,15 @@ export async function unprotectKeyring(stored: string, passphrase: string): Prom
   if (salt.byteLength < 8 || salt.byteLength > 64 || nonce.byteLength !== 24 || ct.byteLength < 16) {
     throw new KeyringCorruptedError("PQ 密钥盐值或 nonce 长度非法");
   }
-  if (!passphrase) throw new Error("PQ 私钥受口令保护，请输入口令");
+  if (!passphrase) throw new KeyringPassphraseError("PQ 私钥受口令保护，请输入口令");
   const keyMaterial = await pbkdf2Key(passphrase, salt, iters);
   let plain: Uint8Array;
   try {
     plain = aeadDecrypt(keyMaterial, nonce, ct);
   } catch {
-    throw new Error("口令错误，无法解锁 PQ 私钥");
+    throw new KeyringPassphraseError("口令错误，无法解锁 PQ 私钥");
+  } finally {
+    keyMaterial.fill(0);
   }
   let decoded: unknown;
   try {

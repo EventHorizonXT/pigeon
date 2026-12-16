@@ -1,8 +1,9 @@
 mod db;
 
 use db::{
-    AttachmentChunkResult, AttachmentInfo, Db, FailedUnlockResult, IdentityGateStatus,
-    IdentityGuardResult, PartialMessage, PersistedFileTransfer,
+    AttachmentChunkResult, AttachmentInfo, AttachmentVerifiedMeta, Db, FailedUnlockResult,
+    IdentityGateStatus, IdentityGuardResult, PartialMessage, PersistedFileTransfer, SettingEntry,
+    SettingsGuardResult,
 };
 use std::collections::HashMap;
 use std::io::Write;
@@ -16,6 +17,8 @@ struct AppDataDir(PathBuf);
 
 struct ActiveExportStream {
     file: Option<std::fs::File>,
+    /// Android content:// URI 延迟至首次实际写入数据才打开截断，取消/前置校验失败绝不破坏原文件（P1-30）
+    pending_content_uri: Option<String>,
     temp_path: Option<PathBuf>,
     dest_path: Option<PathBuf>,
     written: u64,
@@ -62,8 +65,12 @@ fn identity_get(db: tauri::State<Db>) -> Result<Option<db::Identity>, String> {
 }
 
 #[tauri::command]
-fn identity_save(db: tauri::State<Db>, identity: db::Identity) -> Result<db::Identity, String> {
-    with_conn(&db, |c| db::identity_save(c, &identity))
+fn identity_save(
+    db: tauri::State<Db>,
+    identity: db::Identity,
+    expected_epoch: Option<String>,
+) -> Result<db::Identity, String> {
+    with_conn(&db, |c| db::identity_save(c, &identity, expected_epoch.as_deref()))
 }
 
 #[tauri::command]
@@ -81,13 +88,26 @@ fn identity_update_guarded(
 }
 
 #[tauri::command]
-fn failed_unlock_increment(db: tauri::State<Db>, limit: i64) -> Result<FailedUnlockResult, String> {
-    with_conn(&db, |c| db::failed_unlock_increment(c, limit))
+fn restore_full_backup_atomic(
+    db: tauri::State<Db>,
+    identity: db::Identity,
+    settings_entries: Vec<SettingEntry>,
+) -> Result<IdentityGuardResult, String> {
+    with_conn(&db, |c| db::restore_full_backup_atomic(c, &identity, &settings_entries))
 }
 
 #[tauri::command]
-fn failed_unlock_reset(db: tauri::State<Db>) -> Result<(), String> {
-    with_conn(&db, |c| db::failed_unlock_reset(c))
+fn failed_unlock_increment(
+    db: tauri::State<Db>,
+    limit: i64,
+    expected_epoch: Option<String>,
+) -> Result<FailedUnlockResult, String> {
+    with_conn(&db, |c| db::failed_unlock_increment(c, limit, expected_epoch.as_deref()))
+}
+
+#[tauri::command]
+fn failed_unlock_reset(db: tauri::State<Db>, expected_epoch: Option<String>) -> Result<(), String> {
+    with_conn(&db, |c| db::failed_unlock_reset(c, expected_epoch.as_deref()))
 }
 
 #[tauri::command]
@@ -126,6 +146,16 @@ fn message_set_status(db: tauri::State<Db>, id: i64, status: String) -> Result<(
 }
 
 #[tauri::command]
+fn message_update_body(
+    db: tauri::State<Db>,
+    id: i64,
+    body: String,
+    expected_epoch: Option<String>,
+) -> Result<(), String> {
+    with_conn(&db, |c| db::message_update_body(c, id, &body, expected_epoch.as_deref()))
+}
+
+#[tauri::command]
 fn message_delete(db: tauri::State<Db>, id: i64) -> Result<(), String> {
     with_conn(&db, |c| db::message_delete(c, id))
 }
@@ -151,8 +181,15 @@ fn messages_list_by_group(db: tauri::State<Db>, group_id: String) -> Result<Vec<
 }
 
 #[tauri::command]
-fn message_exists_by_msg_id(db: tauri::State<Db>, msg_id: String) -> Result<bool, String> {
-    with_conn(&db, |c| db::message_exists_by_msg_id(c, &msg_id))
+fn message_exists_by_msg_id(
+    db: tauri::State<Db>,
+    msg_id: String,
+    sender_fpr: Option<String>,
+    group_id: Option<String>,
+) -> Result<bool, String> {
+    with_conn(&db, |c| {
+        db::message_exists_by_msg_id(c, &msg_id, sender_fpr.as_deref(), group_id.as_deref())
+    })
 }
 
 #[tauri::command]
@@ -176,8 +213,12 @@ fn file_transfer_list(db: tauri::State<Db>) -> Result<Vec<PersistedFileTransfer>
 }
 
 #[tauri::command]
-fn file_transfer_upsert(db: tauri::State<Db>, transfer: PersistedFileTransfer) -> Result<(), String> {
-    with_conn(&db, |c| db::file_transfer_upsert(c, &transfer))
+fn file_transfer_upsert(
+    db: tauri::State<Db>,
+    transfer: PersistedFileTransfer,
+    expected_epoch: Option<String>,
+) -> Result<(), String> {
+    with_conn(&db, |c| db::file_transfer_upsert(c, &transfer, expected_epoch.as_deref()))
 }
 
 #[tauri::command]
@@ -196,13 +237,31 @@ fn settings_set(db: tauri::State<Db>, key: String, value: String) -> Result<(), 
 }
 
 #[tauri::command]
-fn wipe_all(db: tauri::State<Db>, app_dir: tauri::State<AppDataDir>) -> Result<(), String> {
-    with_conn(&db, |c| db::secure_shred_all(c, &app_dir.0))
+fn settings_batch_set_guarded(
+    db: tauri::State<Db>,
+    entries: Vec<SettingEntry>,
+    expected_epoch: String,
+    advance_epoch: bool,
+) -> Result<SettingsGuardResult, String> {
+    with_conn(&db, |c| db::settings_batch_set_guarded(c, &entries, &expected_epoch, advance_epoch))
 }
 
 #[tauri::command]
-fn secure_shred_all(db: tauri::State<Db>, app_dir: tauri::State<AppDataDir>) -> Result<(), String> {
-    with_conn(&db, |c| db::secure_shred_all(c, &app_dir.0))
+fn wipe_all(
+    db: tauri::State<Db>,
+    app_dir: tauri::State<AppDataDir>,
+    expected_epoch: Option<String>,
+) -> Result<(), String> {
+    with_conn(&db, |c| db::secure_shred_all(c, &app_dir.0, expected_epoch.as_deref()))
+}
+
+#[tauri::command]
+fn secure_shred_all(
+    db: tauri::State<Db>,
+    app_dir: tauri::State<AppDataDir>,
+    expected_epoch: Option<String>,
+) -> Result<(), String> {
+    with_conn(&db, |c| db::secure_shred_all(c, &app_dir.0, expected_epoch.as_deref()))
 }
 
 #[tauri::command]
@@ -221,14 +280,15 @@ fn write_text_file(app: tauri::AppHandle, path: String, contents: String) -> Res
 
 #[tauri::command]
 fn export_stream_open(
-    app: tauri::AppHandle,
     streams: tauri::State<ExportStreams>,
     dest_path: String,
 ) -> Result<u64, String> {
     let entry = if db::is_content_uri(&dest_path) {
-        let file = open_content_uri_writer(&app, &dest_path)?;
+        // 先校验 URI 语法，但延迟至首次写入数据才打开截断，避免取消或前置验证失败破坏已有文档（P1-30）
+        tauri::Url::parse(dest_path.trim()).map_err(|e| format!("无效的目标 URI: {e}"))?;
         ActiveExportStream {
-            file: Some(file),
+            file: None,
+            pending_content_uri: Some(dest_path),
             temp_path: None,
             dest_path: None,
             written: 0,
@@ -247,6 +307,7 @@ fn export_stream_open(
             .map_err(|e| format!("无法创建临时导出文件 ({resolved}): {e}"))?;
         ActiveExportStream {
             file: Some(file),
+            pending_content_uri: None,
             temp_path: Some(temp),
             dest_path: Some(dest),
             written: 0,
@@ -260,6 +321,7 @@ fn export_stream_open(
 
 #[tauri::command]
 fn export_stream_write(
+    app: tauri::AppHandle,
     streams: tauri::State<ExportStreams>,
     handle_id: u64,
     data_b64: String,
@@ -269,6 +331,11 @@ fn export_stream_write(
     let entry = map
         .get_mut(&handle_id)
         .ok_or_else(|| "导出流句柄不存在或已关闭".to_string())?;
+    if entry.file.is_none() {
+        if let Some(uri) = entry.pending_content_uri.take() {
+            entry.file = Some(open_content_uri_writer(&app, &uri)?);
+        }
+    }
     let file = entry
         .file
         .as_mut()
@@ -281,6 +348,7 @@ fn export_stream_write(
 
 #[tauri::command]
 fn export_stream_finish(
+    app: tauri::AppHandle,
     streams: tauri::State<ExportStreams>,
     handle_id: u64,
     expected_bytes: Option<u64>,
@@ -291,10 +359,6 @@ fn export_stream_finish(
             .ok_or_else(|| "导出流句柄不存在或已关闭".to_string())?
     };
     let res = (|| -> Result<u64, String> {
-        if let Some(file) = entry.file.take() {
-            file.sync_all()
-                .map_err(|e| format!("同步导出文件到磁盘失败: {e}"))?;
-        }
         if let Some(exp) = expected_bytes {
             if entry.written != exp {
                 return Err(format!(
@@ -302,6 +366,16 @@ fn export_stream_finish(
                     entry.written
                 ));
             }
+        }
+        // 空文件（0 字节）且为延迟打开的 content:// URI，在校验通过后写入 0 字节
+        if entry.file.is_none() {
+            if let Some(uri) = entry.pending_content_uri.take() {
+                entry.file = Some(open_content_uri_writer(&app, &uri)?);
+            }
+        }
+        if let Some(file) = entry.file.take() {
+            file.sync_all()
+                .map_err(|e| format!("同步导出文件到磁盘失败: {e}"))?;
         }
         if let (Some(temp), Some(dest)) = (&entry.temp_path, &entry.dest_path) {
             let meta = std::fs::metadata(temp)
@@ -313,23 +387,7 @@ fn export_stream_finish(
                     meta.len()
                 ));
             }
-            if let Err(err) = std::fs::rename(temp, dest) {
-                #[cfg(target_os = "windows")]
-                {
-                    if dest.exists() {
-                        let backup = db::make_atomic_temp_path(dest)?;
-                        std::fs::rename(dest, &backup)
-                            .map_err(|e| format!("替换目标文件前备份失败: {e}"))?;
-                        if let Err(e2) = std::fs::rename(temp, dest) {
-                            let _ = std::fs::rename(&backup, dest);
-                            return Err(format!("替换目标文件失败: {e2}"));
-                        }
-                        let _ = std::fs::remove_file(&backup);
-                        return Ok(entry.written);
-                    }
-                }
-                return Err(format!("原子落盘导出文件失败: {err}"));
-            }
+            db::commit_atomic_temp(temp, dest)?;
         }
         Ok(entry.written)
     })();
@@ -349,6 +407,7 @@ fn export_stream_abort(streams: tauri::State<ExportStreams>, handle_id: u64) -> 
     };
     if let Some(mut entry) = removed {
         let _ = entry.file.take();
+        entry.pending_content_uri = None;
         if let Some(temp) = entry.temp_path {
             let _ = std::fs::remove_file(temp);
         }
@@ -358,11 +417,24 @@ fn export_stream_abort(streams: tauri::State<ExportStreams>, handle_id: u64) -> 
 
 #[tauri::command]
 fn attachment_put_chunk(
+    db: tauri::State<Db>,
     app_dir: tauri::State<AppDataDir>,
     file_id: String,
     index: u32,
     data_b64: String,
+    expected_epoch: Option<String>,
 ) -> Result<(), String> {
+    if let Some(exp) = expected_epoch.as_deref() {
+        if !exp.is_empty() {
+            with_conn(&db, |c| {
+                let gate = db::identity_gate_status(c)?;
+                if !gate.exists || gate.workspace_epoch != exp {
+                    return Err("身份状态已在其他会话中发生变更，本次写入已中止".into());
+                }
+                Ok(())
+            })?;
+        }
+    }
     db::attachment_put_chunk(&app_dir.0, &file_id, index, &data_b64)
 }
 
@@ -376,8 +448,12 @@ fn attachment_assemble(
 }
 
 #[tauri::command]
-fn attachment_mark_verified(app_dir: tauri::State<AppDataDir>, file_id: String) -> Result<(), String> {
-    db::attachment_mark_verified(&app_dir.0, &file_id)
+fn attachment_mark_verified(
+    app_dir: tauri::State<AppDataDir>,
+    file_id: String,
+    meta: Option<AttachmentVerifiedMeta>,
+) -> Result<(), String> {
+    db::attachment_mark_verified(&app_dir.0, &file_id, meta.as_ref())
 }
 
 #[tauri::command]
@@ -412,13 +488,14 @@ fn attachment_save_to_path(
 ) -> Result<u64, String> {
     if db::is_content_uri(&dest_path) {
         use std::io::Read;
-        let mut dst = open_content_uri_writer(&app, &dest_path)?;
+        // 先校验源文件可读再打开并截断文档 URI，避免源缺失破坏目标文档（P1-30）
         let info = db::attachment_info(&app_dir.0, &file_id)?;
-        if !info.exists {
-            return Err("本地附件文件不存在".into());
+        if !info.exists || !info.verified {
+            return Err("本地附件文件不存在或尚未校验完成".into());
         }
         let mut src = std::fs::File::open(app_dir.0.join("attachments").join(format!("{file_id}.bin")))
             .map_err(|_| "本地附件文件不存在".to_string())?;
+        let mut dst = open_content_uri_writer(&app, &dest_path)?;
         let mut buf = vec![0u8; 65_536];
         let mut written: u64 = 0;
         loop {
@@ -465,6 +542,7 @@ pub fn run() {
             identity_save,
             identity_create_if_empty,
             identity_update_guarded,
+            restore_full_backup_atomic,
             failed_unlock_increment,
             failed_unlock_reset,
             contacts_list,
@@ -475,6 +553,7 @@ pub fn run() {
             messages_list_by_group,
             message_add,
             message_set_status,
+            message_update_body,
             message_delete,
             message_exists_by_msg_id,
             groups_list,
@@ -488,6 +567,7 @@ pub fn run() {
             file_transfer_delete,
             settings_get,
             settings_set,
+            settings_batch_set_guarded,
             wipe_all,
             secure_shred_all,
             write_text_file,

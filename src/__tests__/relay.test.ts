@@ -255,8 +255,8 @@ describe("RelayClient ↔ 协议替身（真实 PGP 挑战签名）", () => {
     const b = makeClient(server, "bob-conn", bob, {
       onMessage: (from, groupId, msgId, blocks) => gotMessages.push({ from, groupId, msgId, blocks }),
     });
-    a.connect("ws://fake");
-    b.connect("ws://fake");
+    a.connect("wss://fake");
+    b.connect("wss://fake");
     await wait(80);
     expect(statuses).toContain("online");
 
@@ -275,14 +275,14 @@ describe("RelayClient ↔ 协议替身（真实 PGP 挑战签名）", () => {
     const bobToken = { value: null as string | null };
 
     const a = makeClient(server, "alice-conn", alice, {});
-    a.connect("ws://fake");
+    a.connect("wss://fake");
     await wait(50);
 
     // B 先上线注册拿到令牌，再"断线"
     const b = makeClient(server, "bob-conn", bob, {
       onMessage: (from, groupId, msgId, blocks) => bMessages.push({ from, groupId, msgId, blocks }),
     }, bobToken);
-    b.connect("ws://fake");
+    b.connect("wss://fake");
     await wait(50);
     b.disconnect();
 
@@ -294,7 +294,7 @@ describe("RelayClient ↔ 协议替身（真实 PGP 挑战签名）", () => {
     const b2 = makeClient(server, "bob-conn2", bob, {
       onMessage: (from, groupId, msgId, blocks) => bMessages.push({ from, groupId, msgId, blocks }),
     }, bobToken);
-    b2.connect("ws://fake");
+    b2.connect("wss://fake");
     await wait(60);
     expect(bMessages.some((m) => (m as { msgId: string }).msgId === "OFFLINE-1")).toBe(true);
   }, 60000);
@@ -308,8 +308,8 @@ describe("RelayClient ↔ 协议替身（真实 PGP 挑战签名）", () => {
       onGroupState: (g) => bGroups.push(g),
       onMessage: (from, groupId) => bMessages.push({ from, groupId }),
     });
-    a.connect("ws://fake");
-    b.connect("ws://fake");
+    a.connect("wss://fake");
+    b.connect("wss://fake");
     await wait(60);
 
     a.groupCreate("项目群", [bob.fingerprint]);
@@ -326,13 +326,13 @@ describe("RelayClient ↔ 协议替身（真实 PGP 挑战签名）", () => {
 
   it("按指纹查找公钥（keyLookupOnce）", async () => {
     const a = makeClient(server, "alice-conn", alice, {});
-    a.connect("ws://fake");
+    a.connect("wss://fake");
     await wait(50);
     // Bob 未注册 → null
     expect(await a.keyLookupOnce(bob.fingerprint, 300)).toBeNull();
     // Bob 注册后 → 返回公钥
     const b = makeClient(server, "bob-conn", bob, {});
-    b.connect("ws://fake");
+    b.connect("wss://fake");
     await wait(50);
     const pk = await a.keyLookupOnce(bob.fingerprint, 1000);
     expect(pk).toBe(bob.publicKey);

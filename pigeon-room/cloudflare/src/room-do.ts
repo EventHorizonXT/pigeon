@@ -163,7 +163,40 @@ export class PigeonRoomDO extends DurableObject<CloudflareRoomEnv> {
 
   private broadcastRoomState(room: RoomSnapshot, online: string[], excludeFpr?: string): void {
     const allowedSet = new Set(room.members.map((m) => m.fingerprint));
-    const payload = JSON.stringify({ type: "room_state", room, online });
+    const maxBytes = this.engine?.config.syncMaxBytes ?? 1_500_000;
+    const enc = new TextEncoder();
+    // P1-20: 广播帧同样遵守单帧字节上限；超大群仅广播首段并携带 members_has_more 引导客户端按游标翻页
+    let payloadObj: Record<string, unknown> = { type: "room_state", room, online };
+    let payload = JSON.stringify(payloadObj);
+    if (enc.encode(payload).byteLength > maxBytes && room.members.length > 1) {
+      const pageMembers: RoomSnapshot["members"] = [];
+      const baseLen = enc.encode(
+        JSON.stringify({
+          type: "room_state",
+          room: { mode: room.mode, name: room.name, max_members: room.max_members, members: [] },
+          online,
+          members_has_more: true,
+          members_next_cursor: room.members.length,
+          members_total: room.members.length,
+        }),
+      ).byteLength + 128;
+      let used = baseLen;
+      for (const m of room.members) {
+        const mLen = enc.encode(JSON.stringify(m)).byteLength + 1;
+        if (pageMembers.length > 0 && used + mLen > maxBytes) break;
+        pageMembers.push(m);
+        used += mLen;
+      }
+      const nextCursor = pageMembers.length;
+      const hasMore = nextCursor < room.members.length;
+      payloadObj = {
+        type: "room_state",
+        room: { mode: room.mode, name: room.name, max_members: room.max_members, members: pageMembers },
+        online,
+        ...(hasMore ? { members_has_more: true, members_next_cursor: nextCursor, members_total: room.members.length } : {}),
+      };
+      payload = JSON.stringify(payloadObj);
+    }
     for (const ws of this.ctx.getWebSockets()) {
       const att = this.getAttachment(ws);
       if (!att.fpr || att.fpr === excludeFpr) continue;
@@ -239,6 +272,8 @@ export class PigeonRoomDO extends DurableObject<CloudflareRoomEnv> {
           secret?: string | null;
           auth_v?: 1 | 2;
           room_scope?: string;
+          members_cursor?: number;
+          omit_members?: boolean;
         }>(request, maxBodyBytes);
         const res = await engine.join(body, { peekQueue: true, expectedScope: effectiveScope });
         await this.ensureCleanupAlarm();
@@ -253,6 +288,8 @@ export class PigeonRoomDO extends DurableObject<CloudflareRoomEnv> {
           bundle?: string | null;
           auth_v?: 1 | 2;
           room_scope?: string;
+          members_cursor?: number;
+          omit_members?: boolean;
         }>(request, maxBodyBytes);
         const res = await engine.auth(body, { peekQueue: true, expectedScope: effectiveScope });
         return jsonResponse(res);
@@ -268,14 +305,17 @@ export class PigeonRoomDO extends DurableObject<CloudflareRoomEnv> {
 
       if (path === "/api/sync") {
         const fpr = await engine.authenticateToken(extractBearerToken(request));
-        const body = await readJsonBody<{ bundle?: string | null; max_bytes?: number; omit_members?: boolean }>(
-          request,
-          maxBodyBytes,
-        );
+        const body = await readJsonBody<{
+          bundle?: string | null;
+          max_bytes?: number;
+          omit_members?: boolean;
+          members_cursor?: number;
+        }>(request, maxBodyBytes);
         const res = await engine.sync(fpr, {
           bundle: body.bundle,
           maxBytes: body.max_bytes,
           omitMembers: body.omit_members === true,
+          membersCursor: typeof body.members_cursor === "number" ? body.members_cursor : undefined,
         });
         return jsonResponse(res);
       }
@@ -365,6 +405,8 @@ export class PigeonRoomDO extends DurableObject<CloudflareRoomEnv> {
               secret: typeof frame.secret === "string" ? frame.secret : null,
               auth_v: frame.auth_v === 2 ? 2 : undefined,
               room_scope: typeof frame.room_scope === "string" ? frame.room_scope : undefined,
+              members_cursor: typeof frame.members_cursor === "number" ? frame.members_cursor : undefined,
+              omit_members: frame.omit_members === true,
             },
             { peekQueue: true, expectedScope: scope },
           );
@@ -377,6 +419,11 @@ export class PigeonRoomDO extends DurableObject<CloudflareRoomEnv> {
               online: res.online,
               queued: res.queued,
               has_more: res.has_more ?? false,
+              ...(res.members_omitted ? { members_omitted: true } : {}),
+              ...(res.members_has_more
+                ? { members_has_more: true, members_next_cursor: res.members_next_cursor }
+                : {}),
+              ...(res.members_total !== undefined ? { members_total: res.members_total } : {}),
               page_end_supported: true,
             }),
           );
@@ -401,6 +448,8 @@ export class PigeonRoomDO extends DurableObject<CloudflareRoomEnv> {
               bundle: typeof frame.bundle === "string" ? frame.bundle : null,
               auth_v: frame.auth_v === 2 ? 2 : undefined,
               room_scope: typeof frame.room_scope === "string" ? frame.room_scope : undefined,
+              members_cursor: typeof frame.members_cursor === "number" ? frame.members_cursor : undefined,
+              omit_members: frame.omit_members === true,
             },
             { peekQueue: true, expectedScope: scope },
           );
@@ -413,6 +462,11 @@ export class PigeonRoomDO extends DurableObject<CloudflareRoomEnv> {
               online: res.online,
               queued: res.queued,
               has_more: res.has_more ?? false,
+              ...(res.members_omitted ? { members_omitted: true } : {}),
+              ...(res.members_has_more
+                ? { members_has_more: true, members_next_cursor: res.members_next_cursor }
+                : {}),
+              ...(res.members_total !== undefined ? { members_total: res.members_total } : {}),
               page_end_supported: true,
             }),
           );
@@ -429,7 +483,11 @@ export class PigeonRoomDO extends DurableObject<CloudflareRoomEnv> {
           return;
         }
         case "resume": {
-          const res = await engine.resume(String(frame.token ?? ""), { peekQueue: true });
+          const res = await engine.resume(String(frame.token ?? ""), {
+            peekQueue: true,
+            membersCursor: typeof frame.members_cursor === "number" ? frame.members_cursor : undefined,
+            omitMembers: frame.omit_members === true,
+          });
           this.setAttachment(ws, { nonce: "", fpr: res.fingerprint, scope });
           ws.send(
             JSON.stringify({
@@ -439,6 +497,11 @@ export class PigeonRoomDO extends DurableObject<CloudflareRoomEnv> {
               online: res.online,
               queued: res.queued,
               has_more: res.has_more ?? false,
+              ...(res.members_omitted ? { members_omitted: true } : {}),
+              ...(res.members_has_more
+                ? { members_has_more: true, members_next_cursor: res.members_next_cursor }
+                : {}),
+              ...(res.members_total !== undefined ? { members_total: res.members_total } : {}),
               page_end_supported: true,
             }),
           );
@@ -482,6 +545,7 @@ export class PigeonRoomDO extends DurableObject<CloudflareRoomEnv> {
             bundle: typeof frame.bundle === "string" ? frame.bundle : null,
             maxBytes: typeof frame.max_bytes === "number" ? frame.max_bytes : undefined,
             omitMembers: frame.omit_members === true,
+            membersCursor: typeof frame.members_cursor === "number" ? frame.members_cursor : undefined,
           });
           ws.send(
             JSON.stringify({
@@ -491,6 +555,10 @@ export class PigeonRoomDO extends DurableObject<CloudflareRoomEnv> {
               has_more: res.has_more ?? false,
               bundle_hash: res.bundle_hash ?? null,
               ...(res.members_omitted ? { members_omitted: true } : {}),
+              ...(res.members_has_more
+                ? { members_has_more: true, members_next_cursor: res.members_next_cursor }
+                : {}),
+              ...(res.members_total !== undefined ? { members_total: res.members_total } : {}),
               page_end_supported: true,
             }),
           );

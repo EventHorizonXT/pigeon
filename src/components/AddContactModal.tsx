@@ -160,11 +160,12 @@ export default function AddContactModal({ onClose, onAdded }: { onClose: () => v
                     const f = e.target.files?.[0];
                     e.target.value = "";
                     if (!f) return;
+                    // P2-05: 选超大文件前同样先递增序号，避免先前慢读覆盖错误提示或手动输入
+                    const seq = ++readSeqRef.current;
                     if (f.size > MAX_PUBLIC_KEY_FILE_BYTES) {
                       setError("所选公钥文件超过 5 MiB 上限，请确认选择了正确的文件");
                       return;
                     }
-                    const seq = ++readSeqRef.current;
                     try {
                       const buf = new Uint8Array(await f.arrayBuffer());
                       if (seq !== readSeqRef.current) return;
@@ -190,7 +191,7 @@ export default function AddContactModal({ onClose, onAdded }: { onClose: () => v
                   value={armored}
                   readOnly={busy}
                   spellCheck={false}
-                  onChange={(e) => { setInfo(null); setError(""); setArmored(e.target.value); }}
+                  onChange={(e) => { readSeqRef.current += 1; setInfo(null); setError(""); setArmored(e.target.value); }}
                   placeholder="选择本地 .asc / .json 文件，或粘贴对方发来的公钥…"
                 />
                 <button

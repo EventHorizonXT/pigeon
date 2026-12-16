@@ -190,10 +190,10 @@ describe("Web/PWA IndexedDB 持久化存储（P0-1 & P1-13）", () => {
     const size = await webDbInvoke<number>("attachment_assemble", { fileId: fid, totalChunks: 2 });
     expect(size).toBe(13);
 
-    const info = await webDbInvoke<{ exists: boolean; size: number; verified: boolean }>("attachment_info", { fileId: fid });
-    expect(info).toEqual({ exists: true, size: 13, verified: false });
+    const info = await webDbInvoke<{ exists: boolean; size: number; verified: boolean; legacy?: boolean }>("attachment_info", { fileId: fid });
+    expect(info).toMatchObject({ exists: true, size: 13, verified: false, legacy: false });
     await webDbInvoke("attachment_mark_verified", { fileId: fid });
-    expect(await webDbInvoke("attachment_info", { fileId: fid })).toEqual({ exists: true, size: 13, verified: true });
+    expect(await webDbInvoke("attachment_info", { fileId: fid })).toMatchObject({ exists: true, size: 13, verified: true, legacy: false });
 
     // 跨分片边界读取（offset=6, length=5 -> [7, 8, 9, 10, 11]）
     const slice = await webDbInvoke<{ dataB64: string; totalSize: number; eof: boolean }>("attachment_read_chunk", {

@@ -117,6 +117,10 @@ export interface JoinRequest {
   secret?: string | null;
   auth_v?: 1 | 2;
   room_scope?: string;
+  /** P1-20: 成员分页起始游标（默认 0） */
+  members_cursor?: number;
+  /** P1-20: 省略成员列表以预留更多消息字节预算 */
+  omit_members?: boolean;
 }
 
 export interface AuthRequest {
@@ -126,6 +130,10 @@ export interface AuthRequest {
   bundle?: string | null;
   auth_v?: 1 | 2;
   room_scope?: string;
+  /** P1-20: 成员分页起始游标（默认 0） */
+  members_cursor?: number;
+  /** P1-20: 省略成员列表以预留更多消息字节预算 */
+  omit_members?: boolean;
 }
 
 export interface SendRequest {
@@ -150,6 +158,11 @@ export interface JoinOrAuthResult {
   queued: number;
   messages?: WireMessage[];
   has_more?: boolean;
+  /** P1-20: 成员快照分页状态，保证单次响应严格不超出 sync_max_bytes */
+  members_omitted?: boolean;
+  members_has_more?: boolean;
+  members_next_cursor?: number | null;
+  members_total?: number;
 }
 
 export interface FailedRecipient {
@@ -174,6 +187,10 @@ export interface SyncResult {
   bundle_hash?: string | null;
   /** P1-20: 当分页拉取请求省略成员列表以节省字节预算时置 true */
   members_omitted?: boolean;
+  /** P1-20: 成员快照是否还有下一页及下一个游标 */
+  members_has_more?: boolean;
+  members_next_cursor?: number | null;
+  members_total?: number;
 }
 
 export interface LeaveResult {

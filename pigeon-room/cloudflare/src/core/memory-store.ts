@@ -152,6 +152,9 @@ export class MemoryRoomStore implements RoomStore {
   async queuePeek(toFpr: string, maxBytes: number, now: number): Promise<QueuePeekResult> {
     this.queue = this.queue.filter((m) => m.expiresAt >= now);
     const mine = this.queue.filter((m) => m.toFpr === toFpr);
+    if (maxBytes <= 0) {
+      return { messages: [], hasMore: mine.length > 0 };
+    }
     const messages: WireMessage[] = [];
     let usedBytes = 0;
     let hasMore = false;

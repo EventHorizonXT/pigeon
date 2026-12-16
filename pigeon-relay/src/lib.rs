@@ -9,7 +9,7 @@ use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -181,34 +181,55 @@ pub struct ConnCtx {
     pub nonce: String,
     pub authed_fpr: Option<String>,
     pub frames_this_sec: u32,
+    pub acks_this_sec: u32,
     pub frames_window_started: std::time::Instant,
+    /// NEW-P1-01: 每连接有界在途队列窗口，避免单条 ACK 触发全页重发风暴
+    pub in_flight: HashSet<i64>,
+    pub last_flushed_id: i64,
 }
 
 pub enum FrameOutcome {
     Reply(ServerFrame),
-    /// 认证成功后的附加动作已在内部完成
+    /// 认证成功或 ACK 释放窗口后按需补填新消息
     ReplyWithFlush(ServerFrame),
     None,
 }
 
 const RATE_LIMIT: u32 = 30;
+const ACK_RATE_LIMIT: u32 = 300;
 
 /// 处理一个客户端帧（同步、无 IO 阻塞；路由通过 state 完成）
 pub fn handle_frame(state: &AppState, ctx: &mut ConnCtx, raw: &str, sink: &Sink) -> FrameOutcome {
-    // 限速
+    // 限速窗口重置
     if ctx.frames_window_started.elapsed().as_secs() >= 1 {
         ctx.frames_window_started = std::time::Instant::now();
         ctx.frames_this_sec = 0;
-    }
-    ctx.frames_this_sec += 1;
-    if ctx.frames_this_sec > RATE_LIMIT {
-        return FrameOutcome::Reply(err("rate_limited", "发送过于频繁"));
+        ctx.acks_this_sec = 0;
     }
 
     let frame: ClientFrame = match serde_json::from_str(raw) {
         Ok(f) => f,
-        Err(e) => return FrameOutcome::Reply(err("bad_frame", format!("无法解析: {e}"))),
+        Err(e) => {
+            ctx.frames_this_sec += 1;
+            if ctx.frames_this_sec > RATE_LIMIT {
+                return FrameOutcome::Reply(err("rate_limited", "发送过于频繁"));
+            }
+            return FrameOutcome::Reply(err("bad_frame", format!("无法解析: {e}")));
+        }
     };
+
+    // NEW-P1-01: Ack 使用独立宽裕限速预算，不与普通发消息争抢每秒 30 帧额度
+    if matches!(frame, ClientFrame::Ack { .. }) {
+        ctx.acks_this_sec += 1;
+        if ctx.acks_this_sec > ACK_RATE_LIMIT {
+            return FrameOutcome::Reply(err("rate_limited", "确认帧过于频繁"));
+        }
+    } else {
+        ctx.frames_this_sec += 1;
+        if ctx.frames_this_sec > RATE_LIMIT {
+            return FrameOutcome::Reply(err("rate_limited", "发送过于频繁"));
+        }
+    }
 
     match frame {
         ClientFrame::Register { fingerprint, public_key, bundle, sig_b64 } => {
@@ -342,31 +363,41 @@ pub fn handle_frame(state: &AppState, ctx: &mut ConnCtx, raw: &str, sink: &Sink)
                 None => vec![to_norm.clone()],
             };
 
+            // P0-11: 在线与离线投递统一先落盘持久化队列并分配持久 queue_id，再尝试向在线通道投递；
+            // 无论写出前断连还是离线，消息均保留至接收方本地落库并发送 Ack 后才删除，彻底消除断连丢包！
+            let blocks_json = serde_json::to_string(&blocks).unwrap_or_default();
             let mut any_queued = false;
             for recipient in &recipients {
+                let qid_res = {
+                    let db = state.0.db.lock().unwrap();
+                    let count = db.queue_count(recipient).unwrap_or(i64::MAX);
+                    if count >= state.0.config.queue_max {
+                        Err("queue_full")
+                    } else {
+                        db.queue_push(
+                            recipient,
+                            &from,
+                            group_members.as_ref().map(|_| to_norm.as_str()),
+                            &msg_id,
+                            &blocks_json,
+                            state.0.config.queue_ttl_secs,
+                        )
+                        .map_err(|_| "internal")
+                    }
+                };
+                let queue_id = match qid_res {
+                    Ok(id) => id,
+                    Err("queue_full") => return FrameOutcome::Reply(err("queue_full", "对方离线消息队列已满")),
+                    Err(_) => return FrameOutcome::Reply(err("internal", "队列持久化失败")),
+                };
                 let msg = ServerFrame::Message {
                     from: from.clone(),
                     group_id: group_members.as_ref().map(|_| to_norm.clone()),
                     msg_id: msg_id.clone(),
                     blocks: blocks.clone(),
-                    queue_id: None,
+                    queue_id: Some(queue_id),
                 };
                 if !state.route(recipient, Outbound::Frame(msg)) {
-                    // 离线 → 入队
-                    let cap_ok = {
-                        let db = state.0.db.lock().unwrap();
-                        let count = db.queue_count(recipient).unwrap_or(i64::MAX);
-                        if count >= state.0.config.queue_max {
-                            false
-                        } else {
-                            let blocks_json = serde_json::to_string(&blocks).unwrap_or_default();
-                            db.queue_push(recipient, &from, group_members.as_ref().map(|_| to_norm.as_str()), &msg_id, &blocks_json, state.0.config.queue_ttl_secs)
-                                .is_ok()
-                        }
-                    };
-                    if !cap_ok {
-                        return FrameOutcome::Reply(err("queue_full", "对方离线消息队列已满"));
-                    }
                     any_queued = true;
                 }
             }
@@ -519,6 +550,9 @@ pub fn handle_frame(state: &AppState, ctx: &mut ConnCtx, raw: &str, sink: &Sink)
             let Some(from) = ctx.authed_fpr.clone() else {
                 return FrameOutcome::Reply(err("not_authed", "请先认证"));
             };
+            for &id in &ids {
+                ctx.in_flight.remove(&id);
+            }
             let (deleted, remaining) = {
                 let db = state.0.db.lock().unwrap();
                 match db.queue_ack(&from, &ids) {
@@ -527,7 +561,8 @@ pub fn handle_frame(state: &AppState, ctx: &mut ConnCtx, raw: &str, sink: &Sink)
                 }
             };
             let reply = ServerFrame::AckOk { deleted };
-            if deleted > 0 && remaining > 0 {
+            // NEW-P1-01: 仅当数据库内还有尚未推进到当前游标之后的消息时才补填窗口空位
+            if deleted > 0 && remaining > (ctx.in_flight.len() as i64) {
                 FrameOutcome::ReplyWithFlush(reply)
             } else {
                 FrameOutcome::Reply(reply)
@@ -572,14 +607,24 @@ fn mark_authed(state: &AppState, ctx: &mut ConnCtx, fpr: &str, sink: &Sink) -> u
     queued
 }
 
-/// P0-11: 分页读取并背压投递离线消息（不删除；等待客户端显式 Ack 后才删除，连接中断绝不丢消息）
-pub async fn flush_queue(state: &AppState, fpr: &str, sink: &Sink) -> bool {
+/// P0-11 & NEW-P1-01: 按在途窗口空位与单调游标增量投递队列消息，绝不重发已在途消息（64 条仅发 64 帧，杜绝 O(N^2) 风暴）
+pub async fn flush_queue(state: &AppState, ctx: &mut ConnCtx, fpr: &str, sink: &Sink) -> bool {
+    let free_slots = QUEUE_PAGE_SIZE.saturating_sub(ctx.in_flight.len());
+    if free_slots == 0 {
+        return true;
+    }
     let peeked = {
         let db = state.0.db.lock().unwrap();
-        db.queue_peek(fpr, QUEUE_PAGE_SIZE)
+        db.queue_peek_after(fpr, ctx.last_flushed_id, free_slots)
     };
     if let Ok(messages) = peeked {
         for (queue_id, from, group_id, msg_id, blocks_json) in messages {
+            if !ctx.in_flight.insert(queue_id) {
+                continue;
+            }
+            if queue_id > ctx.last_flushed_id {
+                ctx.last_flushed_id = queue_id;
+            }
             let blocks: Vec<String> = serde_json::from_str(&blocks_json).unwrap_or_default();
             let frame = ServerFrame::Message {
                 from,
@@ -589,6 +634,7 @@ pub async fn flush_queue(state: &AppState, fpr: &str, sink: &Sink) -> bool {
                 queue_id: Some(queue_id),
             };
             if sink.send(Outbound::Frame(frame)).await.is_err() {
+                ctx.in_flight.remove(&queue_id);
                 return false;
             }
         }
@@ -672,7 +718,10 @@ async fn handle_socket(
         nonce: nonce.clone(),
         authed_fpr: None,
         frames_this_sec: 0,
+        acks_this_sec: 0,
         frames_window_started: std::time::Instant::now(),
+        in_flight: HashSet::new(),
+        last_flushed_id: 0,
     };
     let hello = ServerFrame::Hello {
         server_name: state.0.config.server_name.clone(),
@@ -726,7 +775,7 @@ async fn handle_socket(
                             break;
                         }
                         if let Some(fpr) = fpr {
-                            if !flush_queue(&state, &fpr, &tx).await {
+                            if !flush_queue(&state, &mut ctx, &fpr, &tx).await {
                                 break;
                             }
                         }

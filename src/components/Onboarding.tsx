@@ -29,6 +29,7 @@ export default function Onboarding() {
   const [importPass, setImportPass] = useState("");
   const [legacyPgpPass, setLegacyPgpPass] = useState("");
   const [newLocalPass, setNewLocalPass] = useState("");
+  const [confirmNoPassImport, setConfirmNoPassImport] = useState(false);
   const [importedFileName, setImportedFileName] = useState("");
   const fileInputRef = useRef<HTMLInputElement>(null);
   const readSeqRef = useRef(0);
@@ -69,6 +70,9 @@ export default function Onboarding() {
     if (!isFullBackup && newLocalPass && newLocalPass.length < 6) {
       return setError("新本机访问口令至少需要 6 位字符");
     }
+    if (!isFullBackup && !importPass && !newLocalPass && !confirmNoPassImport) {
+      return setError("请设置至少 6 位的本机访问口令，或勾选确认无口令导入风险");
+    }
     setBusy(true);
     setError("");
     try {
@@ -88,11 +92,12 @@ export default function Onboarding() {
     const file = event.target.files?.[0];
     event.target.value = "";
     if (!file) return;
+    // P2-05: 无论是否超大文件均先递增序号，阻断较早的慢速文件读取回写覆盖当前状态
+    const seq = ++readSeqRef.current;
     if (file.size > MAX_KEY_FILE_BYTES) {
       setError("所选密钥或备份文件超过 5 MiB 上限，请确认选择了正确的文件");
       return;
     }
-    const seq = ++readSeqRef.current;
     try {
       const buf = new Uint8Array(await file.arrayBuffer());
       if (seq !== readSeqRef.current) return;
@@ -259,6 +264,7 @@ export default function Onboarding() {
                       className={inputCls + " h-32 resize-none font-mono text-xs"}
                       value={armored}
                       onChange={(e) => {
+                        readSeqRef.current += 1;
                         setArmored(e.target.value);
                         setImportedFileName("");
                       }}
@@ -291,19 +297,32 @@ export default function Onboarding() {
                       </div>
                     </details>
                   ) : (
-                    <Field
-                      label="设置新的本机访问口令（可选，至少 6 位）"
-                      hint="导入无口令或需改密的 PGP 私钥时，可单独指定本机锁屏口令；留空则沿用上方私钥口令"
-                    >
-                      <input
-                        type="password"
-                        autoComplete="new-password"
-                        className={inputCls}
-                        value={newLocalPass}
-                        onChange={(e) => setNewLocalPass(e.target.value)}
-                        placeholder="留空则沿用原私钥口令"
-                      />
-                    </Field>
+                    <>
+                      <Field
+                        label="设置新的本机访问口令（推荐，至少 6 位）"
+                        hint="导入无口令或需改密的 PGP 私钥时，可单独指定本机锁屏口令；留空则沿用上方私钥口令"
+                      >
+                        <input
+                          type="password"
+                          autoComplete="new-password"
+                          className={inputCls}
+                          value={newLocalPass}
+                          onChange={(e) => setNewLocalPass(e.target.value)}
+                          placeholder="留空则沿用原私钥口令"
+                        />
+                      </Field>
+                      {!importPass && !newLocalPass && (
+                        <label className="flex cursor-pointer items-start gap-2 rounded-xl border border-line bg-linen/60 px-3 py-2 text-xs text-body">
+                          <input
+                            type="checkbox"
+                            className="mt-0.5"
+                            checked={confirmNoPassImport}
+                            onChange={(e) => setConfirmNoPassImport(e.target.checked)}
+                          />
+                          <span>我已知晓导入无口令私钥将在启动时自动解锁，本机不启用锁屏门禁（建议在上方设置本机访问口令）</span>
+                        </label>
+                      )}
+                    </>
                   )}
                 </>
               )}

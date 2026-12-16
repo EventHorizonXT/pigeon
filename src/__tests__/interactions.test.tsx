@@ -309,6 +309,10 @@ describe("密鸽交互", () => {
         "0123456789abcdef0123456789abcdef",
         "季度报告.pdf",
         "application/pdf",
+        {
+          expectedSize: 2 * 1024 * 1024,
+          expectedSha256: "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789",
+        },
       ),
     );
     expect(loadAttachmentBlobUrl).not.toHaveBeenCalled();

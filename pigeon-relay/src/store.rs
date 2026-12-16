@@ -189,7 +189,7 @@ impl Store {
         msg_id: &str,
         blocks_json: &str,
         ttl_secs: i64,
-    ) -> Result<(), String> {
+    ) -> Result<i64, String> {
         let now = now_ms();
         // 惰性清理过期
         self.0
@@ -202,13 +202,14 @@ impl Store {
                 params![to_fpr, from_fpr, group_id, msg_id, blocks_json, now, now + ttl_secs * 1000],
             )
             .map_err(|e| e.to_string())?;
-        Ok(())
+        Ok(self.0.last_insert_rowid())
     }
 
-    /// P0-11: 分页查看某用户待投递离线消息（不删除，等待客户端本地可靠落库后显式 ACK 再删）
-    pub fn queue_peek(
+    /// P0-11 & NEW-P1-01: 按游标分页查看尚未进入本连接在途窗口的待投递消息（不删除，等待客户端显式 ACK）
+    pub fn queue_peek_after(
         &self,
         fpr: &str,
+        after_id: i64,
         limit: usize,
     ) -> Result<Vec<(i64, String, Option<String>, String, String)>, String> {
         let cap = limit.clamp(1, 256) as i64;
@@ -217,13 +218,13 @@ impl Store {
             .prepare(
                 "SELECT id, from_fpr, group_id, msg_id, blocks
                  FROM queue
-                 WHERE to_fpr = ?1 AND expires_at >= ?2
+                 WHERE to_fpr = ?1 AND expires_at >= ?2 AND id > ?3
                  ORDER BY id ASC
-                 LIMIT ?3",
+                 LIMIT ?4",
             )
             .map_err(|e| e.to_string())?;
         let rows = stmt
-            .query_map(params![fpr, now_ms(), cap], |r| {
+            .query_map(params![fpr, now_ms(), after_id, cap], |r| {
                 Ok((
                     r.get::<_, i64>(0)?,
                     r.get::<_, String>(1)?,
@@ -238,6 +239,14 @@ impl Store {
             out.push(r.map_err(|e| e.to_string())?);
         }
         Ok(out)
+    }
+
+    pub fn queue_peek(
+        &self,
+        fpr: &str,
+        limit: usize,
+    ) -> Result<Vec<(i64, String, Option<String>, String, String)>, String> {
+        self.queue_peek_after(fpr, 0, limit)
     }
 
     /// P0-11: 仅删除属于该接收者且被客户端显式确认（ACK）的队列项

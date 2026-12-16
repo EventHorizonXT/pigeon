@@ -322,7 +322,11 @@ describe("GPT-6.3 Astra 53 项全量回归测试", () => {
       await getStore().receivePaste(sealText(JSON.stringify(manifest)).join("\n\n"), bobContactId);
       await getStore().receivePaste(sealText(JSON.stringify(c0)).join("\n\n"), bobContactId);
     });
-    expect(getStore().fileTransfers[fid]?.completedChunks).toBe(1);
+    const sid = deriveLocalStorageId(bobPgp.fingerprint, fid, {
+      conversationKey: `c:${bobContactId}`,
+      manifestSha256: fileSha,
+    });
+    expect(getStore().fileTransfers[sid]?.completedChunks).toBe(1);
     expect(activeMock.db.fileTransfers.size).toBe(1);
 
     // 模拟重启/锁屏：卸载 StoreProvider 并重新挂载后解锁
@@ -334,14 +338,13 @@ describe("GPT-6.3 Astra 53 项全量回归测试", () => {
       await remounted.getStore().unlock("AlicePass#1");
     });
     // 持久化传输已恢复为 receiving (1/2)
-    expect(remounted.getStore().fileTransfers[fid]?.completedChunks).toBe(1);
+    expect(remounted.getStore().fileTransfers[sid]?.completedChunks).toBe(1);
     // 送达剩余第 1 片 → 顺利组装验证通过
     await act(async () => {
       const rep = await remounted.getStore().receivePaste(sealText(JSON.stringify(c1)).join("\n\n"), bobContactId);
       expect(rep.errors).toEqual([]);
     });
-    expect(remounted.getStore().fileTransfers[fid]?.status).toBe("ready");
-    const sid = deriveLocalStorageId(bobPgp.fingerprint, fid);
+    expect(remounted.getStore().fileTransfers[sid]?.status).toBe("ready");
     expect(activeMock.db.attVerified.has(sid)).toBe(true);
     expect(activeMock.db.fileTransfers.size).toBe(0);
 

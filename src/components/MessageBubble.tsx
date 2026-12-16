@@ -8,7 +8,7 @@ import {
   type AttachmentDescriptor,
 } from "../lib/fileTransfer";
 import { tauri } from "../lib/db";
-import { revokeTrackedPreviewUrl } from "../lib/platform";
+import { revokeTrackedPreviewUrl, type AttachmentVerifyExpectation } from "../lib/platform";
 import { CopyButton, Icon, Modal } from "./common";
 
 function CiphertextPanel({ blocks, quickCopy }: { blocks: string[]; quickCopy: boolean }) {
@@ -60,9 +60,18 @@ function AttachmentCard({
 }: {
   att: AttachmentDescriptor;
   transfer?: FileTransferState;
-  onCancel?: (fileId: string) => void;
-  onSaveFile: (storageId: string, name: string, mime: string) => Promise<string | null>;
-  onLoadPreview: (storageId: string, mime: string) => Promise<string | null>;
+  onCancel?: (transferKey: string) => void;
+  onSaveFile: (
+    storageId: string,
+    name: string,
+    mime: string,
+    expect?: AttachmentVerifyExpectation,
+  ) => Promise<string | null>;
+  onLoadPreview: (
+    storageId: string,
+    mime: string,
+    expect?: AttachmentVerifyExpectation,
+  ) => Promise<string | null>;
   toast?: (text: string, kind?: "info" | "success" | "error") => void;
 }) {
   const [diskReady, setDiskReady] = useState(false);
@@ -115,7 +124,7 @@ function AttachmentCard({
     if (!isImage || !ready || !inView) return;
     let alive = true;
     let createdUrl: string | null = null;
-    onLoadPreview(storageId, att.mime)
+    onLoadPreview(storageId, att.mime, { expectedSize: att.size, expectedSha256: att.sha256 })
       .then((url) => {
         if (!alive) {
           revokeTrackedPreviewUrl(url);
@@ -129,13 +138,16 @@ function AttachmentCard({
       alive = false;
       revokeTrackedPreviewUrl(createdUrl);
     };
-  }, [storageId, att.mime, isImage, ready, inView, onLoadPreview]);
+  }, [storageId, att.mime, att.size, att.sha256, isImage, ready, inView, onLoadPreview]);
 
   async function handleSave() {
     if (saving) return;
     setSaving(true);
     try {
-      const saved = await onSaveFile(storageId, att.name, att.mime);
+      const saved = await onSaveFile(storageId, att.name, att.mime, {
+        expectedSize: att.size,
+        expectedSha256: att.sha256,
+      });
       if (saved) toast?.(`已保存文件：${saved}`, "success");
     } catch (e) {
       toast?.(`保存文件失败：${e instanceof Error ? e.message : String(e)}`, "error");
@@ -146,7 +158,9 @@ function AttachmentCard({
 
   const completed = transfer?.completedChunks ?? 0;
   const total = Math.max(1, transfer?.totalChunks ?? att.totalChunks);
-  const pct = Math.min(100, Math.round((completed / total) * 100));
+  // P2-02: 整文件组装与 SHA-256 校验通过前上限显示 99%，仅 ready 后才为 100%
+  const rawPct = Math.round((completed / total) * 100);
+  const pct = transfer?.status === "ready" ? 100 : Math.min(99, Math.max(0, rawPct));
   const stageLabel =
     transfer?.stage === "hashing"
       ? "正在计算文件校验和"
@@ -198,7 +212,7 @@ function AttachmentCard({
           <button
             type="button"
             className="quiet-action shrink-0 text-clay"
-            onClick={() => onCancel(att.fileId)}
+            onClick={() => onCancel(storageId)}
           >
             取消
           </button>
@@ -273,13 +287,17 @@ export default function MessageBubble({ message, sender }: { message: Message; s
   const [retrying, setRetrying] = useState(false);
   const outgoing = message.direction === "out";
   const att = parseAttachmentMessage(message.body);
-  const transfer = att ? fileTransfers?.[att.fileId] : undefined;
+  // P1-10: 有隔离 storageId 时严格按 storageId 索引传输状态，杜绝不同发送者/会话复用同一 fileId 串扰
+  const transfer = att ? (att.storageId ? fileTransfers?.[att.storageId] : fileTransfers?.[att.fileId]) : undefined;
   const status = att && message.status === "local"
     ? transfer?.status === "sending"
       ? { label: "正在生成密文文件…", title: "正在流式加密并导出离线 .pigeon-file 文件", icon: "refresh" }
       : { label: "已导出密文文件", title: "已生成离线 .pigeon-file 密文文件，可通过任意渠道发给对方", icon: "lock" }
     : (delivery[message.status] ?? delivery.local);
-  const canRetry = !att && outgoing && (message.status === "failed" || message.status === "partial") && message.blocks.length > 0;
+  const canRetry =
+    outgoing &&
+    (message.status === "failed" || message.status === "partial") &&
+    (Boolean(att) || message.blocks.length > 0);
 
   async function doRetry() {
     if (retrying) return;

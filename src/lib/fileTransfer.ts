@@ -84,9 +84,18 @@ export function isValidFileId(id: string): boolean {
   return /^[0-9a-f]{16,64}$/.test(id);
 }
 
-/** 按发送者指纹与 fileId 派生本地唯一隔离存储 ID（32 位小写十六进制，P1-10） */
-export function deriveLocalStorageId(senderFpr: string, fileId: string): string {
+/** 按发送者指纹、会话范围、清单摘要与 fileId 派生本地唯一隔离存储 ID（32 位小写十六进制，P1-10） */
+export function deriveLocalStorageId(
+  senderFpr: string,
+  fileId: string,
+  scope?: { conversationKey?: string | null; manifestSha256?: string | null },
+): string {
   const norm = senderFpr.toLowerCase().replace(/\s+/g, "");
+  if (scope?.conversationKey || scope?.manifestSha256) {
+    const conv = (scope.conversationKey ?? "").trim();
+    const sha = (scope.manifestSha256 ?? "").trim().toLowerCase();
+    return toHex(sha256(textEncoder.encode(`pigeon-att-slot-v2:${norm}:${conv}:${fileId}:${sha}`))).slice(0, 32);
+  }
   return toHex(sha256(textEncoder.encode(`pigeon-att-slot-v1:${norm}:${fileId}`))).slice(0, 32);
 }
 

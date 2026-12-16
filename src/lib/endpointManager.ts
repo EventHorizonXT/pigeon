@@ -33,6 +33,8 @@ export interface EndpointManagerOptions {
   setToken: (url: string, token: string) => void;
   fetchImpl?: typeof fetch;
   socketFactory?: (url: string) => WebSocketLike;
+  /** P1-06: 仅显式允许非回环明文 http/ws 时开启（默认 false） */
+  allowInsecure?: boolean;
 }
 
 export class EndpointManager {
@@ -81,6 +83,8 @@ export class EndpointManager {
       url: endpoint.url,
       secret: endpoint.secret,
       preferredTransport: endpoint.transport,
+      expectedMode: endpoint.mode,
+      allowInsecure: this.opts.allowInsecure ?? false,
       identity: this.opts.identity,
       fetchImpl: this.opts.fetchImpl,
       socketFactory: this.opts.socketFactory,
@@ -106,6 +110,17 @@ export class EndpointManager {
         onRoomState: async (state) => {
           if (!isCurrent(client)) return;
           const currentEp = this.endpoints.get(endpoint.id) ?? endpoint;
+          // P1-17: 再次校验模式一致，防止快照篡改写入运行态与本地通讯录
+          if (state.mode !== currentEp.mode) {
+            const msg = `房间模式与本地绑定不一致（预期 ${currentEp.mode}，收到 ${state.mode}），已中止同步`;
+            const prev = this.runtimes.get(endpoint.id) ?? baseRuntime;
+            const errRuntime: RoomEndpointRuntime = { ...prev, status: "error", lastError: msg };
+            this.runtimes.set(endpoint.id, errRuntime);
+            this.opts.handlers.onRuntimeChange(endpoint.id, { ...errRuntime });
+            this.opts.handlers.onError?.(currentEp, "mode_mismatch", msg, true);
+            client.disconnect();
+            return;
+          }
           const prev = this.runtimes.get(endpoint.id) ?? baseRuntime;
           const next: RoomEndpointRuntime = {
             ...prev,

@@ -111,6 +111,34 @@ export interface IdentityGuardResult {
 export interface FailedUnlockResult {
   count: number;
   reachedLimit: boolean;
+  workspaceEpoch?: string;
+}
+
+export interface SettingEntry {
+  key: string;
+  value: string;
+}
+
+export interface SettingsGuardResult {
+  workspaceEpoch: string;
+}
+
+export interface AttachmentVerifiedMeta {
+  format?: "pga2" | "pga1" | "plain";
+  plainSize?: number;
+  sha256?: string;
+  totalChunks?: number;
+}
+
+export interface AttachmentInfo {
+  exists: boolean;
+  size: number;
+  verified: boolean;
+  legacy?: boolean;
+  format?: "pga2" | "pga1" | "plain";
+  plainSize?: number;
+  sha256?: string;
+  totalChunks?: number;
 }
 
 export interface PersistedFileTransfer {

@@ -334,51 +334,130 @@ export class DurableObjectSqliteStore implements RoomStore {
 
   async queuePeek(toFpr: string, maxBytes: number, now: number): Promise<QueuePeekResult> {
     this.sql.exec("DELETE FROM queue WHERE expires_at < ?", now);
-    // P0-12: 流式游标按行读取，严禁调用 .toArray() 整表加载到 128 MB DO 堆内存；超出字节预算立即停读
-    const cursor = this.sql.exec<{
-      id: number;
-      from_fpr: string;
-      msg_id: string;
-      blocks: string;
-      byte_size: number;
-      created_at: number;
-    }>(
-      "SELECT id, from_fpr, msg_id, blocks, byte_size, created_at FROM queue WHERE to_fpr = ? AND expires_at >= ? ORDER BY id ASC",
-      toFpr,
-      now,
-    );
-    const iterable: Iterable<{
-      id: number;
-      from_fpr: string;
-      msg_id: string;
-      blocks: string;
-      byte_size: number;
-      created_at: number;
-    }> = typeof cursor[Symbol.iterator] === "function" ? (cursor as Iterable<never>) : cursor.toArray();
-
+    if (maxBytes <= 0) {
+      return { messages: [], hasMore: (await this.queueCount(toFpr, now)) > 0 };
+    }
     const messages: WireMessage[] = [];
     let usedBytes = 0;
     let hasMore = false;
-    for (const r of iterable) {
-      const approxSz = Number(r.byte_size ?? 0) + 128;
-      if (messages.length > 0 && usedBytes + approxSz > maxBytes) {
-        hasMore = true;
-        break;
+    let lastId = 0;
+    const BATCH_LIMIT = 32;
+
+    // P0-12: 严禁无界 SELECT + toArray() 整表加载到 128 MB DO 堆内存；
+    // 优先使用 keyset 分页流式游标（0 次 toArray），若运行时缺失 Symbol.iterator 则退化为“轻量元数据分页 + 按主键按需取体”。
+    type QueueRow = {
+      id: number;
+      from_fpr: string;
+      msg_id: string;
+      blocks: string;
+      byte_size: number;
+      created_at: number;
+    };
+
+    const firstCursor = this.sql.exec<QueueRow>(
+      "SELECT id, from_fpr, msg_id, blocks, byte_size, created_at FROM queue WHERE to_fpr = ? AND expires_at >= ? AND id > ? ORDER BY id ASC LIMIT ?",
+      toFpr,
+      now,
+      lastId,
+      BATCH_LIMIT,
+    );
+
+    if (typeof firstCursor[Symbol.iterator] === "function") {
+      let curCursor: Iterable<QueueRow> = firstCursor as Iterable<QueueRow>;
+      while (true) {
+        let fetchedInBatch = 0;
+        let stoppedEarly = false;
+        for (const r of curCursor) {
+          fetchedInBatch += 1;
+          const rowId = Number(r.id);
+          const approxSz = Number(r.byte_size ?? 0) + 128;
+          if (messages.length > 0 && usedBytes + approxSz > maxBytes) {
+            hasMore = true;
+            stoppedEarly = true;
+            break;
+          }
+          const wire: WireMessage = {
+            queue_id: String(rowId),
+            from: r.from_fpr,
+            msg_id: r.msg_id,
+            blocks: safeParseBlocks(r.blocks),
+            created_at: Number(r.created_at),
+          };
+          const sz = encoder.encode(JSON.stringify(wire)).byteLength;
+          if (messages.length > 0 && usedBytes + sz > maxBytes) {
+            hasMore = true;
+            stoppedEarly = true;
+            break;
+          }
+          messages.push(wire);
+          usedBytes += sz;
+          lastId = rowId;
+        }
+        if (stoppedEarly || fetchedInBatch < BATCH_LIMIT) break;
+        curCursor = this.sql.exec<QueueRow>(
+          "SELECT id, from_fpr, msg_id, blocks, byte_size, created_at FROM queue WHERE to_fpr = ? AND expires_at >= ? AND id > ? ORDER BY id ASC LIMIT ?",
+          toFpr,
+          now,
+          lastId,
+          BATCH_LIMIT,
+        ) as Iterable<QueueRow>;
       }
-      const wire: WireMessage = {
-        queue_id: String(r.id),
-        from: r.from_fpr,
-        msg_id: r.msg_id,
-        blocks: safeParseBlocks(r.blocks),
-        created_at: Number(r.created_at),
-      };
-      const sz = encoder.encode(JSON.stringify(wire)).byteLength;
-      if (messages.length > 0 && usedBytes + sz > maxBytes) {
-        hasMore = true;
-        break;
+      return { messages, hasMore };
+    }
+
+    // 降级路径（无 Symbol.iterator）：绝不调用 firstCursor.toArray()，仅分页读取轻量 (id, byte_size) 后按主键单行取体
+    while (true) {
+      const metaRows = this.sql
+        .exec<{ id: number; byte_size: number }>(
+          "SELECT id, byte_size FROM queue WHERE to_fpr = ? AND expires_at >= ? AND id > ? ORDER BY id ASC LIMIT ?",
+          toFpr,
+          now,
+          lastId,
+          BATCH_LIMIT,
+        )
+        .toArray();
+      if (metaRows.length === 0) break;
+      let stoppedEarly = false;
+      for (const m of metaRows) {
+        const rowId = Number(m.id);
+        const approxSz = Number(m.byte_size ?? 0) + 128;
+        if (messages.length > 0 && usedBytes + approxSz > maxBytes) {
+          hasMore = true;
+          stoppedEarly = true;
+          break;
+        }
+        const rows = this.sql
+          .exec<{
+            id: number;
+            from_fpr: string;
+            msg_id: string;
+            blocks: string;
+            created_at: number;
+          }>("SELECT id, from_fpr, msg_id, blocks, created_at FROM queue WHERE id = ? AND to_fpr = ?", rowId, toFpr)
+          .toArray();
+        if (rows.length === 0) {
+          lastId = rowId;
+          continue;
+        }
+        const r = rows[0];
+        const wire: WireMessage = {
+          queue_id: String(rowId),
+          from: r.from_fpr,
+          msg_id: r.msg_id,
+          blocks: safeParseBlocks(r.blocks),
+          created_at: Number(r.created_at),
+        };
+        const sz = encoder.encode(JSON.stringify(wire)).byteLength;
+        if (messages.length > 0 && usedBytes + sz > maxBytes) {
+          hasMore = true;
+          stoppedEarly = true;
+          break;
+        }
+        messages.push(wire);
+        usedBytes += sz;
+        lastId = rowId;
       }
-      messages.push(wire);
-      usedBytes += sz;
+      if (stoppedEarly || metaRows.length < BATCH_LIMIT) break;
     }
     return { messages, hasMore };
   }

@@ -5,6 +5,8 @@
 import { invoke } from "@tauri-apps/api/core";
 import { webDbInvoke } from "./webDb";
 import type {
+  AttachmentInfo,
+  AttachmentVerifiedMeta,
   Contact,
   FailedUnlockResult,
   Group,
@@ -14,6 +16,8 @@ import type {
   Message,
   PartialMessage,
   PersistedFileTransfer,
+  SettingEntry,
+  SettingsGuardResult,
 } from "./types";
 
 export function inTauri(): boolean {
@@ -52,12 +56,20 @@ async function call<T>(cmd: string, args?: Record<string, unknown>): Promise<T> 
 export const tauri = {
   identityGateStatus: () => call<IdentityGateStatus>("identity_gate_status"),
   identityGet: () => call<Identity | null>("identity_get"),
-  identitySave: (identity: Identity) => call<Identity>("identity_save", { identity }),
+  identitySave: (identity: Identity, expectedEpoch?: string) =>
+    call<Identity>("identity_save", expectedEpoch !== undefined ? { identity, expectedEpoch } : { identity }),
   identityCreateIfEmpty: (identity: Identity) => call<IdentityGuardResult>("identity_create_if_empty", { identity }),
   identityUpdateGuarded: (identity: Identity, expectedEpoch: string) =>
     call<IdentityGuardResult>("identity_update_guarded", { identity, expectedEpoch }),
-  failedUnlockIncrement: (limit: number) => call<FailedUnlockResult>("failed_unlock_increment", { limit }),
-  failedUnlockReset: () => call<void>("failed_unlock_reset"),
+  restoreFullBackupAtomic: (identity: Identity, settingsEntries: SettingEntry[]) =>
+    call<IdentityGuardResult>("restore_full_backup_atomic", { identity, settingsEntries }),
+  failedUnlockIncrement: (limit: number, expectedEpoch?: string) =>
+    call<FailedUnlockResult>(
+      "failed_unlock_increment",
+      expectedEpoch !== undefined ? { limit, expectedEpoch } : { limit },
+    ),
+  failedUnlockReset: (expectedEpoch?: string) =>
+    call<void>("failed_unlock_reset", expectedEpoch !== undefined ? { expectedEpoch } : {}),
 
   contactsList: () => call<Contact[]>("contacts_list"),
   contactAdd: (contact: Omit<Contact, "id">) => call<Contact>("contact_add", { contact: { id: 0, ...contact } }),
@@ -68,8 +80,18 @@ export const tauri = {
   messagesListByGroup: (groupId: string) => call<Message[]>("messages_list_by_group", { groupId }),
   messageAdd: (message: Omit<Message, "id">) => call<Message>("message_add", { message: { id: 0, ...message } }),
   messageSetStatus: (id: number, status: Message["status"]) => call<void>("message_set_status", { id, status }),
+  messageUpdateBody: (id: number, body: string, expectedEpoch?: string) =>
+    call<void>(
+      "message_update_body",
+      expectedEpoch !== undefined ? { id, body, expectedEpoch } : { id, body },
+    ),
   messageDelete: (id: number) => call<void>("message_delete", { id }),
-  messageExists: (msgId: string) => call<boolean>("message_exists_by_msg_id", { msgId }),
+  messageExists: (msgId: string, senderFpr?: string | null, groupId?: string | null) =>
+    call<boolean>("message_exists_by_msg_id", {
+      msgId,
+      ...(senderFpr ? { senderFpr } : {}),
+      ...(groupId ? { groupId } : {}),
+    }),
 
   groupsList: () => call<Group[]>("groups_list"),
   groupUpsert: (group: Group) => call<Group>("group_upsert", { group }),
@@ -80,14 +102,22 @@ export const tauri = {
   partialDelete: (msgId: string) => call<void>("partial_delete", { msgId }),
 
   fileTransferList: () => call<PersistedFileTransfer[]>("file_transfer_list"),
-  fileTransferUpsert: (transfer: PersistedFileTransfer) => call<void>("file_transfer_upsert", { transfer }),
+  fileTransferUpsert: (transfer: PersistedFileTransfer, expectedEpoch?: string) =>
+    call<void>(
+      "file_transfer_upsert",
+      expectedEpoch !== undefined ? { transfer, expectedEpoch } : { transfer },
+    ),
   fileTransferDelete: (storageId: string) => call<void>("file_transfer_delete", { storageId }),
 
   settingsGet: (key: string) => call<string | null>("settings_get", { key }),
   settingsSet: (key: string, value: string) => call<void>("settings_set", { key, value }),
+  settingsBatchSetGuarded: (entries: SettingEntry[], expectedEpoch: string, advanceEpoch = false) =>
+    call<SettingsGuardResult>("settings_batch_set_guarded", { entries, expectedEpoch, advanceEpoch }),
 
-  wipeAll: () => call<void>("wipe_all"),
-  secureShredAll: () => call<void>("secure_shred_all"),
+  wipeAll: (expectedEpoch?: string) =>
+    call<void>("wipe_all", expectedEpoch !== undefined ? { expectedEpoch } : {}),
+  secureShredAll: (expectedEpoch?: string) =>
+    call<void>("secure_shred_all", expectedEpoch !== undefined ? { expectedEpoch } : {}),
   writeTextFile: (path: string, contents: string) => call<void>("write_text_file", { path, contents }),
 
   exportStreamOpen: (destPath: string) => call<number>("export_stream_open", { destPath }),
@@ -96,15 +126,18 @@ export const tauri = {
     call<number>("export_stream_finish", { handleId, expectedBytes: expectedBytes ?? null }),
   exportStreamAbort: (handleId: number) => call<void>("export_stream_abort", { handleId }),
 
-  attachmentPutChunk: (fileId: string, index: number, dataB64: string) =>
-    call<void>("attachment_put_chunk", { fileId, index, dataB64 }),
+  attachmentPutChunk: (fileId: string, index: number, dataB64: string, expectedEpoch?: string) =>
+    call<void>(
+      "attachment_put_chunk",
+      expectedEpoch !== undefined ? { fileId, index, dataB64, expectedEpoch } : { fileId, index, dataB64 },
+    ),
   attachmentAssemble: (fileId: string, totalChunks: number) =>
     call<number>("attachment_assemble", { fileId, totalChunks }),
-  attachmentMarkVerified: (fileId: string) => call<void>("attachment_mark_verified", { fileId }),
+  attachmentMarkVerified: (fileId: string, meta?: AttachmentVerifiedMeta) =>
+    call<void>("attachment_mark_verified", meta ? { fileId, meta } : { fileId }),
   attachmentCleanupUnverified: (keepStorageIds: string[]) =>
     call<number>("attachment_cleanup_unverified", { keepStorageIds }),
-  attachmentInfo: (fileId: string) =>
-    call<{ exists: boolean; size: number; verified?: boolean }>("attachment_info", { fileId }),
+  attachmentInfo: (fileId: string) => call<AttachmentInfo>("attachment_info", { fileId }),
   attachmentReadChunk: (fileId: string, offset: number, length: number) =>
     call<{ dataB64: string; totalSize: number; eof: boolean }>("attachment_read_chunk", { fileId, offset, length }),
   attachmentSaveToPath: (fileId: string, destPath: string) =>

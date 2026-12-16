@@ -23,10 +23,10 @@ on:
         required: false
         default: "all"
       require_release_signing:
-        description: "是否强制要求正式 Android 签名密钥（true 时未配置 ANDROID_KEYSTORE_B64 直接失败）"
+        description: "是否强制要求正式 Android 签名密钥（正式 v* 标签推送始终强制；仅手动 workflow_dispatch 显式设为 false 时允许测试签预发布包）"
         type: boolean
         required: false
-        default: false
+        default: true
 
 permissions:
   contents: write
@@ -38,6 +38,8 @@ jobs:
       tag: ${{ steps.meta.outputs.tag }}
       target_sha: ${{ steps.meta.outputs.target_sha }}
       platforms: ${{ steps.meta.outputs.platforms }}
+      require_release_signing: ${{ steps.meta.outputs.require_release_signing }}
+      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -48,33 +50,55 @@ jobs:
             INPUT_TAG="${{ github.event.inputs.tag }}"
             if [[ -n "$INPUT_TAG" ]]; then
               TAG="$INPUT_TAG"
+              # P1-23: 手动指定标签若不存在必须 fail-closed 报错，严禁静默回退构建触发分支 HEAD
+              if ! git rev-parse --verify "refs/tags/${TAG}^{commit}" >/dev/null 2>&1; then
+                echo "[release] 指定的发布标签 ${TAG} 不存在，拒绝回退到触发分支 HEAD" >&2
+                exit 1
+              fi
+              TARGET_SHA="$(git rev-parse "refs/tags/${TAG}^{commit}")"
             else
               VER="$(node -p "require('./package.json').version")"
               TAG="v${VER}"
+              if git rev-parse --verify "refs/tags/${TAG}^{commit}" >/dev/null 2>&1; then
+                TARGET_SHA="$(git rev-parse "refs/tags/${TAG}^{commit}")"
+              else
+                TARGET_SHA="${{ github.sha }}"
+              fi
             fi
             PLATFORMS="${{ github.event.inputs.platforms }}"
             [[ -z "$PLATFORMS" ]] && PLATFORMS="all"
-            # 若目标 tag 已存在则固定检出该 tag 指向的不可变提交 SHA，防止构建与标签漂移（P1-23）
-            if git rev-parse --verify "refs/tags/${TAG}^{commit}" >/dev/null 2>&1; then
-              TARGET_SHA="$(git rev-parse "refs/tags/${TAG}^{commit}")"
+            if [[ "${{ inputs.require_release_signing }}" == "false" ]]; then
+              REQ_SIGN="false"
+              IS_PRE="true"
             else
-              TARGET_SHA="${{ github.sha }}"
+              REQ_SIGN="true"
+              IS_PRE="false"
             fi
           else
             TAG="${{ github.ref_name }}"
             PLATFORMS="all"
             TARGET_SHA="$(git rev-parse "${TAG}^{commit}")"
+            # P1-24: 正式 v* 标签推送一律强制正式签名与全平台构建，绝不生成测试签包覆盖正式包名
+            REQ_SIGN="true"
+            IS_PRE="false"
           fi
           git checkout --detach "$TARGET_SHA"
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "target_sha=${TARGET_SHA}" >> "$GITHUB_OUTPUT"
           echo "platforms=${PLATFORMS}" >> "$GITHUB_OUTPUT"
+          echo "require_release_signing=${REQ_SIGN}" >> "$GITHUB_OUTPUT"
+          echo "is_prerelease=${IS_PRE}" >> "$GITHUB_OUTPUT"
 
-      - name: 校验 6 处版本清单与目标标签严格一致（P1-23 / P1-25）
+      - name: 校验 6 处版本清单一致且平台构建号相对上一标签严格递增（P1-23 / P1-25）
         run: |
           TAG="${{ steps.meta.outputs.tag }}"
           EXPECTED_VER="${TAG#v}"
-          node -e '
+          PREV_TAG="$(git tag -l 'v*' --sort=-v:refname | grep -Fxv "$TAG" | head -n 1 || true)"
+          PREV_TAURI_JSON=""
+          if [[ -n "$PREV_TAG" ]]; then
+            PREV_TAURI_JSON="$(git show "${PREV_TAG}:src-tauri/tauri.conf.json" 2>/dev/null || true)"
+          fi
+          PREV_TAG="$PREV_TAG" PREV_TAURI_JSON="$PREV_TAURI_JSON" node -e '
             const fs = require("node:fs");
             const want = process.argv[1];
             const pkg = JSON.parse(fs.readFileSync("package.json", "utf8")).version;
@@ -82,7 +106,9 @@ jobs:
             const tauri = JSON.parse(fs.readFileSync("src-tauri/tauri.conf.json", "utf8"));
             const cargo = fs.readFileSync("src-tauri/Cargo.toml", "utf8").match(/^version\s*=\s*"([^"]+)"/m)?.[1];
             const cargoLock = fs.readFileSync("src-tauri/Cargo.lock", "utf8").match(/\[\[package\]\]\r?\nname = "pigeon"\r?\nversion = "([^"]+)"/)?.[1];
-            const harmony = fs.readFileSync("harmony/AppScope/app.json5", "utf8").match(/"versionName"\s*:\s*"([^"]+)"/)?.[1];
+            const harmonyRaw = fs.readFileSync("harmony/AppScope/app.json5", "utf8");
+            const harmony = harmonyRaw.match(/"versionName"\s*:\s*"([^"]+)"/)?.[1];
+            const harmonyCode = Number(harmonyRaw.match(/"versionCode"\s*:\s*(\d+)/)?.[1] ?? 0);
             const checks = { "package.json": pkg, "package-lock.json": lock, "tauri.conf.json": tauri.version, "Cargo.toml": cargo, "Cargo.lock": cargoLock, "harmony/app.json5": harmony };
             for (const [k, v] of Object.entries(checks)) {
               if (v !== want) {
@@ -90,11 +116,26 @@ jobs:
                 process.exit(1);
               }
             }
-            if (!tauri.bundle?.android?.versionCode || !tauri.bundle?.iOS?.bundleVersion || !tauri.bundle?.macOS?.bundleVersion) {
-              console.error("[release] 缺少单调平台构建号 (android.versionCode / iOS.bundleVersion / macOS.bundleVersion)");
+            const androidCode = Number(tauri.bundle?.android?.versionCode ?? 0);
+            const iosCode = Number(tauri.bundle?.iOS?.bundleVersion ?? 0);
+            const macCode = Number(tauri.bundle?.macOS?.bundleVersion ?? 0);
+            if (!androidCode || !iosCode || !macCode || !harmonyCode) {
+              console.error("[release] 缺少单调平台构建号 (android.versionCode / iOS.bundleVersion / macOS.bundleVersion / harmony.versionCode)");
               process.exit(1);
             }
-            console.log("[release] 全部 6 处版本清单校验通过:", want);
+            if (androidCode !== iosCode || androidCode !== macCode || androidCode !== harmonyCode) {
+              console.error(`[release] 平台构建号不一致: android=${androidCode}, ios=${iosCode}, macos=${macCode}, harmony=${harmonyCode}`);
+              process.exit(1);
+            }
+            if (process.env.PREV_TAURI_JSON) {
+              const prevTauri = JSON.parse(process.env.PREV_TAURI_JSON);
+              const prevCode = Number(prevTauri.bundle?.android?.versionCode ?? 0);
+              if (prevCode > 0 && androidCode <= prevCode) {
+                console.error(`[release] 平台构建号未相对上一标签 ${process.env.PREV_TAG} 严格递增: 当前 ${androidCode} <= 上一版 ${prevCode}`);
+                process.exit(1);
+              }
+            }
+            console.log("[release] 全部 6 处版本清单及平台单调构建号校验通过:", want, "versionCode=", androidCode);
           ' "$EXPECTED_VER"
 
       - name: 生成发布说明
@@ -107,9 +148,9 @@ jobs:
 
           端到端抗量子加密聊天工具（**X25519 + ML-KEM-768 / Ed25519 + ML-DSA-65**）· 服务器不可信设计 · **一部署一房间**。
 
-          ### 核心能力
-          - **端到端加密文件与图片（PigeonFile v1）**：192 KiB 流式分片 XChaCha20-Poly1305 AEAD 加密、整文件 SHA-256 校验、跨重启断点续收与本地静态加密；在线逐片直投（受节点存储配额约束），离线流式导出/导入 \`.pigeon-file\` 密文文件
-          - **全屏零泄露锁屏门禁与本地数据保护**：强制访问口令、锁屏态零网络请求与零 PII 读取、闲置/切后台自动锁定，支持备用抹除口令与连续输错自动抹掉数据（彻底粉碎私钥、SQLite WAL/IndexedDB 与附件文件）
+          ### 核心能力与已知边界
+          - **端到端加密文件与图片（PigeonFile v1 / PGA2 静态存储）**：192 KiB 流式分片 XChaCha20-Poly1305 AEAD 加密、整文件 SHA-256 校验、跨重启断点续收；在线逐片直投受单房间队列配额限制（默认单收件人 500 条 / 16 MiB、单页 1.5 MiB），离线流式导出/导入 \`.pigeon-file\` 上限 1,000,000 分片（无 File System Access API 的浏览器回退导出上限 64 MiB，旧版离线 JSON 导入上限 32 MiB）
+          - **全屏锁屏门禁与本地数据保护**：新建身份强制访问口令，锁屏态零网络请求且不预读取私钥或会话正文；支持闲置/切后台自动锁定、备用抹除口令与连续输错自动抹除（销毁私钥、SQLite WAL/IndexedDB 与本地附件，旧版 \`v26.12.15\` 附件与消息在解锁后自动平滑升级迁移）
           - **新版陶土橙信鸽视觉与全平台图标**：Anthropic 暖纸编辑部双栏/移动单栏设计，支持本地文件选择器导入密钥与完整加密备份
           - **CalVer 日期版本号**：功能更新按日期发行（如 \`26.12.16\`，同日一次），紧急安全修复使用 \`-fixN\` 后缀即时发布
 
@@ -124,11 +165,11 @@ jobs:
           | --- | --- | --- |
           | **Windows** | \`Pigeon_${TAG}_windows_x64.msi\` / \`_setup.exe\` | Windows 10/11 x64 安装包 |
           | **Linux** | \`Pigeon_${TAG}_linux_x64.deb\` / \`.rpm\` / \`.AppImage\` | Ubuntu / Debian / Fedora / 通用 Linux |
-          | **macOS** | \`Pigeon_${TAG}_macos_universal.dmg\` / \`_arm64.dmg\` | macOS 13.0+（当前测试版未公证，首次运行右键「打开」） |
-          | **Android** | \`Pigeon_${TAG}_android_arm64.apk\`（或 \`_test_signed.apk\`） | Android arm64 安装包（\`_test_signed.apk\` 为临时测试签，升级需先备份后卸载重装） |
+          | **macOS** | \`Pigeon_${TAG}_macos_universal.dmg\` / \`_arm64.dmg\` | macOS 13.0+（当前未公证，首次运行右键「打开」） |
+          | **Android** | \`Pigeon_${TAG}_android_arm64.apk\` | Android arm64 正式签名包（仅手动预发布流水线允许生成隔离包名 \`app.pigeon.desktop.test\` 的 \`_test_signed.apk\`） |
           | **iOS** | \`Pigeon_${TAG}_ios_arm64_unsigned.ipa\` | iOS 16.4+ 未签名测试包（可用 AltStore / Sideloadly / Xcode 个人证书重签安装） |
-          | **鸿蒙 HarmonyOS & Web PWA** | \`Pigeon_${TAG}_harmony_project.zip\` & \`Pigeon_${TAG}_web_pwa.zip\` | 鸿蒙工程已内置最新 \`rawfile/dist\`，DevEco Studio 打开即可签出 \`.hap\`；Web PWA 支持首次访问后完整离线冷启动 |
-          | **完整性校验** | \`SHA256SUMS.txt\` | 所有发行产物的 SHA-256 校验和 |
+          | **鸿蒙 HarmonyOS & Web PWA** | \`Pigeon_${TAG}_harmony_project.zip\` & \`Pigeon_${TAG}_web_pwa.zip\` | 鸿蒙工程已内置最新 \`rawfile/dist\`，DevEco Studio 打开即可签出 \`.hap\`；Web PWA 支持首次访问后离线冷启动 |
+          | **完整性校验** | \`SHA256SUMS.txt\` | 所有已上传发行产物的 SHA-256 校验和 |
           EOF
 
       - name: 创建或更新草稿 GitHub Release（仅在全平台构建与测试通过后再公开发布，P1-23）
@@ -139,7 +180,7 @@ jobs:
           name: "密鸽 Pigeon ${{ steps.meta.outputs.tag }}"
           body_path: release-notes.md
           draft: true
-          prerelease: false
+          prerelease: ${{ steps.meta.outputs.is_prerelease == 'true' }}
 
   verify-gate:
     needs: prepare-release
@@ -353,17 +394,40 @@ jobs:
           node-version: 22
           cache: npm
       - run: npm ci
+      - name: 前置校验正式签名凭据并在测试签预发布模式隔离包名（P1-24）
+        env:
+          ANDROID_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+          ANDROID_KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASS }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          REQUIRE_RELEASE_SIGNING: ${{ needs.prepare-release.outputs.require_release_signing }}
+        run: |
+          if [[ "${REQUIRE_RELEASE_SIGNING}" == "true" ]]; then
+            if [[ -z "${ANDROID_KEYSTORE_B64}" || -z "${ANDROID_KEYSTORE_PASS}" || -z "${ANDROID_KEY_ALIAS}" ]]; then
+              echo "[release] 正式发行强制要求配置 ANDROID_KEYSTORE_B64 / ANDROID_KEYSTORE_PASS / ANDROID_KEY_ALIAS，拒绝使用临时测试密钥！" >&2
+              exit 1
+            fi
+          elif [[ -z "${ANDROID_KEYSTORE_B64}" ]]; then
+            echo "::warning::手动测试预发布模式（require_release_signing=false），将 Android 包名隔离为 app.pigeon.desktop.test，严禁与正式版复用 applicationId"
+            node -e '
+              const fs = require("node:fs");
+              const p = "src-tauri/tauri.conf.json";
+              const conf = JSON.parse(fs.readFileSync(p, "utf8"));
+              conf.identifier = "app.pigeon.desktop.test";
+              fs.writeFileSync(p, JSON.stringify(conf, null, 2) + "\n", "utf8");
+            '
+          fi
       - name: 初始化并构建 Android arm64 APK
         run: |
           npm run tauri -- android init --ci
           npm run tauri -- android build --apk --target aarch64 --ci
-      - name: 对齐并签名 APK（正式密钥与测试签产物显式区分，P1-24）
+      - name: 对齐、签名并核验签名证书指纹（P1-24）
         env:
           ANDROID_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
           ANDROID_KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASS }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASS: ${{ secrets.ANDROID_KEY_PASS }}
-          REQUIRE_RELEASE_SIGNING: ${{ inputs.require_release_signing || false }}
+          ANDROID_SIGNING_CERT_SHA256: ${{ secrets.ANDROID_SIGNING_CERT_SHA256 }}
+          REQUIRE_RELEASE_SIGNING: ${{ needs.prepare-release.outputs.require_release_signing }}
         run: |
           TAG="${{ needs.prepare-release.outputs.tag }}"
           mkdir -p release-out
@@ -385,12 +449,23 @@ jobs:
               --key-pass "pass:${ANDROID_KEY_PASS:-$ANDROID_KEYSTORE_PASS}" \
               --out "$OUT_APK" "$ALIGNED"
             rm -f /tmp/release.keystore
+            CERT_INFO="$("${BT}/apksigner" verify --print-certs "$OUT_APK")"
+            echo "$CERT_INFO"
+            if [[ -n "${ANDROID_SIGNING_CERT_SHA256}" ]]; then
+              WANT="$(echo "${ANDROID_SIGNING_CERT_SHA256}" | tr -d ':' | tr '[:upper:]' '[:lower:]')"
+              ACTUAL="$(echo "$CERT_INFO" | grep -i 'SHA-256 digest:' | head -n 1 | awk -F': ' '{print $2}' | tr -d ':' | tr '[:upper:]' '[:lower:]')"
+              if [[ "$ACTUAL" != "$WANT" ]]; then
+                echo "[release] APK 签名证书 SHA-256 不匹配：实际 ${ACTUAL}，期望 ${WANT}" >&2
+                exit 1
+              fi
+              echo "[release] 正式签名证书 SHA-256 核验通过: ${ACTUAL}"
+            fi
           else
             if [[ "${REQUIRE_RELEASE_SIGNING}" == "true" ]]; then
               echo "已启用 require_release_signing，但未配置 ANDROID_KEYSTORE_B64，拒绝使用临时测试密钥！" >&2
               exit 1
             fi
-            echo "::warning::未配置 ANDROID_KEYSTORE_B64，产出标记为 _test_signed.apk（临时测试密钥无法覆盖升级旧版）"
+            echo "::warning::未配置 ANDROID_KEYSTORE_B64，产出隔离包名（app.pigeon.desktop.test）的 _test_signed.apk 预发布测试包"
             OUT_APK="release-out/Pigeon_${TAG}_android_arm64_test_signed.apk"
             keytool -genkeypair -v -keystore /tmp/pigeon-test.keystore \
               -storepass pigeon-test-pass -alias pigeon -keypass pigeon-test-pass \
@@ -403,8 +478,8 @@ jobs:
               --key-pass "pass:pigeon-test-pass" \
               --out "$OUT_APK" "$ALIGNED"
             rm -f /tmp/pigeon-test.keystore
+            "${BT}/apksigner" verify --print-certs "$OUT_APK"
           fi
-          "${BT}/apksigner" verify --print-certs "$OUT_APK"
           rm -f release-out/*.idsig
           ls -lh release-out
       - uses: softprops/action-gh-release@v2
@@ -543,20 +618,90 @@ jobs:
         with:
           path: all-artifacts
           merge-multiple: true
-      - name: 生成全平台 SHA256SUMS.txt 并校验产物非空
+      - name: 校验所有启用平台必需产物齐全并生成 SHA256SUMS.txt（P1-23）
+        env:
+          TAG: ${{ needs.prepare-release.outputs.tag }}
+          PLATFORMS: ${{ needs.prepare-release.outputs.platforms }}
+          REQUIRE_RELEASE_SIGNING: ${{ needs.prepare-release.outputs.require_release_signing }}
         run: |
           cd all-artifacts
+          shopt -s nullglob
+          require_file() {
+            local f="$1"
+            if [[ ! -s "$f" ]]; then
+              echo "[release] 缺少必需发行产物: $f" >&2
+              exit 1
+            fi
+          }
+          platform_enabled() {
+            [[ "$PLATFORMS" == "all" || ",${PLATFORMS}," == *",$1,"* ]]
+          }
+          if platform_enabled "windows"; then
+            require_file "Pigeon_${TAG}_windows_x64.msi"
+            require_file "Pigeon_${TAG}_windows_x64_setup.exe"
+          fi
+          if platform_enabled "linux"; then
+            require_file "Pigeon_${TAG}_linux_x64.deb"
+            require_file "Pigeon_${TAG}_linux_x64.rpm"
+            require_file "Pigeon_${TAG}_linux_x64.AppImage"
+          fi
+          if platform_enabled "macos"; then
+            require_file "Pigeon_${TAG}_macos_universal.dmg"
+            require_file "Pigeon_${TAG}_macos_arm64.dmg"
+          fi
+          if platform_enabled "android"; then
+            if [[ "$REQUIRE_RELEASE_SIGNING" == "true" ]]; then
+              require_file "Pigeon_${TAG}_android_arm64.apk"
+            else
+              if [[ ! -s "Pigeon_${TAG}_android_arm64.apk" && ! -s "Pigeon_${TAG}_android_arm64_test_signed.apk" ]]; then
+                echo "[release] 缺少 Android APK 产物" >&2
+                exit 1
+              fi
+            fi
+          fi
+          if platform_enabled "ios"; then
+            require_file "Pigeon_${TAG}_ios_arm64_unsigned.ipa"
+            require_file "Pigeon_${TAG}_ios_arm64_unsigned.xcarchive.tar.gz"
+          fi
+          if platform_enabled "web-and-harmony"; then
+            require_file "Pigeon_${TAG}_web_pwa.zip"
+            require_file "Pigeon_${TAG}_harmony_project.zip"
+          fi
           FILES=(*)
           if [[ ${#FILES[@]} -eq 0 ]]; then
             echo "未收集到任何发行产物，拒绝公开发布" >&2
             exit 1
           fi
-          sha256sum * > SHA256SUMS.txt
+          LC_ALL=C sha256sum $(printf '%s\n' "${FILES[@]}" | sort) > SHA256SUMS.txt
           cat SHA256SUMS.txt
-      - name: 上传 SHA256SUMS.txt 并正式发布 Release（从 draft 转为公开）
+      - name: 上传 SHA256SUMS.txt 到草稿 Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ needs.prepare-release.outputs.tag }}
           target_commitish: ${{ needs.prepare-release.outputs.target_sha }}
-          draft: false
+          draft: true
+          prerelease: ${{ needs.prepare-release.outputs.is_prerelease == 'true' }}
           files: all-artifacts/SHA256SUMS.txt
+      - name: 核验 Release 资产与 SHA256SUMS.txt 完全一致后再转正发布（P1-23）
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare-release.outputs.tag }}
+          IS_PRE: ${{ needs.prepare-release.outputs.is_prerelease }}
+        run: |
+          ASSETS="$(gh release view "$TAG" --repo "${{ github.repository }}" --json assets --jq '.assets[].name')"
+          while read -r _sum fname; do
+            [[ -z "$fname" ]] && continue
+            if ! echo "$ASSETS" | grep -Fxq "$fname"; then
+              echo "[release] GitHub Release 缺少 SHA256SUMS.txt 中列出的资产: $fname" >&2
+              exit 1
+            fi
+          done < all-artifacts/SHA256SUMS.txt
+          if ! echo "$ASSETS" | grep -Fxq "SHA256SUMS.txt"; then
+            echo "[release] GitHub Release 缺少 SHA256SUMS.txt" >&2
+            exit 1
+          fi
+          if [[ "$IS_PRE" == "true" ]]; then
+            gh release edit "$TAG" --repo "${{ github.repository }}" --draft=false --prerelease
+          else
+            gh release edit "$TAG" --repo "${{ github.repository }}" --draft=false --prerelease=false
+          fi

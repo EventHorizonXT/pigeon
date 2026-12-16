@@ -34,13 +34,22 @@ async function sign(user: User, kind: "pigeon-room-join" | "pigeon-room-auth", n
   return btoa(bin);
 }
 
-/** 模拟 Upstash REST 端点的内存 Redis 实现（覆盖所有命令与新版原子 Lua 脚本） */
-function createMockUpstashFetch(): typeof fetch {
+/** 模拟 Upstash REST 端点的内存 Redis 实现（覆盖所有命令、v1 队列懒回填与新版原子 Lua 脚本） */
+function createMockUpstashFetch(opts?: {
+  seed?: (state: {
+    strings: Map<string, string>;
+    hashes: Map<string, Map<string, string>>;
+    sets: Map<string, Set<string>>;
+    zsets: Map<string, Map<string, number>>;
+    counters: Map<string, number>;
+  }) => void;
+}): typeof fetch {
   const strings = new Map<string, string>();
   const hashes = new Map<string, Map<string, string>>();
   const sets = new Map<string, Set<string>>();
   const zsets = new Map<string, Map<string, number>>();
   const counters = new Map<string, number>();
+  opts?.seed?.({ strings, hashes, sets, zsets, counters });
 
   const getHash = (k: string) => {
     if (!hashes.has(k)) hashes.set(k, new Map());
@@ -209,6 +218,69 @@ function createMockUpstashFetch(): typeof fetch {
           sets.get(keys[2])!.add(argv[2]);
           return 1;
         }
+        const migrateV1IfNeeded = (
+          ord: Map<string, number>,
+          data: Map<string, string>,
+          exp: Map<string, number>,
+          dedup: Map<string, string>,
+          meta: Map<string, string>,
+          now: number | null,
+        ) => {
+          if (meta.get("__v") === "2") return;
+          let totalB = 0;
+          for (const lid of [...ord.keys()]) {
+            const lraw = data.get(lid);
+            if (!lraw) {
+              ord.delete(lid);
+              continue;
+            }
+            try {
+              const parsed = JSON.parse(lraw) as { expiresAt?: number; from?: string; msg_id?: string };
+              const lexp = Number(parsed.expiresAt ?? 0) || 0;
+              if (now !== null && lexp < now) {
+                ord.delete(lid);
+                data.delete(lid);
+                continue;
+              }
+              const lsz = Buffer.byteLength(lraw, "utf8");
+              const ldedup = `${parsed.from ?? ""}:${parsed.msg_id ?? ""}`;
+              totalB += lsz;
+              exp.set(lid, lexp);
+              if (ldedup !== ":") dedup.set(ldedup, lid);
+              meta.set(lid, `${lsz}|${ldedup}`);
+            } catch {
+              ord.delete(lid);
+              data.delete(lid);
+            }
+          }
+          meta.set("__bytes", String(totalB));
+          meta.set("__v", "2");
+        };
+        const removeQueueId = (
+          eid: string,
+          ord: Map<string, number>,
+          data: Map<string, string>,
+          exp: Map<string, number>,
+          dedup: Map<string, string>,
+          meta: Map<string, string>,
+          curBytes: number,
+        ): number => {
+          ord.delete(eid);
+          exp.delete(eid);
+          data.delete(eid);
+          const mval = meta.get(eid);
+          if (mval) {
+            const sep = mval.indexOf("|");
+            if (sep >= 0) {
+              const esz = Number(mval.slice(0, sep)) || 0;
+              const ededup = mval.slice(sep + 1);
+              curBytes = Math.max(0, curBytes - esz);
+              if (ededup && dedup.get(ededup) === eid) dedup.delete(ededup);
+            }
+            meta.delete(eid);
+          }
+          return curBytes;
+        };
         const pruneExpired = (
           ord: Map<string, number>,
           data: Map<string, string>,
@@ -217,30 +289,17 @@ function createMockUpstashFetch(): typeof fetch {
           meta: Map<string, string>,
           now: number,
           limit: number,
-        ): number => {
+        ): { curBytes: number; removed: number } => {
           let curBytes = Number(meta.get("__bytes") ?? "0") || 0;
           const expired = [...exp.entries()]
             .filter(([, score]) => score < now)
             .sort((a, b) => a[1] - b[1])
             .slice(0, limit);
           for (const [eid] of expired) {
-            ord.delete(eid);
-            exp.delete(eid);
-            data.delete(eid);
-            const mval = meta.get(eid);
-            if (mval) {
-              const sep = mval.indexOf("|");
-              if (sep >= 0) {
-                const esz = Number(mval.slice(0, sep)) || 0;
-                const ededup = mval.slice(sep + 1);
-                curBytes = Math.max(0, curBytes - esz);
-                if (ededup && dedup.get(ededup) === eid) dedup.delete(ededup);
-              }
-              meta.delete(eid);
-            }
+            curBytes = removeQueueId(eid, ord, data, exp, dedup, meta, curBytes);
           }
           meta.set("__bytes", String(curBytes));
-          return curBytes;
+          return { curBytes, removed: expired.length };
         };
         if (script.includes("TAG:QUEUE_PUSH")) {
           const ord = getZset(keys[0]);
@@ -258,7 +317,14 @@ function createMockUpstashFetch(): typeof fetch {
           const byteSize = Number(argv[6]);
           const maxQueueBytes = Number(argv[7]);
 
-          let curBytes = pruneExpired(ord, data, exp, dedup, meta, now, 64);
+          migrateV1IfNeeded(ord, data, exp, dedup, meta, now);
+          let curBytes = Number(meta.get("__bytes") ?? "0") || 0;
+          for (let round = 0; round < 64; round++) {
+            const pruned = pruneExpired(ord, data, exp, dedup, meta, now, 128);
+            curBytes = pruned.curBytes;
+            if (pruned.removed < 128) break;
+            if (ord.size < maxQueue && curBytes + byteSize <= maxQueueBytes) break;
+          }
 
           const existingId = dedup.get(dedupField);
           if (existingId) {
@@ -283,6 +349,7 @@ function createMockUpstashFetch(): typeof fetch {
           dedup.set(dedupField, id);
           meta.set(id, `${byteSize}|${dedupField}`);
           meta.set("__bytes", String(curBytes));
+          meta.set("__v", "2");
           return ["ok", id];
         }
         if (script.includes("TAG:QUEUE_PEEK")) {
@@ -294,29 +361,54 @@ function createMockUpstashFetch(): typeof fetch {
           const now = Number(argv[0]);
           const maxBytes = Number(argv[1]);
 
-          pruneExpired(ord, data, exp, dedup, meta, now, 128);
-          const ids = zrangeAsc(keys[0]).slice(0, 128);
+          migrateV1IfNeeded(ord, data, exp, dedup, meta, now);
+          let curBytes = pruneExpired(ord, data, exp, dedup, meta, now, 128).curBytes;
+          if (maxBytes <= 0) {
+            const validRem = [...exp.values()].filter((s) => s >= now).length;
+            return [validRem > 0 ? "1" : "0", []];
+          }
           const out: string[] = [];
           let usedBytes = 0;
           let hasMore = "0";
           let included = 0;
-          for (const id of ids) {
-            const raw = data.get(id);
-            if (!raw) {
-              ord.delete(id);
-              exp.delete(id);
-              continue;
+          let offset = 0;
+          for (let round = 0; round < 100; round++) {
+            const ids = zrangeAsc(keys[0]).slice(offset, offset + 64);
+            if (ids.length === 0) break;
+            let hitLimit = false;
+            for (const id of ids) {
+              const raw = data.get(id);
+              if (!raw) {
+                curBytes = removeQueueId(id, ord, data, exp, dedup, meta, curBytes);
+                continue;
+              }
+              const iexp = exp.get(id) ?? 0;
+              if (iexp < now) {
+                curBytes = removeQueueId(id, ord, data, exp, dedup, meta, curBytes);
+                continue;
+              }
+              const sz = Buffer.byteLength(raw, "utf8") + id.length + 32;
+              if (included > 0 && usedBytes + sz > maxBytes) {
+                hasMore = "1";
+                hitLimit = true;
+                break;
+              }
+              out.push(id, raw);
+              usedBytes += sz;
+              included += 1;
+              offset += 1;
+              if (included >= 128) {
+                hitLimit = true;
+                break;
+              }
             }
-            const sz = raw.length + id.length + 32;
-            if (included > 0 && usedBytes + sz > maxBytes) {
-              hasMore = "1";
-              break;
-            }
-            out.push(id, raw);
-            usedBytes += sz;
-            included += 1;
+            if (hitLimit) break;
           }
-          if (hasMore === "0" && ord.size > included) hasMore = "1";
+          meta.set("__bytes", String(curBytes));
+          if (hasMore === "0") {
+            const validTotal = [...exp.values()].filter((s) => s >= now).length;
+            if (validTotal > included) hasMore = "1";
+          }
           return [hasMore, out];
         }
         if (script.includes("TAG:QUEUE_COUNT")) {
@@ -326,34 +418,27 @@ function createMockUpstashFetch(): typeof fetch {
           const dedup = getHash(keys[3]);
           const meta = getHash(keys[4]);
           const now = Number(argv[0]);
-          pruneExpired(ord, data, exp, dedup, meta, now, 128);
-          return ord.size;
+          migrateV1IfNeeded(ord, data, exp, dedup, meta, now);
+          for (let round = 0; round < 64; round++) {
+            const pruned = pruneExpired(ord, data, exp, dedup, meta, now, 128);
+            if (pruned.removed < 128) break;
+          }
+          return [...exp.values()].filter((s) => s >= now).length;
         }
         if (script.includes("TAG:QUEUE_ACK")) {
-          const ord = zsets.get(keys[0]);
-          const data = hashes.get(keys[1]);
-          const exp = zsets.get(keys[2]);
-          const dedup = hashes.get(keys[3]);
-          const meta = hashes.get(keys[4]);
-          let curBytes = Number(meta?.get("__bytes") ?? "0") || 0;
+          const ord = getZset(keys[0]);
+          const data = getHash(keys[1]);
+          const exp = getZset(keys[2]);
+          const dedup = getHash(keys[3]);
+          const meta = getHash(keys[4]);
+          migrateV1IfNeeded(ord, data, exp, dedup, meta, null);
+          let curBytes = Number(meta.get("__bytes") ?? "0") || 0;
           let removed = 0;
           for (const id of argv) {
-            if (ord?.delete(id)) removed += 1;
-            exp?.delete(id);
-            data?.delete(id);
-            const mval = meta?.get(id);
-            if (mval) {
-              const sep = mval.indexOf("|");
-              if (sep >= 0) {
-                const esz = Number(mval.slice(0, sep)) || 0;
-                const ededup = mval.slice(sep + 1);
-                curBytes = Math.max(0, curBytes - esz);
-                if (ededup && dedup?.get(ededup) === id) dedup.delete(ededup);
-              }
-              meta?.delete(id);
-            }
+            if (ord.has(id)) removed += 1;
+            curBytes = removeQueueId(id, ord, data, exp, dedup, meta, curBytes);
           }
-          meta?.set("__bytes", String(curBytes));
+          meta.set("__bytes", String(curBytes));
           return removed;
         }
         throw new Error(`Unknown Lua script: ${script}`);
@@ -550,6 +635,97 @@ describe("Vercel Serverless Room Handler + UpstashRedisStore", () => {
     const res = await handler(new Request("https://room.vercel.app/api/challenge", { method: "POST" }));
     expect(res.status).toBe(503);
     expect((await res.json()).error.code).toBe("storage_not_configured");
+  });
+
+  it("NEW-P1-03: 升级兼容旧版 v1 Redis 队列回填，且 >128 条过期积压绝不被返回或触发误报 queue_full", async () => {
+    const t0 = 1_700_000_000_000;
+    const prefix = "pigeon:test:v1mig:";
+    const mockFetch = createMockUpstashFetch({
+      seed: ({ zsets, hashes, counters }) => {
+        // 构造纯旧版 v1 队列：仅有 queue_ord 与 queue_data，无 queue_exp / queue_dedup / queue_meta
+        const ord = new Map<string, number>();
+        const data = new Map<string, string>();
+        // 1 条已过期旧消息
+        ord.set("1", 1);
+        data.set(
+          "1",
+          JSON.stringify({ from: alice.fpr, msg_id: "OLD_EXP", blocks: ["expired"], created_at: t0 - 5000, expiresAt: t0 - 10 }),
+        );
+        // 1 条未过期大体积旧消息（10KB）
+        ord.set("2", 2);
+        data.set(
+          "2",
+          JSON.stringify({ from: alice.fpr, msg_id: "OLD_LIVE", blocks: ["L".repeat(10_000)], created_at: t0 - 100, expiresAt: t0 + 60_000 }),
+        );
+        zsets.set(`${prefix}queue_ord:${bob.fpr}`, ord);
+        hashes.set(`${prefix}queue_data:${bob.fpr}`, data);
+        counters.set(`${prefix}queue_seq`, 2);
+      },
+    });
+
+    const store = new UpstashRedisStore({
+      restUrl: "https://mock-upstash.example.com",
+      restToken: "tok",
+      keyPrefix: prefix,
+      fetchImpl: mockFetch,
+    });
+
+    // 1. 重发旧消息 OLD_LIVE 必须触发去重，且旧消息 10KB 必须计入总字节配额（12KB 上限应拒绝新 5KB 消息）
+    const dupRes = await store.queuePush(
+      { toFpr: bob.fpr, fromFpr: alice.fpr, msgId: "OLD_LIVE", blocks: ["L".repeat(10_000)], createdAt: t0, expiresAt: t0 + 60_000 },
+      50,
+      t0,
+      12_000,
+    );
+    expect(dupRes).toMatchObject({ ok: true, id: "2", duplicate: true });
+
+    const quotaRejected = await store.queuePush(
+      { toFpr: bob.fpr, fromFpr: alice.fpr, msgId: "TOO_BIG", blocks: ["N".repeat(5_000)], createdAt: t0, expiresAt: t0 + 60_000 },
+      50,
+      t0,
+      12_000,
+    );
+    expect(quotaRejected.ok).toBe(false);
+
+    // 2. Peek 绝不返回已过期的 OLD_EXP，只返回 OLD_LIVE
+    const peekedV1 = await store.queuePeek(bob.fpr, 1_000_000, t0);
+    expect(peekedV1.messages.map((m) => m.msg_id)).toEqual(["OLD_LIVE"]);
+
+    // 3. 压入 160 条短 TTL 过期项 + 2 条长 TTL 有效项，时间推进后 peek 绝不返回任何过期项，且不误报 full
+    const storeMany = new UpstashRedisStore({
+      restUrl: "https://mock-upstash.example.com",
+      restToken: "tok",
+      keyPrefix: "pigeon:test:exp160:",
+      fetchImpl: createMockUpstashFetch(),
+    });
+    for (let i = 0; i < 160; i++) {
+      const r = await storeMany.queuePush(
+        { toFpr: bob.fpr, fromFpr: alice.fpr, msgId: `SHORT_${i}`, blocks: ["x"], createdAt: t0 + i, expiresAt: t0 + 1000 },
+        162,
+        t0,
+      );
+      expect(r.ok).toBe(true);
+    }
+    for (let i = 0; i < 2; i++) {
+      const r = await storeMany.queuePush(
+        { toFpr: bob.fpr, fromFpr: alice.fpr, msgId: `KEEP_${i}`, blocks: ["ok"], createdAt: t0 + 200 + i, expiresAt: t0 + 90_000 },
+        162,
+        t0,
+      );
+      expect(r.ok).toBe(true);
+    }
+    const tLater = t0 + 5000;
+    const peekedAfter = await storeMany.queuePeek(bob.fpr, 1_000_000, tLater);
+    expect(peekedAfter.messages.map((m) => m.msg_id)).toEqual(["KEEP_0", "KEEP_1"]);
+    expect(peekedAfter.hasMore).toBe(false);
+    // 推送新消息也必须能清掉全部 160 条过期项而不误报 full
+    const pushedNew = await storeMany.queuePush(
+      { toFpr: bob.fpr, fromFpr: alice.fpr, msgId: "AFTER_EXP", blocks: ["fresh"], createdAt: tLater, expiresAt: tLater + 90_000 },
+      162,
+      tLater,
+    );
+    expect(pushedNew.ok).toBe(true);
+    expect(await storeMany.queueCount(bob.fpr, tLater)).toBe(3);
   });
 
   it("health works even without Redis env vars configured yet", async () => {

@@ -280,12 +280,12 @@ describe("安全门禁、抹除保护与无限大小加密文件集成", () => {
       sentFileId = res.fileId;
       sentStorageId = res.storageId ?? deriveLocalStorageId(aliceStore.identity!.fingerprint, sentFileId);
     });
-    expect(aliceStore.fileTransfers[sentFileId]?.status).toBe("ready");
-    // P1-05 & P1-10: 本地附件按发送者命名空间静态加密存储并标记 verified
+    expect(aliceStore.fileTransfers[sentStorageId]?.status).toBe("ready");
+    // P1-05 & P1-10: 本地附件按发送者+会话+摘要隔离命名空间静态加密存储（PGA2）并标记 verified
     expect(activeMock.db.attVerified.has(sentStorageId)).toBe(true);
     const aliceRawStored = activeMock.db.attFiles.get(sentStorageId);
     expect(aliceRawStored).toBeDefined();
-    expect(String.fromCharCode(...aliceRawStored!.subarray(0, 4))).toBe("PGA1");
+    expect(String.fromCharCode(...aliceRawStored!.subarray(0, 4))).toBe("PGA2");
 
     // 验证 Bob 在房间队列里已收到 manifest + 4 个分片（总计 5 条，因单页 1.5MB 字节分页可能分两页）
     const bobPage1 = await engine.sync(bobJoined.fingerprint);
@@ -343,19 +343,12 @@ describe("安全门禁、抹除保护与无限大小加密文件集成", () => {
 
     await waitFor(
       () => {
-        expect(bobStore.fileTransfers[sentFileId]?.status).toBe("ready");
+        const entry = Object.values(bobStore.fileTransfers).find((t) => t.fileId === sentFileId);
+        expect(entry?.status).toBe("ready");
       },
       { timeout: 8000 },
     );
     const bobDek = deriveLocalDek(bobKr);
-    const bobStorageId = deriveLocalStorageId(aliceFpr, sentFileId);
-    expect(bobMock.db.attVerified.has(bobStorageId)).toBe(true);
-    const bobFile = await readDecryptedMockAttachment(bobMock.db, bobStorageId, bobDek);
-    expect(bobFile.byteLength).toBe(600_000);
-    expect(bobFile[0]).toBe(payloadBytes[0]);
-    expect(bobFile[599_999]).toBe(payloadBytes[599_999]);
-
-    // 验证 Bob 会话里只有 1 条干净的附件消息气泡（分片控制帧未污染消息列表）
     const aliceContactInBob = bobStore.contacts[0];
     const bobMsgs = bobStore.messages[String(aliceContactInBob.id)] ?? [];
     expect(bobMsgs).toHaveLength(1);
@@ -364,12 +357,24 @@ describe("安全门禁、抹除保护与无限大小加密文件集成", () => {
     expect(desc?.size).toBe(600_000);
     expect(desc?.caption).toBe("高清架构图");
 
+    const bobStorageId = desc?.storageId ?? deriveLocalStorageId(aliceFpr, sentFileId);
+    expect(bobMock.db.attVerified.has(bobStorageId)).toBe(true);
+    const bobFile = await readDecryptedMockAttachment(bobMock.db, bobStorageId, bobDek);
+    expect(bobFile.byteLength).toBe(600_000);
+    expect(bobFile[0]).toBe(payloadBytes[0]);
+    expect(bobFile[599_999]).toBe(payloadBytes[599_999]);
+
     // 导入 300KB 离线 .pigeon-file 并校验完整还原
     await act(async () => {
       await bobStore.importOfflineEncryptedFile(offlineFileText, aliceContactInBob.id);
     });
-    expect(bobStore.fileTransfers[offlineFileId]?.status).toBe("ready");
-    const bobOffStorageId = deriveLocalStorageId(aliceFpr, offlineFileId);
+    const bobOffTransfer = Object.values(bobStore.fileTransfers).find((t) => t.fileId === offlineFileId);
+    expect(bobOffTransfer?.status).toBe("ready");
+    const bobOffMsg = (bobStore.messages[String(aliceContactInBob.id)] ?? []).find((m) => {
+      const d = parseAttachmentMessage(m.body);
+      return d?.fileId === offlineFileId;
+    });
+    const bobOffStorageId = parseAttachmentMessage(bobOffMsg?.body ?? "")?.storageId ?? deriveLocalStorageId(aliceFpr, offlineFileId);
     const bobOffFile = await readDecryptedMockAttachment(bobMock.db, bobOffStorageId, bobDek);
     expect(bobOffFile.byteLength).toBe(300_000);
     expect(bobOffFile[299_999]).toBe(offlineBytes[299_999]);

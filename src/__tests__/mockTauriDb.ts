@@ -1,11 +1,14 @@
-// 内存版 Tauri Invoke 替身（与 src-tauri/src/db.rs & lib.rs 全部命令语义保持严格一致）
+// 内存版 Tauri Invoke 替身（与 src-tauri/src/db.rs、lib.rs 及 src/lib/webDb.ts 全部命令语义保持严格一致）
+import { FAILED_UNLOCK_COUNT_KEY, FAILED_WIPE_LIMIT_KEY, parseFailedWipeLimit } from "../lib/wipeProtection";
 import type {
+  AttachmentVerifiedMeta,
   Contact,
   Group,
   Identity,
   Message,
   PartialMessage,
   PersistedFileTransfer,
+  SettingEntry,
 } from "../lib/types";
 
 export interface MockTauriDb {
@@ -20,6 +23,9 @@ export interface MockTauriDb {
   attChunks: Map<string, Uint8Array>;
   attFiles: Map<string, Uint8Array>;
   attVerified: Set<string>;
+  /** 显式未校验标记（与 db.rs `<fid>.unverified` / webDb `verified: false` 对齐；既不在 attVerified 也不在 attUnverified 表示旧版 v26.12.15 存量附件） */
+  attUnverified: Set<string>;
+  attMeta: Map<string, AttachmentVerifiedMeta>;
   nextContactId: number;
   nextMsgId: number;
   failNextIdentityGate?: Error | null;
@@ -58,6 +64,8 @@ export function createMockTauriDb(): {
     attChunks: new Map(),
     attFiles: new Map(),
     attVerified: new Set(),
+    attUnverified: new Set(),
+    attMeta: new Map(),
     nextContactId: 1,
     nextMsgId: 1,
     failNextIdentityGate: null,
@@ -65,6 +73,16 @@ export function createMockTauriDb(): {
 
   let epochSeq = 0;
   const nextEpoch = () => `ep-${++epochSeq}-${Date.now()}`;
+
+  const ensureEpochMatches = (expected: unknown, requireNonEmpty = false) => {
+    const exp = typeof expected === "string" ? expected.trim() : "";
+    if (requireNonEmpty && !exp) {
+      throw new Error("缺少有效的工作区代次（expectedEpoch）");
+    }
+    if (exp && db.workspaceEpoch && exp !== db.workspaceEpoch) {
+      throw new Error("工作区代次已变化，已拒绝过期写入");
+    }
+  };
 
   const reset = () => {
     db.identity = null;
@@ -78,6 +96,8 @@ export function createMockTauriDb(): {
     db.attChunks.clear();
     db.attFiles.clear();
     db.attVerified.clear();
+    db.attUnverified.clear();
+    db.attMeta.clear();
     db.nextContactId = 1;
     db.nextMsgId = 1;
     db.failNextIdentityGate = null;
@@ -91,6 +111,10 @@ export function createMockTauriDb(): {
           db.failNextIdentityGate = null;
           throw e;
         }
+        if (db.identity && !db.workspaceEpoch) {
+          db.workspaceEpoch = nextEpoch();
+          db.settings.set("workspace_epoch_v1", db.workspaceEpoch);
+        }
         return {
           exists: db.identity !== null,
           hasPassphrase: Boolean(db.identity?.hasPassphrase),
@@ -100,11 +124,10 @@ export function createMockTauriDb(): {
       case "identity_get":
         return db.identity ? { ...db.identity } : null;
       case "identity_save": {
+        ensureEpochMatches(args.expectedEpoch, false);
         db.identity = { ...(args.identity as Identity) };
-        if (!db.workspaceEpoch) {
-          db.workspaceEpoch = nextEpoch();
-          db.settings.set("workspace_epoch_v1", db.workspaceEpoch);
-        }
+        db.workspaceEpoch = nextEpoch();
+        db.settings.set("workspace_epoch_v1", db.workspaceEpoch);
         return { ...db.identity };
       }
       case "identity_create_if_empty": {
@@ -118,10 +141,7 @@ export function createMockTauriDb(): {
       }
       case "identity_update_guarded": {
         if (!db.identity) throw new Error("身份不存在");
-        const expected = args.expectedEpoch as string | null | undefined;
-        if (expected && db.workspaceEpoch && expected !== db.workspaceEpoch) {
-          throw new Error("身份代次已变化，已拒绝过期写入");
-        }
+        ensureEpochMatches(args.expectedEpoch, true);
         const incoming = args.identity as Identity;
         if (db.identity.pqKeys && !incoming.pqKeys) {
           throw new Error("拒绝将已存在的抗量子密钥环覆盖为空");
@@ -131,15 +151,54 @@ export function createMockTauriDb(): {
         db.settings.set("workspace_epoch_v1", db.workspaceEpoch);
         return { identity: { ...db.identity }, workspaceEpoch: db.workspaceEpoch };
       }
+      case "restore_full_backup_atomic": {
+        if (db.identity !== null) {
+          throw new Error("本机已存在身份，拒绝覆盖恢复备份");
+        }
+        const identity = args.identity as Identity;
+        const contacts = (args.contacts as Contact[]) ?? [];
+        const groups = (args.groups as Group[]) ?? [];
+        const settings = (args.settings as SettingEntry[]) ?? [];
+        const savedContacts: Contact[] = [];
+        for (const c of contacts) {
+          const added = { ...c, id: db.nextContactId++ };
+          db.contacts.push(added);
+          savedContacts.push({ ...added });
+        }
+        const savedGroups: Group[] = [];
+        for (const g of groups) {
+          const copy = { ...g };
+          db.groups = [...db.groups.filter((x) => x.id !== copy.id), copy];
+          savedGroups.push({ ...copy });
+        }
+        for (const s of settings) {
+          db.settings.set(s.key, s.value);
+        }
+        db.identity = { ...identity };
+        db.workspaceEpoch = nextEpoch();
+        db.settings.set("workspace_epoch_v1", db.workspaceEpoch);
+        return {
+          identity: { ...db.identity },
+          workspaceEpoch: db.workspaceEpoch,
+          contacts: savedContacts,
+          groups: savedGroups,
+        };
+      }
       case "failed_unlock_increment": {
-        const cur = Number.parseInt(db.settings.get("failed_unlock_count_v1") ?? "0", 10) || 0;
-        const limit = Number(args.limit ?? 0) || 0;
+        ensureEpochMatches(args.expectedEpoch, false);
+        const cur = Number.parseInt(db.settings.get(FAILED_UNLOCK_COUNT_KEY) ?? "0", 10) || 0;
+        const dbLimit = parseFailedWipeLimit(db.settings.get(FAILED_WIPE_LIMIT_KEY) ?? null);
         const next = cur + 1;
-        db.settings.set("failed_unlock_count_v1", String(next));
-        return { count: next, reachedLimit: limit > 0 && next >= limit };
+        db.settings.set(FAILED_UNLOCK_COUNT_KEY, String(next));
+        return {
+          count: next,
+          reachedLimit: dbLimit > 0 && next >= dbLimit,
+          workspaceEpoch: db.workspaceEpoch,
+        };
       }
       case "failed_unlock_reset": {
-        db.settings.set("failed_unlock_count_v1", "0");
+        ensureEpochMatches(args.expectedEpoch, false);
+        db.settings.set(FAILED_UNLOCK_COUNT_KEY, "0");
         return null;
       }
       case "contacts_list":
@@ -179,6 +238,11 @@ export function createMockTauriDb(): {
         if (m) m.status = args.status as Message["status"];
         return null;
       }
+      case "message_update_body": {
+        const m = db.messages.find((x) => x.id === args.id);
+        if (m) m.body = String(args.body ?? "");
+        return null;
+      }
       case "message_exists_by_msg_id":
         return db.messages.some((m) => m.msgId === args.msgId);
       case "groups_list":
@@ -205,6 +269,7 @@ export function createMockTauriDb(): {
       case "file_transfer_list":
         return [...db.fileTransfers.values()].map((t) => ({ ...t }));
       case "file_transfer_upsert": {
+        ensureEpochMatches(args.expectedEpoch, false);
         const t = args.transfer as PersistedFileTransfer;
         db.fileTransfers.set(t.storageId, { ...t });
         return null;
@@ -217,11 +282,25 @@ export function createMockTauriDb(): {
       case "settings_set":
         db.settings.set(String(args.key), String(args.value));
         return null;
+      case "settings_batch_set_guarded": {
+        ensureEpochMatches(args.expectedEpoch, true);
+        const entries = (args.entries as SettingEntry[]) ?? [];
+        for (const e of entries) {
+          db.settings.set(e.key, e.value);
+        }
+        if (args.advanceEpoch !== false) {
+          db.workspaceEpoch = nextEpoch();
+          db.settings.set("workspace_epoch_v1", db.workspaceEpoch);
+        }
+        return { workspaceEpoch: db.workspaceEpoch };
+      }
       case "wipe_all":
       case "secure_shred_all":
+        ensureEpochMatches(args.expectedEpoch, false);
         reset();
         return null;
       case "attachment_put_chunk":
+        ensureEpochMatches(args.expectedEpoch, false);
         db.attChunks.set(`${args.fileId}:${args.index}`, b64ToU8(String(args.dataB64 ?? "")));
         return null;
       case "attachment_assemble": {
@@ -244,11 +323,19 @@ export function createMockTauriDb(): {
         }
         db.attFiles.set(fid, merged);
         db.attVerified.delete(fid);
+        db.attMeta.delete(fid);
+        db.attUnverified.add(fid);
         return sum;
       }
       case "attachment_mark_verified": {
         const fid = String(args.fileId);
-        if (db.attFiles.has(fid)) db.attVerified.add(fid);
+        if (db.attFiles.has(fid)) {
+          db.attUnverified.delete(fid);
+          db.attVerified.add(fid);
+          if (args.meta && typeof args.meta === "object") {
+            db.attMeta.set(fid, { ...(args.meta as AttachmentVerifiedMeta) });
+          }
+        }
         return null;
       }
       case "attachment_cleanup_unverified": {
@@ -256,9 +343,12 @@ export function createMockTauriDb(): {
           Array.isArray(args.keepStorageIds) ? (args.keepStorageIds as string[]) : [],
         );
         let removed = 0;
+        // NEW-P0-01: 仅清理显式标记为未校验的组装临时文件，绝不删除既无 verified 也无 unverified 的旧版 v26.12.15 存量附件
         for (const fid of [...db.attFiles.keys()]) {
-          if (!db.attVerified.has(fid) && !keep.has(fid)) {
+          if (db.attUnverified.has(fid) && !db.attVerified.has(fid) && !keep.has(fid)) {
             db.attFiles.delete(fid);
+            db.attUnverified.delete(fid);
+            db.attMeta.delete(fid);
             removed += 1;
           }
         }
@@ -274,9 +364,23 @@ export function createMockTauriDb(): {
       case "attachment_info": {
         const fid = String(args.fileId);
         const buf = db.attFiles.get(fid);
-        return buf
-          ? { exists: true, size: buf.byteLength, verified: db.attVerified.has(fid) }
-          : { exists: false, size: 0, verified: false };
+        if (!buf) {
+          return { exists: false, size: 0, verified: false };
+        }
+        const isVerified = db.attVerified.has(fid);
+        const isUnverified = db.attUnverified.has(fid);
+        const isLegacy = !isVerified && !isUnverified;
+        const meta = db.attMeta.get(fid);
+        return {
+          exists: true,
+          size: buf.byteLength,
+          verified: isVerified || isLegacy,
+          legacy: isLegacy,
+          format: meta?.format ?? (isLegacy ? "plain" : undefined),
+          plainSize: meta?.plainSize,
+          sha256: meta?.sha256,
+          totalChunks: meta?.totalChunks,
+        };
       }
       case "attachment_read_chunk": {
         const buf = db.attFiles.get(String(args.fileId));
@@ -290,6 +394,8 @@ export function createMockTauriDb(): {
         const fid = String(args.fileId);
         db.attFiles.delete(fid);
         db.attVerified.delete(fid);
+        db.attUnverified.delete(fid);
+        db.attMeta.delete(fid);
         for (const key of [...db.attChunks.keys()]) {
           if (key.startsWith(`${fid}:`)) db.attChunks.delete(key);
         }

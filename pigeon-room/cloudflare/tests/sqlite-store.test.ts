@@ -245,5 +245,33 @@ describe("Cloudflare DurableObjectSqliteStore + RoomEngine", () => {
     expect(page.messages).toHaveLength(1);
     expect(page.hasMore).toBe(true);
     expect(stats.rowsIterated).toBeLessThanOrEqual(2);
+
+    // P0-12 降级路径验证：即便运行时缺失 Symbol.iterator，也绝不整表 toArray 读取全量 blocks
+    const nonIterableSql: SqlStorageLike = {
+      exec<T extends Record<string, SqlStorageValueLike> = Record<string, SqlStorageValueLike>>(
+        query: string,
+        ...bindings: unknown[]
+      ): SqlCursorLike<T> {
+        const cur = sql.exec<T>(query, ...bindings);
+        const upper = query.trim().toUpperCase();
+        return {
+          toArray: () => {
+            // 若对含 blocks 且无按主键过滤的查询调用 toArray，直接判失败
+            if (upper.includes("SELECT ") && upper.includes("BLOCKS") && !upper.includes("WHERE ID = ?")) {
+              throw new Error("禁止对多行 blocks 游标调用 toArray()");
+            }
+            return cur.toArray();
+          },
+          one: () => cur.one(),
+        };
+      },
+    };
+    const fallbackStore = new DurableObjectSqliteStore(nonIterableSql);
+    const fbPage = await fallbackStore.queuePeek(bob.fpr, 15_000, now);
+    expect(fbPage.messages).toHaveLength(1);
+    expect(fbPage.hasMore).toBe(true);
+    const zeroBudget = await fallbackStore.queuePeek(bob.fpr, 0, now);
+    expect(zeroBudget.messages).toHaveLength(0);
+    expect(zeroBudget.hasMore).toBe(true);
   });
 });

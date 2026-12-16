@@ -536,13 +536,16 @@
     height: 6px;
     width: 100%;
     border-radius: 999px;
-    background: rgb(20 20 19 / 18%);
+    background: #e7e4dc;
     overflow: hidden;
+  }
+  .message[data-direction="out"] .attachment-progress {
+    background: rgb(255 255 255 / 88%);
   }
   .attachment-progress-bar {
     height: 100%;
     border-radius: 999px;
-    background: #b84f2e;
+    background: #9e3f1f;
     transition: width 160ms ease-out;
   }
   .attachment-caption {

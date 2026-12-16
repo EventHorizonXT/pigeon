@@ -210,6 +210,8 @@ export function createVercelRoomHandler(opts: { env?: VercelRoomEnv; store?: Roo
           secret?: string | null;
           auth_v?: 1 | 2;
           room_scope?: string;
+          members_cursor?: number;
+          omit_members?: boolean;
         }>(request, maxBodyBytes);
         return jsonResponse(await engine.join(body, { peekQueue: true, expectedScope: effectiveScope }));
       }
@@ -222,6 +224,8 @@ export function createVercelRoomHandler(opts: { env?: VercelRoomEnv; store?: Roo
           bundle?: string | null;
           auth_v?: 1 | 2;
           room_scope?: string;
+          members_cursor?: number;
+          omit_members?: boolean;
         }>(request, maxBodyBytes);
         return jsonResponse(await engine.auth(body, { peekQueue: true, expectedScope: effectiveScope }));
       }
@@ -234,15 +238,18 @@ export function createVercelRoomHandler(opts: { env?: VercelRoomEnv; store?: Roo
 
       if (route === "sync") {
         const fpr = await engine.authenticateToken(extractBearerToken(request));
-        const body = await readJsonBody<{ bundle?: string | null; max_bytes?: number; omit_members?: boolean }>(
-          request,
-          maxBodyBytes,
-        );
+        const body = await readJsonBody<{
+          bundle?: string | null;
+          max_bytes?: number;
+          omit_members?: boolean;
+          members_cursor?: number;
+        }>(request, maxBodyBytes);
         return jsonResponse(
           await engine.sync(fpr, {
             bundle: body.bundle,
             maxBytes: body.max_bytes,
             omitMembers: body.omit_members === true,
+            membersCursor: typeof body.members_cursor === "number" ? body.members_cursor : undefined,
           }),
         );
       }

@@ -1,11 +1,26 @@
-// Web / PWA / 鸿蒙浏览器持久化存储（基于 IndexedDB v3）
-// 每次写入均等待事务 oncomplete，严禁静默吞掉落盘失败；初始状态为空，无任何硬编码演示私钥。
-import type { Contact, Group, Identity, Message, PartialMessage, PersistedFileTransfer } from "./types";
+// Web / PWA / 鸿蒙浏览器持久化存储（基于 IndexedDB v4）
+// - 独立 gate_meta 仓：锁屏前只读取是否存在与保护状态，绝不将完整私钥读入 JS 内存（P1-01）
+// - onblocked 与 onversionchange 协作：旧标签页主动释放句柄，阻塞升级给出可重试提示（NEW-P1-04）
+// - 严格代次与原子事务：改密、恢复、抹除、失败计数、受保护写入共用持久 workspaceEpoch（P0-02/03/05/08, NEW-P0-02）
+// - 升级安全：保留 v26.12.15 缺少 verified 字段的历史完整附件，绝不误删（NEW-P0-01）
+import type {
+  AttachmentInfo,
+  AttachmentVerifiedMeta,
+  Contact,
+  Group,
+  Identity,
+  Message,
+  PartialMessage,
+  PersistedFileTransfer,
+  SettingEntry,
+} from "./types";
+import { FAILED_UNLOCK_COUNT_KEY, FAILED_WIPE_LIMIT_KEY, parseFailedWipeLimit } from "./wipeProtection";
 
 const DB_NAME = "pigeon-secure-db-v1";
-const DB_VERSION = 3;
+const DB_VERSION = 4;
 
 const STORE_META = "meta";
+const STORE_GATE = "gate_meta";
 const STORE_CONTACTS = "contacts";
 const STORE_GROUPS = "groups";
 const STORE_MESSAGES = "messages";
@@ -14,8 +29,28 @@ const STORE_ATTACHMENTS = "attachments";
 const STORE_ATTACHMENT_CHUNKS = "attachment_chunks";
 const STORE_FILE_TRANSFERS = "file_transfers";
 
+const GATE_PRIMARY_KEY = "primary";
 const WORKSPACE_EPOCH_META_KEY = "setting:workspace_epoch_v1";
-const FAILED_UNLOCK_COUNT_META_KEY = "setting:failed_unlock_count";
+const FAILED_UNLOCK_COUNT_META_KEY = `setting:${FAILED_UNLOCK_COUNT_KEY}`;
+const FAILED_WIPE_LIMIT_META_KEY = `setting:${FAILED_WIPE_LIMIT_KEY}`;
+
+const ALL_STORES = [
+  STORE_META,
+  STORE_GATE,
+  STORE_CONTACTS,
+  STORE_GROUPS,
+  STORE_MESSAGES,
+  STORE_PARTIALS,
+  STORE_ATTACHMENTS,
+  STORE_ATTACHMENT_CHUNKS,
+  STORE_FILE_TRANSFERS,
+];
+
+interface WebGateMeta {
+  exists: boolean;
+  hasPassphrase: boolean;
+  workspaceEpoch: string;
+}
 
 interface WebAttachmentMeta {
   fileId: string;
@@ -24,8 +59,35 @@ interface WebAttachmentMeta {
   /** 前缀和（长度 totalChunks + 1），用于 O(log N) 二分定位切片（P2-07） */
   chunkPrefixSums?: number[];
   size: number;
+  /** undefined = v26.12.15 历史完整附件；false = 新版未完成整文件校验；true = 已校验 */
   verified?: boolean;
+  format?: "pga2" | "pga1" | "plain";
+  plainSize?: number;
+  sha256?: string;
   createdAt: number;
+}
+
+export class DatabaseUpgradeBlockedError extends Error {
+  constructor(message = "检测到其他标签页正占用旧版本地数据库，请关闭其他密鸽标签页后点击重试") {
+    super(message);
+    this.name = "DatabaseUpgradeBlockedError";
+  }
+}
+
+export class WorkspaceEpochMismatchError extends Error {
+  constructor(message = "身份状态已在其他会话中发生变更，本次写入已中止") {
+    super(message);
+    this.name = "WorkspaceEpochMismatchError";
+  }
+}
+
+const versionChangeListeners = new Set<() => void>();
+
+export function onWebDbVersionChange(listener: () => void): () => void {
+  versionChangeListeners.add(listener);
+  return () => {
+    versionChangeListeners.delete(listener);
+  };
 }
 
 function validateFileId(raw: unknown): string {
@@ -81,6 +143,7 @@ function findChunkIndex(prefixSums: number[], offset: number): number {
 }
 
 let dbPromise: Promise<IDBDatabase> | null = null;
+const OPEN_BLOCKED_TIMEOUT_MS = 4000;
 
 function openDb(): Promise<IDBDatabase> {
   if (typeof indexedDB === "undefined") {
@@ -88,11 +151,30 @@ function openDb(): Promise<IDBDatabase> {
   }
   if (!dbPromise) {
     dbPromise = new Promise<IDBDatabase>((resolve, reject) => {
+      let settled = false;
+      const finishReject = (err: Error) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(blockedTimer);
+        dbPromise = null;
+        reject(err);
+      };
+      const blockedTimer = setTimeout(() => {
+        finishReject(new DatabaseUpgradeBlockedError());
+      }, OPEN_BLOCKED_TIMEOUT_MS);
+
       const req = indexedDB.open(DB_NAME, DB_VERSION);
+      req.onblocked = () => {
+        finishReject(new DatabaseUpgradeBlockedError());
+      };
       req.onupgradeneeded = () => {
         const db = req.result;
+        const tx = req.transaction;
         if (!db.objectStoreNames.contains(STORE_META)) {
           db.createObjectStore(STORE_META);
+        }
+        if (!db.objectStoreNames.contains(STORE_GATE)) {
+          db.createObjectStore(STORE_GATE);
         }
         if (!db.objectStoreNames.contains(STORE_CONTACTS)) {
           db.createObjectStore(STORE_CONTACTS, { keyPath: "id", autoIncrement: true });
@@ -118,18 +200,70 @@ function openDb(): Promise<IDBDatabase> {
         if (!db.objectStoreNames.contains(STORE_FILE_TRANSFERS)) {
           db.createObjectStore(STORE_FILE_TRANSFERS, { keyPath: "storageId" });
         }
+
+        // 从旧版（v2/v3）迁移时同步回填 gate_meta 并补齐非空 workspaceEpoch（P0-02, P1-01）
+        if (tx) {
+          const metaStore = tx.objectStore(STORE_META);
+          const gateStore = tx.objectStore(STORE_GATE);
+          const idReq = metaStore.get("identity");
+          idReq.onsuccess = () => {
+            const existingId = idReq.result as Identity | undefined;
+            const epochReq = metaStore.get(WORKSPACE_EPOCH_META_KEY);
+            epochReq.onsuccess = () => {
+              let epoch = typeof epochReq.result === "string" ? epochReq.result : "";
+              if (existingId && !epoch) {
+                epoch = nextEpochToken(undefined);
+                metaStore.put(epoch, WORKSPACE_EPOCH_META_KEY);
+              }
+              const gate: WebGateMeta = {
+                exists: !!existingId,
+                hasPassphrase: !!existingId?.hasPassphrase,
+                workspaceEpoch: epoch,
+              };
+              gateStore.put(gate, GATE_PRIMARY_KEY);
+            };
+          };
+        }
       };
-      req.onsuccess = () => resolve(req.result);
+      req.onsuccess = () => {
+        if (settled) {
+          try {
+            req.result.close();
+          } catch {
+            // 忽略
+          }
+          return;
+        }
+        settled = true;
+        clearTimeout(blockedTimer);
+        const db = req.result;
+        // 旧标签页监听 versionchange，主动关闭句柄让新版本升级立即完成（NEW-P1-04）
+        db.onversionchange = () => {
+          try {
+            db.close();
+          } catch {
+            // 忽略
+          }
+          dbPromise = null;
+          for (const listener of versionChangeListeners) {
+            try {
+              listener();
+            } catch {
+              // 忽略监听器异常
+            }
+          }
+        };
+        resolve(db);
+      };
       req.onerror = () => {
-        dbPromise = null;
-        reject(req.error ?? new Error("无法打开本地 IndexedDB 数据库"));
+        finishReject(req.error ?? new Error("无法打开本地 IndexedDB 数据库"));
       };
     });
   }
   return dbPromise;
 }
 
-/** 关闭并重置连接句柄（仅测试用） */
+/** 关闭并重置连接句柄（测试与版本切换使用） */
 export async function resetWebDbConnection(): Promise<void> {
   if (dbPromise) {
     try {
@@ -191,22 +325,29 @@ async function runTx<T>(
   return result;
 }
 
+async function assertExpectedEpoch(metaStore: IDBObjectStore, expectedEpoch: string | undefined): Promise<string> {
+  const curEpoch = (await reqPromise<string | undefined>(metaStore.get(WORKSPACE_EPOCH_META_KEY))) ?? "";
+  if (expectedEpoch !== undefined && expectedEpoch !== "" && curEpoch !== expectedEpoch) {
+    throw new WorkspaceEpochMismatchError();
+  }
+  return curEpoch;
+}
+
+async function writeGateMeta(gateStore: IDBObjectStore, gate: WebGateMeta): Promise<void> {
+  await reqPromise(gateStore.put(gate, GATE_PRIMARY_KEY));
+}
+
 export async function webDbInvoke<T>(cmd: string, args: Record<string, unknown> = {}): Promise<T> {
   switch (cmd) {
     case "identity_gate_status": {
-      const res = await runTx([STORE_META], "readonly", async (tx) => {
-        const store = tx.objectStore(STORE_META);
-        const [id, epoch] = await Promise.all([
-          reqPromise<Identity | undefined>(store.get("identity")),
-          reqPromise<string | undefined>(store.get(WORKSPACE_EPOCH_META_KEY)),
-        ]);
-        return {
-          exists: !!id,
-          hasPassphrase: !!id?.hasPassphrase,
-          workspaceEpoch: epoch ?? "",
-        };
-      });
-      return res as unknown as T;
+      // 仅读取轻量 gate_meta 仓，锁屏前绝不把完整私钥记录读入 JS 内存（P1-01）
+      const gate = await runTx([STORE_GATE], "readonly", (tx) =>
+        reqPromise<WebGateMeta | undefined>(tx.objectStore(STORE_GATE).get(GATE_PRIMARY_KEY)),
+      );
+      if (gate) {
+        return gate as unknown as T;
+      }
+      return { exists: false, hasPassphrase: false, workspaceEpoch: "" } as unknown as T;
     }
     case "identity_get": {
       const val = await runTx([STORE_META], "readonly", (tx) =>
@@ -216,30 +357,52 @@ export async function webDbInvoke<T>(cmd: string, args: Record<string, unknown> 
     }
     case "identity_save": {
       const id = { ...(args.identity as Identity) };
-      await runTx([STORE_META], "readwrite", async (tx) => {
-        const store = tx.objectStore(STORE_META);
-        const prev = await reqPromise<Identity | undefined>(store.get("identity"));
+      const expectedEpoch = typeof args.expectedEpoch === "string" ? args.expectedEpoch : undefined;
+      await runTx([STORE_META, STORE_GATE], "readwrite", async (tx) => {
+        const metaStore = tx.objectStore(STORE_META);
+        const gateStore = tx.objectStore(STORE_GATE);
+        const [prev, curEpoch] = await Promise.all([
+          reqPromise<Identity | undefined>(metaStore.get("identity")),
+          reqPromise<string | undefined>(metaStore.get(WORKSPACE_EPOCH_META_KEY)),
+        ]);
+        if (prev && prev.fingerprint !== id.fingerprint) {
+          throw new Error("本机已存在其他身份，拒绝覆盖不同密钥环（请先显式清空原数据）");
+        }
+        if (expectedEpoch !== undefined && (curEpoch ?? "") !== expectedEpoch) {
+          throw new WorkspaceEpochMismatchError();
+        }
         if (prev?.pqKeys && !id.pqKeys) {
           throw new Error("拒绝清除已有抗量子密钥环（pqKeys 不能为空）");
         }
-        const prevEpoch = await reqPromise<string | undefined>(store.get(WORKSPACE_EPOCH_META_KEY));
-        await reqPromise(store.put(id, "identity"));
-        await reqPromise(store.put(nextEpochToken(prevEpoch), WORKSPACE_EPOCH_META_KEY));
+        const nextEpoch = nextEpochToken(curEpoch);
+        await reqPromise(metaStore.put(id, "identity"));
+        await reqPromise(metaStore.put(nextEpoch, WORKSPACE_EPOCH_META_KEY));
+        await writeGateMeta(gateStore, {
+          exists: true,
+          hasPassphrase: !!id.hasPassphrase,
+          workspaceEpoch: nextEpoch,
+        });
       });
       return id as unknown as T;
     }
     case "identity_create_if_empty": {
       const id = { ...(args.identity as Identity) };
-      const out = await runTx([STORE_META], "readwrite", async (tx) => {
-        const store = tx.objectStore(STORE_META);
-        const existing = await reqPromise<Identity | undefined>(store.get("identity"));
+      const out = await runTx([STORE_META, STORE_GATE], "readwrite", async (tx) => {
+        const metaStore = tx.objectStore(STORE_META);
+        const gateStore = tx.objectStore(STORE_GATE);
+        const existing = await reqPromise<Identity | undefined>(metaStore.get("identity"));
         if (existing) {
           throw new Error("本机已存在身份，已阻止覆盖。如需替换请先显式清空原数据。");
         }
-        const prevEpoch = await reqPromise<string | undefined>(store.get(WORKSPACE_EPOCH_META_KEY));
+        const prevEpoch = await reqPromise<string | undefined>(metaStore.get(WORKSPACE_EPOCH_META_KEY));
         const nextEpoch = nextEpochToken(prevEpoch);
-        await reqPromise(store.put(id, "identity"));
-        await reqPromise(store.put(nextEpoch, WORKSPACE_EPOCH_META_KEY));
+        await reqPromise(metaStore.put(id, "identity"));
+        await reqPromise(metaStore.put(nextEpoch, WORKSPACE_EPOCH_META_KEY));
+        await writeGateMeta(gateStore, {
+          exists: true,
+          hasPassphrase: !!id.hasPassphrase,
+          workspaceEpoch: nextEpoch,
+        });
         return { identity: id, workspaceEpoch: nextEpoch };
       });
       return out as unknown as T;
@@ -247,41 +410,92 @@ export async function webDbInvoke<T>(cmd: string, args: Record<string, unknown> 
     case "identity_update_guarded": {
       const id = { ...(args.identity as Identity) };
       const expectedEpoch = String(args.expectedEpoch ?? "");
-      const out = await runTx([STORE_META], "readwrite", async (tx) => {
-        const store = tx.objectStore(STORE_META);
+      const out = await runTx([STORE_META, STORE_GATE], "readwrite", async (tx) => {
+        const metaStore = tx.objectStore(STORE_META);
+        const gateStore = tx.objectStore(STORE_GATE);
         const [existing, curEpoch] = await Promise.all([
-          reqPromise<Identity | undefined>(store.get("identity")),
-          reqPromise<string | undefined>(store.get(WORKSPACE_EPOCH_META_KEY)),
+          reqPromise<Identity | undefined>(metaStore.get("identity")),
+          reqPromise<string | undefined>(metaStore.get(WORKSPACE_EPOCH_META_KEY)),
         ]);
         if (!existing) throw new Error("当前身份不存在或已被清理，无法更新");
-        if (expectedEpoch && (curEpoch ?? "") !== expectedEpoch) {
-          throw new Error("身份状态已在其他会话中发生变更，本次写入已中止");
+        if (!expectedEpoch || (curEpoch ?? "") !== expectedEpoch) {
+          throw new WorkspaceEpochMismatchError();
         }
         if (existing.pqKeys && !id.pqKeys) {
           throw new Error("拒绝清除已有抗量子密钥环（pqKeys 不能为空）");
         }
         const nextEpoch = nextEpochToken(curEpoch);
-        await reqPromise(store.put(id, "identity"));
-        await reqPromise(store.put(nextEpoch, WORKSPACE_EPOCH_META_KEY));
+        await reqPromise(metaStore.put(id, "identity"));
+        await reqPromise(metaStore.put(nextEpoch, WORKSPACE_EPOCH_META_KEY));
+        await writeGateMeta(gateStore, {
+          exists: true,
+          hasPassphrase: !!id.hasPassphrase,
+          workspaceEpoch: nextEpoch,
+        });
+        return { identity: id, workspaceEpoch: nextEpoch };
+      });
+      return out as unknown as T;
+    }
+    case "restore_full_backup_atomic": {
+      // 单事务原子恢复身份、证书与吊销记录；拒绝覆盖非空身份，任何写入失败全事务回滚（P0-05）
+      const id = { ...(args.identity as Identity) };
+      const entries = Array.isArray(args.settingsEntries) ? (args.settingsEntries as SettingEntry[]) : [];
+      const out = await runTx([STORE_META, STORE_GATE], "readwrite", async (tx) => {
+        const metaStore = tx.objectStore(STORE_META);
+        const gateStore = tx.objectStore(STORE_GATE);
+        const existing = await reqPromise<Identity | undefined>(metaStore.get("identity"));
+        if (existing) {
+          throw new Error("本机已存在身份，无法覆盖恢复完整备份。请先显式清空原数据。");
+        }
+        const prevEpoch = await reqPromise<string | undefined>(metaStore.get(WORKSPACE_EPOCH_META_KEY));
+        const nextEpoch = nextEpochToken(prevEpoch);
+        await reqPromise(metaStore.put(id, "identity"));
+        for (const item of entries) {
+          await reqPromise(metaStore.put(String(item.value ?? ""), `setting:${String(item.key ?? "")}`));
+        }
+        await reqPromise(metaStore.put("0", FAILED_UNLOCK_COUNT_META_KEY));
+        await reqPromise(metaStore.put(nextEpoch, WORKSPACE_EPOCH_META_KEY));
+        await writeGateMeta(gateStore, {
+          exists: true,
+          hasPassphrase: !!id.hasPassphrase,
+          workspaceEpoch: nextEpoch,
+        });
         return { identity: id, workspaceEpoch: nextEpoch };
       });
       return out as unknown as T;
     }
     case "failed_unlock_increment": {
-      const limit = Number(args.limit ?? 0);
+      const fallbackLimit = Number(args.limit ?? 0);
+      const expectedEpoch = typeof args.expectedEpoch === "string" ? args.expectedEpoch : undefined;
       const out = await runTx([STORE_META], "readwrite", async (tx) => {
         const store = tx.objectStore(STORE_META);
-        const raw = await reqPromise<string | undefined>(store.get(FAILED_UNLOCK_COUNT_META_KEY));
-        const cur = Number.isFinite(Number(raw)) && Number(raw) >= 0 ? Math.floor(Number(raw)) : 0;
+        const existing = await reqPromise<Identity | undefined>(store.get("identity"));
+        if (!existing) {
+          throw new WorkspaceEpochMismatchError("身份已不存在，停止递增失败次数");
+        }
+        const curEpoch = await assertExpectedEpoch(store, expectedEpoch);
+        const [rawCount, rawLimit] = await Promise.all([
+          reqPromise<string | undefined>(store.get(FAILED_UNLOCK_COUNT_META_KEY)),
+          reqPromise<string | undefined>(store.get(FAILED_WIPE_LIMIT_META_KEY)),
+        ]);
+        const effectiveLimit = rawLimit != null ? parseFailedWipeLimit(rawLimit) : fallbackLimit;
+        const cur = Number.isFinite(Number(rawCount)) && Number(rawCount) >= 0 ? Math.floor(Number(rawCount)) : 0;
         const next = cur + 1;
         await reqPromise(store.put(String(next), FAILED_UNLOCK_COUNT_META_KEY));
-        return { count: next, reachedLimit: limit > 0 && next >= limit };
+        return { count: next, reachedLimit: effectiveLimit > 0 && next >= effectiveLimit, workspaceEpoch: curEpoch };
       });
       return out as unknown as T;
     }
     case "failed_unlock_reset": {
+      const expectedEpoch = typeof args.expectedEpoch === "string" ? args.expectedEpoch : undefined;
       await runTx([STORE_META], "readwrite", async (tx) => {
-        await reqPromise(tx.objectStore(STORE_META).put("0", FAILED_UNLOCK_COUNT_META_KEY));
+        const store = tx.objectStore(STORE_META);
+        const existing = await reqPromise<Identity | undefined>(store.get("identity"));
+        if (!existing) {
+          throw new WorkspaceEpochMismatchError("身份已不存在，跳过重置失败次数");
+        }
+        await assertExpectedEpoch(store, expectedEpoch);
+        await reqPromise(store.put("0", FAILED_UNLOCK_COUNT_META_KEY));
       });
       return null as unknown as T;
     }
@@ -359,6 +573,20 @@ export async function webDbInvoke<T>(cmd: string, args: Record<string, unknown> 
         const existing = await reqPromise<Message | undefined>(store.get(id));
         if (existing) {
           await reqPromise(store.put({ ...existing, status }));
+        }
+      });
+      return null as unknown as T;
+    }
+    case "message_update_body": {
+      const id = Number(args.id);
+      const body = String(args.body ?? "");
+      const expectedEpoch = typeof args.expectedEpoch === "string" ? args.expectedEpoch : undefined;
+      await runTx([STORE_META, STORE_MESSAGES], "readwrite", async (tx) => {
+        await assertExpectedEpoch(tx.objectStore(STORE_META), expectedEpoch);
+        const store = tx.objectStore(STORE_MESSAGES);
+        const existing = await reqPromise<Message | undefined>(store.get(id));
+        if (existing) {
+          await reqPromise(store.put({ ...existing, body }));
         }
       });
       return null as unknown as T;
@@ -442,7 +670,9 @@ export async function webDbInvoke<T>(cmd: string, args: Record<string, unknown> 
     }
     case "file_transfer_upsert": {
       const rec = { ...(args.transfer as PersistedFileTransfer) };
-      await runTx([STORE_FILE_TRANSFERS], "readwrite", async (tx) => {
+      const expectedEpoch = typeof args.expectedEpoch === "string" ? args.expectedEpoch : undefined;
+      await runTx([STORE_META, STORE_FILE_TRANSFERS], "readwrite", async (tx) => {
+        await assertExpectedEpoch(tx.objectStore(STORE_META), expectedEpoch);
         await reqPromise(tx.objectStore(STORE_FILE_TRANSFERS).put(rec));
       });
       return null as unknown as T;
@@ -469,33 +699,55 @@ export async function webDbInvoke<T>(cmd: string, args: Record<string, unknown> 
       });
       return null as unknown as T;
     }
+    case "settings_batch_set_guarded": {
+      const entries = Array.isArray(args.entries) ? (args.entries as SettingEntry[]) : [];
+      const expectedEpoch = String(args.expectedEpoch ?? "");
+      const advanceEpoch = Boolean(args.advanceEpoch);
+      const out = await runTx([STORE_META, STORE_GATE], "readwrite", async (tx) => {
+        const metaStore = tx.objectStore(STORE_META);
+        const gateStore = tx.objectStore(STORE_GATE);
+        const existing = await reqPromise<Identity | undefined>(metaStore.get("identity"));
+        if (!existing) throw new WorkspaceEpochMismatchError("当前身份不存在，无法更新安全配置");
+        const curEpoch = await assertExpectedEpoch(metaStore, expectedEpoch || undefined);
+        if (!expectedEpoch || curEpoch !== expectedEpoch) {
+          throw new WorkspaceEpochMismatchError();
+        }
+        for (const item of entries) {
+          await reqPromise(metaStore.put(String(item.value ?? ""), `setting:${String(item.key ?? "")}`));
+        }
+        let nextEpoch = curEpoch;
+        if (advanceEpoch) {
+          nextEpoch = nextEpochToken(curEpoch);
+          await reqPromise(metaStore.put(nextEpoch, WORKSPACE_EPOCH_META_KEY));
+          await writeGateMeta(gateStore, {
+            exists: true,
+            hasPassphrase: !!existing.hasPassphrase,
+            workspaceEpoch: nextEpoch,
+          });
+        }
+        return { workspaceEpoch: nextEpoch };
+      });
+      return out as unknown as T;
+    }
     case "wipe_all":
     case "secure_shred_all": {
-      await runTx(
-        [
-          STORE_META,
-          STORE_CONTACTS,
-          STORE_GROUPS,
-          STORE_MESSAGES,
-          STORE_PARTIALS,
-          STORE_ATTACHMENTS,
-          STORE_ATTACHMENT_CHUNKS,
-          STORE_FILE_TRANSFERS,
-        ],
-        "readwrite",
-        async (tx) => {
-          await Promise.all([
-            reqPromise(tx.objectStore(STORE_META).clear()),
-            reqPromise(tx.objectStore(STORE_CONTACTS).clear()),
-            reqPromise(tx.objectStore(STORE_GROUPS).clear()),
-            reqPromise(tx.objectStore(STORE_MESSAGES).clear()),
-            reqPromise(tx.objectStore(STORE_PARTIALS).clear()),
-            reqPromise(tx.objectStore(STORE_ATTACHMENTS).clear()),
-            reqPromise(tx.objectStore(STORE_ATTACHMENT_CHUNKS).clear()),
-            reqPromise(tx.objectStore(STORE_FILE_TRANSFERS).clear()),
-          ]);
-        },
-      );
+      const expectedEpoch = typeof args.expectedEpoch === "string" ? args.expectedEpoch : undefined;
+      await runTx(ALL_STORES, "readwrite", async (tx) => {
+        if (expectedEpoch !== undefined && expectedEpoch !== "") {
+          await assertExpectedEpoch(tx.objectStore(STORE_META), expectedEpoch);
+        }
+        await Promise.all([
+          reqPromise(tx.objectStore(STORE_META).clear()),
+          reqPromise(tx.objectStore(STORE_GATE).clear()),
+          reqPromise(tx.objectStore(STORE_CONTACTS).clear()),
+          reqPromise(tx.objectStore(STORE_GROUPS).clear()),
+          reqPromise(tx.objectStore(STORE_MESSAGES).clear()),
+          reqPromise(tx.objectStore(STORE_PARTIALS).clear()),
+          reqPromise(tx.objectStore(STORE_ATTACHMENTS).clear()),
+          reqPromise(tx.objectStore(STORE_ATTACHMENT_CHUNKS).clear()),
+          reqPromise(tx.objectStore(STORE_FILE_TRANSFERS).clear()),
+        ]);
+      });
       return null as unknown as T;
     }
     case "attachment_put_chunk": {
@@ -503,7 +755,9 @@ export async function webDbInvoke<T>(cmd: string, args: Record<string, unknown> 
       const index = Number(args.index);
       if (!Number.isInteger(index) || index < 0) throw new Error("无效的分片序号");
       const bytes = b64ToBytes(String(args.dataB64 ?? ""));
-      await runTx([STORE_ATTACHMENT_CHUNKS], "readwrite", async (tx) => {
+      const expectedEpoch = typeof args.expectedEpoch === "string" ? args.expectedEpoch : undefined;
+      await runTx([STORE_META, STORE_ATTACHMENT_CHUNKS], "readwrite", async (tx) => {
+        await assertExpectedEpoch(tx.objectStore(STORE_META), expectedEpoch);
         await reqPromise(tx.objectStore(STORE_ATTACHMENT_CHUNKS).put(bytes, `${fid}:${index}`));
       });
       return null as unknown as T;
@@ -539,32 +793,43 @@ export async function webDbInvoke<T>(cmd: string, args: Record<string, unknown> 
     }
     case "attachment_mark_verified": {
       const fid = validateFileId(args.fileId);
+      const vmeta = (args.meta ?? {}) as AttachmentVerifiedMeta;
       await runTx([STORE_ATTACHMENTS], "readwrite", async (tx) => {
         const store = tx.objectStore(STORE_ATTACHMENTS);
         const meta = await reqPromise<WebAttachmentMeta | undefined>(store.get(fid));
         if (!meta) throw new Error("附件尚未组装完成，无法标记已校验");
-        await reqPromise(store.put({ ...meta, verified: true }));
+        await reqPromise(
+          store.put({
+            ...meta,
+            verified: true,
+            ...(vmeta.format ? { format: vmeta.format } : {}),
+            ...(typeof vmeta.plainSize === "number" ? { plainSize: vmeta.plainSize } : {}),
+            ...(typeof vmeta.sha256 === "string" ? { sha256: vmeta.sha256 } : {}),
+          }),
+        );
       });
       return null as unknown as T;
     }
     case "attachment_cleanup_unverified": {
+      // NEW-P0-01：绝不删除 verified === undefined 的 v26.12.15 历史完整附件；仅删除显式 verified === false 且不在保留列表的半成品
       const keep = new Set<string>(Array.isArray(args.keepStorageIds) ? (args.keepStorageIds as string[]) : []);
       const removed = await runTx([STORE_ATTACHMENTS, STORE_ATTACHMENT_CHUNKS], "readwrite", async (tx) => {
         const attStore = tx.objectStore(STORE_ATTACHMENTS);
         const chunkStore = tx.objectStore(STORE_ATTACHMENT_CHUNKS);
         const metas = await reqPromise<WebAttachmentMeta[]>(attStore.getAll());
-        const keepVerified = new Set<string>(keep);
+        const keepAll = new Set<string>(keep);
         let count = 0;
         for (const m of metas) {
-          if (m.verified) {
-            keepVerified.add(m.fileId);
+          if (m.verified !== false) {
+            // true（新版已校验）与 undefined（v26.12.15 旧版完整附件）一律保留
+            keepAll.add(m.fileId);
           } else if (!keep.has(m.fileId)) {
             await reqPromise(attStore.delete(m.fileId));
             await deleteChunksByPrefix(chunkStore, m.fileId);
             count += 1;
           }
         }
-        // 清理没有 meta 也没有在活跃列表里的孤立分片
+        // 清理没有 meta 也没有在活跃/保留列表里的孤立分片
         const keys = await reqPromise<IDBValidKey[]>(chunkStore.getAllKeys());
         const orphanFids = new Set<string>();
         for (const k of keys) {
@@ -572,7 +837,7 @@ export async function webDbInvoke<T>(cmd: string, args: Record<string, unknown> 
           const colon = k.indexOf(":");
           if (colon <= 0) continue;
           const fid = k.slice(0, colon);
-          if (!keepVerified.has(fid)) orphanFids.add(fid);
+          if (!keepAll.has(fid)) orphanFids.add(fid);
         }
         for (const fid of orphanFids) {
           await deleteChunksByPrefix(chunkStore, fid);
@@ -587,9 +852,21 @@ export async function webDbInvoke<T>(cmd: string, args: Record<string, unknown> 
       const meta = await runTx([STORE_ATTACHMENTS], "readonly", (tx) =>
         reqPromise<WebAttachmentMeta | undefined>(tx.objectStore(STORE_ATTACHMENTS).get(fid)),
       );
-      return (meta
-        ? { exists: true, size: meta.size, verified: meta.verified !== false }
-        : { exists: false, size: 0, verified: false }) as unknown as T;
+      if (!meta) {
+        return { exists: false, size: 0, verified: false } as AttachmentInfo as unknown as T;
+      }
+      const isLegacy = meta.verified === undefined;
+      const out: AttachmentInfo = {
+        exists: true,
+        size: meta.size,
+        verified: meta.verified !== false,
+        legacy: isLegacy,
+        format: meta.format ?? (isLegacy ? "plain" : undefined),
+        plainSize: meta.plainSize,
+        sha256: meta.sha256,
+        totalChunks: meta.totalChunks,
+      };
+      return out as unknown as T;
     }
     case "attachment_read_chunk": {
       const fid = validateFileId(args.fileId);
@@ -601,9 +878,10 @@ export async function webDbInvoke<T>(cmd: string, args: Record<string, unknown> 
         if (offset >= meta.size) {
           return { dataB64: "", totalSize: meta.size, eof: true };
         }
-        const prefixSums = meta.chunkPrefixSums?.length === meta.totalChunks + 1
-          ? meta.chunkPrefixSums
-          : buildPrefixSums(meta.chunkSizes);
+        const prefixSums =
+          meta.chunkPrefixSums?.length === meta.totalChunks + 1
+            ? meta.chunkPrefixSums
+            : buildPrefixSums(meta.chunkSizes);
         const want = Math.min(length, meta.size - offset);
         const out = new Uint8Array(want);
         const chunkStore = tx.objectStore(STORE_ATTACHMENT_CHUNKS);
@@ -656,7 +934,7 @@ export async function webDbInvoke<T>(cmd: string, args: Record<string, unknown> 
 export async function getWebAttachmentBlob(
   fileId: string,
   mime = "application/octet-stream",
-  decryptChunk?: (stored: Uint8Array, idx: number) => Uint8Array,
+  decryptChunk?: (stored: Uint8Array, idx: number, meta: WebAttachmentMeta) => Uint8Array,
 ): Promise<Blob | null> {
   const fid = validateFileId(fileId);
   return runTx([STORE_ATTACHMENTS, STORE_ATTACHMENT_CHUNKS], "readonly", async (tx) => {
@@ -667,29 +945,40 @@ export async function getWebAttachmentBlob(
     for (let i = 0; i < meta.totalChunks; i++) {
       const part = await reqPromise<Uint8Array | undefined>(chunkStore.get(`${fid}:${i}`));
       if (!part) throw new Error(`附件分片 #${i} 丢失`);
-      const plain = decryptChunk ? decryptChunk(part, i) : part;
+      const plain = decryptChunk ? decryptChunk(part, i, meta) : part;
       parts.push(plain as unknown as BlobPart);
     }
     return new Blob(parts, { type: mime || "application/octet-stream" });
   });
 }
 
-/** 流式遍历 Web 附件各分片（配合 showSaveFilePicker 实现大文件恒定内存落盘，P0-09） */
+/** 流式遍历 Web 附件各分片（单次读取元数据，避免验证/导出期间重复克隆全长数组，P0-09, P2-07） */
 export async function iterateWebAttachmentChunks(
   fileId: string,
-  onChunk: (stored: Uint8Array, idx: number, totalChunks: number) => Promise<void>,
+  onChunk: (
+    stored: Uint8Array,
+    idx: number,
+    totalChunks: number,
+    meta: { format?: "pga2" | "pga1" | "plain"; plainSize?: number; sha256?: string; verified?: boolean },
+  ) => Promise<void>,
 ): Promise<boolean> {
   const fid = validateFileId(fileId);
   const meta = await runTx([STORE_ATTACHMENTS], "readonly", (tx) =>
     reqPromise<WebAttachmentMeta | undefined>(tx.objectStore(STORE_ATTACHMENTS).get(fid)),
   );
   if (!meta) return false;
+  const metaSummary = {
+    format: meta.format ?? (meta.verified === undefined ? ("plain" as const) : undefined),
+    plainSize: meta.plainSize,
+    sha256: meta.sha256,
+    verified: meta.verified,
+  };
   for (let i = 0; i < meta.totalChunks; i++) {
     const part = await runTx([STORE_ATTACHMENT_CHUNKS], "readonly", (tx) =>
       reqPromise<Uint8Array | undefined>(tx.objectStore(STORE_ATTACHMENT_CHUNKS).get(`${fid}:${i}`)),
     );
     if (!part) throw new Error(`附件分片 #${i} 丢失`);
-    await onChunk(part, i, meta.totalChunks);
+    await onChunk(part, i, meta.totalChunks, metaSummary);
   }
   return true;
 }

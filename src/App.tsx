@@ -1,5 +1,5 @@
 // 根组件：引导页 / 主布局 / 解锁弹窗
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import { StoreProvider, useStore } from "./lib/store";
 import Onboarding from "./components/Onboarding";
 import Sidebar from "./components/Sidebar";
@@ -82,6 +82,13 @@ function AppInner() {
   const join = () => setPanel({ join: {} });
   const add = () => setPanel("add");
   const server = () => setPanel("server");
+
+  // P1-02: 锁定或身份清空时立即清除包含邀请链接/口令的弹窗面板状态
+  useEffect(() => {
+    if (!unlocked || !hasIdentity) {
+      setPanel(null);
+    }
+  }, [unlocked, hasIdentity]);
 
   if (!ready || initState === "loading") {
     return <div className="landing items-center justify-center text-muted" role="status">正在打开密鸽…</div>;

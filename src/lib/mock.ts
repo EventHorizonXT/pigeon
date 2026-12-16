@@ -205,6 +205,28 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
       s.identity = { ...(args.identity as unknown as Identity) };
       s.settings.set("workspace_epoch_v1", `demo-${Date.now()}`);
       return delay({ identity: s.identity, workspaceEpoch: s.settings.get("workspace_epoch_v1")! } as unknown as T);
+    case "restore_full_backup_atomic": {
+      if (s.identity) throw new Error("本机已存在身份，无法覆盖恢复完整备份");
+      s.identity = { ...(args.identity as unknown as Identity) };
+      const entries = Array.isArray(args.settingsEntries) ? (args.settingsEntries as { key: string; value: string }[]) : [];
+      for (const e of entries) s.settings.set(e.key, e.value);
+      const nextEp = `demo-${Date.now()}`;
+      s.settings.set("workspace_epoch_v1", nextEp);
+      return delay({ identity: s.identity, workspaceEpoch: nextEp } as unknown as T);
+    }
+    case "settings_batch_set_guarded": {
+      const entries = Array.isArray(args.entries) ? (args.entries as { key: string; value: string }[]) : [];
+      for (const e of entries) s.settings.set(e.key, e.value);
+      const curEp = s.settings.get("workspace_epoch_v1") ?? "demo-1";
+      const nextEp = args.advanceEpoch ? `demo-${Date.now()}` : curEp;
+      s.settings.set("workspace_epoch_v1", nextEp);
+      return delay({ workspaceEpoch: nextEp } as unknown as T);
+    }
+    case "message_update_body": {
+      const target = s.messages.find((x) => x.id === args.id);
+      if (target) target.body = String(args.body ?? "");
+      return delay(null as unknown as T);
+    }
     case "failed_unlock_increment": {
       const next = Number(s.settings.get("failed_unlock_count") ?? "0") + 1;
       s.settings.set("failed_unlock_count", String(next));
