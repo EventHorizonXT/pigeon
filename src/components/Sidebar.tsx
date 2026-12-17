@@ -13,10 +13,9 @@ function formatPreviewBody(body: string): string {
 
 interface SidebarProps {
   onAddContact: () => void;
-  onNewGroup: () => void;
+  onCreateRoom: () => void;
   onServerSettings: () => void;
   onJoin: () => void;
-  onDeploy: () => void;
 }
 
 interface Conversation {
@@ -31,7 +30,7 @@ interface Conversation {
   relay?: boolean;
 }
 
-export default function Sidebar({ onAddContact, onNewGroup, onServerSettings, onJoin, onDeploy }: SidebarProps) {
+export default function Sidebar({ onAddContact, onCreateRoom, onServerSettings, onJoin }: SidebarProps) {
   const {
     demoMode, identity, contacts, groups, messages, view, setView, lock, partials, relayStatus, relayServerName,
     roomEndpoints, roomRuntimes, endpointForContact, endpointsForContact, endpointForGroup, onlineFprs,
@@ -138,12 +137,7 @@ export default function Sidebar({ onAddContact, onNewGroup, onServerSettings, on
           </button>
         )}
       </div>
-      <div className="flex items-center justify-between px-5 pb-1 pt-3">
-        <h2 className="text-sm font-semibold">会话</h2>
-        <button className="quiet-action" onClick={onNewGroup} title="通过经典中继新建群组">
-          <Icon name="users" size={15} />新建群组
-        </button>
-      </div>
+      <h2 className="px-5 pb-1 pt-3 text-sm font-semibold">会话</h2>
       <nav className="conversation-list">
         {visible.length === 0 && !showUnknown && (
           <div className="sidebar-empty" role="status">
@@ -151,7 +145,7 @@ export default function Sidebar({ onAddContact, onNewGroup, onServerSettings, on
               <>
                 <PigeonIcon />
                 <p>还没有会话</p>
-                <p>从下方加入房间或添加联系人。</p>
+                <p>在下方加入房间、新建房间或添加联系人。</p>
               </>
             )}
           </div>
@@ -201,7 +195,9 @@ export default function Sidebar({ onAddContact, onNewGroup, onServerSettings, on
         {partials.length > 0 && <p className="pb-2 text-center text-xs text-clay">{partials.length} 条消息在等待剩余密文块</p>}
         <div className="sidebar-actions">
           <button onClick={onJoin}><Icon name="link" size={19} />加入房间</button>
-          <button onClick={onDeploy}><Icon name="cloud" size={20} />部署节点</button>
+          <button onClick={onCreateRoom} title="部署独立私聊/群聊，或通过经典中继新建群组" aria-haspopup="dialog">
+            <Icon name="edit" size={19} />新建房间
+          </button>
           <button onClick={onAddContact}><Icon name="userPlus" size={19} />添加联系人</button>
         </div>
         <button className="relay-action" onClick={onServerSettings} title="经典中继服务器设置">

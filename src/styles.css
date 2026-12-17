@@ -211,7 +211,7 @@
   }
   .tabs { border-bottom: 1px solid var(--color-line); }
   .tabs button { padding: 10px 4px; border-bottom: 2px solid transparent; }
-  .tabs button[aria-pressed="true"] { border-color: var(--color-accent); color: var(--color-clay); }
+  .tabs button:is([aria-pressed="true"], [aria-selected="true"]) { border-color: var(--color-accent); color: var(--color-clay); }
   .switcher { padding: 4px; background: var(--color-linen); border-radius: 10px; }
   .switcher button { display: flex; align-items: center; justify-content: center; gap: 6px; padding: 7px; border-radius: 7px; }
   .switcher button[aria-pressed="true"] { background: white; color: var(--color-clay); }

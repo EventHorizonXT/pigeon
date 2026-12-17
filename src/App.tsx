@@ -9,9 +9,8 @@ import UnknownView from "./components/UnknownView";
 import AddContactModal from "./components/AddContactModal";
 import UnlockModal from "./components/UnlockModal";
 import ServerModal from "./components/ServerModal";
-import NewGroupModal from "./components/NewGroupModal";
+import CreateRoomModal from "./components/CreateRoomModal";
 import JoinRoomModal from "./components/JoinRoomModal";
-import DeployRoomModal from "./components/DeployRoomModal";
 import RoomWaitingView from "./components/RoomWaitingView";
 import { BackButton, Icon, PigeonIcon, Toasts } from "./components/common";
 import type { ParsedRoomInvite } from "./lib/roomInvite";
@@ -62,7 +61,7 @@ function MainArea({ onJoin, onAddContact }: { onJoin: () => void; onAddContact: 
         <p className="prose-copy">
           {contacts.length || groups.length || roomEndpoints.length
             ? "选择一段会话，继续你们的加密通信。"
-            : "加入加密房间，或与联系人交换公钥开始通信。"}
+            : "你可以在侧栏新建房间，也可以加入已有房间或添加联系人。"}
         </p>
         <div className="mt-6 flex flex-wrap justify-center gap-3">
           <button className="button primary" onClick={onJoin}><Icon name="link" size={16} />加入加密房间</button>
@@ -73,7 +72,7 @@ function MainArea({ onJoin, onAddContact }: { onJoin: () => void; onAddContact: 
   );
 }
 
-type Panel = "add" | "group" | "server" | "deploy" | { join: Partial<ParsedRoomInvite> } | null;
+type Panel = "add" | "create" | "server" | { join: Partial<ParsedRoomInvite> } | null;
 
 function AppInner() {
   const { ready, initState, initError, retryInit, pendingWipeUnbound, dismissStalePendingWipe, hasIdentity, unlocked, view, setView } = useStore();
@@ -124,10 +123,9 @@ function AppInner() {
     <div className="workspace" data-selected={!!view}>
       <Sidebar
         onAddContact={add}
-        onNewGroup={() => setPanel("group")}
+        onCreateRoom={() => setPanel("create")}
         onServerSettings={server}
         onJoin={join}
-        onDeploy={() => setPanel("deploy")}
       />
       <main className="main-pane">
         <MainArea onJoin={join} onAddContact={add} />
@@ -135,9 +133,8 @@ function AppInner() {
       {panel === "add" && (
         <AddContactModal onClose={close} onAdded={(contact) => { close(); setView({ type: "chat", contactId: contact.id }); }} />
       )}
-      {panel === "group" && <NewGroupModal onClose={close} />}
+      {panel === "create" && <CreateRoomModal onClose={close} onJoin={(invite) => setPanel({ join: invite })} />}
       {panel === "server" && <ServerModal onClose={close} />}
-      {panel === "deploy" && <DeployRoomModal onClose={close} onJoin={(invite) => setPanel({ join: invite })} />}
       {panel && typeof panel === "object" && <JoinRoomModal initial={panel.join} onClose={close} />}
       <Toasts />
     </div>
