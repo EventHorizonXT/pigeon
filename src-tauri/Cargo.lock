@@ -2709,7 +2709,7 @@ dependencies = [
 
 [[package]]
 name = "pigeon"
-version = "26.12.15"
+version = "26.12.17"
 dependencies = [
  "libc",
  "rusqlite",
