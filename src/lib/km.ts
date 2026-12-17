@@ -14,6 +14,7 @@ import type { Contact, Identity } from "./types";
 import type { SealV2 } from "./seal";
 
 const SEAL_MAGIC = "PSEAL2";
+const strictUtf8Decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
 export type KeyMaterialInspection =
   | { kind: "empty" }
@@ -21,7 +22,9 @@ export type KeyMaterialInspection =
   | { kind: "pgp-v1"; pgpArmor: string }
   | { kind: "invalid"; reason: string };
 
-/** 不依赖 JSON 键序的密钥材料识别：区分合法 BundleV2、传统 PGP 公钥，以及拒绝非法 JSON/私钥静默降级 */
+/** 不依赖 JSON 键序的联系人密钥材料识别：区分合法 BundleV2、传统 PGP 公钥，以及拒绝非法 JSON/私钥静默降级。
+ *  与 `pigeon-core::bundle::inspect_key_material_structural` 共用同一 ECMAScript 空白裁剪规则（含首尾 U+FEFF BOM），
+ *  独立于本地存储密钥环与二进制密文封包的严格解析策略。 */
 export function inspectKeyMaterial(raw: string | null | undefined): KeyMaterialInspection {
   if (!raw || !raw.trim()) return { kind: "empty" };
   const t = raw.trim();
@@ -39,7 +42,7 @@ export function inspectKeyMaterial(raw: string | null | undefined): KeyMaterialI
       return { kind: "invalid", reason: "密钥束格式无效" };
     }
     const bundle = parsed as BundleV2;
-    if (bundle.v !== 2) {
+    if (typeof bundle.v !== "number" || !Number.isSafeInteger(bundle.v) || bundle.v !== 2) {
       return { kind: "invalid", reason: `不支持的密钥束版本: ${String((parsed as { v?: unknown }).v)}` };
     }
     if (!verifyBundleSelfSig(bundle)) {
@@ -70,15 +73,17 @@ export function extractPgpPublicKey(raw: string | null | undefined): string | nu
 /** 密文块重组结果是否为 PigeonSeal v2（解析级检测，不依赖键序） */
 export function isSealV2(binary: Uint8Array): boolean {
   try {
-    const obj = JSON.parse(new TextDecoder().decode(binary)) as { v?: number; fmt?: string };
-    return obj?.v === 2 && obj?.fmt === SEAL_MAGIC;
+    const obj = JSON.parse(strictUtf8Decoder.decode(binary)) as unknown;
+    if (!obj || typeof obj !== "object" || Array.isArray(obj)) return false;
+    const rec = obj as { v?: unknown; fmt?: unknown };
+    return typeof rec.v === "number" && Number.isSafeInteger(rec.v) && rec.v === 2 && rec.fmt === SEAL_MAGIC;
   } catch {
     return false;
   }
 }
 
 export function parseSeal(binary: Uint8Array): SealV2 {
-  return JSON.parse(new TextDecoder().decode(binary)) as SealV2;
+  return JSON.parse(strictUtf8Decoder.decode(binary)) as SealV2;
 }
 
 export function sealToBytes(seal: SealV2): Uint8Array {

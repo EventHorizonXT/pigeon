@@ -7,12 +7,15 @@
 
 #![forbid(unsafe_code)]
 
+pub mod bundle;
+pub mod canonical_json;
 pub mod crc32;
 pub mod envelope;
 pub mod file_v1;
 pub mod kdf;
 pub mod local_crypto;
 pub mod pq;
+pub mod seal;
 
 use thiserror::Error;
 
@@ -64,6 +67,14 @@ pub enum CoreError {
     /// Envelope or network block budget was exceeded.
     #[error("envelope limit exceeded: {0}")]
     EnvelopeLimitExceeded(String),
+
+    /// PQ keyring JSON, wrapper parameters, Base64, or keypair self-test failed (distinct from wrong passphrase).
+    #[error("keyring corrupted: {0}")]
+    KeyringCorrupted(String),
+
+    /// PQ keyring AEAD authentication failed due to missing or incorrect passphrase.
+    #[error("keyring passphrase mismatch: {0}")]
+    KeyringPassphraseMismatch(String),
 
     /// Underlying I/O error when streaming from a reader.
     #[error("I/O error: {0}")]

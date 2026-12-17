@@ -1,5 +1,10 @@
 // 内存版 Tauri Invoke 替身（与 src-tauri/src/db.rs、lib.rs 及 src/lib/webDb.ts 全部命令语义保持严格一致）
 import { assertActiveWriteSession } from "../lib/sessionFence";
+import {
+  protectKeyringWebCrypto,
+  unprotectKeyringDetailedWebCrypto,
+  validatePqKeyringStructure,
+} from "../lib/bundle";
 import { FAILED_UNLOCK_COUNT_KEY, FAILED_WIPE_LIMIT_KEY, parseFailedWipeLimit } from "../lib/wipeProtection";
 import type {
   AttachmentVerifiedMeta,
@@ -453,6 +458,17 @@ export function createMockTauriDb(): {
           if (key.startsWith(`${fid}:`)) db.attChunks.delete(key);
         }
         return null;
+      }
+      case "core_protect_keyring": {
+        const keyringJson = String(args.keyringJson ?? "");
+        const passphrase = String(args.passphrase ?? "");
+        const parsed = validatePqKeyringStructure(JSON.parse(keyringJson));
+        return protectKeyringWebCrypto(parsed, passphrase);
+      }
+      case "core_unprotect_keyring": {
+        const stored = String(args.stored ?? "");
+        const passphrase = String(args.passphrase ?? "");
+        return unprotectKeyringDetailedWebCrypto(stored, passphrase);
       }
       default:
         throw new Error(`Unexpected invoke: ${cmd}`);

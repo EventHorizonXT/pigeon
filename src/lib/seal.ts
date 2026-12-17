@@ -8,10 +8,10 @@ import {
   b64,
   bundleCanonicalHash,
   canonicalJson,
+  decodeStrictB64,
   dualSign,
   dualVerify,
   normalizeFpr,
-  unb64,
   verifyBundleSelfSig,
   type BundleV2,
   type PqKeyring,
@@ -29,6 +29,7 @@ import {
 } from "./pq";
 
 export const SEAL_VERSION = 2;
+const strictUtf8Decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
 export interface SealRecipient {
   fpr: string;
@@ -132,9 +133,11 @@ export function sealV2(
   for (const r of recipients) {
     const recFpr = normalizeFpr(r.fpr);
     const eph = x25519Keygen();
-    const ssX = x25519Shared(eph.secretKey, unb64(r.bundle.xPk));
-    const enc = kemEncapsulate(unb64(r.bundle.kemPk));
-    const combined = hybridCombine(enc.sharedSecret, ssX, enc.cipherText, unb64(r.bundle.kemPk));
+    const recXPk = decodeStrictB64(r.bundle.xPk);
+    const recKemPk = decodeStrictB64(r.bundle.kemPk);
+    const ssX = x25519Shared(eph.secretKey, recXPk);
+    const enc = kemEncapsulate(recKemPk);
+    const combined = hybridCombine(enc.sharedSecret, ssX, enc.cipherText, recKemPk);
     const wrapKey = deriveKey(combined, new TextEncoder().encode(recFpr), "pigeon/seal2/cek", 32);
     const wn = randomBytes(24);
     const wk = aeadEncrypt(wrapKey, wn, cek, wrapAad(from, recFpr));
@@ -143,7 +146,7 @@ export function sealV2(
 
   const msg = new TextEncoder().encode(canonicalJson(base));
   const sigs = dualSign(
-    { edSk: unb64(sender.keyring.edSk), pqSk: unb64(sender.keyring.mldsaSk) },
+    { edSk: decodeStrictB64(sender.keyring.edSk), pqSk: decodeStrictB64(sender.keyring.mldsaSk) },
     msg,
   );
   const seal: SealV2 = { ...base, sigs };
@@ -198,12 +201,13 @@ function tryOpenWithKey(
   const rec = seal.rec.find((r) => normalizeFpr(r.fpr) === normRec);
   if (!rec) return null;
   try {
-    const ssX = x25519Shared(unb64(epoch.xSk), unb64(rec.ex));
-    const ssKem = kemDecapsulate(unb64(rec.ct), unb64(epoch.sk));
-    const combined = hybridCombine(ssKem, ssX, unb64(rec.ct), unb64(epoch.pk));
+    const ssX = x25519Shared(decodeStrictB64(epoch.xSk), decodeStrictB64(rec.ex));
+    const recCt = decodeStrictB64(rec.ct);
+    const ssKem = kemDecapsulate(recCt, decodeStrictB64(epoch.sk));
+    const combined = hybridCombine(ssKem, ssX, recCt, decodeStrictB64(epoch.pk));
     const wrapKey = deriveKey(combined, new TextEncoder().encode(rec.fpr), "pigeon/seal2/cek", 32);
-    const cek = aeadDecrypt(wrapKey, unb64(rec.wn), unb64(rec.wk), wrapAad(seal.from, rec.fpr));
-    const plain = aeadDecrypt(cek, unb64(seal.nonce), unb64(seal.ct), payloadAad(seal.from, seal.ctx));
+    const cek = aeadDecrypt(wrapKey, decodeStrictB64(rec.wn), decodeStrictB64(rec.wk), wrapAad(seal.from, rec.fpr));
+    const plain = aeadDecrypt(cek, decodeStrictB64(seal.nonce), decodeStrictB64(seal.ct), payloadAad(seal.from, seal.ctx));
     return plain;
   } catch {
     return null;
@@ -229,12 +233,17 @@ export function openSealV2(
     ...(seal.ctx !== undefined ? { ctx: seal.ctx } : {}),
     ...(seal.sbHash !== undefined ? { sbHash: seal.sbHash } : {}),
   };
-  const sigOk = dualVerify(
-    unb64(senderKeys.edPk),
-    unb64(senderKeys.mldsaPk),
-    new TextEncoder().encode(canonicalJson(header)),
-    seal.sigs,
-  );
+  let sigOk = false;
+  try {
+    sigOk = dualVerify(
+      decodeStrictB64(senderKeys.edPk),
+      decodeStrictB64(senderKeys.mldsaPk),
+      new TextEncoder().encode(canonicalJson(header)),
+      seal.sigs,
+    );
+  } catch {
+    sigOk = false;
+  }
 
   let plain = tryOpenWithKey(seal, { sk: me.keyring.kem.sk, xSk: me.keyring.kem.xSk, pk: me.keyring.kem.pk }, me.fpr);
   let viaRetiringKey = false;
@@ -286,10 +295,28 @@ export function openSealV2(
     contextOk = false;
   }
 
-  const parsed = JSON.parse(new TextDecoder().decode(plain)) as { text: string; ts: number };
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(strictUtf8Decoder.decode(plain));
+  } catch {
+    throw new Error("PigeonSeal 密文内部 UTF-8 或 JSON 损坏");
+  } finally {
+    plain.fill(0);
+  }
+  if (
+    !parsed ||
+    typeof parsed !== "object" ||
+    Array.isArray(parsed) ||
+    typeof (parsed as { text?: unknown }).text !== "string" ||
+    typeof (parsed as { ts?: unknown }).ts !== "number" ||
+    !Number.isSafeInteger((parsed as { ts?: unknown }).ts)
+  ) {
+    throw new Error("PigeonSeal 密文内部结构无效");
+  }
+  const inner = parsed as { text: string; ts: number };
   return {
-    text: parsed.text,
-    ts: parsed.ts,
+    text: inner.text,
+    ts: inner.ts,
     sigOk,
     viaRetiringKey,
     bundleUpdated,

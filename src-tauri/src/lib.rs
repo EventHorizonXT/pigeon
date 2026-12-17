@@ -671,6 +671,34 @@ async fn core_verify_primary_passphrase(
     .map_err(|e| format!("KDF 校验任务异常中止: {e}"))?
 }
 
+#[tauri::command]
+async fn core_protect_keyring(
+    keyring_json: String,
+    passphrase: String,
+) -> Result<String, String> {
+    let json = Zeroizing::new(keyring_json);
+    let pass = Zeroizing::new(passphrase);
+    tauri::async_runtime::spawn_blocking(move || {
+        pigeon_core::bundle::protect_keyring_json(&json, &pass).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("密钥环加密任务异常中止: {e}"))?
+}
+
+#[tauri::command]
+async fn core_unprotect_keyring(
+    stored: String,
+    passphrase: String,
+) -> Result<pigeon_core::bundle::UnprotectKeyringOutcome, String> {
+    let raw = Zeroizing::new(stored);
+    let pass = Zeroizing::new(passphrase);
+    tauri::async_runtime::spawn_blocking(move || {
+        pigeon_core::bundle::unprotect_keyring_detailed(&raw, &pass).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("密钥环解密任务异常中止: {e}"))?
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -738,6 +766,8 @@ pub fn run() {
             core_verify_wipe_passphrase,
             core_create_primary_passphrase_verifier,
             core_verify_primary_passphrase,
+            core_protect_keyring,
+            core_unprotect_keyring,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
@@ -918,6 +948,83 @@ mod tests {
                     .unwrap(),
                 ""
             );
+        });
+    }
+
+    #[test]
+    fn core_keyring_native_commands_roundtrip_and_fail_closed() {
+        use pigeon_core::bundle::{create_keyring, UnprotectKeyringOutcome};
+        tauri::async_runtime::block_on(async {
+            let kr = create_keyring(1_734_400_000_000).unwrap();
+            let kr_json = serde_json::to_string(&kr).unwrap();
+
+            // 1) Encrypted roundtrip via native commands (310,000 PBKDF2-SHA256 iters)
+            let enc = core_protect_keyring(kr_json.clone(), "NativePass#2026".into())
+                .await
+                .unwrap();
+            assert!(!enc.contains(&kr.ed_sk));
+            let ok_out = core_unprotect_keyring(enc.clone(), "NativePass#2026".into())
+                .await
+                .unwrap();
+            match ok_out {
+                UnprotectKeyringOutcome::Ok { keyring } => {
+                    assert_eq!(keyring.get("edPk").and_then(|v| v.as_str()), Some(kr.ed_pk.as_str()));
+                }
+                other => panic!("expected Ok, got {other:?}"),
+            }
+
+            // 2) Wrong / empty passphrase -> PassphraseMismatch (distinct from Corrupted)
+            assert!(matches!(
+                core_unprotect_keyring(enc.clone(), "WrongPass".into()).await.unwrap(),
+                UnprotectKeyringOutcome::PassphraseMismatch { .. }
+            ));
+            assert!(matches!(
+                core_unprotect_keyring(enc.clone(), "".into()).await.unwrap(),
+                UnprotectKeyringOutcome::PassphraseMismatch { .. }
+            ));
+
+            // 3) Plaintext keyring with empty passphrase roundtrip
+            let plain_out = core_protect_keyring(kr_json.clone(), "".into())
+                .await
+                .unwrap();
+            assert!(matches!(
+                core_unprotect_keyring(plain_out, "".into()).await.unwrap(),
+                UnprotectKeyringOutcome::Ok { .. }
+            ));
+
+            // 4) Corrupted JSON, bad iters, binary64 adjacent fraction, non-canonical Base64, mismatched keypair -> Corrupted
+            assert!(matches!(
+                core_unprotect_keyring("{broken".into(), "NativePass#2026".into())
+                    .await
+                    .unwrap(),
+                UnprotectKeyringOutcome::Corrupted { .. }
+            ));
+            let bad_adj = enc.replace("310000", "309999.9999999999");
+            assert!(matches!(
+                core_unprotect_keyring(bad_adj, "NativePass#2026".into())
+                    .await
+                    .unwrap(),
+                UnprotectKeyringOutcome::Corrupted { .. }
+            ));
+            let mut bad_b64_val: serde_json::Value = serde_json::from_str(&enc).unwrap();
+            let orig_salt = bad_b64_val["salt"].as_str().unwrap().to_string();
+            bad_b64_val["salt"] = serde_json::Value::String(orig_salt.trim_end_matches('=').to_string());
+            assert!(matches!(
+                core_unprotect_keyring(bad_b64_val.to_string(), "NativePass#2026".into())
+                    .await
+                    .unwrap(),
+                UnprotectKeyringOutcome::Corrupted { .. }
+            ));
+            let mut mismatched = kr.clone();
+            mismatched.ed_pk = create_keyring(1_734_400_000_001).unwrap().ed_pk;
+            let mismatched_json = serde_json::to_string(&mismatched).unwrap();
+            assert!(core_protect_keyring(mismatched_json.clone(), "NativePass#2026".into())
+                .await
+                .is_err());
+            assert!(matches!(
+                core_unprotect_keyring(mismatched_json, "".into()).await.unwrap(),
+                UnprotectKeyringOutcome::Corrupted { .. }
+            ));
         });
     }
 }

@@ -1,4 +1,5 @@
 // 密钥束 v2（PQ Bundle）、证书链（上下级）、吊销、安全码 v2、身份锚
+import { invoke } from "@tauri-apps/api/core";
 import * as ed from "@noble/curves/ed25519.js";
 import {
   aeadDecrypt,
@@ -38,6 +39,30 @@ export function unb64(s: string): Uint8Array {
   for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
   return out;
 }
+
+/** 严格规范标准 Base64 解码（与 Rust `base64::engine::general_purpose::STANDARD` 对齐）：
+ *  拒绝空白字符、缺失填充、非法字符及非零尾部填充位。 */
+export function decodeStrictB64(raw: string): Uint8Array {
+  if (typeof raw !== "string") {
+    throw new Error("Invalid Base64");
+  }
+  if (raw.length % 4 !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/.test(raw)) {
+    throw new Error("Invalid Base64");
+  }
+  const bytes = unb64(raw);
+  if (b64(bytes) !== raw) {
+    throw new Error("Non-canonical Base64");
+  }
+  return bytes;
+}
+
+function hasNativeCoreBridge(): boolean {
+  if (typeof window === "undefined") return false;
+  const internals = (window as unknown as { __TAURI_INTERNALS__?: { invoke?: unknown } }).__TAURI_INTERNALS__;
+  return typeof internals?.invoke === "function";
+}
+
+const strictUtf8Decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
 export function canonicalJson(value: unknown): string {
   if (value === null || typeof value !== "object") return JSON.stringify(value);
@@ -136,6 +161,7 @@ export function keyringFingerprint(keyring: PqKeyring): string {
 // ---------- 密钥滚动 ----------
 
 const MAX_RETIRING_EPOCHS = 8;
+const MAX_KEYRING_GEN = 0xffff_ffff;
 
 /** 返回密钥环中全部尚未过期的宽限期封装钥（按最新优先去重） */
 export function activeRetiringEpochs(keyring: PqKeyring, now = Date.now()): KemEpoch[] {
@@ -155,6 +181,18 @@ export function activeRetiringEpochs(keyring: PqKeyring, now = Date.now()): KemE
 
 /** 滚动封装钥（X25519+KEM）：当前代转入宽限列表（保留未过期前代），代次单调递增，生成新一代。 */
 export function rotateKeyring(keyring: PqKeyring, graceDays = 14, now = Date.now()): PqKeyring {
+  const currentGen = keyring.gen ?? 1;
+  if (
+    typeof currentGen !== "number" ||
+    !Number.isSafeInteger(currentGen) ||
+    currentGen < 1 ||
+    currentGen > MAX_KEYRING_GEN
+  ) {
+    throw new KeyringCorruptedError("PQ 密钥环代次无效");
+  }
+  if (currentGen >= MAX_KEYRING_GEN) {
+    throw new Error("keyring generation overflow");
+  }
   const kem = kemKeygen();
   const x = x25519Keygen();
   const retiredCurrent: KemEpoch = { ...keyring.kem, until: now + graceDays * 86400_000 };
@@ -162,7 +200,7 @@ export function rotateKeyring(keyring: PqKeyring, graceDays = 14, now = Date.now
   const nextList = [retiredCurrent, ...prevActive].slice(0, MAX_RETIRING_EPOCHS);
   return {
     ...keyring,
-    gen: (keyring.gen ?? 1) + 1,
+    gen: currentGen + 1,
     kemRetiring: retiredCurrent,
     kemRetiringList: nextList,
     kem: { pk: b64(kem.publicKey), sk: b64(kem.secretKey), xPk: b64(x.publicKey), xSk: b64(x.secretKey), createdAt: now },
@@ -188,9 +226,10 @@ export function dualSign(keys: SignKeys, message: Uint8Array): SigPair {
 }
 
 export function dualVerify(edPk: Uint8Array, pqPk: Uint8Array, message: Uint8Array, sigs: SigPair): boolean {
+  if (!sigs || typeof sigs.ed !== "string" || typeof sigs.pq !== "string") return false;
   try {
-    const okEd = ed25519Verify(edPk, message, unb64(sigs.ed));
-    const okPq = dsaVerify(pqPk, message, unb64(sigs.pq));
+    const okEd = ed25519Verify(edPk, message, decodeStrictB64(sigs.ed));
+    const okPq = dsaVerify(pqPk, message, decodeStrictB64(sigs.pq));
     return okEd && okPq;
   } catch {
     return false;
@@ -330,12 +369,17 @@ export function verifyBundleSelfSig(bundle: BundleV2): boolean {
     return false;
   }
   if (/BEGIN PGP PRIVATE KEY BLOCK/i.test(bundle.pgp)) return false;
-  if (bundle.gen !== undefined && (!Number.isInteger(bundle.gen) || bundle.gen < 1)) return false;
+  if (
+    bundle.gen !== undefined &&
+    (typeof bundle.gen !== "number" || !Number.isSafeInteger(bundle.gen) || bundle.gen < 1 || bundle.gen > 0xffff_ffff)
+  ) {
+    return false;
+  }
   if (pqFingerprint(bundle) !== bundle.pqFpr) return false;
   if (bundle.pqAnchor !== undefined && bundle.pqAnchor !== pqIdentityAnchor(bundle)) return false;
   const { sigs, ...base } = bundle;
   try {
-    return dualVerify(unb64(bundle.edPk), unb64(bundle.mldsaPk), utf8(canonicalJson(base)), sigs);
+    return dualVerify(decodeStrictB64(bundle.edPk), decodeStrictB64(bundle.mldsaPk), utf8(canonicalJson(base)), sigs);
   } catch {
     return false;
   }
@@ -524,12 +568,14 @@ export function verifyChain(
     }
     const subKey = lookup(curSub);
     if (subKey) {
-      const expectedAnchor = subKey.pqAnchor ?? pqIdentityAnchor({ edPk: b64(subKey.edPk), mldsaPk: b64(subKey.pqPk) });
+      const explicitAnchor = subKey.pqAnchor || undefined;
+      const explicitFpr = subKey.pqFpr || undefined;
+      const expectedAnchor = explicitAnchor ?? pqIdentityAnchor({ edPk: b64(subKey.edPk), mldsaPk: b64(subKey.pqPk) });
       const normSubPq = cert.subjectPq.toLowerCase();
       const matchesAnchor = normSubPq === expectedAnchor.toLowerCase();
-      const matchesFpr = subKey.pqFpr ? normSubPq === subKey.pqFpr.toLowerCase() : false;
+      const matchesFpr = explicitFpr ? normSubPq === explicitFpr.toLowerCase() : false;
       // 兼容仅有 {edPk, pqPk} 且旧测试签入 pqFpr（未提供 pqAnchor/pqFpr）时：只要提供了 pqAnchor 或 pqFpr 就严格强匹配
-      const hasExplicitBinding = subKey.pqAnchor !== undefined || subKey.pqFpr !== undefined;
+      const hasExplicitBinding = explicitAnchor !== undefined || explicitFpr !== undefined;
       if (hasExplicitBinding && !matchesAnchor && !matchesFpr) {
         return { ok: false, role: null, org: null, rootFpr: null, reason: "证书 subjectPq 与主体 PQ 密钥不匹配" };
       }
@@ -675,6 +721,15 @@ export async function safetyNumberV2(
 const PBKDF2_ITERS = 310_000;
 const MIN_KEYRING_PBKDF2_ITERS = 10_000;
 const MAX_KEYRING_PBKDF2_ITERS = 1_000_000;
+export const MAX_KEYRING_PLAINTEXT_BYTES = 2 * 1024 * 1024;
+export const MAX_KEYRING_STORED_BYTES = 3 * 1024 * 1024;
+const KEYRING_ENC_ALG = "PBKDF2-SHA256/XChaCha20-Poly1305";
+
+/** 结构化密钥环解封结果（与 `pigeon-core::bundle::UnprotectKeyringOutcome` 严格同构） */
+export type UnprotectKeyringOutcome =
+  | { status: "ok"; keyring: PqKeyring }
+  | { status: "passphrase_mismatch"; reason: string }
+  | { status: "corrupted"; reason: string };
 
 /** 区分“本地密钥环数据损坏”与“口令不匹配”（P0-01, P1-28） */
 export class KeyringCorruptedError extends Error {
@@ -705,7 +760,7 @@ function decodeFixedB64(raw: unknown, expectedLen: number, label: string): Uint8
   }
   let bytes: Uint8Array;
   try {
-    bytes = unb64(raw);
+    bytes = decodeStrictB64(raw);
   } catch {
     throw new KeyringCorruptedError(`PQ 密钥环字段 Base64 损坏：${label}`);
   }
@@ -720,7 +775,7 @@ function decodeFixedB64(raw: unknown, expectedLen: number, label: string): Uint8
 const KEYRING_PAIR_CHECK_MSG = new TextEncoder().encode("pigeon-keyring-pair-selftest-v1");
 
 function validateKemEntry(entry: unknown, label: string): void {
-  if (!entry || typeof entry !== "object") {
+  if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
     throw new KeyringCorruptedError(`PQ 密钥环封装钥结构无效：${label}`);
   }
   const kem = entry as Partial<PqKeyring["kem"]>;
@@ -749,10 +804,23 @@ function validateKemEntry(entry: unknown, label: string): void {
     xSk.fill(0);
     mlSk.fill(0);
   }
+  if (kem.createdAt !== undefined && (typeof kem.createdAt !== "number" || !Number.isSafeInteger(kem.createdAt))) {
+    throw new KeyringCorruptedError(`PQ 密钥环时间戳无效：${label}.createdAt`);
+  }
+  if (
+    kem.until !== undefined &&
+    kem.until !== null &&
+    (typeof kem.until !== "number" || !Number.isSafeInteger(kem.until))
+  ) {
+    throw new KeyringCorruptedError(`PQ 密钥环宽限期无效：${label}.until`);
+  }
 }
 
 export function validatePqKeyringStructure(kr: unknown): PqKeyring {
-  if (!kr || typeof kr !== "object") {
+  if (!kr || typeof kr !== "object" || Array.isArray(kr)) {
+    throw new KeyringCorruptedError("PQ 密钥环结构无效");
+  }
+  if (Object.prototype.hasOwnProperty.call(kr, "enc")) {
     throw new KeyringCorruptedError("PQ 密钥环结构无效");
   }
   const obj = kr as Partial<PqKeyring>;
@@ -784,7 +852,10 @@ export function validatePqKeyringStructure(kr: unknown): PqKeyring {
     mldsaSk.fill(0);
   }
   validateKemEntry(obj.kem, "kem");
-  if (obj.gen !== undefined && (typeof obj.gen !== "number" || !Number.isInteger(obj.gen) || obj.gen < 1)) {
+  if (
+    obj.gen !== undefined &&
+    (typeof obj.gen !== "number" || !Number.isSafeInteger(obj.gen) || obj.gen < 1 || obj.gen > 0xffff_ffff)
+  ) {
     throw new KeyringCorruptedError("PQ 密钥环代次无效");
   }
   if (obj.kemRetiringList !== undefined) {
@@ -798,67 +869,189 @@ export function validatePqKeyringStructure(kr: unknown): PqKeyring {
   if (obj.kemRetiring !== undefined && obj.kemRetiring !== null) {
     validateKemEntry(obj.kemRetiring, "kemRetiring");
   }
+  if (obj.createdAt !== undefined && (typeof obj.createdAt !== "number" || !Number.isSafeInteger(obj.createdAt))) {
+    throw new KeyringCorruptedError("PQ 密钥环创建时间无效");
+  }
   return obj as PqKeyring;
 }
 
-/** 口令加密 PQ 私钥环；无口令时返回明文 JSON（调用方需提示风险） */
-export async function protectKeyring(keyring: PqKeyring, passphrase: string): Promise<string> {
-  validatePqKeyringStructure(keyring);
-  const json = JSON.stringify(keyring);
-  if (!passphrase) return json;
-  const salt = randomSeed(16);
-  const keyMaterial = await pbkdf2Key(passphrase, salt);
-  const nonce = randomSeed(24);
-  const ct = aeadEncrypt(keyMaterial, nonce, utf8(json));
-  return JSON.stringify({
-    enc: "PBKDF2-SHA256/XChaCha20-Poly1305",
-    iters: PBKDF2_ITERS,
-    salt: b64(salt),
-    nonce: b64(nonce),
-    ct: b64(ct),
-  });
+function validateProtectedEnvelopeString(raw: unknown, expectedIters: number): string {
+  if (typeof raw !== "string" || utf8(raw).byteLength > MAX_KEYRING_STORED_BYTES) {
+    throw new Error("原生核心返回了无效的受保护密钥环记录");
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw new Error("原生核心返回了非 JSON 受保护密钥环记录");
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error("原生核心返回了非对象受保护密钥环记录");
+  }
+  const rec = parsed as Record<string, unknown>;
+  if (
+    rec.enc !== KEYRING_ENC_ALG ||
+    rec.iters !== expectedIters ||
+    typeof rec.salt !== "string" ||
+    typeof rec.nonce !== "string" ||
+    typeof rec.ct !== "string"
+  ) {
+    throw new Error("原生核心返回了参数不匹配的受保护密钥环记录");
+  }
+  let salt: Uint8Array;
+  let nonce: Uint8Array;
+  let ct: Uint8Array;
+  try {
+    salt = decodeStrictB64(rec.salt);
+    nonce = decodeStrictB64(rec.nonce);
+    ct = decodeStrictB64(rec.ct);
+  } catch {
+    throw new Error("原生核心返回了无效 Base64 的受保护密钥环记录");
+  }
+  if (
+    salt.byteLength !== 16 ||
+    nonce.byteLength !== 24 ||
+    ct.byteLength < 16 ||
+    ct.byteLength - 16 > MAX_KEYRING_PLAINTEXT_BYTES
+  ) {
+    throw new Error("原生核心返回了长度异常的受保护密钥环记录");
+  }
+  return raw;
 }
 
-export async function unprotectKeyring(stored: string, passphrase: string): Promise<PqKeyring> {
-  let parsed: { enc?: string; iters?: number; salt?: string; nonce?: string; ct?: string };
+function parseNativeUnprotectOutcome(raw: unknown): UnprotectKeyringOutcome {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new Error("原生核心返回了无效的密钥环解封结果格式");
+  }
+  const obj = raw as Record<string, unknown>;
+  if (obj.status === "ok") {
+    let keyring: PqKeyring;
+    try {
+      keyring = validatePqKeyringStructure(obj.keyring);
+      if (utf8(JSON.stringify(keyring)).byteLength > MAX_KEYRING_PLAINTEXT_BYTES) {
+        throw new Error("oversized");
+      }
+    } catch {
+      throw new Error("原生核心返回了结构无效的密钥环载荷");
+    }
+    return { status: "ok", keyring };
+  }
+  if (obj.status === "passphrase_mismatch" && typeof obj.reason === "string" && obj.reason.length > 0) {
+    return { status: "passphrase_mismatch", reason: obj.reason };
+  }
+  if (obj.status === "corrupted" && typeof obj.reason === "string" && obj.reason.length > 0) {
+    return { status: "corrupted", reason: obj.reason };
+  }
+  throw new Error("原生核心返回了未知或损坏的密钥环解封状态");
+}
+
+/** 纯 WebCrypto 密钥环加密实现（供 Web/PWA、跨语言一致性校验与测试替身复用） */
+export async function protectKeyringWebCrypto(
+  keyring: PqKeyring,
+  passphrase: string,
+  iters = PBKDF2_ITERS,
+): Promise<string> {
+  validatePqKeyringStructure(keyring);
+  const json = JSON.stringify(keyring);
+  const plainBytes = utf8(json);
+  if (plainBytes.byteLength > MAX_KEYRING_PLAINTEXT_BYTES) {
+    plainBytes.fill(0);
+    throw new KeyringCorruptedError("PQ 密钥数据异常过大");
+  }
+  if (!passphrase) {
+    plainBytes.fill(0);
+    return json;
+  }
+  if (
+    typeof iters !== "number" ||
+    !Number.isSafeInteger(iters) ||
+    iters < MIN_KEYRING_PBKDF2_ITERS ||
+    iters > MAX_KEYRING_PBKDF2_ITERS
+  ) {
+    plainBytes.fill(0);
+    throw new Error("PQ 密钥迭代参数超出安全边界");
+  }
+  const salt = randomSeed(16);
+  const keyMaterial = await pbkdf2Key(passphrase, salt, iters);
+  const nonce = randomSeed(24);
+  try {
+    const ct = aeadEncrypt(keyMaterial, nonce, plainBytes);
+    const out = JSON.stringify({
+      enc: KEYRING_ENC_ALG,
+      iters,
+      salt: b64(salt),
+      nonce: b64(nonce),
+      ct: b64(ct),
+    });
+    if (utf8(out).byteLength > MAX_KEYRING_STORED_BYTES) {
+      throw new KeyringCorruptedError("PQ 密钥封装数据异常过大");
+    }
+    return out;
+  } finally {
+    keyMaterial.fill(0);
+    plainBytes.fill(0);
+  }
+}
+
+/** 纯 WebCrypto 密钥环解封实现（与 `pigeon-core::bundle::unprotect_keyring` 严格逐字节对齐） */
+export async function unprotectKeyringWebCrypto(stored: string, passphrase: string): Promise<PqKeyring> {
+  if (typeof stored !== "string") {
+    throw new KeyringCorruptedError("PQ 密钥数据损坏");
+  }
+  const storedBytes = utf8(stored).byteLength;
+  if (storedBytes > MAX_KEYRING_STORED_BYTES) {
+    throw new KeyringCorruptedError("PQ 密钥数据异常过大");
+  }
+  let parsed: unknown;
   try {
     parsed = JSON.parse(stored);
   } catch {
     throw new KeyringCorruptedError("PQ 密钥数据损坏");
   }
-  if (!parsed || typeof parsed !== "object") {
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
     throw new KeyringCorruptedError("PQ 密钥数据损坏");
   }
-  if (!parsed.enc) return validatePqKeyringStructure(parsed);
-  if (parsed.enc !== "PBKDF2-SHA256/XChaCha20-Poly1305") {
+  const rec = parsed as Record<string, unknown>;
+  if (!Object.prototype.hasOwnProperty.call(rec, "enc") || rec.enc === undefined) {
+    if (storedBytes > MAX_KEYRING_PLAINTEXT_BYTES) {
+      throw new KeyringCorruptedError("PQ 密钥数据异常过大");
+    }
+    return validatePqKeyringStructure(rec);
+  }
+  if (rec.enc !== KEYRING_ENC_ALG) {
     throw new KeyringCorruptedError("不支持的 PQ 密钥封装算法");
   }
-  const iters = parsed.iters ?? PBKDF2_ITERS;
+  const iters = Object.prototype.hasOwnProperty.call(rec, "iters") && rec.iters !== undefined ? rec.iters : PBKDF2_ITERS;
   if (
     typeof iters !== "number" ||
-    !Number.isInteger(iters) ||
+    !Number.isSafeInteger(iters) ||
     iters < MIN_KEYRING_PBKDF2_ITERS ||
     iters > MAX_KEYRING_PBKDF2_ITERS
   ) {
     throw new KeyringCorruptedError("PQ 密钥迭代参数超出安全边界");
   }
-  if (typeof parsed.salt !== "string" || typeof parsed.nonce !== "string" || typeof parsed.ct !== "string") {
+  if (typeof rec.salt !== "string" || typeof rec.nonce !== "string" || typeof rec.ct !== "string") {
     throw new KeyringCorruptedError("PQ 密钥封装字段不完整");
   }
   let salt: Uint8Array;
   let nonce: Uint8Array;
   let ct: Uint8Array;
   try {
-    salt = unb64(parsed.salt);
-    nonce = unb64(parsed.nonce);
-    ct = unb64(parsed.ct);
+    salt = decodeStrictB64(rec.salt);
+    nonce = decodeStrictB64(rec.nonce);
+    ct = decodeStrictB64(rec.ct);
   } catch {
     throw new KeyringCorruptedError("PQ 密钥 Base64 数据损坏");
   }
   if (salt.byteLength < 8 || salt.byteLength > 64 || nonce.byteLength !== 24 || ct.byteLength < 16) {
     throw new KeyringCorruptedError("PQ 密钥盐值或 nonce 长度非法");
   }
-  if (!passphrase) throw new KeyringPassphraseError("PQ 私钥受口令保护，请输入口令");
+  if (ct.byteLength - 16 > MAX_KEYRING_PLAINTEXT_BYTES) {
+    throw new KeyringCorruptedError("PQ 密钥数据异常过大");
+  }
+  if (typeof passphrase !== "string" || !passphrase) {
+    throw new KeyringPassphraseError("PQ 私钥受口令保护，请输入口令");
+  }
   const keyMaterial = await pbkdf2Key(passphrase, salt, iters);
   let plain: Uint8Array;
   try {
@@ -868,13 +1061,71 @@ export async function unprotectKeyring(stored: string, passphrase: string): Prom
   } finally {
     keyMaterial.fill(0);
   }
+  if (plain.byteLength > MAX_KEYRING_PLAINTEXT_BYTES) {
+    plain.fill(0);
+    throw new KeyringCorruptedError("PQ 密钥数据异常过大");
+  }
   let decoded: unknown;
   try {
-    decoded = JSON.parse(new TextDecoder().decode(plain));
+    decoded = JSON.parse(strictUtf8Decoder.decode(plain));
   } catch {
     throw new KeyringCorruptedError("PQ 密钥明文 JSON 损坏");
+  } finally {
+    plain.fill(0);
   }
   return validatePqKeyringStructure(decoded);
+}
+
+/** 结构化 WebCrypto 解封结果（供测试替身复用，保证与原生 IPC 协议完全同构） */
+export async function unprotectKeyringDetailedWebCrypto(
+  stored: string,
+  passphrase: string,
+): Promise<UnprotectKeyringOutcome> {
+  try {
+    const keyring = await unprotectKeyringWebCrypto(stored, passphrase);
+    return { status: "ok", keyring };
+  } catch (err) {
+    if (err instanceof KeyringPassphraseError) {
+      return { status: "passphrase_mismatch", reason: err.message };
+    }
+    if (err instanceof KeyringCorruptedError) {
+      return { status: "corrupted", reason: err.message };
+    }
+    throw err;
+  }
+}
+
+/** 口令加密 PQ 私钥环；在 Tauri 优先走纯 Rust `pigeon-core` 原生后台线程执行，无口令时返回明文 JSON（调用方需提示风险） */
+export async function protectKeyring(keyring: PqKeyring, passphrase: string): Promise<string> {
+  validatePqKeyringStructure(keyring);
+  const json = JSON.stringify(keyring);
+  if (utf8(json).byteLength > MAX_KEYRING_PLAINTEXT_BYTES) {
+    throw new KeyringCorruptedError("PQ 密钥数据异常过大");
+  }
+  if (!passphrase) return json;
+  if (hasNativeCoreBridge()) {
+    const raw = await invoke<unknown>("core_protect_keyring", { keyringJson: json, passphrase });
+    return validateProtectedEnvelopeString(raw, PBKDF2_ITERS);
+  }
+  return protectKeyringWebCrypto(keyring, passphrase, PBKDF2_ITERS);
+}
+
+/** 解封本地存储的 PQ 密钥环；在 Tauri 优先走纯 Rust `pigeon-core` 原生结构化结果通道，绝不将损坏或 IPC 异常静默归并为口令错误 */
+export async function unprotectKeyring(stored: string, passphrase: string): Promise<PqKeyring> {
+  if (typeof stored !== "string") {
+    throw new KeyringCorruptedError("PQ 密钥数据损坏");
+  }
+  if (hasNativeCoreBridge()) {
+    const safePass = typeof passphrase === "string" ? passphrase : "";
+    const raw = await invoke<unknown>("core_unprotect_keyring", { stored, passphrase: safePass });
+    const outcome = parseNativeUnprotectOutcome(raw);
+    if (outcome.status === "ok") return outcome.keyring;
+    if (outcome.status === "passphrase_mismatch") {
+      throw new KeyringPassphraseError(outcome.reason);
+    }
+    throw new KeyringCorruptedError(outcome.reason);
+  }
+  return unprotectKeyringWebCrypto(stored, passphrase);
 }
 
 async function pbkdf2Key(passphrase: string, salt: Uint8Array, iters = PBKDF2_ITERS): Promise<Uint8Array> {
