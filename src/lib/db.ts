@@ -3,6 +3,12 @@
 // - Web / PWA / 鸿蒙浏览器：默认走持久化 IndexedDB（webDb），首次启动空白走创建/导入身份
 // - 演示数据 mock.ts 仅允许在开发模式显式带 ?demo=1 访问，生产包完全 tree-shake 移除，绝不包含共享演示私钥
 import { invoke } from "@tauri-apps/api/core";
+import {
+  getNativeSessionBinding,
+  lockIdentity as lockPgpSession,
+  lockIdentityAsync as lockPgpSessionAsync,
+  syncNativeFloorFromReset,
+} from "./pgp";
 import { assertActiveWriteSession } from "./sessionFence";
 import { webDbInvoke } from "./webDb";
 import type {
@@ -17,6 +23,7 @@ import type {
   Message,
   PartialMessage,
   PersistedFileTransfer,
+  ReplacementContactInput,
   SettingEntry,
   SettingsGuardResult,
 } from "./types";
@@ -63,6 +70,40 @@ async function call<T>(cmd: string, args?: Record<string, unknown>): Promise<T> 
   }
 }
 
+async function runResetCommand(cmd: "wipe_all" | "secure_shred_all", expectedEpoch?: string): Promise<void> {
+  try {
+    const res = await call<unknown>(cmd, expectedEpoch !== undefined ? { expectedEpoch } : {});
+    if (res && typeof res === "object" && !Array.isArray(res)) {
+      const obj = res as Record<string, unknown>;
+      if (
+        typeof obj.floor === "number" &&
+        Number.isSafeInteger(obj.floor) &&
+        obj.floor > 0 &&
+        typeof obj.sessionRev === "number" &&
+        Number.isSafeInteger(obj.sessionRev) &&
+        obj.sessionRev >= 0
+      ) {
+        syncNativeFloorFromReset(obj.floor, obj.sessionRev);
+        return;
+      }
+    }
+    if (typeof res === "number" && Number.isSafeInteger(res) && res > 0) {
+      syncNativeFloorFromReset(res);
+    } else {
+      lockPgpSession();
+    }
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    const partialMatch = /PARTIAL_CLEANUP_AFTER_PGP_LOCK\(floor=(\d+),rev=(\d+)\)/.exec(msg);
+    if (partialMatch) {
+      syncNativeFloorFromReset(Number(partialMatch[1]), Number(partialMatch[2]));
+    } else if (!/会话中发生变更|epoch/i.test(msg)) {
+      await lockPgpSessionAsync().catch(() => {});
+    }
+    throw err;
+  }
+}
+
 export const tauri = {
   identityGateStatus: () => call<IdentityGateStatus>("identity_gate_status"),
   identityGet: () => call<Identity | null>("identity_get"),
@@ -73,6 +114,21 @@ export const tauri = {
     call<IdentityGuardResult>("identity_update_guarded", { identity, expectedEpoch }),
   restoreFullBackupAtomic: (identity: Identity, settingsEntries: SettingEntry[]) =>
     call<IdentityGuardResult>("restore_full_backup_atomic", { identity, settingsEntries }),
+  commitReplacementWorkspaceAtomic: (
+    identity: Identity,
+    settingsEntries: SettingEntry[],
+    contacts: ReplacementContactInput[],
+    expectedEpoch?: string,
+  ) => {
+    const binding = getNativeSessionBinding();
+    return call<IdentityGuardResult>("commit_replacement_workspace_atomic", {
+      identity,
+      settingsEntries,
+      contacts,
+      ...(expectedEpoch !== undefined ? { expectedEpoch } : {}),
+      ...(binding ? { rendererId: binding.rendererId, lockGen: binding.lockGen } : {}),
+    });
+  },
   failedUnlockIncrement: (limit: number, expectedEpoch?: string) =>
     call<FailedUnlockResult>(
       "failed_unlock_increment",
@@ -136,11 +192,19 @@ export const tauri = {
   settingsBatchSetGuarded: (entries: SettingEntry[], expectedEpoch: string, advanceEpoch = false) =>
     call<SettingsGuardResult>("settings_batch_set_guarded", { entries, expectedEpoch, advanceEpoch }),
 
-  wipeAll: (expectedEpoch?: string) =>
-    call<void>("wipe_all", expectedEpoch !== undefined ? { expectedEpoch } : {}),
-  secureShredAll: (expectedEpoch?: string) =>
-    call<void>("secure_shred_all", expectedEpoch !== undefined ? { expectedEpoch } : {}),
+  wipeAll: (expectedEpoch?: string) => runResetCommand("wipe_all", expectedEpoch),
+  secureShredAll: (expectedEpoch?: string) => runResetCommand("secure_shred_all", expectedEpoch),
   writeTextFile: (path: string, contents: string) => call<void>("write_text_file", { path, contents }),
+  exportIdentityPrivateKeyToPath: (
+    destPath: string,
+    auth: { rendererId: string; lockGen: number; sessionRev: number },
+  ) =>
+    call<void>("export_identity_private_key_to_path", {
+      destPath,
+      rendererId: auth.rendererId,
+      lockGen: auth.lockGen,
+      sessionRev: auth.sessionRev,
+    }),
 
   exportStreamOpen: (destPath: string) => call<number>("export_stream_open", { destPath }),
   exportStreamWrite: (handleId: number, dataB64: string) => call<number>("export_stream_write", { handleId, dataB64 }),

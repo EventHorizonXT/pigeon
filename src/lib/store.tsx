@@ -14,6 +14,8 @@ import {
   type Message,
   type PartialMessage,
   type PersistedFileTransfer,
+  type ReplacementContactInput,
+  type ReplacementMessageInput,
   type RoomEndpoint,
   type RoomEndpointRuntime,
   type RoomHealthInfo,
@@ -3660,13 +3662,12 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
     if (!backupPassphrase || backupPassphrase.length < 6) {
       throw new Error("请为完整身份备份设置至少 6 位加密口令");
     }
-    // P0-05: 无论本机主口令 A 与备份口令 B 是否相同，导出时均将内层 PGP 私钥以 B 重新封装，并回读验证确保可独立恢复
-    const reEncryptedPrivateKey = await pgp.changePassphrase(
+    // P0-05 & A02: 导出时以备份口令 B 重新加密内层 PGP 私钥并回读校验，原生端严格禁止空口令且仅返回已加密密文 Armor
+    const reEncryptedPrivateKey = await pgp.exportProtectedPrivateKey(
       curId.privateKey,
       curId.hasPassphrase ? sessionPassRef.current : "",
       backupPassphrase,
     );
-    await pgp.verifyPassphraseLocal(reEncryptedPrivateKey, backupPassphrase);
 
     const payload = {
       v: 2,
@@ -5192,6 +5193,9 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
           // 忽略无 localStorage 环境
         }
 
+        if (pgp.hasNativeCoreBridge()) {
+          await pgp.initNativeSession(false);
+        }
         // P1-01 & P0-04: 启动只读取门禁元信息（绝不读入受保护身份的姓名/邮箱/指纹/私钥），读取异常进入错误恢复态而非新建页
         const [gate, wipeRaw, failLimitRaw, failCountRaw] = await Promise.all([
           fetchGateStatus(),
@@ -5215,6 +5219,8 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         if (gate.exists && !gate.hasPassphrase) {
           let unlockedKr: PqKeyring;
           let dek: Uint8Array | null = null;
+          let decryptedPgp: pgp.LocalPgpKeyHandle | null = null;
+          let pgpCommitted = false;
           try {
             const id = await tauri.identityGet();
             if (!alive || !id || id.hasPassphrase) {
@@ -5223,7 +5229,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
             }
             let activeId = id;
             let activeWsEpoch = gate.workspaceEpoch;
-            const decryptedPgp = await pgp.decryptPrivateKeyLocal(id.privateKey, "");
+            decryptedPgp = await pgp.decryptPrivateKeyLocal(id.privateKey, "");
             if (id.pqKeys) {
               unlockedKr = await unprotectKeyring(id.pqKeys, "");
             } else {
@@ -5248,7 +5254,13 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
               zeroizeBytes(dek);
               return;
             }
-            pgp.commitUnlockedPrivateKey(decryptedPgp);
+            await pgp.commitUnlockedPrivateKey(decryptedPgp);
+            pgpCommitted = true;
+            if (!alive || sessionEpochRef.current !== bootEpoch) {
+              pgp.lockIdentity();
+              zeroizeBytes(dek);
+              return;
+            }
             bundlePgpSigRef.current = sigRes;
             workspaceEpochRef.current = latestGate.workspaceEpoch;
             setGateStatus(latestGate);
@@ -5283,6 +5295,10 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
             identityRef.current = null;
             setIdentity(null);
             toast(`自动解锁失败，请手动解锁：${unlockErr instanceof Error ? unlockErr.message : String(unlockErr)}`, "error");
+          } finally {
+            if (!pgpCommitted && decryptedPgp) {
+              await pgp.discardLocalPrivateKey(decryptedPgp).catch(() => {});
+            }
           }
         }
         setInitState("ready");
@@ -5388,102 +5404,116 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         const keyring = createKeyring();
         const pqKeys = await protectKeyring(keyring, opts.passphrase);
         const decrypted = await pgp.decryptPrivateKeyLocal(id.privateKey, opts.passphrase);
-        const sigRes = await ensureMyBundlePgpSig(id, keyring, decrypted);
-        // P0-01: 预生成独立主口令校验证明（与 OpenPGP 私钥包解耦）
-        const primaryVerifier = opts.passphrase ? await createPrimaryPassphraseVerifier(opts.passphrase) : "";
-        const wipeVerifier =
-          opts.wipePassphrase && opts.wipePassphrase.trim() ? await createWipeVerifier(opts.wipePassphrase) : null;
-        if (sessionEpochRef.current !== startEpoch) {
-          throw new Error("创建身份期间会话已被锁定，操作已中止");
-        }
-        // P0-04: 条件仅空库可创建，防止误覆盖已有身份
-        let saved: Identity;
-        let nextEpoch = "";
+        let pgpCommitted = false;
         try {
-          const res = await tauri.identityCreateIfEmpty({ ...id, pqKeys });
-          saved = res.identity;
-          nextEpoch = res.workspaceEpoch;
-        } catch (err) {
-          const msg = err instanceof Error ? err.message : String(err);
-          if (/unknown|unsupported|未实现|未知/i.test(msg)) {
-            const existing = await tauri.identityGet();
-            if (existing) throw new Error("本机已存在身份，已阻止覆盖");
-            saved = await tauri.identitySave({ ...id, pqKeys });
-          } else {
-            throw err;
+          const sigRes = await ensureMyBundlePgpSig(id, keyring, decrypted);
+          // P0-01: 预生成独立主口令校验证明（与 OpenPGP 私钥包解耦）
+          const primaryVerifier = opts.passphrase ? await createPrimaryPassphraseVerifier(opts.passphrase) : "";
+          const wipeVerifier =
+            opts.wipePassphrase && opts.wipePassphrase.trim() ? await createWipeVerifier(opts.wipePassphrase) : null;
+          if (sessionEpochRef.current !== startEpoch) {
+            throw new Error("创建身份期间会话已被锁定，操作已中止");
           }
-        }
-
-        const failLimit = opts.failedWipeLimit ? parseFailedWipeLimit(String(opts.failedWipeLimit)) : 0;
-        const initEntries: Array<{ key: string; value: string }> = [
-          { key: PRIMARY_PASSPHRASE_VERIFIER_KEY, value: primaryVerifier },
-          { key: FAILED_UNLOCK_COUNT_KEY, value: "0" },
-        ];
-        if (wipeVerifier) initEntries.push({ key: WIPE_VERIFIER_KEY, value: wipeVerifier });
-        if (failLimit > 0) initEntries.push({ key: FAILED_WIPE_LIMIT_KEY, value: String(failLimit) });
-        // NEW-P0-03: 绑定工作区代次批量落盘安全配置，杜绝并发切身份时把初始设置串写到其他工作区
-        if (!nextEpoch) {
-          nextEpoch = (await fetchGateStatus()).workspaceEpoch;
-        }
-        if (nextEpoch) {
+          // P0-04: 条件仅空库可创建，防止误覆盖已有身份
+          let saved: Identity;
+          let nextEpoch = "";
           try {
-            await tauri.settingsBatchSetGuarded(initEntries, nextEpoch, false);
-          } catch (batchErr) {
-            const msg = batchErr instanceof Error ? batchErr.message : String(batchErr);
+            const res = await tauri.identityCreateIfEmpty({ ...id, pqKeys });
+            saved = res.identity;
+            nextEpoch = res.workspaceEpoch;
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
             if (/unknown|unsupported|未实现|未知/i.test(msg)) {
-              for (const entry of initEntries) {
-                await tauri.settingsSet(entry.key, entry.value);
-              }
+              const existing = await tauri.identityGet();
+              if (existing) throw new Error("本机已存在身份，已阻止覆盖");
+              saved = await tauri.identitySave({ ...id, pqKeys });
             } else {
-              throw batchErr;
+              throw err;
             }
           }
-        } else {
-          for (const entry of initEntries) {
-            await tauri.settingsSet(entry.key, entry.value);
+
+          const failLimit = opts.failedWipeLimit ? parseFailedWipeLimit(String(opts.failedWipeLimit)) : 0;
+          const initEntries: Array<{ key: string; value: string }> = [
+            { key: PRIMARY_PASSPHRASE_VERIFIER_KEY, value: primaryVerifier },
+            { key: FAILED_UNLOCK_COUNT_KEY, value: "0" },
+          ];
+          if (wipeVerifier) initEntries.push({ key: WIPE_VERIFIER_KEY, value: wipeVerifier });
+          if (failLimit > 0) initEntries.push({ key: FAILED_WIPE_LIMIT_KEY, value: String(failLimit) });
+          // NEW-P0-03: 绑定工作区代次批量落盘安全配置，杜绝并发切身份时把初始设置串写到其他工作区
+          if (!nextEpoch) {
+            nextEpoch = (await fetchGateStatus()).workspaceEpoch;
           }
-        }
+          if (nextEpoch) {
+            try {
+              await tauri.settingsBatchSetGuarded(initEntries, nextEpoch, false);
+            } catch (batchErr) {
+              const msg = batchErr instanceof Error ? batchErr.message : String(batchErr);
+              if (/unknown|unsupported|未实现|未知/i.test(msg)) {
+                for (const entry of initEntries) {
+                  await tauri.settingsSet(entry.key, entry.value);
+                }
+              } else {
+                throw batchErr;
+              }
+            }
+          } else {
+            for (const entry of initEntries) {
+              await tauri.settingsSet(entry.key, entry.value);
+            }
+          }
 
-        // NEW-P0-03: 末次异步持久化完成后统一复核会话代次与持久门禁，任一不符立即中止提交
-        const latestGate = await fetchGateStatus();
-        if (
-          sessionEpochRef.current !== startEpoch ||
-          !latestGate.exists ||
-          (nextEpoch && latestGate.workspaceEpoch !== nextEpoch)
-        ) {
-          pgp.lockIdentity();
-          workspaceEpochRef.current = latestGate.workspaceEpoch;
+          // NEW-P0-03: 末次异步持久化完成后统一复核会话代次与持久门禁，任一不符立即中止提交
+          const latestGate = await fetchGateStatus();
+          if (
+            sessionEpochRef.current !== startEpoch ||
+            !latestGate.exists ||
+            (nextEpoch && latestGate.workspaceEpoch !== nextEpoch)
+          ) {
+            pgp.lockIdentity();
+            workspaceEpochRef.current = latestGate.workspaceEpoch;
+            setGateStatus(latestGate);
+            throw new Error("创建身份期间会话已锁定或身份状态已变更，操作已中止");
+          }
+
+          await pgp.commitUnlockedPrivateKey(decrypted);
+          pgpCommitted = true;
+          if (sessionEpochRef.current !== startEpoch) {
+            pgp.lockIdentity();
+            throw new Error("创建身份期间会话已锁定，操作已中止");
+          }
+
+          wipeVerifierRawRef.current = wipeVerifier;
+          const nextProtection: WipeProtectionStatus = {
+            hasWipePassphrase: !!wipeVerifier,
+            failedWipeLimit: failLimit,
+            failedUnlockCount: 0,
+          };
+          wipeProtectionRef.current = nextProtection;
+          setWipeProtection(nextProtection);
+
+          bundlePgpSigRef.current = sigRes;
+          sessionEpochRef.current += 1;
+          workspaceEpochRef.current = latestGate.workspaceEpoch || nextEpoch;
+          zeroizeBytes(localDekRef.current);
+          localDekRef.current = deriveLocalDek(keyring);
+          pqRef.current = keyring;
+          sessionPassRef.current = opts.passphrase;
+          identityRef.current = saved;
+          setIdentity(saved);
           setGateStatus(latestGate);
-          throw new Error("创建身份期间会话已锁定或身份状态已变更，操作已中止");
+          activateWriteSession();
+          unlockedRef.current = true;
+          setUnlocked(true);
+          broadcastWorkspaceEvent("identity-changed", workspaceEpochRef.current);
+          if (!demoMode && relayUrlRef.current) connectRelay(relayUrlRef.current);
+          if (!demoMode && roomEndpointsRef.current.length > 0) connectSavedRoomEndpoints();
+          toast("身份已创建（含双向绑定抗量子密钥）", "success");
+        } finally {
+          if (!pgpCommitted) {
+            await pgp.discardLocalPrivateKey(decrypted).catch(() => {});
+          }
+          await pgp.discardPendingPrivateKey(gen.privateKey).catch(() => {});
         }
-
-        wipeVerifierRawRef.current = wipeVerifier;
-        const nextProtection: WipeProtectionStatus = {
-          hasWipePassphrase: !!wipeVerifier,
-          failedWipeLimit: failLimit,
-          failedUnlockCount: 0,
-        };
-        wipeProtectionRef.current = nextProtection;
-        setWipeProtection(nextProtection);
-
-        pgp.commitUnlockedPrivateKey(decrypted);
-        bundlePgpSigRef.current = sigRes;
-        sessionEpochRef.current += 1;
-        workspaceEpochRef.current = latestGate.workspaceEpoch || nextEpoch;
-        zeroizeBytes(localDekRef.current);
-        localDekRef.current = deriveLocalDek(keyring);
-        pqRef.current = keyring;
-        sessionPassRef.current = opts.passphrase;
-        identityRef.current = saved;
-        setIdentity(saved);
-        setGateStatus(latestGate);
-        activateWriteSession();
-        unlockedRef.current = true;
-        setUnlocked(true);
-        broadcastWorkspaceEvent("identity-changed", workspaceEpochRef.current);
-        if (!demoMode && relayUrlRef.current) connectRelay(relayUrlRef.current);
-        if (!demoMode && roomEndpointsRef.current.length > 0) connectSavedRoomEndpoints();
-        toast("身份已创建（含双向绑定抗量子密钥）", "success");
       });
     },
     [activateWriteSession, broadcastWorkspaceEvent, connectRelay, connectSavedRoomEndpoints, demoMode, ensureMyBundlePgpSig, fetchGateStatus, toast, withIdentityLock],
@@ -5622,57 +5652,71 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         };
         // P0-05 & P1-02: 全程使用局部私钥完成解密与交叉签名，绝不提前解锁全局 PGP；随后强制单事务原子落库（移除非原子分写回退）
         const decrypted = await pgp.decryptPrivateKeyLocal(restored.privateKey, backupPassphrase);
-        const sigRes = await ensureMyBundlePgpSig(restored, validKeyring, decrypted);
-        const primaryVerifier = await createPrimaryPassphraseVerifier(backupPassphrase);
-        if (sessionEpochRef.current !== startEpoch) {
-          throw new Error("恢复备份期间会话已被锁定，操作已中止");
-        }
-        const certs = Array.isArray(payload.certs) ? payload.certs : [];
-        const revs = Array.isArray(payload.revocations) ? payload.revocations : [];
-        const settingsEntries = [
-          { key: "myCerts", value: JSON.stringify(certs) },
-          { key: "myRevocations", value: JSON.stringify(revs) },
-          { key: PRIMARY_PASSPHRASE_VERIFIER_KEY, value: primaryVerifier },
-        ];
-        const atomic = await tauri.restoreFullBackupAtomic(restored, settingsEntries);
-        const saved = atomic.identity;
-        const nextEpoch = atomic.workspaceEpoch;
+        let pgpCommitted = false;
+        try {
+          const sigRes = await ensureMyBundlePgpSig(restored, validKeyring, decrypted);
+          const primaryVerifier = await createPrimaryPassphraseVerifier(backupPassphrase);
+          if (sessionEpochRef.current !== startEpoch) {
+            throw new Error("恢复备份期间会话已被锁定，操作已中止");
+          }
+          const certs = Array.isArray(payload.certs) ? payload.certs : [];
+          const revs = Array.isArray(payload.revocations) ? payload.revocations : [];
+          const settingsEntries = [
+            { key: "myCerts", value: JSON.stringify(certs) },
+            { key: "myRevocations", value: JSON.stringify(revs) },
+            { key: PRIMARY_PASSPHRASE_VERIFIER_KEY, value: primaryVerifier },
+          ];
+          const atomic = await tauri.restoreFullBackupAtomic(restored, settingsEntries);
+          const saved = atomic.identity;
+          const nextEpoch = atomic.workspaceEpoch;
 
-        // NEW-P0-03: 末次异步持久化完成后统一复核会话代次与持久门禁
-        const latestGate = await fetchGateStatus();
-        if (
-          sessionEpochRef.current !== startEpoch ||
-          !latestGate.exists ||
-          (nextEpoch && latestGate.workspaceEpoch !== nextEpoch)
-        ) {
-          pgp.lockIdentity();
-          workspaceEpochRef.current = latestGate.workspaceEpoch;
+          // NEW-P0-03: 末次异步持久化完成后统一复核会话代次与持久门禁
+          const latestGate = await fetchGateStatus();
+          if (
+            sessionEpochRef.current !== startEpoch ||
+            !latestGate.exists ||
+            (nextEpoch && latestGate.workspaceEpoch !== nextEpoch)
+          ) {
+            pgp.lockIdentity();
+            workspaceEpochRef.current = latestGate.workspaceEpoch;
+            setGateStatus(latestGate);
+            throw new Error("恢复备份期间会话已锁定或身份状态已变更，操作已中止");
+          }
+          // 原子持久化全部完成后一次性提交全局解锁态（绝无半提交或未清理 PGP 泄漏）
+          await pgp.commitUnlockedPrivateKey(decrypted);
+          pgpCommitted = true;
+          if (sessionEpochRef.current !== startEpoch) {
+            pgp.lockIdentity();
+            throw new Error("恢复备份期间会话已锁定，操作已中止");
+          }
+          bundlePgpSigRef.current = sigRes;
+          myCertsRef.current = certs;
+          myRevocationsRef.current = revs;
+          setMyCerts(certs);
+          setMyRevocations(revs);
+          sessionEpochRef.current += 1;
+          workspaceEpochRef.current = latestGate.workspaceEpoch || nextEpoch;
+          zeroizeBytes(localDekRef.current);
+          localDekRef.current = deriveLocalDek(validKeyring);
+          pqRef.current = validKeyring;
+          sessionPassRef.current = backupPassphrase;
+          identityRef.current = saved;
+          setIdentity(saved);
           setGateStatus(latestGate);
-          throw new Error("恢复备份期间会话已锁定或身份状态已变更，操作已中止");
+          activateWriteSession();
+          unlockedRef.current = true;
+          setUnlocked(true);
+          broadcastWorkspaceEvent("identity-changed", workspaceEpochRef.current);
+          if (!demoMode && relayUrlRef.current) connectRelay(relayUrlRef.current);
+          if (!demoMode && roomEndpointsRef.current.length > 0) connectSavedRoomEndpoints();
+          toast("完整身份备份已恢复（PGP + 抗量子身份锚 + 证书链）", "success");
+        } finally {
+          if (!pgpCommitted) {
+            await pgp.discardLocalPrivateKey(decrypted).catch(() => {});
+          }
+          await pgp.discardPendingPrivateKey(rawKey.privateKey).catch(() => {});
+          await pgp.discardPendingPrivateKey(finalPrivate).catch(() => {});
         }
-        // 原子持久化全部完成后一次性同步提交全局解锁态（绝无半提交或未清理 PGP 泄漏）
-        pgp.commitUnlockedPrivateKey(decrypted);
-        bundlePgpSigRef.current = sigRes;
-        myCertsRef.current = certs;
-        myRevocationsRef.current = revs;
-        setMyCerts(certs);
-        setMyRevocations(revs);
-        sessionEpochRef.current += 1;
-        workspaceEpochRef.current = latestGate.workspaceEpoch || nextEpoch;
-        zeroizeBytes(localDekRef.current);
-        localDekRef.current = deriveLocalDek(validKeyring);
-        pqRef.current = validKeyring;
-        sessionPassRef.current = backupPassphrase;
-        identityRef.current = saved;
-        setIdentity(saved);
-        setGateStatus(latestGate);
-        activateWriteSession();
-        unlockedRef.current = true;
-        setUnlocked(true);
-        broadcastWorkspaceEvent("identity-changed", workspaceEpochRef.current);
-        if (!demoMode && relayUrlRef.current) connectRelay(relayUrlRef.current);
-        if (!demoMode && roomEndpointsRef.current.length > 0) connectSavedRoomEndpoints();
-        toast("完整身份备份已恢复（PGP + 抗量子身份锚 + 证书链）", "success");
       });
     },
     [
@@ -5733,79 +5777,95 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         const effectivePass = finalHasPassphrase ? targetLocalPass : "";
         const pqKeys = await protectKeyring(keyring, effectivePass);
         const decrypted = await pgp.decryptPrivateKeyLocal(id.privateKey, effectivePass);
-        const sigRes = await ensureMyBundlePgpSig(id, keyring, decrypted);
-        const primaryVerifier = effectivePass ? await createPrimaryPassphraseVerifier(effectivePass) : "";
-        if (sessionEpochRef.current !== startEpoch) {
-          throw new Error("导入身份期间会话已被锁定，操作已中止");
-        }
-        let saved: Identity;
-        let nextEpoch = "";
+        let pgpCommitted = false;
         try {
-          const res = await tauri.identityCreateIfEmpty({ ...id, pqKeys });
-          saved = res.identity;
-          nextEpoch = res.workspaceEpoch;
-        } catch (err) {
-          const msg = err instanceof Error ? err.message : String(err);
-          if (/unknown|unsupported|未实现|未知/i.test(msg)) {
-            saved = await tauri.identitySave({ ...id, pqKeys });
-          } else {
-            throw err;
+          const sigRes = await ensureMyBundlePgpSig(id, keyring, decrypted);
+          const primaryVerifier = effectivePass ? await createPrimaryPassphraseVerifier(effectivePass) : "";
+          if (sessionEpochRef.current !== startEpoch) {
+            throw new Error("导入身份期间会话已被锁定，操作已中止");
           }
-        }
-        // NEW-P0-03: 绑定工作区代次写入独立主口令校验证明，防止并发替换工作区时串写
-        if (!nextEpoch) {
-          nextEpoch = (await fetchGateStatus()).workspaceEpoch;
-        }
-        if (nextEpoch) {
+          let saved: Identity;
+          let nextEpoch = "";
           try {
-            await tauri.settingsBatchSetGuarded(
-              [{ key: PRIMARY_PASSPHRASE_VERIFIER_KEY, value: primaryVerifier }],
-              nextEpoch,
-              false,
-            );
-          } catch (batchErr) {
-            const msg = batchErr instanceof Error ? batchErr.message : String(batchErr);
+            const res = await tauri.identityCreateIfEmpty({ ...id, pqKeys });
+            saved = res.identity;
+            nextEpoch = res.workspaceEpoch;
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
             if (/unknown|unsupported|未实现|未知/i.test(msg)) {
-              await tauri.settingsSet(PRIMARY_PASSPHRASE_VERIFIER_KEY, primaryVerifier);
+              saved = await tauri.identitySave({ ...id, pqKeys });
             } else {
-              throw batchErr;
+              throw err;
             }
           }
-        } else {
-          await tauri.settingsSet(PRIMARY_PASSPHRASE_VERIFIER_KEY, primaryVerifier);
-        }
+          // NEW-P0-03: 绑定工作区代次写入独立主口令校验证明，防止并发替换工作区时串写
+          if (!nextEpoch) {
+            nextEpoch = (await fetchGateStatus()).workspaceEpoch;
+          }
+          if (nextEpoch) {
+            try {
+              await tauri.settingsBatchSetGuarded(
+                [{ key: PRIMARY_PASSPHRASE_VERIFIER_KEY, value: primaryVerifier }],
+                nextEpoch,
+                false,
+              );
+            } catch (batchErr) {
+              const msg = batchErr instanceof Error ? batchErr.message : String(batchErr);
+              if (/unknown|unsupported|未实现|未知/i.test(msg)) {
+                await tauri.settingsSet(PRIMARY_PASSPHRASE_VERIFIER_KEY, primaryVerifier);
+              } else {
+                throw batchErr;
+              }
+            }
+          } else {
+            await tauri.settingsSet(PRIMARY_PASSPHRASE_VERIFIER_KEY, primaryVerifier);
+          }
 
-        // NEW-P0-03: 末次异步持久化完成后统一复核会话代次与持久门禁
-        const latestGate = await fetchGateStatus();
-        if (
-          sessionEpochRef.current !== startEpoch ||
-          !latestGate.exists ||
-          (nextEpoch && latestGate.workspaceEpoch !== nextEpoch)
-        ) {
-          pgp.lockIdentity();
-          workspaceEpochRef.current = latestGate.workspaceEpoch;
+          // NEW-P0-03: 末次异步持久化完成后统一复核会话代次与持久门禁
+          const latestGate = await fetchGateStatus();
+          if (
+            sessionEpochRef.current !== startEpoch ||
+            !latestGate.exists ||
+            (nextEpoch && latestGate.workspaceEpoch !== nextEpoch)
+          ) {
+            pgp.lockIdentity();
+            workspaceEpochRef.current = latestGate.workspaceEpoch;
+            setGateStatus(latestGate);
+            throw new Error("导入身份期间会话已锁定或身份状态已变更，操作已中止");
+          }
+
+          await pgp.commitUnlockedPrivateKey(decrypted);
+          pgpCommitted = true;
+          if (sessionEpochRef.current !== startEpoch) {
+            pgp.lockIdentity();
+            throw new Error("导入身份期间会话已锁定，操作已中止");
+          }
+          bundlePgpSigRef.current = sigRes;
+          sessionEpochRef.current += 1;
+          workspaceEpochRef.current = latestGate.workspaceEpoch || nextEpoch;
+          zeroizeBytes(localDekRef.current);
+          localDekRef.current = deriveLocalDek(keyring);
+          pqRef.current = keyring;
+          sessionPassRef.current = effectivePass;
+          identityRef.current = saved;
+          setIdentity(saved);
           setGateStatus(latestGate);
-          throw new Error("导入身份期间会话已锁定或身份状态已变更，操作已中止");
+          activateWriteSession();
+          unlockedRef.current = true;
+          setUnlocked(true);
+          broadcastWorkspaceEvent("identity-changed", workspaceEpochRef.current);
+          if (!demoMode && relayUrlRef.current) connectRelay(relayUrlRef.current);
+          if (!demoMode && roomEndpointsRef.current.length > 0) connectSavedRoomEndpoints();
+          toast("身份已导入（已生成双向绑定抗量子密钥）", "success");
+        } finally {
+          if (!pgpCommitted) {
+            await pgp.discardLocalPrivateKey(decrypted).catch(() => {});
+          }
+          await pgp.discardPendingPrivateKey(imp.privateKey).catch(() => {});
+          if (finalPrivateKey !== imp.privateKey) {
+            await pgp.discardPendingPrivateKey(finalPrivateKey).catch(() => {});
+          }
         }
-
-        pgp.commitUnlockedPrivateKey(decrypted);
-        bundlePgpSigRef.current = sigRes;
-        sessionEpochRef.current += 1;
-        workspaceEpochRef.current = latestGate.workspaceEpoch || nextEpoch;
-        zeroizeBytes(localDekRef.current);
-        localDekRef.current = deriveLocalDek(keyring);
-        pqRef.current = keyring;
-        sessionPassRef.current = effectivePass;
-        identityRef.current = saved;
-        setIdentity(saved);
-        setGateStatus(latestGate);
-        activateWriteSession();
-        unlockedRef.current = true;
-        setUnlocked(true);
-        broadcastWorkspaceEvent("identity-changed", workspaceEpochRef.current);
-        if (!demoMode && relayUrlRef.current) connectRelay(relayUrlRef.current);
-        if (!demoMode && roomEndpointsRef.current.length > 0) connectSavedRoomEndpoints();
-        toast("身份已导入（已生成双向绑定抗量子密钥）", "success");
       });
     },
     [
@@ -5832,6 +5892,11 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
           : undefined;
       lockInternal(false);
       const postLockEpoch = sessionEpochRef.current;
+      const assertResetNotCancelled = () => {
+        if (sessionEpochRef.current !== postLockEpoch) {
+          throw new UnlockCancelledError("重置过程中会话已被锁定，操作已中止");
+        }
+      };
       endpointManagerRef.current = null;
       pendingAddsRef.current.clear();
 
@@ -5885,6 +5950,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         // 忽略
       }
 
+      assertResetNotCancelled();
       wipeVerifierRawRef.current = null;
       const clearedProtection: WipeProtectionStatus = { hasWipePassphrase: false, failedWipeLimit: 0, failedUnlockCount: 0 };
       wipeProtectionRef.current = clearedProtection;
@@ -5900,116 +5966,164 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         passphrase: effectivePass,
         curve: "curve25519",
       });
-      const now = Date.now();
-      const keyring = createKeyring();
-      const pqKeys = await protectKeyring(keyring, effectivePass);
-      const decoyIdentity: Identity = {
-        name: seed.ownerName,
-        email: seed.ownerEmail,
-        publicKey: gen.publicKey,
-        privateKey: gen.privateKey,
-        fingerprint: normalizeFpr(gen.fingerprint),
-        curve: "curve25519",
-        hasPassphrase: true,
-        pqKeys,
-        createdAt: now - 14 * 24 * 3600_000,
-      };
-      const decryptedOwner = await pgp.decryptPrivateKeyLocal(decoyIdentity.privateKey, effectivePass);
-      const sigRes = await ensureMyBundlePgpSig(decoyIdentity, keyring, decryptedOwner);
-      const primaryVerifier = await createPrimaryPassphraseVerifier(effectivePass);
-      const savedIdentity = await tauri.identitySave(decoyIdentity);
-      await tauri.settingsSet(PRIMARY_PASSPHRASE_VERIFIER_KEY, primaryVerifier);
-      const dek = deriveLocalDek(keyring);
+      let decryptedOwner: pgp.LocalPgpKeyHandle | null = null;
+      let ownerCommitted = false;
+      let dek: Uint8Array | null = null;
+      const peerHandlesToCleanup: string[] = [];
+      try {
+        assertResetNotCancelled();
+        const now = Date.now();
+        const keyring = createKeyring();
+        const pqKeys = await protectKeyring(keyring, effectivePass);
+        assertResetNotCancelled();
+        const resetIdentity: Identity = {
+          name: seed.ownerName,
+          email: seed.ownerEmail,
+          publicKey: gen.publicKey,
+          privateKey: gen.privateKey,
+          fingerprint: normalizeFpr(gen.fingerprint),
+          curve: "curve25519",
+          hasPassphrase: true,
+          pqKeys,
+          createdAt: now - 14 * 24 * 3600_000,
+        };
+        decryptedOwner = await pgp.decryptPrivateKeyLocal(resetIdentity.privateKey, effectivePass);
+        assertResetNotCancelled();
+        const sigRes = await ensureMyBundlePgpSig(resetIdentity, keyring, decryptedOwner);
+        assertResetNotCancelled();
+        const primaryVerifier = await createPrimaryPassphraseVerifier(effectivePass);
+        assertResetNotCancelled();
+        dek = deriveLocalDek(keyring);
 
-      // P1-04 & NEW2-P1-02: 为每位日常联系人生成真实 Curve25519 密钥对，出/入站模板消息均生成可验证的真实 PGP 签名密文块，随后丢弃对端临时私钥
-      const peerKeys = await Promise.all(
-        seed.contacts.map((tpl) => pgp.generateIdentity({ name: tpl.name, email: "" })),
-      );
-      for (let i = 0; i < seed.contacts.length; i++) {
-        const tpl = seed.contacts[i];
-        const pk = peerKeys[i];
-        const peerFpr = normalizeFpr(pk.fingerprint);
-        const decryptedPeer = await pgp.decryptPrivateKeyLocal(pk.privateKey, "");
-        const added = await tauri.contactAdd({
-          name: tpl.name,
-          publicKey: pk.publicKey,
-          fingerprint: peerFpr,
-          verified: false,
-          createdAt: now - tpl.createdMinsAgo * 60_000,
-        });
-        for (const m of tpl.messages) {
-          const msgId = randomMsgId();
-          const createdAt = now - m.minsAgo * 60_000;
-          const ct =
-            m.direction === "out"
-              ? await pgp.encryptAndSignWithKey(
-                  pgp.encodePgpContext({
-                    text: m.body,
-                    from: savedIdentity.fingerprint,
-                    msgId,
-                    recipients: [peerFpr],
-                    ts: createdAt,
-                  }),
-                  pk.publicKey,
-                  decryptedOwner,
-                )
-              : await pgp.encryptAndSignWithKey(
-                  pgp.encodePgpContext({
-                    text: m.body,
-                    from: peerFpr,
-                    msgId,
-                    recipients: [savedIdentity.fingerprint],
-                    ts: createdAt,
-                  }),
-                  savedIdentity.publicKey,
-                  decryptedPeer,
-                );
-          const blocks = splitMessage(ct, { chunkSize: DEFAULT_SETTINGS.blockSize, msgId }).map((b) => b.text);
-          await tauri.messageAdd({
-            contactId: added.id,
-            groupId: null,
-            direction: m.direction,
-            body: encryptMessageBody(m.body, dek),
-            msgId,
-            blocks,
-            signatureOk: true,
-            status: m.direction === "out" ? "sent" : "local",
-            senderFpr: m.direction === "out" ? savedIdentity.fingerprint : peerFpr,
-            createdAt,
-          });
+        // R2-P1-01 & A02 & A12: 先在内存中完成全部模板联系人密钥生成与消息加密（零提前落盘），
+        // 每次 await 后复核取消代次，全部就绪后再通过单事务 commitReplacementWorkspaceAtomic 一次性原子落盘！
+        const preparedContacts: ReplacementContactInput[] = [];
+        for (let i = 0; i < seed.contacts.length; i++) {
+          assertResetNotCancelled();
+          const tpl = seed.contacts[i];
+          const pk = await pgp.generateIdentity({ name: tpl.name, email: "" });
+          peerHandlesToCleanup.push(pk.privateKey);
+          assertResetNotCancelled();
+          const peerFpr = normalizeFpr(pk.fingerprint);
+          const decryptedPeer = await pgp.decryptPrivateKeyLocal(pk.privateKey, "");
+          try {
+            assertResetNotCancelled();
+            const preparedMessages: ReplacementMessageInput[] = [];
+            for (const m of tpl.messages) {
+              assertResetNotCancelled();
+              const msgId = randomMsgId();
+              const createdAt = now - m.minsAgo * 60_000;
+              const ct =
+                m.direction === "out"
+                  ? await pgp.encryptAndSignWithKey(
+                      pgp.encodePgpContext({
+                        text: m.body,
+                        from: resetIdentity.fingerprint,
+                        msgId,
+                        recipients: [peerFpr],
+                        ts: createdAt,
+                      }),
+                      pk.publicKey,
+                      decryptedOwner,
+                    )
+                  : await pgp.encryptAndSignWithKey(
+                      pgp.encodePgpContext({
+                        text: m.body,
+                        from: peerFpr,
+                        msgId,
+                        recipients: [resetIdentity.fingerprint],
+                        ts: createdAt,
+                      }),
+                      resetIdentity.publicKey,
+                      decryptedPeer,
+                    );
+              assertResetNotCancelled();
+              const blocks = splitMessage(ct, { chunkSize: DEFAULT_SETTINGS.blockSize, msgId }).map((b) => b.text);
+              preparedMessages.push({
+                direction: m.direction,
+                body: encryptMessageBody(m.body, dek),
+                msgId,
+                blocks,
+                signatureOk: true,
+                status: m.direction === "out" ? "sent" : "local",
+                senderFpr: m.direction === "out" ? resetIdentity.fingerprint : peerFpr,
+                createdAt,
+              });
+            }
+            preparedContacts.push({
+              name: tpl.name,
+              publicKey: pk.publicKey,
+              fingerprint: peerFpr,
+              verified: false,
+              createdAt: now - tpl.createdMinsAgo * 60_000,
+              messages: preparedMessages,
+            });
+          } finally {
+            await pgp.discardLocalPrivateKey(decryptedPeer).catch(() => {});
+            await pgp.discardPendingPrivateKey(pk.privateKey).catch(() => {});
+          }
+        }
+
+        // 单事务原子提交新身份 + 主口令验证器 + 全部联系人与消息（任一环节失败或提前取消均留下 0 行）
+        assertResetNotCancelled();
+        const committedWorkspace = await tauri.commitReplacementWorkspaceAtomic(
+          resetIdentity,
+          [{ key: PRIMARY_PASSPHRASE_VERIFIER_KEY, value: primaryVerifier }],
+          preparedContacts,
+          "__EMPTY__",
+        );
+        const savedIdentity = committedWorkspace.identity;
+        assertResetNotCancelled();
+        const gate = await fetchGateStatus();
+        assertResetNotCancelled();
+        const prep = await prepareUnlockedWorkspace(dek, gate.workspaceEpoch, postLockEpoch, assertResetNotCancelled);
+        assertResetNotCancelled();
+        const latestGate = await fetchGateStatus();
+        // NEW-P0-03: 末次异步持久化完成后统一复核会话代次与持久门禁
+        if (
+          sessionEpochRef.current !== postLockEpoch ||
+          !latestGate.exists ||
+          (gate.workspaceEpoch && latestGate.workspaceEpoch !== gate.workspaceEpoch)
+        ) {
+          pgp.lockIdentity();
+          workspaceEpochRef.current = latestGate.workspaceEpoch;
+          setGateStatus(latestGate);
+          return;
+        }
+        await pgp.commitUnlockedPrivateKey(decryptedOwner);
+        ownerCommitted = true;
+        if (sessionEpochRef.current !== postLockEpoch) {
+          pgp.lockIdentity();
+          return;
+        }
+        bundlePgpSigRef.current = sigRes;
+        zeroizeBytes(localDekRef.current);
+        localDekRef.current = dek;
+        const activeDek = dek;
+        dek = null;
+        workspaceEpochRef.current = latestGate.workspaceEpoch;
+        pqRef.current = keyring;
+        sessionPassRef.current = effectivePass;
+        identityRef.current = savedIdentity;
+        setIdentity(savedIdentity);
+        setGateStatus(latestGate);
+        const writeToken = activateWriteSession();
+        unlockedRef.current = true;
+        setUnlocked(true);
+        commitPreparedWorkspace(prep, postLockEpoch, activeDek, writeToken);
+        broadcastWorkspaceEvent("identity-changed", latestGate.workspaceEpoch);
+      } finally {
+        if (dek) {
+          zeroizeBytes(dek);
+        }
+        if (!ownerCommitted && decryptedOwner) {
+          await pgp.discardLocalPrivateKey(decryptedOwner).catch(() => {});
+        }
+        await pgp.discardPendingPrivateKey(gen.privateKey).catch(() => {});
+        for (const h of peerHandlesToCleanup) {
+          await pgp.discardPendingPrivateKey(h).catch(() => {});
         }
       }
-
-      const gate = await fetchGateStatus();
-      const prep = await prepareUnlockedWorkspace(dek, gate.workspaceEpoch, postLockEpoch);
-      const latestGate = await fetchGateStatus();
-      // NEW-P0-03: 末次异步持久化完成后统一复核会话代次与持久门禁
-      if (
-        sessionEpochRef.current !== postLockEpoch ||
-        !latestGate.exists ||
-        (gate.workspaceEpoch && latestGate.workspaceEpoch !== gate.workspaceEpoch)
-      ) {
-        zeroizeBytes(dek);
-        pgp.lockIdentity();
-        workspaceEpochRef.current = latestGate.workspaceEpoch;
-        setGateStatus(latestGate);
-        return;
-      }
-      pgp.commitUnlockedPrivateKey(decryptedOwner);
-      bundlePgpSigRef.current = sigRes;
-      zeroizeBytes(localDekRef.current);
-      localDekRef.current = dek;
-      workspaceEpochRef.current = latestGate.workspaceEpoch;
-      pqRef.current = keyring;
-      sessionPassRef.current = effectivePass;
-      identityRef.current = savedIdentity;
-      setIdentity(savedIdentity);
-      setGateStatus(latestGate);
-      const writeToken = activateWriteSession();
-      unlockedRef.current = true;
-      setUnlocked(true);
-      commitPreparedWorkspace(prep, postLockEpoch, dek, writeToken);
-      broadcastWorkspaceEvent("identity-changed", latestGate.workspaceEpoch);
     },
     [
       activateWriteSession,
@@ -6027,6 +6141,11 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
     async (passphrase: string) => {
       return withIdentityLock(async () => {
         const startEpoch = sessionEpochRef.current;
+        const assertUnlockNotCancelled = () => {
+          if (sessionEpochRef.current !== startEpoch) {
+            throw new UnlockCancelledError("解锁过程中会话已被锁定，操作已中止");
+          }
+        };
         // P0-08 & P1-01 & P0-01: 每次解锁直接从存储重新读取权威身份、门禁、独立主口令证明与保护配置
         const [gate, current, freshWipeRaw, freshLimitRaw, freshPrimaryRaw] = await Promise.all([
           fetchGateStatus(),
@@ -6035,6 +6154,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
           tauri.settingsGet(FAILED_WIPE_LIMIT_KEY),
           tauri.settingsGet(PRIMARY_PASSPHRASE_VERIFIER_KEY),
         ]);
+        assertUnlockNotCancelled();
         workspaceEpochRef.current = gate.workspaceEpoch;
         setGateStatus(gate);
         wipeVerifierRawRef.current = freshWipeRaw;
@@ -6057,12 +6177,14 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         const primaryInspection = inspectWipeVerifier(freshPrimaryRaw);
         if (freshWipeRaw) {
           const wipeOutcome = await verifyWipePassphraseDetailed(passphrase, freshWipeRaw);
+          assertUnlockNotCancelled();
           if (wipeOutcome.status === "corrupted") {
             wipeVerifierCorrupted = true;
           } else if (wipeOutcome.status === "match") {
             let alsoValidPrimary = false;
             let primaryUncertainOrCorrupted = false;
             const primaryOutcome = await verifyPrimaryPassphraseDetailed(passphrase, freshPrimaryRaw);
+            assertUnlockNotCancelled();
             if (primaryOutcome.status === "match") {
               alsoValidPrimary = true;
             } else {
@@ -6071,17 +6193,21 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
               }
               try {
                 await pgp.verifyPassphraseLocal(current.privateKey, passphrase);
+                assertUnlockNotCancelled();
                 alsoValidPrimary = true;
                 primaryUncertainOrCorrupted = false;
               } catch (priErr) {
+                assertUnlockNotCancelled();
                 if (!pgp.isPassphraseMismatchError(priErr)) {
                   primaryUncertainOrCorrupted = true;
                 } else if (current.pqKeys) {
                   try {
                     await unprotectKeyring(current.pqKeys, passphrase);
+                    assertUnlockNotCancelled();
                     alsoValidPrimary = true;
                     primaryUncertainOrCorrupted = false;
                   } catch (pqErr) {
+                    assertUnlockNotCancelled();
                     if (!(pqErr instanceof KeyringPassphraseError)) {
                       primaryUncertainOrCorrupted = true;
                     }
@@ -6089,14 +6215,15 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                 }
               }
             }
+            assertUnlockNotCancelled();
             if (!alsoValidPrimary && !primaryUncertainOrCorrupted && primaryOutcome.status !== "mismatch" && !current.pqKeys) {
-              // P0-01 & P0-03: 缺少独立主口令锚点与 PQ 密钥环时，无法排除 PGP 私钥位翻转导致主口令校验误报不匹配，保守中止抹除
               primaryUncertainOrCorrupted = true;
             }
             if (primaryUncertainOrCorrupted) {
-              throw new pgp.KeyringCorruptedError("主私钥或独立主口令校验记录异常，无法核验口令冲突，已中止自动抹除");
+              throw new pgp.KeyringCorruptedError("主私钥或独立主口令校验记录异常，无法核验口令冲突，已中止自动重置");
             }
             if (!alsoValidPrimary) {
+              assertUnlockNotCancelled();
               await executeSecureWipeAndResetInternal(
                 passphrase,
                 gate.workspaceEpoch || undefined,
@@ -6111,43 +6238,53 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         // 2. 第一阶段仅校验 PGP 主口令（纯局部对象，绝不提前写入全局解锁态）
         let decryptedPgp;
         try {
+          assertUnlockNotCancelled();
           decryptedPgp = await pgp.decryptPrivateKeyLocal(current.privateKey, passphrase);
+          assertUnlockNotCancelled();
         } catch (e) {
-          // P0-01 & P1-01: OpenPGP.js 对受损/位翻转私钥包校验失败也会报 Incorrect key passphrase；
-          // 必须先用独立主口令证明及 PQ 密钥环交叉复核——任一证明通过即判为私钥损坏，若证明记录本身受损/不可判定亦必须暂停计数与抹除！
+          // A01: 解锁等待期间若已被锁定或重载，严禁解释口令不匹配、严禁递增失败计数、严禁触发重置！
+          if (pgp.isStaleUnlockSessionError(e) || e instanceof UnlockCancelledError || sessionEpochRef.current !== startEpoch) {
+            throw new UnlockCancelledError("解锁过程中会话已被锁定，操作已中止");
+          }
+          // P0-01 & P1-01: 受损私钥包校验失败也会报口令不匹配；先以独立主口令证明及 PQ 密钥环交叉复核
           if (pgp.isPassphraseMismatchError(e)) {
             const primaryOutcome = await verifyPrimaryPassphraseDetailed(passphrase, freshPrimaryRaw);
+            assertUnlockNotCancelled();
             const provedByPrimary = primaryOutcome.status === "match";
             let provedByPq = false;
             let pqCorrupted = false;
             if (!provedByPrimary && current.pqKeys) {
               try {
                 await unprotectKeyring(current.pqKeys, passphrase);
+                assertUnlockNotCancelled();
                 provedByPq = true;
               } catch (pqErr) {
+                assertUnlockNotCancelled();
                 if (!(pqErr instanceof KeyringPassphraseError)) {
                   pqCorrupted = true;
                 }
               }
             }
+            assertUnlockNotCancelled();
             if (provedByPrimary || provedByPq) {
               throw new pgp.KeyringCorruptedError(
-                "主口令校验通过，但本地 PGP 私钥数据已损坏，无法解密（未计入输错次数，也未触发自动抹除）",
+                "主口令校验通过，但本地 PGP 私钥数据已损坏，无法解密（未计入输错次数，也未触发自动重置）",
               );
             }
             if (primaryOutcome.status === "corrupted" || pqCorrupted) {
               throw new pgp.KeyringCorruptedError(
-                "独立主口令校验记录或抗量子密钥环已损坏，无法区分口令错误与数据损坏，已暂停输错计数与自动抹除",
+                "独立主口令校验记录或抗量子密钥环已损坏，无法区分口令错误与数据损坏，已暂停输错计数与自动重置",
               );
             }
           }
+          assertUnlockNotCancelled();
           if (pgp.isPassphraseMismatchError(e) && activeLimit > 0) {
-            // P0-01: 若旧版/异常库既无有效独立主口令校验证明又无 PQ 密钥环，无法区分口令输错与 PGP 私钥位翻转损坏，保守拒绝破坏性计数与自动抹除
             if (primaryInspection.state !== "valid" && !current.pqKeys) {
               throw new pgp.PassphraseMismatchError(
-                "口令校验未通过（当前身份缺少独立主口令校验锚点，为防私钥损坏误抹已暂停自动计数）",
+                "口令校验未通过（当前身份缺少独立主口令校验锚点，为防私钥损坏误判已暂停自动计数）",
               );
             }
+            assertUnlockNotCancelled();
             let count = 0;
             let reachedLimit = false;
             let incEpoch = gate.workspaceEpoch;
@@ -6157,9 +6294,11 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
               reachedLimit = inc.reachedLimit;
               if (inc.workspaceEpoch) incEpoch = inc.workspaceEpoch;
             } catch (incErr) {
+              assertUnlockNotCancelled();
               const msg = incErr instanceof Error ? incErr.message : String(incErr);
               if (/unknown|unsupported|未实现|未知/i.test(msg)) {
                 const rawCur = await tauri.settingsGet(FAILED_UNLOCK_COUNT_KEY);
+                assertUnlockNotCancelled();
                 count = parseFailedUnlockCount(rawCur) + 1;
                 await tauri.settingsSet(FAILED_UNLOCK_COUNT_KEY, String(count));
                 reachedLimit = count >= activeLimit;
@@ -6167,6 +6306,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                 throw new Error(`口令不正确，且写入安全计数失败：${msg}`);
               }
             }
+            assertUnlockNotCancelled();
             const nextProt: WipeProtectionStatus = {
               hasWipePassphrase: !!parseWipeVerifier(freshWipeRaw),
               failedWipeLimit: activeLimit,
@@ -6175,6 +6315,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
             wipeProtectionRef.current = nextProt;
             setWipeProtection(nextProt);
             if (reachedLimit) {
+              assertUnlockNotCancelled();
               await executeSecureWipeAndResetInternal(
                 passphrase,
                 incEpoch || undefined,
@@ -6183,21 +6324,17 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
               return;
             }
             const remaining = activeLimit - count;
-            throw new pgp.PassphraseMismatchError(`口令不正确（再输错 ${remaining} 次将自动抹除本机全部数据）`);
+            throw new pgp.PassphraseMismatchError(`口令不正确（再输错 ${remaining} 次将自动清理本机全部数据）`);
           }
           throw e;
         }
 
         // 3. 第二阶段：PGP 主口令已通过。全部准备工作在局部对象完成，每次 await 后与任何持久化写入前均复核会话代次（NEW-P0-03, P0-01, P0-08, P1-02, NEW-P2-01, R3-P2-01）
-        const assertUnlockNotCancelled = () => {
-          if (sessionEpochRef.current !== startEpoch) {
-            throw new UnlockCancelledError("解锁过程中会话已被锁定，操作已中止");
-          }
-        };
         let nextKeyring: PqKeyring;
         let activeId = current;
         let expectedWsEpoch = gate.workspaceEpoch;
         let dek: Uint8Array | null = null;
+        let pgpCommitted = false;
         try {
           assertUnlockNotCancelled();
           if (current.pqKeys) {
@@ -6275,7 +6412,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
 
           const latestGate = await fetchGateStatus();
 
-          // NEW-P0-03 & P0-08: 最后一个 await 返回后的最终同步门禁检查——确认既未被锁定，身份与持久代次也未变化！
+          // NEW-P0-03 & P0-08: 最后一个 await 返回后的最终门禁检查——确认既未被锁定，身份与持久代次也未变化！
           if (
             sessionEpochRef.current !== startEpoch ||
             !latestGate.exists ||
@@ -6284,8 +6421,13 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
             throw new Error("解锁过程中会话已被锁定或身份代次已变更，操作已中止");
           }
 
-          // 单 tick 同步提交全部内存密钥引用、门禁与业务状态（零中间不一致窗口）
-          pgp.commitUnlockedPrivateKey(decryptedPgp);
+          // 提交 Rust/内存解锁私钥句柄并在 await 返回后再次复核会话代次
+          await pgp.commitUnlockedPrivateKey(decryptedPgp);
+          pgpCommitted = true;
+          if (sessionEpochRef.current !== startEpoch) {
+            pgp.lockIdentity();
+            throw new UnlockCancelledError("解锁过程中会话已被锁定，操作已中止");
+          }
           bundlePgpSigRef.current = sigRes;
           workspaceEpochRef.current = latestGate.workspaceEpoch;
           setGateStatus(latestGate);
@@ -6333,6 +6475,10 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
           throw new Error(
             `主口令已通过，但本地密钥环或工作区加载失败（未计入输错次数）：${postErr instanceof Error ? postErr.message : String(postErr)}`,
           );
+        } finally {
+          if (!pgpCommitted) {
+            await pgp.discardLocalPrivateKey(decryptedPgp).catch(() => {});
+          }
         }
       });
     },
@@ -6377,122 +6523,140 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         await pgp.verifyPassphraseLocal(current.privateKey, oldPass);
         const armored = await pgp.changePassphrase(current.privateKey, oldPass, newPass);
         const newDecrypted = await pgp.decryptPrivateKeyLocal(armored, newPass);
-        const pqKeys = snapPq ? await protectKeyring(snapPq, newPass) : current.pqKeys ?? null;
-        const nextPrimaryVerifier = newPass ? await createPrimaryPassphraseVerifier(newPass) : "";
-
-        // 写库前最后复查会话代次与数据库备用口令（P0-02, P0-03）
-        if (sessionEpochRef.current !== startEpoch || !unlockedRef.current) {
-          throw new Error("会话在修改口令期间已被锁定，本次更改已安全中止");
-        }
-        const recheckWipe = await tauri.settingsGet(WIPE_VERIFIER_KEY);
-        if (newPass && recheckWipe && (await verifyWipePassphrase(newPass, recheckWipe))) {
-          throw new Error("新访问口令不能与备用抹除口令相同");
-        }
-
-        const updated: Identity = { ...current, privateKey: armored, hasPassphrase: !!newPass, pqKeys };
-        let saved: Identity;
-        let nextEpoch = snapWorkspaceEpoch;
+        let newCommitted = false;
         try {
-          const guarded = await tauri.identityUpdateGuarded(updated, snapWorkspaceEpoch);
-          saved = guarded.identity;
-          nextEpoch = guarded.workspaceEpoch;
-        } catch (err) {
-          const msg = err instanceof Error ? err.message : String(err);
-          if (/unknown|unsupported|未实现|未知/i.test(msg)) {
-            saved = await tauri.identitySave(updated);
-          } else {
-            throw err;
+          const pqKeys = snapPq ? await protectKeyring(snapPq, newPass) : current.pqKeys ?? null;
+          const nextPrimaryVerifier = newPass ? await createPrimaryPassphraseVerifier(newPass) : "";
+
+          // 写库前最后复查会话代次与数据库备用口令（P0-02, P0-03）
+          if (sessionEpochRef.current !== startEpoch || !unlockedRef.current) {
+            throw new Error("会话在修改口令期间已被锁定，本次更改已安全中止");
           }
-        }
+          const recheckWipe = await tauri.settingsGet(WIPE_VERIFIER_KEY);
+          if (newPass && recheckWipe && (await verifyWipePassphrase(newPass, recheckWipe))) {
+            throw new Error("新访问口令不能与备用口令相同");
+          }
+          // A12: recheckWipe 与 KDF 异步等待后、真正写库前再次复核会话锁定代次
+          if (sessionEpochRef.current !== startEpoch || !unlockedRef.current) {
+            throw new Error("会话在修改口令期间已被锁定，本次更改已安全中止");
+          }
 
-        // P0-01 & P0-03: 同步更新独立主口令校验证明（及移除口令时清空保护配置），绝不吞掉代次冲突错误
-        const postEntries: Array<{ key: string; value: string }> = [
-          { key: PRIMARY_PASSPHRASE_VERIFIER_KEY, value: nextPrimaryVerifier },
-        ];
-        if (!newPass) {
-          postEntries.push(
-            { key: WIPE_VERIFIER_KEY, value: "" },
-            { key: FAILED_WIPE_LIMIT_KEY, value: "0" },
-            { key: FAILED_UNLOCK_COUNT_KEY, value: "0" },
-          );
-        }
-        // P0-01 & P0-02 & P0-03 & NEW5-P1-02: identityUpdateGuarded 已提交新口令后，
-        // 后续任意配置持久化路径（含兼容降级路径）或最终门禁重读（fetchGateStatus）失败，
-        // 一律强制锁定 Store 与 PGP 并尝试刷新门禁快照，绝不残留过时解锁态！
-        let latestGate: IdentityGateStatus;
-        try {
+          const updated: Identity = { ...current, privateKey: armored, hasPassphrase: !!newPass, pqKeys };
+          let saved: Identity;
+          let nextEpoch = snapWorkspaceEpoch;
           try {
-            const batch = await tauri.settingsBatchSetGuarded(postEntries, nextEpoch, false);
-            nextEpoch = batch.workspaceEpoch;
-          } catch (batchErr) {
-            const msg = batchErr instanceof Error ? batchErr.message : String(batchErr);
+            const guarded = await tauri.identityUpdateGuarded(updated, snapWorkspaceEpoch);
+            saved = guarded.identity;
+            nextEpoch = guarded.workspaceEpoch;
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
             if (/unknown|unsupported|未实现|未知/i.test(msg)) {
-              for (const entry of postEntries) {
-                await tauri.settingsSet(entry.key, entry.value);
-              }
+              saved = await tauri.identitySave(updated);
             } else {
-              throw batchErr;
+              throw err;
             }
           }
-          // P0-02 & NEW-P0-03 & NEW5-P1-02: 写库返回后必须重读持久门禁，防跨窗口清空或本窗锁定后重新挂回旧私钥；此步失败亦必须锁定
-          latestGate = await fetchGateStatus();
-        } catch (postSyncErr) {
-          lockInternal(false);
-          const fallbackGate = await fetchGateStatus().catch(() => null);
-          if (fallbackGate) {
-            workspaceEpochRef.current = fallbackGate.workspaceEpoch;
-            setGateStatus(fallbackGate);
-          } else {
-            workspaceEpochRef.current = nextEpoch || "";
-            setGateStatus((prev) => ({
-              exists: prev.exists,
-              hasPassphrase: !!newPass,
-              workspaceEpoch: nextEpoch || prev.workspaceEpoch,
-            }));
+
+          // P0-01 & P0-03: 同步更新独立主口令校验证明（及移除口令时清空保护配置），绝不吞掉代次冲突错误
+          const postEntries: Array<{ key: string; value: string }> = [
+            { key: PRIMARY_PASSPHRASE_VERIFIER_KEY, value: nextPrimaryVerifier },
+          ];
+          if (!newPass) {
+            postEntries.push(
+              { key: WIPE_VERIFIER_KEY, value: "" },
+              { key: FAILED_WIPE_LIMIT_KEY, value: "0" },
+              { key: FAILED_UNLOCK_COUNT_KEY, value: "0" },
+            );
           }
-          throw postSyncErr;
-        }
-        if (!latestGate.exists) {
-          lockInternal(false);
-          workspaceEpochRef.current = latestGate.workspaceEpoch;
-          setGateStatus(latestGate);
-          throw new Error("身份已在其他窗口被清理，修改口令已中止");
-        }
-        if (
-          sessionEpochRef.current !== startEpoch ||
-          !unlockedRef.current ||
-          (nextEpoch && latestGate.workspaceEpoch !== nextEpoch)
-        ) {
-          if (sessionEpochRef.current === startEpoch && unlockedRef.current) {
+          // P0-01 & P0-02 & P0-03 & NEW5-P1-02: identityUpdateGuarded 已提交新口令后，
+          // 后续任意配置持久化路径（含兼容降级路径）或最终门禁重读（fetchGateStatus）失败，
+          // 一律强制锁定 Store 与 PGP 并尝试刷新门禁快照，绝不残留过时解锁态！
+          let latestGate: IdentityGateStatus;
+          try {
+            try {
+              const batch = await tauri.settingsBatchSetGuarded(postEntries, nextEpoch, false);
+              nextEpoch = batch.workspaceEpoch;
+            } catch (batchErr) {
+              const msg = batchErr instanceof Error ? batchErr.message : String(batchErr);
+              if (/unknown|unsupported|未实现|未知/i.test(msg)) {
+                for (const entry of postEntries) {
+                  await tauri.settingsSet(entry.key, entry.value);
+                }
+              } else {
+                throw batchErr;
+              }
+            }
+            // P0-02 & NEW-P0-03 & NEW5-P1-02: 写库返回后必须重读持久门禁，防跨窗口清空或本窗锁定后重新挂回旧私钥；此步失败亦必须锁定
+            latestGate = await fetchGateStatus();
+          } catch (postSyncErr) {
             lockInternal(false);
-          } else {
-            pgp.lockIdentity();
+            const fallbackGate = await fetchGateStatus().catch(() => null);
+            if (fallbackGate) {
+              workspaceEpochRef.current = fallbackGate.workspaceEpoch;
+              setGateStatus(fallbackGate);
+            } else {
+              workspaceEpochRef.current = nextEpoch || "";
+              setGateStatus((prev) => ({
+                exists: prev.exists,
+                hasPassphrase: !!newPass,
+                workspaceEpoch: nextEpoch || prev.workspaceEpoch,
+              }));
+            }
+            throw postSyncErr;
           }
-          workspaceEpochRef.current = latestGate.workspaceEpoch;
+          if (!latestGate.exists) {
+            lockInternal(false);
+            workspaceEpochRef.current = latestGate.workspaceEpoch;
+            setGateStatus(latestGate);
+            throw new Error("身份已在其他窗口被清理，修改口令已中止");
+          }
+          if (
+            sessionEpochRef.current !== startEpoch ||
+            !unlockedRef.current ||
+            (nextEpoch && latestGate.workspaceEpoch !== nextEpoch)
+          ) {
+            if (sessionEpochRef.current === startEpoch && unlockedRef.current) {
+              lockInternal(false);
+            } else {
+              pgp.lockIdentity();
+            }
+            workspaceEpochRef.current = latestGate.workspaceEpoch;
+            setGateStatus(latestGate);
+            broadcastWorkspaceEvent("identity-changed", latestGate.workspaceEpoch);
+            return;
+          }
+
+          await pgp.commitUnlockedPrivateKey(newDecrypted);
+          newCommitted = true;
+          if (sessionEpochRef.current !== startEpoch || !unlockedRef.current) {
+            pgp.lockIdentity();
+            return;
+          }
+
+          if (!newPass) {
+            wipeVerifierRawRef.current = null;
+            const next: WipeProtectionStatus = {
+              hasWipePassphrase: false,
+              failedWipeLimit: 0,
+              failedUnlockCount: 0,
+            };
+            wipeProtectionRef.current = next;
+            setWipeProtection(next);
+          }
+
+          workspaceEpochRef.current = latestGate.workspaceEpoch || nextEpoch;
+          identityRef.current = saved;
+          setIdentity(saved);
           setGateStatus(latestGate);
-          broadcastWorkspaceEvent("identity-changed", latestGate.workspaceEpoch);
-          return;
+          sessionPassRef.current = newPass;
+          broadcastWorkspaceEvent("identity-changed", workspaceEpochRef.current);
+          toast(newPass ? "访问口令已更新" : "已移除口令", "success");
+        } finally {
+          if (!newCommitted) {
+            await pgp.discardLocalPrivateKey(newDecrypted).catch(() => {});
+          }
+          await pgp.discardPendingPrivateKey(armored).catch(() => {});
         }
-
-        if (!newPass) {
-          wipeVerifierRawRef.current = null;
-          const next: WipeProtectionStatus = {
-            hasWipePassphrase: false,
-            failedWipeLimit: 0,
-            failedUnlockCount: 0,
-          };
-          wipeProtectionRef.current = next;
-          setWipeProtection(next);
-        }
-
-        pgp.commitUnlockedPrivateKey(newDecrypted);
-        workspaceEpochRef.current = latestGate.workspaceEpoch || nextEpoch;
-        identityRef.current = saved;
-        setIdentity(saved);
-        setGateStatus(latestGate);
-        sessionPassRef.current = newPass;
-        broadcastWorkspaceEvent("identity-changed", workspaceEpochRef.current);
-        toast(newPass ? "访问口令已更新" : "已移除口令", "success");
       });
     },
     [broadcastWorkspaceEvent, fetchGateStatus, lockInternal, toast, withIdentityLock],

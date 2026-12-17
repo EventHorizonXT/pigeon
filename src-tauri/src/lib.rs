@@ -2,19 +2,284 @@ mod db;
 
 use db::{
     AttachmentChunkResult, AttachmentInfo, AttachmentVerifiedMeta, Db, FailedUnlockResult,
-    IdentityGateStatus, IdentityGuardResult, PartialMessage, PersistedFileTransfer, SettingEntry,
-    SettingsGuardResult,
+    IdentityGateStatus, IdentityGuardResult, PartialMessage, PersistedFileTransfer,
+    ReplacementContactInput, SettingEntry, SettingsGuardResult,
 };
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use tauri::Manager;
 use tauri_plugin_fs::{FilePath, FsExt, OpenOptions as FsOpenOptions};
 use zeroize::Zeroizing;
 
 struct AppDataDir(PathBuf);
+
+const NATIVE_SEALED_KEY_PREFIX: &str = "__PIGEON_NATIVE_SEALED_V1__:";
+const NATIVE_SEAL_AAD: &[u8] = b"pigeon/native-vault-seal/v1";
+static VAULT_SEAL_LOCK: Mutex<()> = Mutex::new(());
+
+fn vault_seal_key_path(app_dir: &Path) -> PathBuf {
+    app_dir.join(db::VAULT_SEAL_KEY_FILE)
+}
+
+fn load_vault_seal_key(app_dir: &Path) -> Result<Option<Zeroizing<[u8; 32]>>, String> {
+    let path = vault_seal_key_path(app_dir);
+    let meta = match std::fs::symlink_metadata(&path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("检查本地封装密钥元信息失败: {e}")),
+    };
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err("本地封装密钥路径类型非法（禁止符号链接或目录）".into());
+    }
+    let bytes = Zeroizing::new(
+        std::fs::read(&path).map_err(|e| format!("读取本地封装密钥失败: {e}"))?,
+    );
+    if bytes.len() != 32 {
+        return Err("本地封装密钥长度损坏".into());
+    }
+    let mut key = Zeroizing::new([0u8; 32]);
+    key.copy_from_slice(&bytes);
+    Ok(Some(key))
+}
+
+fn load_or_create_vault_seal_key(app_dir: &Path) -> Result<Zeroizing<[u8; 32]>, String> {
+    let _guard = VAULT_SEAL_LOCK
+        .lock()
+        .map_err(|_| "本地封装密钥互斥锁异常".to_string())?;
+    if let Some(existing) = load_vault_seal_key(app_dir)? {
+        return Ok(existing);
+    }
+    let key = pigeon_core::pq::random_array::<32>().map_err(|e| e.to_string())?;
+    let dest = vault_seal_key_path(app_dir);
+    let temp = db::make_atomic_temp_path(&dest)?;
+    let write_res = (|| -> Result<(), String> {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts
+            .open(&temp)
+            .map_err(|e| format!("创建临时本地封装密钥文件失败: {e}"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o600))
+                .map_err(|e| format!("设置本地封装密钥仅属主权限失败: {e}"))?;
+        }
+        file.write_all(key.as_slice())
+            .map_err(|e| format!("写入本地封装密钥失败: {e}"))?;
+        file.sync_all()
+            .map_err(|e| format!("同步本地封装密钥失败: {e}"))?;
+        db::commit_atomic_temp(&temp, &dest)?;
+        Ok(())
+    })();
+    if write_res.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    write_res?;
+    Ok(key)
+}
+
+/// Seal stored native private key armor with the per-install XChaCha20-Poly1305 `.vault_seal.key`
+/// (applies to both passphrase-protected and unprotected native keys so on-disk DB tampering fails
+/// AEAD authentication cleanly as corruption, while `unseal_stored_private_key` retains full
+/// backward compatibility reading legacy v26.12.17 raw/protected armor).
+fn seal_private_key_for_storage(app_dir: &Path, raw_armor: &str) -> Result<String, String> {
+    if raw_armor.starts_with(NATIVE_SEALED_KEY_PREFIX) {
+        return Ok(raw_armor.to_string());
+    }
+    let seal_key = load_or_create_vault_seal_key(app_dir)?;
+    let nonce = pigeon_core::pq::random_array::<24>().map_err(|e| e.to_string())?;
+    let ct = pigeon_core::pq::aead_encrypt(
+        seal_key.as_slice(),
+        nonce.as_slice(),
+        raw_armor.as_bytes(),
+        Some(NATIVE_SEAL_AAD),
+    )
+    .map_err(|e| format!("本地封装私钥失败: {e}"))?;
+    let mut payload = Zeroizing::new(Vec::with_capacity(24 + ct.len()));
+    payload.extend_from_slice(nonce.as_slice());
+    payload.extend_from_slice(&ct);
+    Ok(format!(
+        "{NATIVE_SEALED_KEY_PREFIX}{}",
+        pigeon_core::pgp::encode_b64(&payload)
+    ))
+}
+
+/// Distinguishes authenticated ciphertext/record corruption (when `.vault_seal.key` is present
+/// and valid 32 bytes, but the stored `__PIGEON_NATIVE_SEALED_V1__:` record fails decoding or AEAD
+/// verification) from missing/corrupt seal key, DB/IO faults, or session authorization failures (`R3-P2-01`).
+enum StoredKeyError {
+    AuthenticatedCorruption(String),
+    Fatal(String),
+}
+
+impl StoredKeyError {
+    fn into_fatal_string(self) -> String {
+        match self {
+            Self::AuthenticatedCorruption(msg) | Self::Fatal(msg) => msg,
+        }
+    }
+}
+
+fn unseal_stored_private_key(
+    app_dir: &Path,
+    stored: &str,
+) -> Result<Zeroizing<String>, StoredKeyError> {
+    let Some(b64_part) = stored.strip_prefix(NATIVE_SEALED_KEY_PREFIX) else {
+        // Backward-compatible read of v26.12.17 raw/passphrase-protected PGP armor
+        return Ok(Zeroizing::new(stored.to_string()));
+    };
+    // Validate `.vault_seal.key` FIRST so missing/short/unreadable seal keys remain Fatal IPC errors,
+    // cleanly separated from authenticated corruption of the sealed DB record (`R3-P2-01`).
+    let seal_key = {
+        let _guard = VAULT_SEAL_LOCK
+            .lock()
+            .map_err(|_| StoredKeyError::Fatal("本地封装密钥互斥锁异常".to_string()))?;
+        load_vault_seal_key(app_dir)
+            .map_err(StoredKeyError::Fatal)?
+            .ok_or_else(|| {
+                StoredKeyError::Fatal("缺少本地封装密钥，无法解封本地私钥".to_string())
+            })?
+    };
+    let payload = Zeroizing::new(
+        pigeon_core::pgp::decode_strict_b64_bounded(
+            b64_part,
+            "sealed private key",
+            pigeon_core::pgp::MAX_PGP_ARMOR_BYTES + 24 + 16,
+        )
+        .map_err(|e| StoredKeyError::AuthenticatedCorruption(format!("解码本地封装私钥失败: {e}")))?,
+    );
+    if payload.len() < 24 + 16 {
+        return Err(StoredKeyError::AuthenticatedCorruption(
+            "本地封装私钥数据截断或损坏".into(),
+        ));
+    }
+    let mut nonce = [0u8; 24];
+    nonce.copy_from_slice(&payload[..24]);
+    let plain = Zeroizing::new(
+        pigeon_core::pq::aead_decrypt(
+            seal_key.as_slice(),
+            &nonce,
+            &payload[24..],
+            Some(NATIVE_SEAL_AAD),
+        )
+        .map_err(|_| {
+            StoredKeyError::AuthenticatedCorruption("本地封装私钥认证失败或已损坏".to_string())
+        })?,
+    );
+    let text = String::from_utf8(plain.to_vec()).map_err(|_| {
+        StoredKeyError::AuthenticatedCorruption("本地封装私钥 UTF-8 解码失败".to_string())
+    })?;
+    Ok(Zeroizing::new(text))
+}
+
+fn redact_identity_for_ipc(mut id: db::Identity) -> db::Identity {
+    // R2-P2-04: Explicitly zeroize the replaced field buffer before returning the sentinel over IPC.
+    let _old = Zeroizing::new(std::mem::take(&mut id.private_key));
+    id.private_key = pigeon_core::pgp::STORED_KEY_SENTINEL.to_string();
+    id
+}
+
+fn prepare_identity_for_storage(
+    conn: &rusqlite::Connection,
+    app_dir: &Path,
+    sessions: &PgpSessions,
+    mut identity: db::Identity,
+    expected_renderer_id: Option<&str>,
+    expected_lock_gen: Option<u64>,
+) -> Result<db::Identity, String> {
+    let incoming = Zeroizing::new(std::mem::take(&mut identity.private_key));
+    if incoming.as_str() == pigeon_core::pgp::STORED_KEY_SENTINEL {
+        let existing = db::identity_get(conn)?
+            .ok_or_else(|| "本地不存在已保存的身份私钥，无法保留占位引用".to_string())?;
+        identity.private_key = existing.private_key;
+        return Ok(identity);
+    }
+    let resolved = if incoming.starts_with(pigeon_core::pgp::PENDING_KEY_HANDLE_PREFIX) {
+        sessions
+            .0
+            .resolve_pending_key_for_active_renderer(
+                &incoming,
+                expected_renderer_id,
+                expected_lock_gen,
+            )
+            .map_err(|e| e.to_string())?
+    } else {
+        incoming
+    };
+    identity.private_key = seal_private_key_for_storage(app_dir, &resolved)?;
+    Ok(identity)
+}
+
+/// Resolve stored identity sentinel, pending handle, or caller-supplied armor ONLY for explicit
+/// unlock/recovery/passphrase-management commands after verifying live `(renderer_id, lock_gen)`
+/// BEFORE touching SQLite or `.vault_seal.key` (`R2-P0-02`).
+fn resolve_stored_or_pending_key_for_auth(
+    db: &Db,
+    app_dir: &Path,
+    sessions: &pigeon_core::pgp::PgpSessionStore,
+    renderer_id: &str,
+    lock_gen: u64,
+    key_ref: &str,
+) -> Result<Zeroizing<String>, StoredKeyError> {
+    sessions
+        .verify_renderer_and_gen(renderer_id, lock_gen)
+        .map_err(|e| StoredKeyError::Fatal(e.to_string()))?;
+    if key_ref == pigeon_core::pgp::STORED_KEY_SENTINEL {
+        let stored = with_conn(db, db::identity_get)
+            .map_err(StoredKeyError::Fatal)?
+            .ok_or_else(|| StoredKeyError::Fatal("本机身份不存在或已被清理".to_string()))?;
+        return unseal_stored_private_key(app_dir, &stored.private_key);
+    }
+    if key_ref.starts_with(pigeon_core::pgp::PENDING_KEY_HANDLE_PREFIX) {
+        return sessions
+            .get_pending_key(renderer_id, lock_gen, key_ref)
+            .map_err(|e| StoredKeyError::Fatal(e.to_string()));
+    }
+    Ok(Zeroizing::new(key_ref.to_string()))
+}
+
+/// Resolve caller-supplied temporary armor or a live pending handle for stateless signing/encryption.
+/// Strictly rejects `STORED_KEY_SENTINEL` so stored identity access CANNOT bypass active session
+/// authorization (`R2-P0-02`).
+fn resolve_ephemeral_or_pending_key_only(
+    sessions: &pigeon_core::pgp::PgpSessionStore,
+    renderer_id: &str,
+    lock_gen: u64,
+    key_ref: &str,
+) -> Result<(Zeroizing<String>, bool), String> {
+    sessions
+        .verify_renderer_and_gen(renderer_id, lock_gen)
+        .map_err(|e| e.to_string())?;
+    if key_ref == pigeon_core::pgp::STORED_KEY_SENTINEL {
+        return Err(
+            "禁止通过临时私钥接口访问已存储身份私钥，请使用已解锁的活动会话接口".into(),
+        );
+    }
+    if key_ref.starts_with(pigeon_core::pgp::PENDING_KEY_HANDLE_PREFIX) {
+        let armor = sessions
+            .get_pending_key(renderer_id, lock_gen, key_ref)
+            .map_err(|e| e.to_string())?;
+        return Ok((armor, true));
+    }
+    Ok((Zeroizing::new(key_ref.to_string()), false))
+}
+
+/// 托管在 Rust 进程内存中的 OpenPGP 解锁私钥会话存储（解密后的私钥永不跨越 IPC 进入 WebView JS）
+struct PgpSessions(Arc<pigeon_core::pgp::PgpSessionStore>);
+
+impl PgpSessions {
+    fn new() -> Self {
+        Self(Arc::new(pigeon_core::pgp::PgpSessionStore::new()))
+    }
+}
 
 struct ActiveExportStream {
     file: Option<std::fs::File>,
@@ -61,7 +326,10 @@ fn check_expected_epoch_in_tx(
     Ok(())
 }
 
-fn open_content_uri_writer(app: &tauri::AppHandle, raw_uri: &str) -> Result<std::fs::File, String> {
+fn open_content_uri_writer<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    raw_uri: &str,
+) -> Result<std::fs::File, String> {
     let url = tauri::Url::parse(raw_uri.trim()).map_err(|e| format!("无效的目标 URI: {e}"))?;
     let mut opts = FsOpenOptions::new();
     opts.write(true).create(true).truncate(true);
@@ -89,7 +357,7 @@ where
     let mut src = std::fs::File::open(staged_path)
         .map_err(|e| format!("打开暂存导出文件失败: {e}"))?;
     let mut dst = open_dst()?;
-    let mut buf = vec![0u8; 65_536];
+    let mut buf = Zeroizing::new(vec![0u8; 65_536]);
     let mut copied: u64 = 0;
     loop {
         let n = src
@@ -114,44 +382,119 @@ where
 
 #[tauri::command]
 fn identity_gate_status(db: tauri::State<Db>) -> Result<IdentityGateStatus, String> {
-    with_conn(&db, |c| db::identity_gate_status(c))
+    with_conn(&db, db::identity_gate_status)
 }
 
 #[tauri::command]
 fn identity_get(db: tauri::State<Db>) -> Result<Option<db::Identity>, String> {
-    with_conn(&db, |c| db::identity_get(c))
+    with_conn(&db, |c| Ok(db::identity_get(c)?.map(redact_identity_for_ipc)))
 }
 
 #[tauri::command]
 fn identity_save(
     db: tauri::State<Db>,
+    app_dir: tauri::State<AppDataDir>,
+    pgp_sessions: tauri::State<PgpSessions>,
     identity: db::Identity,
     expected_epoch: Option<String>,
 ) -> Result<db::Identity, String> {
-    with_conn(&db, |c| db::identity_save(c, &identity, expected_epoch.as_deref()))
+    with_conn(&db, |c| {
+        let prepared =
+            prepare_identity_for_storage(c, &app_dir.0, &pgp_sessions, identity, None, None)?;
+        let saved = db::identity_save(c, &prepared, expected_epoch.as_deref())?;
+        Ok(redact_identity_for_ipc(saved))
+    })
 }
 
 #[tauri::command]
-fn identity_create_if_empty(db: tauri::State<Db>, identity: db::Identity) -> Result<IdentityGuardResult, String> {
-    with_conn(&db, |c| db::identity_create_if_empty(c, &identity))
+fn identity_create_if_empty(
+    db: tauri::State<Db>,
+    app_dir: tauri::State<AppDataDir>,
+    pgp_sessions: tauri::State<PgpSessions>,
+    identity: db::Identity,
+) -> Result<IdentityGuardResult, String> {
+    with_conn(&db, |c| {
+        let prepared =
+            prepare_identity_for_storage(c, &app_dir.0, &pgp_sessions, identity, None, None)?;
+        let mut res = db::identity_create_if_empty(c, &prepared)?;
+        res.identity = redact_identity_for_ipc(res.identity);
+        Ok(res)
+    })
 }
 
 #[tauri::command]
 fn identity_update_guarded(
     db: tauri::State<Db>,
+    app_dir: tauri::State<AppDataDir>,
+    pgp_sessions: tauri::State<PgpSessions>,
     identity: db::Identity,
     expected_epoch: String,
 ) -> Result<IdentityGuardResult, String> {
-    with_conn(&db, |c| db::identity_update_guarded(c, &identity, &expected_epoch))
+    with_conn(&db, |c| {
+        let prepared =
+            prepare_identity_for_storage(c, &app_dir.0, &pgp_sessions, identity, None, None)?;
+        let mut res = db::identity_update_guarded(c, &prepared, &expected_epoch)?;
+        res.identity = redact_identity_for_ipc(res.identity);
+        Ok(res)
+    })
 }
 
 #[tauri::command]
 fn restore_full_backup_atomic(
     db: tauri::State<Db>,
+    app_dir: tauri::State<AppDataDir>,
+    pgp_sessions: tauri::State<PgpSessions>,
     identity: db::Identity,
     settings_entries: Vec<SettingEntry>,
 ) -> Result<IdentityGuardResult, String> {
-    with_conn(&db, |c| db::restore_full_backup_atomic(c, &identity, &settings_entries))
+    with_conn(&db, |c| {
+        let prepared =
+            prepare_identity_for_storage(c, &app_dir.0, &pgp_sessions, identity, None, None)?;
+        let mut res = db::restore_full_backup_atomic(c, &prepared, &settings_entries)?;
+        res.identity = redact_identity_for_ipc(res.identity);
+        Ok(res)
+    })
+}
+
+/// 单事务原子提交完整替换工作区（身份 + 设置 + 全部联系人与初始消息），杜绝中途取消或异常遗留半成品记录（R2-P1-01）
+#[allow(clippy::too_many_arguments)]
+#[tauri::command]
+fn commit_replacement_workspace_atomic(
+    db: tauri::State<Db>,
+    app_dir: tauri::State<AppDataDir>,
+    pgp_sessions: tauri::State<PgpSessions>,
+    identity: db::Identity,
+    settings_entries: Vec<SettingEntry>,
+    contacts: Vec<ReplacementContactInput>,
+    expected_epoch: Option<String>,
+    renderer_id: Option<String>,
+    lock_gen: Option<u64>,
+) -> Result<IdentityGuardResult, String> {
+    with_conn(&db, |c| {
+        if let (Some(rid), Some(lg)) = (renderer_id.as_deref(), lock_gen) {
+            pgp_sessions
+                .0
+                .verify_renderer_and_gen(rid, lg)
+                .map_err(|e| e.to_string())?;
+        }
+        let prepared = prepare_identity_for_storage(
+            c,
+            &app_dir.0,
+            &pgp_sessions,
+            identity,
+            renderer_id.as_deref(),
+            lock_gen,
+        )?;
+        let mut res = db::commit_replacement_workspace_atomic(
+            c,
+            &prepared,
+            &settings_entries,
+            &contacts,
+            expected_epoch.as_deref(),
+        )?;
+        res.identity = redact_identity_for_ipc(res.identity);
+        Ok(res)
+    })
 }
 
 #[tauri::command]
@@ -173,7 +516,7 @@ fn failed_unlock_reset(
 
 #[tauri::command]
 fn contacts_list(db: tauri::State<Db>) -> Result<Vec<db::Contact>, String> {
-    with_conn(&db, |c| db::contacts_list(c))
+    with_conn(&db, db::contacts_list)
 }
 
 #[tauri::command]
@@ -223,7 +566,7 @@ fn message_delete(db: tauri::State<Db>, id: i64) -> Result<(), String> {
 
 #[tauri::command]
 fn groups_list(db: tauri::State<Db>) -> Result<Vec<db::Group>, String> {
-    with_conn(&db, |c| db::groups_list(c))
+    with_conn(&db, db::groups_list)
 }
 
 #[tauri::command]
@@ -255,7 +598,7 @@ fn message_exists_by_msg_id(
 
 #[tauri::command]
 fn partial_list(db: tauri::State<Db>) -> Result<Vec<PartialMessage>, String> {
-    with_conn(&db, |c| db::partial_list(c))
+    with_conn(&db, db::partial_list)
 }
 
 #[tauri::command]
@@ -270,7 +613,7 @@ fn partial_delete(db: tauri::State<Db>, msg_id: String) -> Result<(), String> {
 
 #[tauri::command]
 fn file_transfer_list(db: tauri::State<Db>) -> Result<Vec<PersistedFileTransfer>, String> {
-    with_conn(&db, |c| db::file_transfer_list(c))
+    with_conn(&db, db::file_transfer_list)
 }
 
 #[tauri::command]
@@ -322,22 +665,147 @@ fn settings_batch_set_guarded(
     with_conn(&db, |c| db::settings_batch_set_guarded(c, &entries, &expected_epoch, advance_epoch))
 }
 
+fn execute_atomic_reset_with_pgp_lock(
+    db: &Db,
+    app_dir: &Path,
+    pgp_sessions: &PgpSessions,
+    expected_epoch: Option<&str>,
+) -> Result<pigeon_core::pgp::LockResult, String> {
+    with_conn(db, |c| {
+        // 1. Validate expected_epoch BEFORE touching Rust PGP sessions (stale epoch aborts cleanly)
+        db::check_shred_expected_epoch(c, expected_epoch)?;
+        // 2. Atomically revoke all active, staged, and pending PGP sessions BEFORE any SQL/file mutation (A03)
+        let locked = pgp_sessions
+            .0
+            .lock_all_now()
+            .map_err(|e| format!("无法锁定并撤销原生 PGP 会话，已中止清理: {e}"))?;
+        // 3. Execute SQL, attachment, staging, and local seal key cleanup
+        db::secure_shred_all(c, app_dir, None).map_err(|e| {
+            format!(
+                "PARTIAL_CLEANUP_AFTER_PGP_LOCK(floor={},rev={}): {e}",
+                locked.floor, locked.session_rev
+            )
+        })?;
+        Ok(locked)
+    })
+}
+
 #[tauri::command]
 fn wipe_all(
     db: tauri::State<Db>,
     app_dir: tauri::State<AppDataDir>,
+    pgp_sessions: tauri::State<PgpSessions>,
     expected_epoch: Option<String>,
-) -> Result<(), String> {
-    with_conn(&db, |c| db::secure_shred_all(c, &app_dir.0, expected_epoch.as_deref()))
+) -> Result<pigeon_core::pgp::LockResult, String> {
+    execute_atomic_reset_with_pgp_lock(&db, &app_dir.0, &pgp_sessions, expected_epoch.as_deref())
 }
 
 #[tauri::command]
 fn secure_shred_all(
     db: tauri::State<Db>,
     app_dir: tauri::State<AppDataDir>,
+    pgp_sessions: tauri::State<PgpSessions>,
     expected_epoch: Option<String>,
+) -> Result<pigeon_core::pgp::LockResult, String> {
+    execute_atomic_reset_with_pgp_lock(&db, &app_dir.0, &pgp_sessions, expected_epoch.as_deref())
+}
+
+/// Directly export the stored identity private key from native SQLite to a user-chosen absolute
+/// file path or Android `content://` URI without ever sending usable private key armor into
+/// WebView JS (`A02`, `R2-P0-01`).
+///
+/// Requires a live authorized unlocked session `(renderer_id, lock_gen, session_rev)` whose
+/// fingerprint matches SQLite both before reading/unsealing and immediately before atomic commit;
+/// rejects relative paths, app-managed directories, symlinks, and enforces `0o600` on Unix.
+#[allow(clippy::too_many_arguments)]
+#[tauri::command]
+fn export_identity_private_key_to_path<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
+    db: tauri::State<Db>,
+    app_dir: tauri::State<AppDataDir>,
+    pgp_sessions: tauri::State<PgpSessions>,
+    renderer_id: String,
+    lock_gen: u64,
+    session_rev: u64,
+    dest_path: String,
 ) -> Result<(), String> {
-    with_conn(&db, |c| db::secure_shred_all(c, &app_dir.0, expected_epoch.as_deref()))
+    // 1. Live unlocked session authorization BEFORE reading SQLite or unsealing
+    let active_fp = pgp_sessions
+        .0
+        .verify_active_session_fingerprint(&renderer_id, lock_gen, session_rev)
+        .map_err(|e| e.to_string())?;
+    if dest_path.trim().is_empty() {
+        return Err("导出私钥目标路径为空".into());
+    }
+    let stored = with_conn(&db, db::identity_get)?
+        .ok_or_else(|| "本机不存在可导出的身份私钥".to_string())?;
+    if pigeon_core::bundle::normalize_fpr(&stored.fingerprint) != active_fp {
+        return Err("活动解锁会话指纹与本机存储身份不一致，已中止私钥导出".into());
+    }
+    let armor = unseal_stored_private_key(&app_dir.0, &stored.private_key)
+        .map_err(StoredKeyError::into_fatal_string)?;
+    if armor.is_empty() {
+        return Err("导出私钥内容为空".into());
+    }
+    if db::is_content_uri(&dest_path) {
+        tauri::Url::parse(dest_path.trim()).map_err(|e| format!("无效的目标 URI: {e}"))?;
+        let staging_dir = app_dir.0.join(".export_staging");
+        std::fs::create_dir_all(&staging_dir)
+            .map_err(|e| format!("无法创建私钥导出暂存目录: {e}"))?;
+        let temp = db::make_atomic_temp_path(&staging_dir.join("key_export.asc"))?;
+        let bytes = armor.as_bytes();
+        let stage_res = (|| -> Result<(), String> {
+            let mut opts = std::fs::OpenOptions::new();
+            opts.create_new(true).write(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut f = opts
+                .open(&temp)
+                .map_err(|e| format!("创建私钥导出暂存文件失败: {e}"))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o600))
+                    .map_err(|e| format!("设置私钥暂存文件权限失败: {e}"))?;
+            }
+            f.write_all(bytes)
+                .map_err(|e| format!("写入私钥导出暂存文件失败: {e}"))?;
+            f.sync_all()
+                .map_err(|e| format!("同步私钥导出暂存文件失败: {e}"))?;
+            Ok(())
+        })();
+        if let Err(err) = stage_res {
+            let _ = std::fs::remove_file(&temp);
+            return Err(err);
+        }
+        let copy_res = copy_staged_file_to_writer(&temp, bytes.len() as u64, || {
+            // Re-verify live unlocked session immediately BEFORE opening/truncating content:// URI
+            let fp2 = pgp_sessions
+                .0
+                .verify_active_session_fingerprint(&renderer_id, lock_gen, session_rev)
+                .map_err(|e| e.to_string())?;
+            if fp2 != active_fp {
+                return Err("导出期间活动身份已变更，已中止私钥导出".into());
+            }
+            open_content_uri_writer(&app, &dest_path)
+        });
+        let _ = std::fs::remove_file(&temp);
+        copy_res?;
+        return Ok(());
+    }
+    db::write_private_text_file_atomic(&dest_path, &app_dir.0, &armor, || {
+        let fp2 = pgp_sessions
+            .0
+            .verify_active_session_fingerprint(&renderer_id, lock_gen, session_rev)
+            .map_err(|e| e.to_string())?;
+        if fp2 != active_fp {
+            return Err("导出期间活动身份已变更，已中止私钥导出".into());
+        }
+        Ok(())
+    })
 }
 
 #[tauri::command]
@@ -699,6 +1167,756 @@ async fn core_unprotect_keyring(
     .map_err(|e| format!("密钥环解密任务异常中止: {e}"))?
 }
 
+// ---------- pigeon-core Phase 3: 纯 Rust OpenPGP 与 Rust 驻留私钥会话隔离命令 ----------
+
+#[tauri::command]
+async fn core_pgp_init_session(
+    sessions: tauri::State<'_, PgpSessions>,
+) -> Result<pigeon_core::pgp::SessionInitResult, String> {
+    let store = Arc::clone(&sessions.0);
+    tauri::async_runtime::spawn_blocking(move || store.init_session().map_err(|e| e.to_string()))
+        .await
+        .map_err(|e| format!("PGP 会话初始化任务异常中止: {e}"))?
+}
+
+#[tauri::command]
+async fn core_pgp_generate_identity(
+    sessions: tauri::State<'_, PgpSessions>,
+    renderer_id: String,
+    lock_gen: u64,
+    name: String,
+    email: String,
+    passphrase: Option<String>,
+    curve: pigeon_core::pgp::CurveId,
+) -> Result<pigeon_core::pgp::GeneratedKey, String> {
+    let store = Arc::clone(&sessions.0);
+    // R2-P1-04: Reserve pending key slot synchronously at entry BEFORE spawning keygen work
+    let reservation = store
+        .begin_pending_issuance(&renderer_id, lock_gen)
+        .map_err(|e| e.to_string())?;
+    let pass = passphrase.map(Zeroizing::new);
+    tauri::async_runtime::spawn_blocking(move || {
+        let gen = pigeon_core::pgp::generate_identity(
+            &name,
+            &email,
+            pass.as_ref().map(|p| p.as_str()),
+            curve,
+        )
+        .map_err(|e| e.to_string())?;
+        // A02 & R2-P1-04: Re-checks live renderer & lock_gen before inserting opaque handle
+        let handle_token = reservation
+            .commit(Zeroizing::new(gen.private_key))
+            .map_err(|e| e.to_string())?;
+        Ok(pigeon_core::pgp::GeneratedKey {
+            public_key: gen.public_key,
+            private_key: handle_token,
+            fingerprint: gen.fingerprint,
+        })
+    })
+    .await
+    .map_err(|e| format!("PGP 密钥生成任务异常中止: {e}"))?
+}
+
+#[tauri::command]
+async fn core_pgp_inspect_public_key(
+    armored: String,
+) -> Result<pigeon_core::pgp::KeyInfo, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        pigeon_core::pgp::inspect_public_key(&armored).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("PGP 公钥解析任务异常中止: {e}"))?
+}
+
+#[tauri::command]
+async fn core_pgp_binary_public_key_to_armored(data_b64: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let bytes = pigeon_core::pgp::decode_strict_b64_bounded(
+            &data_b64,
+            "binary public key",
+            pigeon_core::pgp::MAX_PGP_BINARY_KEY_BYTES,
+        )
+        .map_err(|e| e.to_string())?;
+        pigeon_core::pgp::binary_public_key_to_armored(&bytes).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("PGP 二进制公钥转换任务异常中止: {e}"))?
+}
+
+#[tauri::command]
+async fn core_pgp_binary_private_key_to_armored(
+    sessions: tauri::State<'_, PgpSessions>,
+    renderer_id: String,
+    lock_gen: u64,
+    data_b64: String,
+) -> Result<String, String> {
+    let store = Arc::clone(&sessions.0);
+    let reservation = store
+        .begin_pending_issuance(&renderer_id, lock_gen)
+        .map_err(|e| e.to_string())?;
+    let raw_b64 = Zeroizing::new(data_b64);
+    tauri::async_runtime::spawn_blocking(move || {
+        let bytes = Zeroizing::new(
+            pigeon_core::pgp::decode_strict_b64_bounded(
+                &raw_b64,
+                "binary private key",
+                pigeon_core::pgp::MAX_PGP_BINARY_KEY_BYTES,
+            )
+            .map_err(|e| e.to_string())?,
+        );
+        let armor = Zeroizing::new(
+            pigeon_core::pgp::binary_private_key_to_armored(&bytes).map_err(|e| e.to_string())?,
+        );
+        // A02 & R2-P1-04: Re-checks live renderer & lock_gen before inserting opaque handle
+        reservation.commit(armor).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("PGP 二进制私钥转换任务异常中止: {e}"))?
+}
+
+#[tauri::command]
+async fn core_pgp_import_identity(
+    sessions: tauri::State<'_, PgpSessions>,
+    db: tauri::State<'_, Db>,
+    app_dir: tauri::State<'_, AppDataDir>,
+    renderer_id: String,
+    lock_gen: u64,
+    armored_private_key: String,
+    passphrase: String,
+) -> Result<pigeon_core::pgp::PgpUnlockOutcome<pigeon_core::pgp::ImportedIdentity>, String> {
+    let store = Arc::clone(&sessions.0);
+    let reservation = store
+        .begin_pending_issuance(&renderer_id, lock_gen)
+        .map_err(|e| e.to_string())?;
+    let resolved = match resolve_stored_or_pending_key_for_auth(
+        &db,
+        &app_dir.0,
+        &store,
+        &renderer_id,
+        lock_gen,
+        &armored_private_key,
+    ) {
+        Ok(r) => r,
+        Err(StoredKeyError::AuthenticatedCorruption(reason)) => {
+            return Ok(pigeon_core::pgp::PgpUnlockOutcome::Corrupted { reason });
+        }
+        Err(StoredKeyError::Fatal(msg)) => return Err(msg),
+    };
+    let pass = Zeroizing::new(passphrase);
+    tauri::async_runtime::spawn_blocking(move || {
+        match pigeon_core::pgp::import_identity(&resolved, &pass) {
+            pigeon_core::pgp::PgpUnlockOutcome::Ok { mut value } => {
+                let armor = Zeroizing::new(std::mem::take(&mut value.private_key));
+                let handle_token = reservation.commit(armor).map_err(|e| e.to_string())?;
+                value.private_key = handle_token;
+                Ok(pigeon_core::pgp::PgpUnlockOutcome::Ok { value })
+            }
+            other => {
+                drop(reservation);
+                store
+                    .verify_renderer_and_gen(&renderer_id, lock_gen)
+                    .map_err(|e| e.to_string())?;
+                Ok(other)
+            }
+        }
+    })
+    .await
+    .map_err(|e| format!("PGP 私钥导入任务异常中止: {e}"))?
+}
+
+#[tauri::command]
+async fn core_pgp_verify_passphrase(
+    sessions: tauri::State<'_, PgpSessions>,
+    db: tauri::State<'_, Db>,
+    app_dir: tauri::State<'_, AppDataDir>,
+    renderer_id: String,
+    lock_gen: u64,
+    armored_private_key: String,
+    passphrase: String,
+) -> Result<pigeon_core::pgp::PgpUnlockOutcome<()>, String> {
+    let store = Arc::clone(&sessions.0);
+    let resolved = match resolve_stored_or_pending_key_for_auth(
+        &db,
+        &app_dir.0,
+        &store,
+        &renderer_id,
+        lock_gen,
+        &armored_private_key,
+    ) {
+        Ok(r) => r,
+        Err(StoredKeyError::AuthenticatedCorruption(reason)) => {
+            return Ok(pigeon_core::pgp::PgpUnlockOutcome::Corrupted { reason });
+        }
+        Err(StoredKeyError::Fatal(msg)) => return Err(msg),
+    };
+    let pass = Zeroizing::new(passphrase);
+    tauri::async_runtime::spawn_blocking(move || {
+        let out = pigeon_core::pgp::verify_passphrase_local(&resolved, &pass);
+        store
+            .verify_renderer_and_gen(&renderer_id, lock_gen)
+            .map_err(|e| e.to_string())?;
+        Ok(out)
+    })
+    .await
+    .map_err(|e| format!("PGP 口令验证任务异常中止: {e}"))?
+}
+
+#[allow(clippy::too_many_arguments)]
+#[tauri::command]
+async fn core_pgp_change_passphrase(
+    sessions: tauri::State<'_, PgpSessions>,
+    db: tauri::State<'_, Db>,
+    app_dir: tauri::State<'_, AppDataDir>,
+    renderer_id: String,
+    lock_gen: u64,
+    armored_private_key: String,
+    old_pass: String,
+    new_pass: String,
+) -> Result<pigeon_core::pgp::PgpUnlockOutcome<String>, String> {
+    let store = Arc::clone(&sessions.0);
+    let reservation = store
+        .begin_pending_issuance(&renderer_id, lock_gen)
+        .map_err(|e| e.to_string())?;
+    let resolved = match resolve_stored_or_pending_key_for_auth(
+        &db,
+        &app_dir.0,
+        &store,
+        &renderer_id,
+        lock_gen,
+        &armored_private_key,
+    ) {
+        Ok(r) => r,
+        Err(StoredKeyError::AuthenticatedCorruption(reason)) => {
+            return Ok(pigeon_core::pgp::PgpUnlockOutcome::Corrupted { reason });
+        }
+        Err(StoredKeyError::Fatal(msg)) => return Err(msg),
+    };
+    let old_p = Zeroizing::new(old_pass);
+    let new_p = Zeroizing::new(new_pass);
+    tauri::async_runtime::spawn_blocking(move || {
+        match pigeon_core::pgp::change_passphrase(&resolved, &old_p, &new_p) {
+            pigeon_core::pgp::PgpUnlockOutcome::Ok { value } => {
+                // A02 & R2-P1-04: Return opaque handle token and enforce live renderer/gen before insert
+                let token = reservation
+                    .commit(Zeroizing::new(value))
+                    .map_err(|e| e.to_string())?;
+                Ok(pigeon_core::pgp::PgpUnlockOutcome::Ok { value: token })
+            }
+            other => {
+                drop(reservation);
+                store
+                    .verify_renderer_and_gen(&renderer_id, lock_gen)
+                    .map_err(|e| e.to_string())?;
+                Ok(other)
+            }
+        }
+    })
+    .await
+    .map_err(|e| format!("PGP 修改口令任务异常中止: {e}"))?
+}
+
+/// Strictly re-encrypt a private key under a non-empty backup passphrase for full encrypted backup
+/// export (`A02`, `R2-P0-02`, `R2-P1-05`). Requires a live unlocked active session verified both
+/// before reading/unsealing and again before returning encrypted backup armor.
+#[allow(clippy::too_many_arguments)]
+#[tauri::command]
+async fn core_pgp_export_protected_private_key(
+    sessions: tauri::State<'_, PgpSessions>,
+    db: tauri::State<'_, Db>,
+    app_dir: tauri::State<'_, AppDataDir>,
+    renderer_id: String,
+    lock_gen: u64,
+    session_rev: u64,
+    armored_private_key: String,
+    old_pass: String,
+    backup_pass: String,
+) -> Result<pigeon_core::pgp::PgpUnlockOutcome<String>, String> {
+    let store = Arc::clone(&sessions.0);
+    let active_fp = store
+        .verify_active_session_fingerprint(&renderer_id, lock_gen, session_rev)
+        .map_err(|e| e.to_string())?;
+    let resolved = if armored_private_key == pigeon_core::pgp::STORED_KEY_SENTINEL {
+        let stored = with_conn(&db, db::identity_get)?
+            .ok_or_else(|| "本机身份不存在或已被清理".to_string())?;
+        if pigeon_core::bundle::normalize_fpr(&stored.fingerprint) != active_fp {
+            return Err("活动解锁会话指纹与本机存储身份不一致，拒绝导出受保护备份私钥".into());
+        }
+        match unseal_stored_private_key(&app_dir.0, &stored.private_key) {
+            Ok(r) => r,
+            Err(StoredKeyError::AuthenticatedCorruption(reason)) => {
+                return Ok(pigeon_core::pgp::PgpUnlockOutcome::Corrupted { reason });
+            }
+            Err(StoredKeyError::Fatal(msg)) => return Err(msg),
+        }
+    } else if armored_private_key.starts_with(pigeon_core::pgp::PENDING_KEY_HANDLE_PREFIX) {
+        store
+            .get_pending_key(&renderer_id, lock_gen, &armored_private_key)
+            .map_err(|e| e.to_string())?
+    } else {
+        Zeroizing::new(armored_private_key)
+    };
+    let old_p = Zeroizing::new(old_pass);
+    let backup_p = Zeroizing::new(backup_pass);
+    tauri::async_runtime::spawn_blocking(move || {
+        let out = pigeon_core::pgp::export_protected_private_key(&resolved, &old_p, &backup_p);
+        let fp2 = store
+            .verify_active_session_fingerprint(&renderer_id, lock_gen, session_rev)
+            .map_err(|e| e.to_string())?;
+        if fp2 != active_fp {
+            return Err("备份私钥导出期间活动会话已变更，结果已丢弃".into());
+        }
+        Ok(out)
+    })
+    .await
+    .map_err(|e| format!("PGP 受保护备份私钥导出任务异常中止: {e}"))?
+}
+
+#[tauri::command]
+async fn core_pgp_discard_pending_key(
+    sessions: tauri::State<'_, PgpSessions>,
+    renderer_id: String,
+    key_handle: String,
+) -> Result<(), String> {
+    let store = Arc::clone(&sessions.0);
+    tauri::async_runtime::spawn_blocking(move || {
+        store
+            .discard_pending_key(&renderer_id, &key_handle)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("PGP 待提交私钥句柄清理任务异常中止: {e}"))?
+}
+
+#[allow(clippy::too_many_arguments)]
+#[tauri::command]
+async fn core_pgp_stage_decrypt(
+    sessions: tauri::State<'_, PgpSessions>,
+    db: tauri::State<'_, Db>,
+    app_dir: tauri::State<'_, AppDataDir>,
+    renderer_id: String,
+    armored_private_key: String,
+    passphrase: String,
+    lock_gen: u64,
+    request_id: String,
+) -> Result<pigeon_core::pgp::PgpUnlockOutcome<pigeon_core::pgp::StagedKeyInfo>, String> {
+    let store = Arc::clone(&sessions.0);
+    // R2-P0-02 & R2-P1-02: Reserve stage slot with client-known request_id BEFORE reading DB
+    let reservation = store
+        .begin_stage_decrypt(&renderer_id, lock_gen, &request_id)
+        .map_err(|e| e.to_string())?;
+    let resolved = match resolve_stored_or_pending_key_for_auth(
+        &db,
+        &app_dir.0,
+        &store,
+        &renderer_id,
+        lock_gen,
+        &armored_private_key,
+    ) {
+        Ok(r) => r,
+        Err(StoredKeyError::AuthenticatedCorruption(reason)) => {
+            return Ok(pigeon_core::pgp::PgpUnlockOutcome::Corrupted { reason });
+        }
+        Err(StoredKeyError::Fatal(msg)) => return Err(msg),
+    };
+    let pass = Zeroizing::new(passphrase);
+    tauri::async_runtime::spawn_blocking(move || {
+        store
+            .complete_stage_decrypt(reservation, &resolved, &pass)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("PGP 私钥暂存解密任务异常中止: {e}"))?
+}
+
+#[tauri::command]
+async fn core_pgp_cancel_stage_request(
+    sessions: tauri::State<'_, PgpSessions>,
+    renderer_id: String,
+    request_id: String,
+    lock_gen: u64,
+) -> Result<usize, String> {
+    let store = Arc::clone(&sessions.0);
+    tauri::async_runtime::spawn_blocking(move || {
+        store
+            .cancel_stage_request(&renderer_id, &request_id, lock_gen)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("PGP 取消暂存解密请求任务异常中止: {e}"))?
+}
+
+#[tauri::command]
+async fn core_pgp_commit_staged(
+    sessions: tauri::State<'_, PgpSessions>,
+    renderer_id: String,
+    handle_id: String,
+    lock_gen: u64,
+    expected_session_rev: u64,
+    commit_token: String,
+) -> Result<pigeon_core::pgp::CommitResult, String> {
+    let store = Arc::clone(&sessions.0);
+    tauri::async_runtime::spawn_blocking(move || {
+        store
+            .commit_staged(
+                &renderer_id,
+                &handle_id,
+                lock_gen,
+                expected_session_rev,
+                &commit_token,
+            )
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("PGP 会话提交任务异常中止: {e}"))?
+}
+
+#[tauri::command]
+async fn core_pgp_revoke_commit_or_staged(
+    sessions: tauri::State<'_, PgpSessions>,
+    renderer_id: String,
+    handle_id: Option<String>,
+    commit_token: String,
+    lock_gen: u64,
+) -> Result<u64, String> {
+    let store = Arc::clone(&sessions.0);
+    tauri::async_runtime::spawn_blocking(move || {
+        store
+            .revoke_commit_or_staged(&renderer_id, handle_id.as_deref(), &commit_token, lock_gen)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("PGP 定向撤销提交任务异常中止: {e}"))?
+}
+
+#[tauri::command]
+async fn core_pgp_discard_staged(
+    sessions: tauri::State<'_, PgpSessions>,
+    renderer_id: String,
+    handle_id: String,
+) -> Result<(), String> {
+    let store = Arc::clone(&sessions.0);
+    tauri::async_runtime::spawn_blocking(move || {
+        store
+            .discard_staged(&renderer_id, &handle_id)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("PGP 暂存句柄清理任务异常中止: {e}"))?
+}
+
+#[tauri::command]
+async fn core_pgp_discard_staged_for_gen(
+    sessions: tauri::State<'_, PgpSessions>,
+    renderer_id: String,
+    lock_gen: u64,
+) -> Result<usize, String> {
+    let store = Arc::clone(&sessions.0);
+    tauri::async_runtime::spawn_blocking(move || {
+        store
+            .discard_staged_for_gen(&renderer_id, lock_gen)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("PGP 按代次清理暂存句柄任务异常中止: {e}"))?
+}
+
+#[tauri::command]
+async fn core_pgp_lock(
+    sessions: tauri::State<'_, PgpSessions>,
+    renderer_id: String,
+    min_valid_gen: u64,
+) -> Result<pigeon_core::pgp::LockResult, String> {
+    let store = Arc::clone(&sessions.0);
+    tauri::async_runtime::spawn_blocking(move || {
+        store
+            .lock(&renderer_id, min_valid_gen)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("PGP 会话锁定任务异常中止: {e}"))?
+}
+
+#[tauri::command]
+async fn core_pgp_encrypt_for(
+    sessions: tauri::State<'_, PgpSessions>,
+    renderer_id: String,
+    lock_gen: u64,
+    session_rev: u64,
+    plaintext: String,
+    recipient_pub_armor: String,
+) -> Result<String, String> {
+    let store = Arc::clone(&sessions.0);
+    let plain = Zeroizing::new(plaintext);
+    tauri::async_runtime::spawn_blocking(move || {
+        let ct = store
+            .encrypt_for_active(
+                &renderer_id,
+                lock_gen,
+                session_rev,
+                &plain,
+                &recipient_pub_armor,
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(pigeon_core::pgp::encode_b64(&ct))
+    })
+    .await
+    .map_err(|e| format!("PGP 加密任务异常中止: {e}"))?
+}
+
+#[tauri::command]
+async fn core_pgp_encrypt_for_many(
+    sessions: tauri::State<'_, PgpSessions>,
+    renderer_id: String,
+    lock_gen: u64,
+    session_rev: u64,
+    plaintext: String,
+    recipient_pub_armors: Vec<String>,
+) -> Result<String, String> {
+    let store = Arc::clone(&sessions.0);
+    let plain = Zeroizing::new(plaintext);
+    tauri::async_runtime::spawn_blocking(move || {
+        let refs: Vec<&str> = recipient_pub_armors.iter().map(String::as_str).collect();
+        let ct = store
+            .encrypt_for_many_active(&renderer_id, lock_gen, session_rev, &plain, &refs)
+            .map_err(|e| e.to_string())?;
+        Ok(pigeon_core::pgp::encode_b64(&ct))
+    })
+    .await
+    .map_err(|e| format!("PGP 多收件人加密任务异常中止: {e}"))?
+}
+
+#[tauri::command]
+async fn core_pgp_encrypt_with_staged(
+    sessions: tauri::State<'_, PgpSessions>,
+    renderer_id: String,
+    handle_id: String,
+    lock_gen: u64,
+    plaintext: String,
+    recipient_pub_armor: String,
+) -> Result<String, String> {
+    let store = Arc::clone(&sessions.0);
+    let plain = Zeroizing::new(plaintext);
+    tauri::async_runtime::spawn_blocking(move || {
+        let ct = store
+            .encrypt_with_staged(
+                &renderer_id,
+                &handle_id,
+                lock_gen,
+                &plain,
+                &recipient_pub_armor,
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(pigeon_core::pgp::encode_b64(&ct))
+    })
+    .await
+    .map_err(|e| format!("PGP 暂存私钥加密任务异常中止: {e}"))?
+}
+
+#[tauri::command]
+async fn core_pgp_encrypt_with_armored(
+    sessions: tauri::State<'_, PgpSessions>,
+    renderer_id: String,
+    lock_gen: u64,
+    plaintext: String,
+    recipient_pub_armor: String,
+    sender_private_key_armored: String,
+    passphrase: String,
+) -> Result<String, String> {
+    let store = Arc::clone(&sessions.0);
+    let (resolved, is_pending_handle) = resolve_ephemeral_or_pending_key_only(
+        &store,
+        &renderer_id,
+        lock_gen,
+        &sender_private_key_armored,
+    )?;
+    let plain = Zeroizing::new(plaintext);
+    let pass = Zeroizing::new(passphrase);
+    tauri::async_runtime::spawn_blocking(move || {
+        let ct =
+            pigeon_core::pgp::encrypt_with_armored(&plain, &recipient_pub_armor, &resolved, &pass)
+                .map_err(|e| e.to_string())?;
+        if is_pending_handle {
+            store
+                .verify_pending_key_still_valid(&renderer_id, lock_gen, &sender_private_key_armored)
+                .map_err(|e| e.to_string())?;
+        } else {
+            store
+                .verify_renderer_and_gen(&renderer_id, lock_gen)
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(pigeon_core::pgp::encode_b64(&ct))
+    })
+    .await
+    .map_err(|e| format!("PGP 临时私钥加密任务异常中止: {e}"))?
+}
+
+#[tauri::command]
+async fn core_pgp_decrypt_from(
+    sessions: tauri::State<'_, PgpSessions>,
+    renderer_id: String,
+    lock_gen: u64,
+    session_rev: u64,
+    binary_b64: String,
+    verification_pub_armor: Option<String>,
+) -> Result<pigeon_core::pgp::DecryptResult, String> {
+    let store = Arc::clone(&sessions.0);
+    tauri::async_runtime::spawn_blocking(move || {
+        let binary = pigeon_core::pgp::decode_strict_b64_bounded(
+            &binary_b64,
+            "pgp ciphertext",
+            pigeon_core::pgp::MAX_PGP_MESSAGE_BYTES,
+        )
+        .map_err(|e| e.to_string())?;
+        store
+            .decrypt_from_active(
+                &renderer_id,
+                lock_gen,
+                session_rev,
+                &binary,
+                verification_pub_armor.as_deref(),
+            )
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("PGP 解密任务异常中止: {e}"))?
+}
+
+#[tauri::command]
+async fn core_pgp_peek_signer_key_id(binary_b64: String) -> Result<Option<String>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let binary = pigeon_core::pgp::decode_strict_b64_bounded(
+            &binary_b64,
+            "pgp message",
+            pigeon_core::pgp::MAX_PGP_MESSAGE_BYTES,
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(pigeon_core::pgp::peek_signer_key_id(&binary))
+    })
+    .await
+    .map_err(|e| format!("PGP 签名者探测任务异常中止: {e}"))?
+}
+
+#[tauri::command]
+async fn core_pgp_sign_detached(
+    sessions: tauri::State<'_, PgpSessions>,
+    renderer_id: String,
+    lock_gen: u64,
+    session_rev: u64,
+    data_b64: String,
+) -> Result<String, String> {
+    let store = Arc::clone(&sessions.0);
+    tauri::async_runtime::spawn_blocking(move || {
+        let data = pigeon_core::pgp::decode_strict_b64_bounded(
+            &data_b64,
+            "sign payload",
+            pigeon_core::pgp::MAX_PGP_MESSAGE_BYTES,
+        )
+        .map_err(|e| e.to_string())?;
+        store
+            .sign_detached_active(&renderer_id, lock_gen, session_rev, &data)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("PGP 分离签名任务异常中止: {e}"))?
+}
+
+#[tauri::command]
+async fn core_pgp_sign_detached_with_staged(
+    sessions: tauri::State<'_, PgpSessions>,
+    renderer_id: String,
+    handle_id: String,
+    lock_gen: u64,
+    data_b64: String,
+) -> Result<String, String> {
+    let store = Arc::clone(&sessions.0);
+    tauri::async_runtime::spawn_blocking(move || {
+        let data = pigeon_core::pgp::decode_strict_b64_bounded(
+            &data_b64,
+            "sign payload",
+            pigeon_core::pgp::MAX_PGP_MESSAGE_BYTES,
+        )
+        .map_err(|e| e.to_string())?;
+        store
+            .sign_detached_with_staged(&renderer_id, &handle_id, lock_gen, &data)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("PGP 暂存分离签名任务异常中止: {e}"))?
+}
+
+#[tauri::command]
+async fn core_pgp_sign_detached_with_armored(
+    sessions: tauri::State<'_, PgpSessions>,
+    renderer_id: String,
+    lock_gen: u64,
+    data_b64: String,
+    armored_private_key: String,
+    passphrase: String,
+) -> Result<String, String> {
+    let store = Arc::clone(&sessions.0);
+    let (resolved, is_pending_handle) = resolve_ephemeral_or_pending_key_only(
+        &store,
+        &renderer_id,
+        lock_gen,
+        &armored_private_key,
+    )?;
+    let pass = Zeroizing::new(passphrase);
+    tauri::async_runtime::spawn_blocking(move || {
+        let data = pigeon_core::pgp::decode_strict_b64_bounded(
+            &data_b64,
+            "sign payload",
+            pigeon_core::pgp::MAX_PGP_MESSAGE_BYTES,
+        )
+        .map_err(|e| e.to_string())?;
+        let sig = pigeon_core::pgp::sign_detached_with_private_key_b64(&data, &resolved, &pass)
+            .map_err(|e| e.to_string())?;
+        if is_pending_handle {
+            store
+                .verify_pending_key_still_valid(&renderer_id, lock_gen, &armored_private_key)
+                .map_err(|e| e.to_string())?;
+        } else {
+            store
+                .verify_renderer_and_gen(&renderer_id, lock_gen)
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(sig)
+    })
+    .await
+    .map_err(|e| format!("PGP 临时分离签名任务异常中止: {e}"))?
+}
+
+#[tauri::command]
+async fn core_pgp_verify_detached(
+    data_b64: String,
+    sig_b64: String,
+    armored_public_key: String,
+) -> Result<bool, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let data = pigeon_core::pgp::decode_strict_b64_bounded(
+            &data_b64,
+            "verify payload",
+            pigeon_core::pgp::MAX_PGP_MESSAGE_BYTES,
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(pigeon_core::pgp::verify_detached_b64(
+            &data,
+            &sig_b64,
+            &armored_public_key,
+        ))
+    })
+    .await
+    .map_err(|e| format!("PGP 分离验签任务异常中止: {e}"))?
+}
+
+#[tauri::command]
+async fn core_pgp_safety_number_v1(fpr_a: String, fpr_b: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        Ok(pigeon_core::pgp::safety_number_v1(&fpr_a, &fpr_b))
+    })
+    .await
+    .map_err(|e| format!("PGP 安全码计算任务异常中止: {e}"))?
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -713,6 +1931,7 @@ pub fn run() {
             app.manage(Db(Mutex::new(conn)));
             app.manage(AppDataDir(dir));
             app.manage(ExportStreams::new());
+            app.manage(PgpSessions::new());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -722,6 +1941,7 @@ pub fn run() {
             identity_create_if_empty,
             identity_update_guarded,
             restore_full_backup_atomic,
+            commit_replacement_workspace_atomic,
             failed_unlock_increment,
             failed_unlock_reset,
             contacts_list,
@@ -750,6 +1970,7 @@ pub fn run() {
             wipe_all,
             secure_shred_all,
             write_text_file,
+            export_identity_private_key_to_path,
             export_stream_open,
             export_stream_write,
             export_stream_finish,
@@ -768,6 +1989,34 @@ pub fn run() {
             core_verify_primary_passphrase,
             core_protect_keyring,
             core_unprotect_keyring,
+            core_pgp_init_session,
+            core_pgp_generate_identity,
+            core_pgp_inspect_public_key,
+            core_pgp_binary_public_key_to_armored,
+            core_pgp_binary_private_key_to_armored,
+            core_pgp_import_identity,
+            core_pgp_verify_passphrase,
+            core_pgp_change_passphrase,
+            core_pgp_export_protected_private_key,
+            core_pgp_discard_pending_key,
+            core_pgp_stage_decrypt,
+            core_pgp_cancel_stage_request,
+            core_pgp_commit_staged,
+            core_pgp_revoke_commit_or_staged,
+            core_pgp_discard_staged,
+            core_pgp_discard_staged_for_gen,
+            core_pgp_lock,
+            core_pgp_encrypt_for,
+            core_pgp_encrypt_for_many,
+            core_pgp_encrypt_with_staged,
+            core_pgp_encrypt_with_armored,
+            core_pgp_decrypt_from,
+            core_pgp_peek_signer_key_id,
+            core_pgp_sign_detached,
+            core_pgp_sign_detached_with_staged,
+            core_pgp_sign_detached_with_armored,
+            core_pgp_verify_detached,
+            core_pgp_safety_number_v1,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
@@ -1026,5 +2275,1360 @@ mod tests {
                 UnprotectKeyringOutcome::Corrupted { .. }
             ));
         });
+    }
+
+    fn invoke_mock_ipc(
+        webview: &tauri::WebviewWindow<tauri::test::MockRuntime>,
+        cmd: &str,
+        body: serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        let req = tauri::webview::InvokeRequest {
+            cmd: cmd.to_string(),
+            callback: tauri::ipc::CallbackFn(0),
+            error: tauri::ipc::CallbackFn(1),
+            url: if cfg!(any(windows, target_os = "android")) {
+                "http://tauri.localhost"
+            } else {
+                "tauri://localhost"
+            }
+            .parse()
+            .unwrap(),
+            body: tauri::ipc::InvokeBody::Json(body),
+            headers: Default::default(),
+            invoke_key: tauri::test::INVOKE_KEY.to_string(),
+        };
+        match tauri::test::get_ipc_response(webview, req) {
+            Ok(body) => match body {
+                tauri::ipc::InvokeResponseBody::Json(s) => {
+                    serde_json::from_str(&s).map_err(|e| format!("invalid json response: {e}: {s}"))
+                }
+                tauri::ipc::InvokeResponseBody::Raw(bytes) => {
+                    Err(format!("unexpected raw response ({} bytes)", bytes.len()))
+                }
+            },
+            Err(val) => Err(val.to_string()),
+        }
+    }
+
+    #[test]
+    fn core_pgp_mock_runtime_session_isolation_opaque_handles_and_atomic_reset() {
+        let dir = std::env::temp_dir().join(format!(
+            "pigeon-pgp-mock-runtime-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let conn = db::open(&dir.join("pigeon.db")).unwrap();
+
+        let sessions = PgpSessions::new();
+        let store_ref = Arc::clone(&sessions.0);
+
+        let app = tauri::test::mock_builder()
+            .manage(Db(Mutex::new(conn)))
+            .manage(AppDataDir(dir.clone()))
+            .manage(sessions)
+            .invoke_handler(tauri::generate_handler![
+                identity_get,
+                identity_save,
+                identity_create_if_empty,
+                identity_update_guarded,
+                restore_full_backup_atomic,
+                commit_replacement_workspace_atomic,
+                wipe_all,
+                secure_shred_all,
+                export_identity_private_key_to_path,
+                core_pgp_init_session,
+                core_pgp_generate_identity,
+                core_pgp_inspect_public_key,
+                core_pgp_binary_public_key_to_armored,
+                core_pgp_binary_private_key_to_armored,
+                core_pgp_import_identity,
+                core_pgp_verify_passphrase,
+                core_pgp_change_passphrase,
+                core_pgp_export_protected_private_key,
+                core_pgp_discard_pending_key,
+                core_pgp_stage_decrypt,
+                core_pgp_cancel_stage_request,
+                core_pgp_commit_staged,
+                core_pgp_revoke_commit_or_staged,
+                core_pgp_discard_staged,
+                core_pgp_discard_staged_for_gen,
+                core_pgp_lock,
+                core_pgp_encrypt_for,
+                core_pgp_encrypt_for_many,
+                core_pgp_encrypt_with_staged,
+                core_pgp_encrypt_with_armored,
+                core_pgp_decrypt_from,
+                core_pgp_peek_signer_key_id,
+                core_pgp_sign_detached,
+                core_pgp_sign_detached_with_staged,
+                core_pgp_sign_detached_with_armored,
+                core_pgp_verify_detached,
+                core_pgp_safety_number_v1,
+            ])
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .unwrap();
+        let webview = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
+            .build()
+            .unwrap();
+
+        // Separate external export directory outside app_dir (R2-P0-01)
+        let ext_export_dir = std::env::temp_dir().join(format!(
+            "pigeon-pgp-ext-export-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&ext_export_dir).unwrap();
+
+        // 0) Renderer handshake (A08)
+        let init: pigeon_core::pgp::SessionInitResult = serde_json::from_value(
+            invoke_mock_ipc(&webview, "core_pgp_init_session", serde_json::json!({})).unwrap(),
+        )
+        .unwrap();
+        let rid = init.renderer_id.clone();
+        let mut cur_gen = init.floor;
+        let mut cur_rev = init.session_rev;
+
+        // 1) A02 & R2-P1-04: Generate protected Curve25519 + unprotected P256 keys -> ZERO private armor over IPC!
+        let alice: pigeon_core::pgp::GeneratedKey = serde_json::from_value(
+            invoke_mock_ipc(
+                &webview,
+                "core_pgp_generate_identity",
+                serde_json::json!({
+                    "rendererId": rid,
+                    "lockGen": cur_gen,
+                    "name": "Alice",
+                    "email": "alice@example.com",
+                    "passphrase": "alice-pass#1",
+                    "curve": "curve25519"
+                }),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(alice
+            .private_key
+            .starts_with(pigeon_core::pgp::PENDING_KEY_HANDLE_PREFIX));
+        assert!(!alice.private_key.contains("BEGIN PGP PRIVATE KEY"));
+
+        let bob_plain: pigeon_core::pgp::GeneratedKey = serde_json::from_value(
+            invoke_mock_ipc(
+                &webview,
+                "core_pgp_generate_identity",
+                serde_json::json!({
+                    "rendererId": rid,
+                    "lockGen": cur_gen,
+                    "name": "Bob",
+                    "email": "bob@example.com",
+                    "passphrase": null,
+                    "curve": "p256"
+                }),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(bob_plain
+            .private_key
+            .starts_with(pigeon_core::pgp::PENDING_KEY_HANDLE_PREFIX));
+        assert!(!bob_plain.private_key.contains("BEGIN PGP PRIVATE KEY"));
+
+        // Persist unprotected Bob into SQLite via identity_create_if_empty -> sealed at rest & redacted on IPC!
+        let created_bob = invoke_mock_ipc(
+            &webview,
+            "identity_create_if_empty",
+            serde_json::json!({
+                "identity": {
+                    "name": "Bob",
+                    "email": "bob@example.com",
+                    "publicKey": bob_plain.public_key,
+                    "privateKey": bob_plain.private_key,
+                    "fingerprint": bob_plain.fingerprint,
+                    "curve": "p256",
+                    "hasPassphrase": false,
+                    "pqKeys": null,
+                    "revokedAt": null,
+                    "createdAt": 100
+                }
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            created_bob["identity"]["privateKey"],
+            pigeon_core::pgp::STORED_KEY_SENTINEL
+        );
+        let bob_epoch = created_bob["workspaceEpoch"].as_str().unwrap().to_string();
+
+        // Inspect raw SQLite row: stored key MUST be sealed at rest (not raw armor!)
+        {
+            let raw_id = with_conn(&app.state::<Db>(), db::identity_get)
+                .unwrap()
+                .unwrap();
+            assert!(
+                raw_id.private_key.starts_with(NATIVE_SEALED_KEY_PREFIX),
+                "A02: stored key must be sealed at rest in SQLite"
+            );
+            assert!(!raw_id.private_key.contains("BEGIN PGP PRIVATE KEY"));
+            assert!(vault_seal_key_path(&dir).exists());
+        }
+
+        // identity_get redacts privateKey to STORED_KEY_SENTINEL
+        let fetched = invoke_mock_ipc(&webview, "identity_get", serde_json::json!({})).unwrap();
+        assert_eq!(fetched["privateKey"], pigeon_core::pgp::STORED_KEY_SENTINEL);
+
+        // R2-P0-01: Locked export MUST be rejected (even for unprotected sealed identity!)
+        let ext_export_file = ext_export_dir.join("bob_export.asc");
+        assert!(invoke_mock_ipc(
+            &webview,
+            "export_identity_private_key_to_path",
+            serde_json::json!({
+                "rendererId": rid,
+                "lockGen": cur_gen,
+                "sessionRev": cur_rev,
+                "destPath": ext_export_file.to_string_lossy()
+            }),
+        )
+        .is_err());
+        assert!(!ext_export_file.exists());
+
+        // R2-P0-02: core_pgp_export_protected_private_key MUST reject while locked!
+        assert!(invoke_mock_ipc(
+            &webview,
+            "core_pgp_export_protected_private_key",
+            serde_json::json!({
+                "rendererId": rid,
+                "lockGen": cur_gen,
+                "sessionRev": cur_rev,
+                "armoredPrivateKey": pigeon_core::pgp::STORED_KEY_SENTINEL,
+                "oldPass": "",
+                "backupPass": "BackupPass#2026"
+            }),
+        )
+        .is_err());
+
+        // R2-P0-02: Stateless armored sign & encrypt MUST strictly reject STORED_KEY_SENTINEL!
+        assert!(invoke_mock_ipc(
+            &webview,
+            "core_pgp_sign_detached_with_armored",
+            serde_json::json!({
+                "rendererId": rid,
+                "lockGen": cur_gen,
+                "dataB64": pigeon_core::pgp::encode_b64(b"hello"),
+                "armoredPrivateKey": pigeon_core::pgp::STORED_KEY_SENTINEL,
+                "passphrase": ""
+            }),
+        )
+        .is_err());
+        assert!(invoke_mock_ipc(
+            &webview,
+            "core_pgp_encrypt_with_armored",
+            serde_json::json!({
+                "rendererId": rid,
+                "lockGen": cur_gen,
+                "plaintext": "hi",
+                "recipientPubArmor": bob_plain.public_key,
+                "senderPrivateKeyArmored": pigeon_core::pgp::STORED_KEY_SENTINEL,
+                "passphrase": ""
+            }),
+        )
+        .is_err());
+
+        // A02: core_pgp_change_passphrase to empty returns opaque handle (NEVER raw armor!)
+        let stripped_res = invoke_mock_ipc(
+            &webview,
+            "core_pgp_change_passphrase",
+            serde_json::json!({
+                "rendererId": rid,
+                "lockGen": cur_gen,
+                "armoredPrivateKey": alice.private_key,
+                "oldPass": "alice-pass#1",
+                "newPass": ""
+            }),
+        )
+        .unwrap();
+        assert_eq!(stripped_res["status"], "ok");
+        let stripped_handle = stripped_res["value"].as_str().unwrap().to_string();
+        assert!(stripped_handle.starts_with(pigeon_core::pgp::PENDING_KEY_HANDLE_PREFIX));
+        assert!(!stripped_handle.contains("BEGIN PGP PRIVATE KEY"));
+
+        // 2) Verify PassphraseMismatch vs Corrupted across stage/import/verify/change_passphrase
+        for (cmd, args) in [
+            (
+                "core_pgp_verify_passphrase",
+                serde_json::json!({ "rendererId": rid, "lockGen": cur_gen, "armoredPrivateKey": alice.private_key, "passphrase": "wrong" }),
+            ),
+            (
+                "core_pgp_import_identity",
+                serde_json::json!({ "rendererId": rid, "lockGen": cur_gen, "armoredPrivateKey": alice.private_key, "passphrase": "wrong" }),
+            ),
+            (
+                "core_pgp_change_passphrase",
+                serde_json::json!({ "rendererId": rid, "lockGen": cur_gen, "armoredPrivateKey": alice.private_key, "oldPass": "wrong", "newPass": "next#1" }),
+            ),
+            (
+                "core_pgp_stage_decrypt",
+                serde_json::json!({ "rendererId": rid, "armoredPrivateKey": alice.private_key, "passphrase": "wrong", "lockGen": cur_gen, "requestId": "req-mismatch-1" }),
+            ),
+        ] {
+            let out = invoke_mock_ipc(&webview, cmd, args).unwrap();
+            assert_eq!(out["status"], "passphrase_mismatch", "cmd={cmd}");
+        }
+
+        // 3) Stage Alice & Bob (via STORED_KEY_SENTINEL), test R2-P1-02 cancel_stage_request, A09 commit & A04 surgical revoke
+        let stage_alice = invoke_mock_ipc(
+            &webview,
+            "core_pgp_stage_decrypt",
+            serde_json::json!({
+                "rendererId": rid,
+                "armoredPrivateKey": alice.private_key,
+                "passphrase": "alice-pass#1",
+                "lockGen": cur_gen,
+                "requestId": "req-alice-1"
+            }),
+        )
+        .unwrap();
+        assert_eq!(stage_alice["status"], "ok");
+        let alice_handle = stage_alice["value"]["handleId"].as_str().unwrap().to_string();
+
+        // R2-P1-02: Stage another key and cancel it by requestId -> preserves alice_handle!
+        let stage_cancel_target = invoke_mock_ipc(
+            &webview,
+            "core_pgp_stage_decrypt",
+            serde_json::json!({
+                "rendererId": rid,
+                "armoredPrivateKey": pigeon_core::pgp::STORED_KEY_SENTINEL,
+                "passphrase": "",
+                "lockGen": cur_gen,
+                "requestId": "req-cancel-me"
+            }),
+        )
+        .unwrap();
+        assert_eq!(stage_cancel_target["status"], "ok");
+        assert_eq!(store_ref.session_status().unwrap().staged_count, 2);
+        let cancelled_n = invoke_mock_ipc(
+            &webview,
+            "core_pgp_cancel_stage_request",
+            serde_json::json!({
+                "rendererId": rid,
+                "requestId": "req-cancel-me",
+                "lockGen": cur_gen
+            }),
+        )
+        .unwrap()
+        .as_u64()
+        .unwrap();
+        assert_eq!(cancelled_n, 1);
+        assert_eq!(store_ref.session_status().unwrap().staged_count, 1);
+
+        let stage_bob = invoke_mock_ipc(
+            &webview,
+            "core_pgp_stage_decrypt",
+            serde_json::json!({
+                "rendererId": rid,
+                "armoredPrivateKey": pigeon_core::pgp::STORED_KEY_SENTINEL,
+                "passphrase": "",
+                "lockGen": cur_gen,
+                "requestId": "req-bob-1"
+            }),
+        )
+        .unwrap();
+        assert_eq!(stage_bob["status"], "ok");
+        let bob_handle = stage_bob["value"]["handleId"].as_str().unwrap().to_string();
+
+        // Commit Bob (newer stage_seq) first
+        let commit_bob: pigeon_core::pgp::CommitResult = serde_json::from_value(
+            invoke_mock_ipc(
+                &webview,
+                "core_pgp_commit_staged",
+                serde_json::json!({
+                    "rendererId": rid,
+                    "handleId": bob_handle,
+                    "lockGen": cur_gen,
+                    "expectedSessionRev": cur_rev,
+                    "commitToken": "commit-bob-1"
+                }),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(commit_bob.fingerprint, bob_plain.fingerprint);
+        assert_eq!(commit_bob.session_rev, cur_rev + 1);
+        cur_rev = commit_bob.session_rev;
+
+        // R2-P0-01: With live unlocked Bob session, test destination rejections & 0o600 external export!
+        let seal_before = std::fs::read(vault_seal_key_path(&dir)).unwrap();
+        // Relative path rejected
+        assert!(invoke_mock_ipc(
+            &webview,
+            "export_identity_private_key_to_path",
+            serde_json::json!({
+                "rendererId": rid,
+                "lockGen": cur_gen,
+                "sessionRev": cur_rev,
+                "destPath": "relative-export.asc"
+            }),
+        )
+        .is_err());
+        // Overwriting app_dir/.vault_seal.key or any file inside app_dir MUST be rejected!
+        assert!(invoke_mock_ipc(
+            &webview,
+            "export_identity_private_key_to_path",
+            serde_json::json!({
+                "rendererId": rid,
+                "lockGen": cur_gen,
+                "sessionRev": cur_rev,
+                "destPath": vault_seal_key_path(&dir).to_string_lossy()
+            }),
+        )
+        .is_err());
+        assert!(invoke_mock_ipc(
+            &webview,
+            "export_identity_private_key_to_path",
+            serde_json::json!({
+                "rendererId": rid,
+                "lockGen": cur_gen,
+                "sessionRev": cur_rev,
+                "destPath": dir.join("inside-app-dir.asc").to_string_lossy()
+            }),
+        )
+        .is_err());
+        // Directory target rejected
+        assert!(invoke_mock_ipc(
+            &webview,
+            "export_identity_private_key_to_path",
+            serde_json::json!({
+                "rendererId": rid,
+                "lockGen": cur_gen,
+                "sessionRev": cur_rev,
+                "destPath": ext_export_dir.to_string_lossy()
+            }),
+        )
+        .is_err());
+        // Symlink pointing inside app_dir rejected
+        #[cfg(unix)]
+        {
+            let link_path = ext_export_dir.join("evil_link.asc");
+            std::os::unix::fs::symlink(vault_seal_key_path(&dir), &link_path).unwrap();
+            assert!(invoke_mock_ipc(
+                &webview,
+                "export_identity_private_key_to_path",
+                serde_json::json!({
+                    "rendererId": rid,
+                    "lockGen": cur_gen,
+                    "sessionRev": cur_rev,
+                    "destPath": link_path.to_string_lossy()
+                }),
+            )
+            .is_err());
+            let _ = std::fs::remove_file(&link_path);
+        }
+        assert_eq!(
+            std::fs::read(vault_seal_key_path(&dir)).unwrap(),
+            seal_before,
+            "R2-P0-01: .vault_seal.key must remain byte-identical after rejected exports"
+        );
+
+        // Pre-populate ext_export_file with loose 0o644 permissions -> replacement MUST enforce 0o600!
+        std::fs::write(&ext_export_file, "old-placeholder").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&ext_export_file, std::fs::Permissions::from_mode(0o644))
+                .unwrap();
+        }
+        invoke_mock_ipc(
+            &webview,
+            "export_identity_private_key_to_path",
+            serde_json::json!({
+                "rendererId": rid,
+                "lockGen": cur_gen,
+                "sessionRev": cur_rev,
+                "destPath": ext_export_file.to_string_lossy()
+            }),
+        )
+        .unwrap();
+        let exported_disk = std::fs::read_to_string(&ext_export_file).unwrap();
+        assert!(exported_disk.contains("BEGIN PGP PRIVATE KEY BLOCK"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&ext_export_file)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "R2-P0-01: exported private key file must have mode 0600");
+        }
+        let _ = std::fs::remove_file(&ext_export_file);
+
+        // A02 & R2-P0-02: core_pgp_export_protected_private_key succeeds with live session + strong pass, rejects empty pass
+        let bad_backup = invoke_mock_ipc(
+            &webview,
+            "core_pgp_export_protected_private_key",
+            serde_json::json!({
+                "rendererId": rid,
+                "lockGen": cur_gen,
+                "sessionRev": cur_rev,
+                "armoredPrivateKey": pigeon_core::pgp::STORED_KEY_SENTINEL,
+                "oldPass": "",
+                "backupPass": ""
+            }),
+        )
+        .unwrap();
+        assert_eq!(bad_backup["status"], "corrupted");
+
+        let ok_backup = invoke_mock_ipc(
+            &webview,
+            "core_pgp_export_protected_private_key",
+            serde_json::json!({
+                "rendererId": rid,
+                "lockGen": cur_gen,
+                "sessionRev": cur_rev,
+                "armoredPrivateKey": pigeon_core::pgp::STORED_KEY_SENTINEL,
+                "oldPass": "",
+                "backupPass": "BackupPass#2026"
+            }),
+        )
+        .unwrap();
+        assert_eq!(ok_backup["status"], "ok");
+        let backup_armor = ok_backup["value"].as_str().unwrap().to_string();
+        assert!(pigeon_core::pgp::is_armored_private_key_encrypted(&backup_armor).unwrap());
+
+        let half = &backup_armor[..backup_armor.len() / 2];
+        for (cmd, args) in [
+            (
+                "core_pgp_verify_passphrase",
+                serde_json::json!({ "rendererId": rid, "lockGen": cur_gen, "armoredPrivateKey": half, "passphrase": "BackupPass#2026" }),
+            ),
+            (
+                "core_pgp_verify_passphrase",
+                serde_json::json!({ "rendererId": rid, "lockGen": cur_gen, "armoredPrivateKey": alice.public_key, "passphrase": "alice-pass#1" }),
+            ),
+            (
+                "core_pgp_import_identity",
+                serde_json::json!({ "rendererId": rid, "lockGen": cur_gen, "armoredPrivateKey": half, "passphrase": "BackupPass#2026" }),
+            ),
+            (
+                "core_pgp_stage_decrypt",
+                serde_json::json!({ "rendererId": rid, "armoredPrivateKey": alice.public_key, "passphrase": "alice-pass#1", "lockGen": cur_gen, "requestId": "req-corrupt-1" }),
+            ),
+        ] {
+            let out = invoke_mock_ipc(&webview, cmd, args).unwrap();
+            assert_eq!(out["status"], "corrupted", "cmd={cmd}");
+        }
+
+        // A09: Older staged handle Alice MUST fail commit (both stale rev and current rev)
+        assert!(invoke_mock_ipc(
+            &webview,
+            "core_pgp_commit_staged",
+            serde_json::json!({
+                "rendererId": rid,
+                "handleId": alice_handle,
+                "lockGen": cur_gen,
+                "expectedSessionRev": cur_rev,
+                "commitToken": "commit-alice-old"
+            }),
+        )
+        .is_err());
+
+        // A04: Surgical revoke for commit-alice-old cleans alice_handle WITHOUT touching active Bob!
+        let rev_after_surgical = invoke_mock_ipc(
+            &webview,
+            "core_pgp_revoke_commit_or_staged",
+            serde_json::json!({
+                "rendererId": rid,
+                "handleId": alice_handle,
+                "commitToken": "commit-alice-old",
+                "lockGen": cur_gen
+            }),
+        )
+        .unwrap()
+        .as_u64()
+        .unwrap();
+        assert_eq!(rev_after_surgical, cur_rev);
+        assert!(store_ref.session_status().unwrap().unlocked);
+        assert_eq!(store_ref.session_status().unwrap().staged_count, 0);
+
+        // Encrypt with active Bob -> verify session_rev guard rejects wrong rev
+        let ct_b64 = invoke_mock_ipc(
+            &webview,
+            "core_pgp_encrypt_for",
+            serde_json::json!({
+                "rendererId": rid,
+                "lockGen": cur_gen,
+                "sessionRev": cur_rev,
+                "plaintext": "密鸽原生会话隔离测试\r\nline2\rlone",
+                "recipientPubArmor": bob_plain.public_key
+            }),
+        )
+        .unwrap()
+        .as_str()
+        .unwrap()
+        .to_string();
+        assert!(invoke_mock_ipc(
+            &webview,
+            "core_pgp_encrypt_for",
+            serde_json::json!({
+                "rendererId": rid,
+                "lockGen": cur_gen,
+                "sessionRev": cur_rev - 1,
+                "plaintext": "stale-rev",
+                "recipientPubArmor": bob_plain.public_key
+            }),
+        )
+        .is_err());
+        let dec: pigeon_core::pgp::DecryptResult = serde_json::from_value(
+            invoke_mock_ipc(
+                &webview,
+                "core_pgp_decrypt_from",
+                serde_json::json!({
+                    "rendererId": rid,
+                    "lockGen": cur_gen,
+                    "sessionRev": cur_rev,
+                    "binaryB64": ct_b64,
+                    "verificationPubArmor": bob_plain.public_key
+                }),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(dec.text, "密鸽原生会话隔离测试\r\nline2\rlone");
+        assert!(dec.signature_ok);
+
+        // 4) A03: Stale expectedEpoch MUST reject and preserve active PGP session untouched!
+        assert!(invoke_mock_ipc(
+            &webview,
+            "secure_shred_all",
+            serde_json::json!({ "expectedEpoch": "stale-epoch-999" }),
+        )
+        .is_err());
+        assert!(store_ref.session_status().unwrap().unlocked);
+
+        // 5) A03: Partial cleanup failure (unwritable .export_staging) STILL revokes active PGP session BEFORE mutation!
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let staging = dir.join(".export_staging");
+            std::fs::create_dir_all(&staging).unwrap();
+            std::fs::write(staging.join("locked.tmp"), b"x").unwrap();
+            std::fs::set_permissions(&staging, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+            let err = invoke_mock_ipc(
+                &webview,
+                "secure_shred_all",
+                serde_json::json!({ "expectedEpoch": bob_epoch }),
+            )
+            .unwrap_err();
+            assert!(
+                err.contains("PARTIAL_CLEANUP_AFTER_PGP_LOCK"),
+                "A03: expected partial cleanup marker, got: {err}"
+            );
+            let post_partial = store_ref.session_status().unwrap();
+            assert!(!post_partial.unlocked, "A03: PGP session must be locked on partial cleanup!");
+            assert_eq!(post_partial.staged_count, 0);
+            assert_eq!(post_partial.pending_key_count, 0);
+            assert!(post_partial.min_valid_gen > cur_gen);
+            cur_gen = post_partial.min_valid_gen;
+
+            std::fs::set_permissions(&staging, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        // Clean wipe_all returns new authoritative LockResult { floor, sessionRev } and removes .vault_seal.key
+        let wiped: pigeon_core::pgp::LockResult = serde_json::from_value(
+            invoke_mock_ipc(&webview, "wipe_all", serde_json::json!({})).unwrap(),
+        )
+        .unwrap();
+        let new_floor = wiped.floor;
+        assert!(new_floor > cur_gen);
+        assert!(wiped.session_rev > cur_rev);
+        assert!(!vault_seal_key_path(&dir).exists());
+        assert!(!store_ref.session_status().unwrap().unlocked);
+
+        // 5b) R2-P1-01: commit_replacement_workspace_atomic rolls back on stale lockGen/renderer & commits atomically when valid!
+        let repl_owner: pigeon_core::pgp::GeneratedKey = serde_json::from_value(
+            invoke_mock_ipc(
+                &webview,
+                "core_pgp_generate_identity",
+                serde_json::json!({
+                    "rendererId": rid,
+                    "lockGen": new_floor,
+                    "name": "Owner",
+                    "email": "owner@example.com",
+                    "passphrase": "owner-pass#1",
+                    "curve": "curve25519"
+                }),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        // Stale lockGen rejected cleanly with 0 rows committed!
+        assert!(invoke_mock_ipc(
+            &webview,
+            "commit_replacement_workspace_atomic",
+            serde_json::json!({
+                "identity": {
+                    "name": "Owner",
+                    "email": "owner@example.com",
+                    "publicKey": repl_owner.public_key,
+                    "privateKey": repl_owner.private_key,
+                    "fingerprint": repl_owner.fingerprint,
+                    "curve": "curve25519",
+                    "hasPassphrase": true,
+                    "pqKeys": null,
+                    "revokedAt": null,
+                    "createdAt": 300
+                },
+                "settingsEntries": [{ "key": "primary_pass_verifier_v1", "value": "v" }],
+                "contacts": [{
+                    "name": "Peer1",
+                    "publicKey": bob_plain.public_key,
+                    "fingerprint": bob_plain.fingerprint,
+                    "verified": false,
+                    "createdAt": 301,
+                    "messages": [{
+                        "direction": "in",
+                        "body": "hello",
+                        "msgId": "MSG0001",
+                        "blocks": ["B1"],
+                        "signatureOk": true,
+                        "status": "local",
+                        "senderFpr": bob_plain.fingerprint,
+                        "createdAt": 302
+                    }]
+                }],
+                "expectedEpoch": "__EMPTY__",
+                "rendererId": rid,
+                "lockGen": new_floor - 1
+            }),
+        )
+        .is_err());
+        assert!(with_conn(&app.state::<Db>(), db::identity_get).unwrap().is_none());
+        assert!(with_conn(&app.state::<Db>(), db::contacts_list).unwrap().is_empty());
+
+        // Valid atomic replacement commit inserts owner + settings + contact + message in one tx!
+        let repl_res = invoke_mock_ipc(
+            &webview,
+            "commit_replacement_workspace_atomic",
+            serde_json::json!({
+                "identity": {
+                    "name": "Owner",
+                    "email": "owner@example.com",
+                    "publicKey": repl_owner.public_key,
+                    "privateKey": repl_owner.private_key,
+                    "fingerprint": repl_owner.fingerprint,
+                    "curve": "curve25519",
+                    "hasPassphrase": true,
+                    "pqKeys": null,
+                    "revokedAt": null,
+                    "createdAt": 300
+                },
+                "settingsEntries": [{ "key": "primary_pass_verifier_v1", "value": "v" }],
+                "contacts": [{
+                    "name": "Peer1",
+                    "publicKey": bob_plain.public_key,
+                    "fingerprint": bob_plain.fingerprint,
+                    "verified": false,
+                    "createdAt": 301,
+                    "messages": [{
+                        "direction": "in",
+                        "body": "hello",
+                        "msgId": "MSG0001",
+                        "blocks": ["B1"],
+                        "signatureOk": true,
+                        "status": "local",
+                        "senderFpr": bob_plain.fingerprint,
+                        "createdAt": 302
+                    }]
+                }],
+                "expectedEpoch": "__EMPTY__",
+                "rendererId": rid,
+                "lockGen": new_floor
+            }),
+        )
+        .unwrap();
+        assert_eq!(repl_res["identity"]["privateKey"], pigeon_core::pgp::STORED_KEY_SENTINEL);
+        assert_eq!(with_conn(&app.state::<Db>(), db::contacts_list).unwrap().len(), 1);
+        let c0_id = with_conn(&app.state::<Db>(), db::contacts_list).unwrap()[0].id;
+        assert_eq!(
+            with_conn(&app.state::<Db>(), |c| db::messages_list(c, Some(c0_id)))
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // R2-P0-02: Retire renderer rid via fresh init_session -> ALL stored-key commands MUST reject retired rid!
+        let init2: pigeon_core::pgp::SessionInitResult = serde_json::from_value(
+            invoke_mock_ipc(&webview, "core_pgp_init_session", serde_json::json!({})).unwrap(),
+        )
+        .unwrap();
+        assert_ne!(init2.renderer_id, rid);
+        for (cmd, args) in [
+            (
+                "core_pgp_verify_passphrase",
+                serde_json::json!({ "rendererId": rid, "lockGen": new_floor, "armoredPrivateKey": pigeon_core::pgp::STORED_KEY_SENTINEL, "passphrase": "owner-pass#1" }),
+            ),
+            (
+                "core_pgp_change_passphrase",
+                serde_json::json!({ "rendererId": rid, "lockGen": new_floor, "armoredPrivateKey": pigeon_core::pgp::STORED_KEY_SENTINEL, "oldPass": "owner-pass#1", "newPass": "next#2" }),
+            ),
+            (
+                "core_pgp_stage_decrypt",
+                serde_json::json!({ "rendererId": rid, "armoredPrivateKey": pigeon_core::pgp::STORED_KEY_SENTINEL, "passphrase": "owner-pass#1", "lockGen": new_floor, "requestId": "req-retired" }),
+            ),
+            (
+                "core_pgp_sign_detached_with_armored",
+                serde_json::json!({ "rendererId": rid, "lockGen": new_floor, "dataB64": pigeon_core::pgp::encode_b64(b"x"), "armoredPrivateKey": pigeon_core::pgp::STORED_KEY_SENTINEL, "passphrase": "" }),
+            ),
+            (
+                "core_pgp_export_protected_private_key",
+                serde_json::json!({ "rendererId": rid, "lockGen": new_floor, "sessionRev": init2.session_rev, "armoredPrivateKey": pigeon_core::pgp::STORED_KEY_SENTINEL, "oldPass": "owner-pass#1", "backupPass": "Backup#2026" }),
+            ),
+            (
+                "export_identity_private_key_to_path",
+                serde_json::json!({ "rendererId": rid, "lockGen": new_floor, "sessionRev": init2.session_rev, "destPath": ext_export_file.to_string_lossy() }),
+            ),
+        ] {
+            assert!(
+                invoke_mock_ipc(&webview, cmd, args).is_err(),
+                "R2-P0-02: retired rendererId must be rejected by {cmd}"
+            );
+        }
+
+        // Clean DB and test legacy raw v26.12.17 armor compatibility under new renderer init2
+        let wiped2: pigeon_core::pgp::LockResult = serde_json::from_value(
+            invoke_mock_ipc(&webview, "wipe_all", serde_json::json!({})).unwrap(),
+        )
+        .unwrap();
+
+        // 6) A02: Legacy raw v26.12.17 armor in SQLite still unlocks seamlessly via STORED_KEY_SENTINEL!
+        let legacy_gen = pigeon_core::pgp::generate_identity(
+            "Legacy",
+            "legacy@example.com",
+            None,
+            pigeon_core::pgp::CurveId::Curve25519,
+        )
+        .unwrap();
+        with_conn(&app.state::<Db>(), |c| {
+            db::identity_save(
+                c,
+                &db::Identity {
+                    name: "Legacy".into(),
+                    email: "legacy@example.com".into(),
+                    public_key: legacy_gen.public_key.clone(),
+                    private_key: legacy_gen.private_key.clone(),
+                    fingerprint: legacy_gen.fingerprint.clone(),
+                    curve: "curve25519".into(),
+                    has_passphrase: false,
+                    pq_keys: None,
+                    revoked_at: None,
+                    created_at: 200,
+                },
+                None,
+            )
+        })
+        .unwrap();
+        let legacy_verify = invoke_mock_ipc(
+            &webview,
+            "core_pgp_verify_passphrase",
+            serde_json::json!({
+                "rendererId": init2.renderer_id,
+                "lockGen": wiped2.floor,
+                "armoredPrivateKey": pigeon_core::pgp::STORED_KEY_SENTINEL,
+                "passphrase": ""
+            }),
+        )
+        .unwrap();
+        assert_eq!(legacy_verify["status"], "ok");
+
+        // 7) A04: discard_staged_for_gen cleans staged handles for a generation
+        let st_cleanup = invoke_mock_ipc(
+            &webview,
+            "core_pgp_stage_decrypt",
+            serde_json::json!({
+                "rendererId": init2.renderer_id,
+                "armoredPrivateKey": pigeon_core::pgp::STORED_KEY_SENTINEL,
+                "passphrase": "",
+                "lockGen": wiped2.floor,
+                "requestId": "req-legacy-clean"
+            }),
+        )
+        .unwrap();
+        assert_eq!(st_cleanup["status"], "ok");
+        assert_eq!(store_ref.session_status().unwrap().staged_count, 1);
+        let removed = invoke_mock_ipc(
+            &webview,
+            "core_pgp_discard_staged_for_gen",
+            serde_json::json!({ "rendererId": init2.renderer_id, "lockGen": wiped2.floor }),
+        )
+        .unwrap()
+        .as_u64()
+        .unwrap();
+        assert_eq!(removed, 1);
+        assert_eq!(store_ref.session_status().unwrap().staged_count, 0);
+
+        let _ = std::fs::remove_dir_all(&ext_export_dir);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn private_key_export_lock_before_commit_preserves_existing_file() {
+        let base = std::env::temp_dir().join(format!(
+            "pigeon-export-lock-race-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let app_dir = base.join("app_data");
+        let ext_dir = base.join("user_docs");
+        std::fs::create_dir_all(&app_dir).unwrap();
+        std::fs::create_dir_all(&ext_dir).unwrap();
+        let existing = ext_dir.join("keep_me.asc");
+        std::fs::write(&existing, "ORIGINAL_CONTENT").unwrap();
+
+        let res = db::write_private_text_file_atomic(
+            &existing.to_string_lossy(),
+            &app_dir,
+            "NEW_SECRET_ARMOR",
+            || Err("导出期间会话已锁定".into()),
+        );
+        assert!(res.is_err());
+        assert_eq!(std::fs::read_to_string(&existing).unwrap(), "ORIGINAL_CONTENT");
+        // No leftover temp files in ext_dir
+        let entries: Vec<_> = std::fs::read_dir(&ext_dir).unwrap().collect();
+        assert_eq!(entries.len(), 1);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn r3_residual_workspace_and_sealed_aead_corrupted_outcome() {
+        let dir = std::env::temp_dir().join(format!(
+            "pigeon-r3-audit-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let conn = db::open(&dir.join("pigeon.db")).unwrap();
+        let sessions = PgpSessions::new();
+        let store_ref = Arc::clone(&sessions.0);
+
+        let app = tauri::test::mock_builder()
+            .manage(Db(Mutex::new(conn)))
+            .manage(AppDataDir(dir.clone()))
+            .manage(sessions)
+            .invoke_handler(tauri::generate_handler![
+                identity_get,
+                identity_create_if_empty,
+                commit_replacement_workspace_atomic,
+                wipe_all,
+                core_pgp_init_session,
+                core_pgp_generate_identity,
+                core_pgp_verify_passphrase,
+                core_pgp_change_passphrase,
+                core_pgp_stage_decrypt,
+            ])
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .unwrap();
+        let webview = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
+            .build()
+            .unwrap();
+
+        let init: pigeon_core::pgp::SessionInitResult = serde_json::from_value(
+            invoke_mock_ipc(&webview, "core_pgp_init_session", serde_json::json!({})).unwrap(),
+        )
+        .unwrap();
+        let rid = init.renderer_id.clone();
+        let cur_gen = init.floor;
+
+        // 1) R3-P1-02: Seed 0 identities + 1 contact + 1 message -> commit_replacement_workspace_atomic MUST reject and leave [0, 1, 1] untouched!
+        let seed_contact = with_conn(&app.state::<Db>(), |c| {
+            let ct = db::contact_add(
+                c,
+                &db::Contact {
+                    id: 0,
+                    name: "Leftover".into(),
+                    public_key: Some("pk".into()),
+                    fingerprint: Some("aa".repeat(20)),
+                    verified: false,
+                    created_at: 100,
+                },
+            )?;
+            db::message_add(
+                c,
+                &db::Message {
+                    id: 0,
+                    contact_id: Some(ct.id),
+                    group_id: None,
+                    direction: "in".into(),
+                    body: "leftover-msg".into(),
+                    msg_id: "LEFT0001".into(),
+                    blocks: vec!["B0".into()],
+                    signature_ok: true,
+                    status: "local".into(),
+                    sender_fpr: Some("aa".repeat(20)),
+                    created_at: 101,
+                },
+            )?;
+            Ok(ct)
+        })
+        .unwrap();
+
+        let new_owner: pigeon_core::pgp::GeneratedKey = serde_json::from_value(
+            invoke_mock_ipc(
+                &webview,
+                "core_pgp_generate_identity",
+                serde_json::json!({
+                    "rendererId": rid,
+                    "lockGen": cur_gen,
+                    "name": "OwnerR3",
+                    "email": "r3@example.com",
+                    "passphrase": "OwnerPass#1",
+                    "curve": "curve25519"
+                }),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+
+        assert!(invoke_mock_ipc(
+            &webview,
+            "commit_replacement_workspace_atomic",
+            serde_json::json!({
+                "identity": {
+                    "name": "OwnerR3",
+                    "email": "r3@example.com",
+                    "publicKey": new_owner.public_key,
+                    "privateKey": new_owner.private_key,
+                    "fingerprint": new_owner.fingerprint,
+                    "curve": "curve25519",
+                    "hasPassphrase": true,
+                    "pqKeys": null,
+                    "revokedAt": null,
+                    "createdAt": 200
+                },
+                "settingsEntries": [],
+                "contacts": [],
+                "expectedEpoch": "__EMPTY__",
+                "rendererId": rid,
+                "lockGen": cur_gen
+            }),
+        )
+        .is_err());
+        // Verify [0, 1, 1] completely unchanged!
+        assert!(with_conn(&app.state::<Db>(), db::identity_get).unwrap().is_none());
+        let contacts_after = with_conn(&app.state::<Db>(), db::contacts_list).unwrap();
+        assert_eq!(contacts_after.len(), 1);
+        assert_eq!(contacts_after[0].id, seed_contact.id);
+        assert_eq!(
+            with_conn(&app.state::<Db>(), |c| db::messages_list(c, Some(seed_contact.id)))
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // 2) R3-P2-01: Flip 1 Base64 char inside ciphertext of BOTH protected & unprotected sealed rows
+        //    -> stage_decrypt, verify_passphrase, and change_passphrase MUST return Ok with status == "corrupted"!
+        for (case_label, pass_opt) in [("protected", Some("ProtPass#1")), ("unprotected", None)] {
+            let wiped: pigeon_core::pgp::LockResult = serde_json::from_value(
+                invoke_mock_ipc(&webview, "wipe_all", serde_json::json!({})).unwrap(),
+            )
+            .unwrap();
+            let gen_k: pigeon_core::pgp::GeneratedKey = serde_json::from_value(
+                invoke_mock_ipc(
+                    &webview,
+                    "core_pgp_generate_identity",
+                    serde_json::json!({
+                        "rendererId": rid,
+                        "lockGen": wiped.floor,
+                        "name": case_label,
+                        "email": format!("{case_label}@example.com"),
+                        "passphrase": pass_opt,
+                        "curve": "curve25519"
+                    }),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+            invoke_mock_ipc(
+                &webview,
+                "identity_create_if_empty",
+                serde_json::json!({
+                    "identity": {
+                        "name": case_label,
+                        "email": format!("{case_label}@example.com"),
+                        "publicKey": gen_k.public_key,
+                        "privateKey": gen_k.private_key,
+                        "fingerprint": gen_k.fingerprint,
+                        "curve": "curve25519",
+                        "hasPassphrase": pass_opt.is_some(),
+                        "pqKeys": null,
+                        "revokedAt": null,
+                        "createdAt": 300
+                    }
+                }),
+            )
+            .unwrap();
+
+            // Flip 1 Base64 char inside the ciphertext region while preserving exact length
+            with_conn(&app.state::<Db>(), |c| {
+                let id = db::identity_get(c)?.unwrap();
+                assert!(id.private_key.starts_with(NATIVE_SEALED_KEY_PREFIX));
+                let mut bytes = id.private_key.into_bytes();
+                let flip_idx = NATIVE_SEALED_KEY_PREFIX.len() + 48;
+                bytes[flip_idx] = if bytes[flip_idx] == b'A' { b'B' } else { b'A' };
+                let tampered = String::from_utf8(bytes).unwrap();
+                c.execute(
+                    "UPDATE identity SET private_key = ?1 WHERE id = 1",
+                    rusqlite::params![tampered],
+                )
+                .map_err(|e| e.to_string())?;
+                Ok(())
+            })
+            .unwrap();
+
+            let pass_str = pass_opt.unwrap_or("");
+            let st_out = invoke_mock_ipc(
+                &webview,
+                "core_pgp_stage_decrypt",
+                serde_json::json!({
+                    "rendererId": rid,
+                    "armoredPrivateKey": pigeon_core::pgp::STORED_KEY_SENTINEL,
+                    "passphrase": pass_str,
+                    "lockGen": wiped.floor,
+                    "requestId": format!("req-tamper-{case_label}")
+                }),
+            )
+            .unwrap();
+            assert_eq!(st_out["status"], "corrupted", "stage {case_label}");
+
+            let vf_out = invoke_mock_ipc(
+                &webview,
+                "core_pgp_verify_passphrase",
+                serde_json::json!({
+                    "rendererId": rid,
+                    "lockGen": wiped.floor,
+                    "armoredPrivateKey": pigeon_core::pgp::STORED_KEY_SENTINEL,
+                    "passphrase": pass_str
+                }),
+            )
+            .unwrap();
+            assert_eq!(vf_out["status"], "corrupted", "verify {case_label}");
+
+            let ch_out = invoke_mock_ipc(
+                &webview,
+                "core_pgp_change_passphrase",
+                serde_json::json!({
+                    "rendererId": rid,
+                    "lockGen": wiped.floor,
+                    "armoredPrivateKey": pigeon_core::pgp::STORED_KEY_SENTINEL,
+                    "oldPass": pass_str,
+                    "newPass": "NextPass#2"
+                }),
+            )
+            .unwrap();
+            assert_eq!(ch_out["status"], "corrupted", "change {case_label}");
+            assert_eq!(store_ref.session_status().unwrap().staged_count, 0);
+
+            // Removing .vault_seal.key MUST still return Fatal Err (not Ok(Corrupted))!
+            std::fs::remove_file(vault_seal_key_path(&dir)).unwrap();
+            assert!(invoke_mock_ipc(
+                &webview,
+                "core_pgp_verify_passphrase",
+                serde_json::json!({
+                    "rendererId": rid,
+                    "lockGen": wiped.floor,
+                    "armoredPrivateKey": pigeon_core::pgp::STORED_KEY_SENTINEL,
+                    "passphrase": pass_str
+                }),
+            )
+            .is_err());
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn dearmor_test_payload_bytes(armored: &str) -> Vec<u8> {
+        let mut in_body = false;
+        let mut b64 = String::new();
+        for raw_line in armored.lines() {
+            let line = raw_line.trim();
+            if line.starts_with("-----BEGIN ") {
+                continue;
+            }
+            if line.starts_with("-----END ") {
+                break;
+            }
+            if !in_body {
+                if line.is_empty() {
+                    in_body = true;
+                }
+                continue;
+            }
+            if line.starts_with('=') {
+                break;
+            }
+            b64.push_str(line);
+        }
+        pigeon_core::pgp::decode_strict_b64_bounded(
+            &b64,
+            "test armor payload",
+            pigeon_core::pgp::MAX_PGP_BINARY_KEY_BYTES,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn r4_binary_private_convert_rejects_appended_public_cert_with_zero_pending() {
+        let dir = std::env::temp_dir().join(format!(
+            "pigeon-r4-audit-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let conn = db::open(&dir.join("pigeon.db")).unwrap();
+        let sessions = PgpSessions::new();
+        let store_ref = Arc::clone(&sessions.0);
+
+        let app = tauri::test::mock_builder()
+            .manage(Db(Mutex::new(conn)))
+            .manage(AppDataDir(dir.clone()))
+            .manage(sessions)
+            .invoke_handler(tauri::generate_handler![
+                core_pgp_init_session,
+                core_pgp_binary_private_key_to_armored,
+                core_pgp_binary_public_key_to_armored,
+                core_pgp_discard_pending_key,
+            ])
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .unwrap();
+        let webview = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
+            .build()
+            .unwrap();
+
+        let init: pigeon_core::pgp::SessionInitResult = serde_json::from_value(
+            invoke_mock_ipc(&webview, "core_pgp_init_session", serde_json::json!({})).unwrap(),
+        )
+        .unwrap();
+        let rid = init.renderer_id;
+        let gen = init.floor;
+
+        let keys = [
+            pigeon_core::pgp::generate_identity(
+                "R4A",
+                "r4a@example.com",
+                Some("Pass#1"),
+                pigeon_core::pgp::CurveId::Curve25519,
+            )
+            .unwrap(),
+            pigeon_core::pgp::generate_identity(
+                "R4B",
+                "r4b@example.com",
+                None,
+                pigeon_core::pgp::CurveId::P256,
+            )
+            .unwrap(),
+        ];
+        let priv_bins: Vec<Vec<u8>> = keys
+            .iter()
+            .map(|k| dearmor_test_payload_bytes(&k.private_key))
+            .collect();
+        let pub_bins: Vec<Vec<u8>> = keys
+            .iter()
+            .map(|k| dearmor_test_payload_bytes(&k.public_key))
+            .collect();
+
+        for i in 0..keys.len() {
+            let other = (i + 1) % keys.len();
+            // Reject private || own_public, private || unrelated_public, private || private, private || tag0
+            for bad_payload in [
+                [priv_bins[i].as_slice(), pub_bins[i].as_slice()].concat(),
+                [priv_bins[i].as_slice(), pub_bins[other].as_slice()].concat(),
+                [priv_bins[i].as_slice(), priv_bins[i].as_slice()].concat(),
+                [priv_bins[i].as_slice(), &[0xC0u8, 0x00][..]].concat(),
+            ] {
+                assert!(
+                    invoke_mock_ipc(
+                        &webview,
+                        "core_pgp_binary_private_key_to_armored",
+                        serde_json::json!({
+                            "rendererId": rid,
+                            "lockGen": gen,
+                            "dataB64": pigeon_core::pgp::encode_b64(&bad_payload),
+                        }),
+                    )
+                    .is_err(),
+                    "R4-P1-01: expected rejection for concatenated/malformed private payload (profile {i})"
+                );
+                assert_eq!(
+                    store_ref.session_status().unwrap().pending_key_count,
+                    0,
+                    "R4-P1-01: rejected conversion must never issue a pending handle"
+                );
+            }
+
+            // Valid single private key control succeeds and issues 1 opaque pending handle
+            let ok_handle = invoke_mock_ipc(
+                &webview,
+                "core_pgp_binary_private_key_to_armored",
+                serde_json::json!({
+                    "rendererId": rid,
+                    "lockGen": gen,
+                    "dataB64": pigeon_core::pgp::encode_b64(&priv_bins[i]),
+                }),
+            )
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .to_string();
+            assert!(ok_handle.starts_with(pigeon_core::pgp::PENDING_KEY_HANDLE_PREFIX));
+            assert_eq!(store_ref.session_status().unwrap().pending_key_count, 1);
+            invoke_mock_ipc(
+                &webview,
+                "core_pgp_discard_pending_key",
+                serde_json::json!({
+                    "rendererId": rid,
+                    "keyHandle": ok_handle,
+                }),
+            )
+            .unwrap();
+            assert_eq!(store_ref.session_status().unwrap().pending_key_count, 0);
+
+            // Public converter rejects public || public, public || private, public || tag0, and accepts single public
+            for bad_pub in [
+                [pub_bins[i].as_slice(), pub_bins[other].as_slice()].concat(),
+                [pub_bins[i].as_slice(), priv_bins[i].as_slice()].concat(),
+                [pub_bins[i].as_slice(), &[0x80u8, 0x00][..]].concat(),
+            ] {
+                assert!(invoke_mock_ipc(
+                    &webview,
+                    "core_pgp_binary_public_key_to_armored",
+                    serde_json::json!({
+                        "dataB64": pigeon_core::pgp::encode_b64(&bad_pub),
+                    }),
+                )
+                .is_err());
+            }
+            let ok_pub = invoke_mock_ipc(
+                &webview,
+                "core_pgp_binary_public_key_to_armored",
+                serde_json::json!({
+                    "dataB64": pigeon_core::pgp::encode_b64(&pub_bins[i]),
+                }),
+            )
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .to_string();
+            assert!(ok_pub.contains("BEGIN PGP PUBLIC KEY BLOCK"));
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

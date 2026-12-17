@@ -59,6 +59,7 @@ function installMockIndexedDB() {
                   get: (k: unknown) => makeReq(() => st.data.get(k)),
                   getAll: () => makeReq(() => [...st.data.values()]),
                   getAllKeys: () => makeReq(() => [...st.data.keys()]),
+                  count: () => makeReq(() => st.data.size),
                   put: (v: Record<string, unknown>, k?: unknown) =>
                     makeReq(() => {
                       const key = st.keyPath ? v[st.keyPath] : k;
@@ -405,5 +406,103 @@ describe("Web/PWA IndexedDB 持久化存储（P0-1 & P1-13）", () => {
     } finally {
       endActiveWriteSession(tok1);
     }
+  });
+
+  it("R3-P1-02: commit_replacement_workspace_atomic 拒绝存在残留联系人/消息的非空工作区并保留原记录，空库时原子提交", async () => {
+    installMockIndexedDB();
+    await resetWebDbConnection();
+
+    // 预置 0 身份 + 1 联系人 + 1 消息（[0, 1, 1]）
+    const addedContact = await webDbInvoke<{ id: number }>("contact_add", {
+      contact: {
+        name: "ResidualPeer",
+        publicKey: "pk",
+        fingerprint: "bb".repeat(20),
+        verified: false,
+        createdAt: 100,
+      },
+    });
+    await webDbInvoke("message_add", {
+      message: {
+        contactId: addedContact.id,
+        groupId: null,
+        direction: "in",
+        body: "residual-body",
+        msgId: "RES00001",
+        blocks: ["BLK1"],
+        signatureOk: true,
+        status: "local",
+        senderFpr: "bb".repeat(20),
+        createdAt: 101,
+      },
+    });
+
+    await expect(
+      webDbInvoke("commit_replacement_workspace_atomic", {
+        identity: {
+          name: "NewOwner",
+          email: "new@test",
+          publicKey: "pk-new",
+          privateKey: "sk-new",
+          fingerprint: "cc".repeat(20),
+          curve: "curve25519",
+          hasPassphrase: true,
+          createdAt: 200,
+        },
+        settingsEntries: [],
+        contacts: [],
+        expectedEpoch: "__EMPTY__",
+      }),
+    ).rejects.toThrow(/工作区非空|残留/);
+
+    // 原 [0, 1, 1] 记录必须原样保留
+    expect(await webDbInvoke("identity_get")).toBeNull();
+    expect((await webDbInvoke<unknown[]>("contacts_list")).length).toBe(1);
+    expect((await webDbInvoke<unknown[]>("messages_list", { contactId: addedContact.id })).length).toBe(1);
+
+    // 清空后正常原子提交成功
+    await webDbInvoke("wipe_all");
+    const committed = await webDbInvoke<{ identity: { fingerprint: string }; workspaceEpoch: string }>(
+      "commit_replacement_workspace_atomic",
+      {
+        identity: {
+          name: "NewOwner",
+          email: "new@test",
+          publicKey: "pk-new",
+          privateKey: "sk-new",
+          fingerprint: "cc".repeat(20),
+          curve: "curve25519",
+          hasPassphrase: true,
+          createdAt: 200,
+        },
+        settingsEntries: [{ key: "primary_pass_verifier_v1", value: "v" }],
+        contacts: [
+          {
+            name: "CleanPeer",
+            publicKey: "pk-peer",
+            fingerprint: "dd".repeat(20),
+            verified: false,
+            createdAt: 201,
+            messages: [
+              {
+                direction: "in",
+                body: "clean-msg",
+                msgId: "CLN00001",
+                blocks: ["BLK2"],
+                signatureOk: true,
+                status: "local",
+                senderFpr: "dd".repeat(20),
+                createdAt: 202,
+              },
+            ],
+          },
+        ],
+        expectedEpoch: "__EMPTY__",
+      },
+    );
+    expect(committed.identity.fingerprint).toBe("cc".repeat(20));
+    const cleanContacts = await webDbInvoke<{ id: number }[]>("contacts_list");
+    expect(cleanContacts.length).toBe(1);
+    expect((await webDbInvoke<unknown[]>("messages_list", { contactId: cleanContacts[0].id })).length).toBe(1);
   });
 });

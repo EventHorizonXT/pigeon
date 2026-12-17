@@ -1,11 +1,24 @@
 // 内存版 Tauri Invoke 替身（与 src-tauri/src/db.rs、lib.rs 及 src/lib/webDb.ts 全部命令语义保持严格一致）
+import * as openpgp from "openpgp";
 import { assertActiveWriteSession } from "../lib/sessionFence";
 import {
   protectKeyringWebCrypto,
   unprotectKeyringDetailedWebCrypto,
   validatePqKeyringStructure,
 } from "../lib/bundle";
-import { FAILED_UNLOCK_COUNT_KEY, FAILED_WIPE_LIMIT_KEY, parseFailedWipeLimit } from "../lib/wipeProtection";
+import {
+  FAILED_UNLOCK_COUNT_KEY,
+  FAILED_WIPE_LIMIT_KEY,
+  inspectWipeVerifier,
+  MAX_WIPE_PBKDF2_ITERS,
+  MIN_WIPE_PBKDF2_ITERS,
+  parseFailedWipeLimit,
+} from "../lib/wipeProtection";
+import {
+  hasNativeCoreBridge,
+  PENDING_KEY_HANDLE_PREFIX,
+  STORED_KEY_SENTINEL,
+} from "../lib/pgp";
 import type {
   AttachmentVerifiedMeta,
   Contact,
@@ -14,6 +27,7 @@ import type {
   Message,
   PartialMessage,
   PersistedFileTransfer,
+  ReplacementContactInput,
   SettingEntry,
 } from "../lib/types";
 
@@ -35,6 +49,96 @@ export interface MockTauriDb {
   nextContactId: number;
   nextMsgId: number;
   failNextIdentityGate?: Error | null;
+  /** Rust 驻留 PGP 会话存储的可观测非敏感诊断快照（与 PgpSessionStore 同构） */
+  pgpSessionStatus: () => {
+    unlocked: boolean;
+    fingerprint: string | null;
+    minValidGen: number;
+    sessionRev: number;
+    stagedCount: number;
+    pendingKeyCount: number;
+    activeRendererId: string | null;
+  };
+  /** 记录通过原生 export_identity_private_key_to_path 直接落盘的私钥文件内容（仅用于测试断言） */
+  exportedPrivateKeyFiles: Map<string, string>;
+}
+
+function strictB64ToU8(raw: string): Uint8Array {
+  if (!raw) return new Uint8Array(0);
+  if (raw.length % 4 !== 0 || !/^[A-Za-z0-9+/]+={0,2}$/.test(raw)) {
+    throw new Error("非规范 Base64 输入");
+  }
+  const bin = atob(raw);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  if (u8ToB64(out) !== raw) throw new Error("Base64 填充位非规范");
+  return out;
+}
+
+function mockKeyIdHex(kid: unknown): string | null {
+  if (!kid) return null;
+  const bytes = (kid as { bytes?: unknown }).bytes;
+  if (typeof bytes === "string") {
+    let s = "";
+    for (let i = 0; i < bytes.length; i++) s += bytes.charCodeAt(i).toString(16).padStart(2, "0");
+    return s.toUpperCase();
+  }
+  try {
+    return String(kid);
+  } catch {
+    return null;
+  }
+}
+
+function isMockWrongPassphraseError(err: unknown): boolean {
+  const seen = new Set<unknown>();
+  let cur: unknown = err;
+  while (cur && typeof cur === "object" && !seen.has(cur)) {
+    seen.add(cur);
+    const msg = String((cur as { message?: unknown }).message ?? "").toLowerCase();
+    if (msg.includes("incorrect key passphrase") || msg.includes("incorrect passphrase")) {
+      return true;
+    }
+    cur = (cur as { cause?: unknown }).cause;
+  }
+  return false;
+}
+
+async function mockPbkdf2Sha256(input: string, salt: Uint8Array, iters: number): Promise<Uint8Array> {
+  const raw = new TextEncoder().encode(input);
+  const km = await crypto.subtle.importKey("raw", raw as unknown as ArrayBuffer, "PBKDF2", false, ["deriveBits"]);
+  const bits = await crypto.subtle.deriveBits(
+    { name: "PBKDF2", hash: "SHA-256", salt: salt as unknown as ArrayBuffer, iterations: iters },
+    km,
+    256,
+  );
+  return new Uint8Array(bits);
+}
+
+function mockConstTimeEq(a: Uint8Array, b: Uint8Array): boolean {
+  if (a.byteLength !== b.byteLength) return false;
+  let diff = 0;
+  for (let i = 0; i < a.byteLength; i++) diff |= a[i] ^ b[i];
+  return diff === 0;
+}
+
+async function mockSafetyNumberV1(fprA: string, fprB: string): Promise<string> {
+  const a = fprA.toLowerCase().replace(/\s/g, "");
+  const b = fprB.toLowerCase().replace(/\s/g, "");
+  const [first, second] = [a, b].sort();
+  const input = new TextEncoder().encode(first + second);
+  const h1 = new Uint8Array(await crypto.subtle.digest("SHA-256", input as unknown as ArrayBuffer));
+  const h2 = new Uint8Array(await crypto.subtle.digest("SHA-256", h1 as unknown as ArrayBuffer));
+  const buf = new Uint8Array(64);
+  buf.set(h1, 0);
+  buf.set(h2, 32);
+  const groups: string[] = [];
+  for (let g = 0; g < 12; g++) {
+    let v = 0n;
+    for (let i = 0; i < 5; i++) v = (v << 8n) | BigInt(buf[g * 5 + i]);
+    groups.push((v % 100000n).toString().padStart(5, "0"));
+  }
+  return groups.join(" ");
 }
 
 function b64ToU8(raw: string): Uint8Array {
@@ -58,6 +162,178 @@ export function createMockTauriDb(): {
   invoke: (cmd: string, args?: Record<string, unknown>) => Promise<unknown>;
   reset: () => void;
 } {
+  let pgpActiveRendererId: string | null = null;
+  let pgpMinValidGen = 0;
+  let pgpMaxSeenGen = 0;
+  let pgpSessionRev = 0;
+  let pgpStageSeq = 0;
+  let pgpHandleSeq = 0;
+  let pgpPendingSeq = 0;
+  let pgpRendererSeq = 0;
+  let pgpActive: {
+    key: openpgp.PrivateKey;
+    fingerprint: string;
+    rendererId: string;
+    lockGen: number;
+    sessionRev: number;
+    stageSeq: number;
+    commitToken: string;
+  } | null = null;
+  const pgpStaged = new Map<
+    string,
+    {
+      key: openpgp.PrivateKey;
+      fingerprint: string;
+      rendererId: string;
+      lockGen: number;
+      stageSeq: number;
+      requestId: string;
+    }
+  >();
+  const pgpPendingKeys = new Map<string, { armor: string; rendererId: string; lockGen: number }>();
+  const pgpCancelledStageRequests = new Set<string>();
+  const pgpInFlightStageRequests = new Set<string>();
+  let pgpInFlightPending = 0;
+
+  const ensureRenderer = (rid: unknown): string => {
+    if (typeof rid !== "string" || !rid || rid !== pgpActiveRendererId) {
+      throw new Error("渲染进程会话标识无效或已过期，请重新初始化会话");
+    }
+    return rid;
+  };
+
+  const ensureRendererAndGen = (rid: unknown, rawLockGen: unknown): { rid: string; lockGen: number } => {
+    const validRid = ensureRenderer(rid);
+    const lockGen = Number(rawLockGen);
+    if (!Number.isSafeInteger(lockGen) || lockGen < 0) {
+      throw new Error("无效的 lockGen");
+    }
+    if (lockGen < pgpMinValidGen) {
+      throw new Error("会话锁定代次已过期，操作已拒绝");
+    }
+    pgpMaxSeenGen = Math.max(pgpMaxSeenGen, lockGen);
+    return { rid: validRid, lockGen };
+  };
+
+  const ensureActiveSessionFingerprint = (
+    rid: unknown,
+    rawLockGen: unknown,
+    rawSessionRev: unknown,
+  ): string => {
+    const { rid: validRid, lockGen } = ensureRendererAndGen(rid, rawLockGen);
+    const sessionRev = Number(rawSessionRev);
+    if (
+      !Number.isSafeInteger(sessionRev) ||
+      !pgpActive ||
+      pgpActive.rendererId !== validRid ||
+      pgpActive.lockGen !== lockGen ||
+      pgpActive.sessionRev !== sessionRev
+    ) {
+      throw new Error("私钥未解锁或会话代次/修订号不匹配");
+    }
+    return pgpActive.fingerprint;
+  };
+
+  const beginPendingIssuance = (rid: string, lockGen: number): { rid: string; lockGen: number } => {
+    ensureRendererAndGen(rid, lockGen);
+    if (pgpPendingKeys.size + pgpInFlightPending >= 64) {
+      throw new Error("待提交私钥句柄数量已达上限");
+    }
+    pgpInFlightPending += 1;
+    return { rid, lockGen };
+  };
+
+  const finishPendingIssuance = (resv: { rid: string; lockGen: number }, armor: string | null): string | null => {
+    pgpInFlightPending = Math.max(0, pgpInFlightPending - 1);
+    if (armor === null) return null;
+    if (pgpActiveRendererId !== resv.rid || resv.lockGen < pgpMinValidGen) {
+      throw new Error("密钥操作期间会话已锁定或重载，已安全丢弃待提交私钥句柄");
+    }
+    if (pgpPendingKeys.size >= 64) {
+      throw new Error("待提交私钥句柄数量已达上限");
+    }
+    const token = `${PENDING_KEY_HANDLE_PREFIX}mock_${++pgpPendingSeq}`;
+    pgpPendingKeys.set(token, { armor, rendererId: resv.rid, lockGen: resv.lockGen });
+    return token;
+  };
+
+  const resolveKeyRefForAuth = (rid: string, lockGen: number, rawRef: string): string => {
+    ensureRendererAndGen(rid, lockGen);
+    if (rawRef === STORED_KEY_SENTINEL) {
+      if (!db.identity) throw new Error("本机身份不存在或已被清理");
+      return db.identity.privateKey;
+    }
+    if (rawRef.startsWith(PENDING_KEY_HANDLE_PREFIX)) {
+      const entry = pgpPendingKeys.get(rawRef);
+      if (!entry || entry.rendererId !== rid || entry.lockGen < pgpMinValidGen) {
+        throw new Error("待提交私钥句柄不存在或已释放");
+      }
+      return entry.armor;
+    }
+    return rawRef;
+  };
+
+  const resolveEphemeralOrPendingOnly = (
+    rid: string,
+    lockGen: number,
+    rawRef: string,
+  ): { armor: string; isPending: boolean } => {
+    ensureRendererAndGen(rid, lockGen);
+    if (rawRef === STORED_KEY_SENTINEL) {
+      throw new Error("禁止通过临时私钥接口访问已存储身份私钥，请使用已解锁的活动会话接口");
+    }
+    if (rawRef.startsWith(PENDING_KEY_HANDLE_PREFIX)) {
+      const entry = pgpPendingKeys.get(rawRef);
+      if (!entry || entry.rendererId !== rid || entry.lockGen < pgpMinValidGen) {
+        throw new Error("待提交私钥句柄不存在或已释放");
+      }
+      return { armor: entry.armor, isPending: true };
+    }
+    return { armor: rawRef, isPending: false };
+  };
+
+  const prepareIdentityForStore = (
+    incoming: Identity,
+    expectedRid?: string,
+    expectedLockGen?: number,
+  ): Identity => {
+    if (!hasNativeCoreBridge()) return { ...incoming };
+    if (incoming.privateKey === STORED_KEY_SENTINEL) {
+      if (!db.identity) throw new Error("本地不存在已保存的身份私钥，无法保留占位引用");
+      return { ...incoming, privateKey: db.identity.privateKey };
+    }
+    if (incoming.privateKey.startsWith(PENDING_KEY_HANDLE_PREFIX)) {
+      const targetRid = expectedRid ?? pgpActiveRendererId;
+      if (!targetRid || targetRid !== pgpActiveRendererId) {
+        throw new Error("待提交私钥句柄不属于当前活动会话");
+      }
+      if (expectedLockGen !== undefined && expectedLockGen < pgpMinValidGen) {
+        throw new Error("会话锁定代次已过期，拒绝解析待提交私钥句柄");
+      }
+      const entry = pgpPendingKeys.get(incoming.privateKey);
+      if (!entry || entry.rendererId !== targetRid || entry.lockGen < pgpMinValidGen) {
+        throw new Error("待提交私钥句柄不存在或已释放");
+      }
+      return { ...incoming, privateKey: entry.armor };
+    }
+    return { ...incoming };
+  };
+
+  const redactIdentityIfNative = (id: Identity): Identity =>
+    hasNativeCoreBridge() ? { ...id, privateKey: STORED_KEY_SENTINEL } : { ...id };
+
+  const lockAllPgpNow = (): { floor: number; sessionRev: number } => {
+    const nextFloor = Math.max(pgpMinValidGen, pgpMaxSeenGen) + 1;
+    pgpMinValidGen = nextFloor;
+    pgpMaxSeenGen = nextFloor;
+    pgpSessionRev += 1;
+    pgpActive = null;
+    pgpStaged.clear();
+    pgpPendingKeys.clear();
+    pgpCancelledStageRequests.clear();
+    return { floor: nextFloor, sessionRev: pgpSessionRev };
+  };
+
   const db: MockTauriDb = {
     identity: null,
     workspaceEpoch: "",
@@ -75,6 +351,16 @@ export function createMockTauriDb(): {
     nextContactId: 1,
     nextMsgId: 1,
     failNextIdentityGate: null,
+    exportedPrivateKeyFiles: new Map(),
+    pgpSessionStatus: () => ({
+      unlocked: pgpActive !== null,
+      fingerprint: pgpActive?.fingerprint ?? null,
+      minValidGen: pgpMinValidGen,
+      sessionRev: pgpSessionRev,
+      stagedCount: pgpStaged.size,
+      pendingKeyCount: pgpPendingKeys.size,
+      activeRendererId: pgpActiveRendererId,
+    }),
   };
 
   let epochSeq = 0;
@@ -134,10 +420,10 @@ export function createMockTauriDb(): {
         };
       }
       case "identity_get":
-        return db.identity ? { ...db.identity } : null;
+        return db.identity ? redactIdentityIfNative(db.identity) : null;
       case "identity_save": {
         ensureEpochMatches(args.expectedEpoch, false);
-        const incoming = args.identity as Identity;
+        const incoming = prepareIdentityForStore(args.identity as Identity);
         if (db.identity && db.identity.fingerprint.toLowerCase() !== incoming.fingerprint.toLowerCase()) {
           throw new Error("本机已存在其他身份，拒绝覆盖不同密钥环（请先显式清空原数据）");
         }
@@ -147,21 +433,21 @@ export function createMockTauriDb(): {
         db.identity = { ...incoming };
         db.workspaceEpoch = nextEpoch();
         db.settings.set("workspace_epoch_v1", db.workspaceEpoch);
-        return { ...db.identity };
+        return redactIdentityIfNative(db.identity);
       }
       case "identity_create_if_empty": {
         if (db.identity !== null) {
           throw new Error("本机已存在身份，已拒绝覆盖创建");
         }
-        db.identity = { ...(args.identity as Identity) };
+        db.identity = prepareIdentityForStore(args.identity as Identity);
         db.workspaceEpoch = nextEpoch();
         db.settings.set("workspace_epoch_v1", db.workspaceEpoch);
-        return { identity: { ...db.identity }, workspaceEpoch: db.workspaceEpoch };
+        return { identity: redactIdentityIfNative(db.identity), workspaceEpoch: db.workspaceEpoch };
       }
       case "identity_update_guarded": {
         if (!db.identity) throw new Error("身份不存在");
         ensureEpochMatches(args.expectedEpoch, true);
-        const incoming = args.identity as Identity;
+        const incoming = prepareIdentityForStore(args.identity as Identity);
         if (db.identity.fingerprint.toLowerCase() !== incoming.fingerprint.toLowerCase()) {
           throw new Error("拒绝以不同指纹覆盖既有身份");
         }
@@ -171,13 +457,13 @@ export function createMockTauriDb(): {
         db.identity = { ...incoming };
         db.workspaceEpoch = nextEpoch();
         db.settings.set("workspace_epoch_v1", db.workspaceEpoch);
-        return { identity: { ...db.identity }, workspaceEpoch: db.workspaceEpoch };
+        return { identity: redactIdentityIfNative(db.identity), workspaceEpoch: db.workspaceEpoch };
       }
       case "restore_full_backup_atomic": {
         if (db.identity !== null) {
           throw new Error("本机已存在身份，拒绝覆盖恢复备份");
         }
-        const identity = args.identity as Identity;
+        const identity = prepareIdentityForStore(args.identity as Identity);
         const contacts = (args.contacts as Contact[]) ?? [];
         const groups = (args.groups as Group[]) ?? [];
         // NEW-P2-01: 对齐 db.ts / webDb.ts / db.rs 参数名 settingsEntries（同时向后兼容 settings）
@@ -206,10 +492,82 @@ export function createMockTauriDb(): {
         db.workspaceEpoch = nextEpoch();
         db.settings.set("workspace_epoch_v1", db.workspaceEpoch);
         return {
-          identity: { ...db.identity },
+          identity: redactIdentityIfNative(db.identity),
           workspaceEpoch: db.workspaceEpoch,
           contacts: savedContacts,
           groups: savedGroups,
+        };
+      }
+      case "commit_replacement_workspace_atomic": {
+        // R3-P1-02: 与 db.rs / webDb.ts 保持一致，强制全部工作区数据集合均为空
+        if (
+          db.identity !== null ||
+          db.contacts.length > 0 ||
+          db.messages.length > 0 ||
+          db.groups.length > 0 ||
+          db.partials.length > 0 ||
+          db.fileTransfers.size > 0
+        ) {
+          throw new Error("工作区非空（存在残留身份或业务数据），拒绝原子写入替换工作区");
+        }
+        const expectedEpoch = typeof args.expectedEpoch === "string" ? args.expectedEpoch : undefined;
+        if (expectedEpoch && expectedEpoch !== "__EMPTY__" && db.workspaceEpoch !== expectedEpoch) {
+          throw new Error("工作区代次已变更，替换工作区提交已中止");
+        }
+        const rid = typeof args.rendererId === "string" ? args.rendererId : undefined;
+        const lockGen = typeof args.lockGen === "number" ? args.lockGen : undefined;
+        if (rid !== undefined && lockGen !== undefined) {
+          ensureRendererAndGen(rid, lockGen);
+        }
+        const identity = prepareIdentityForStore(args.identity as Identity, rid, lockGen);
+        const settingsEntries = Array.isArray(args.settingsEntries) ? (args.settingsEntries as SettingEntry[]) : [];
+        const contacts = Array.isArray(args.contacts) ? (args.contacts as ReplacementContactInput[]) : [];
+
+        const nextContacts: Contact[] = [];
+        const nextMessages: Message[] = [];
+        let contactIdCursor = db.nextContactId;
+        let msgIdCursor = db.nextMsgId;
+        for (const c of contacts) {
+          const cid = contactIdCursor++;
+          nextContacts.push({
+            id: cid,
+            name: c.name,
+            publicKey: c.publicKey,
+            fingerprint: c.fingerprint,
+            verified: !!c.verified,
+            createdAt: c.createdAt,
+          });
+          for (const m of c.messages ?? []) {
+            nextMessages.push({
+              id: msgIdCursor++,
+              contactId: cid,
+              groupId: null,
+              direction: m.direction,
+              body: m.body,
+              msgId: m.msgId,
+              blocks: [...m.blocks],
+              signatureOk: !!m.signatureOk,
+              status: m.status,
+              senderFpr: m.senderFpr,
+              createdAt: m.createdAt,
+            });
+          }
+        }
+
+        db.identity = { ...identity };
+        db.nextContactId = contactIdCursor;
+        db.nextMsgId = msgIdCursor;
+        db.contacts.push(...nextContacts);
+        db.messages.push(...nextMessages);
+        for (const s of settingsEntries) {
+          db.settings.set(s.key, s.value);
+        }
+        db.settings.set(FAILED_UNLOCK_COUNT_KEY, "0");
+        db.workspaceEpoch = nextEpoch();
+        db.settings.set("workspace_epoch_v1", db.workspaceEpoch);
+        return {
+          identity: redactIdentityIfNative(db.identity),
+          workspaceEpoch: db.workspaceEpoch,
         };
       }
       case "failed_unlock_increment": {
@@ -331,10 +689,32 @@ export function createMockTauriDb(): {
         return { workspaceEpoch: db.workspaceEpoch };
       }
       case "wipe_all":
-      case "secure_shred_all":
+      case "secure_shred_all": {
         ensureEpochMatches(args.expectedEpoch, false);
+        // A03: 先撤销全部原生 PGP 会话，再执行数据清理并返回权威 { floor, sessionRev }
+        const locked = lockAllPgpNow();
         reset();
+        return locked;
+      }
+      case "export_identity_private_key_to_path": {
+        const activeFp = ensureActiveSessionFingerprint(args.rendererId, args.lockGen, args.sessionRev);
+        if (!db.identity) throw new Error("本机不存在可导出的身份私钥");
+        if (db.identity.fingerprint.toLowerCase().replace(/\s+/g, "") !== activeFp) {
+          throw new Error("活动解锁会话指纹与本机存储身份不一致，已中止私钥导出");
+        }
+        const destPath = String(args.destPath ?? "").trim();
+        if (!destPath) throw new Error("导出私钥目标路径为空");
+        const isContent = destPath.startsWith("content://");
+        const isAbs = destPath.startsWith("/") || /^[A-Za-z]:[\\/]/.test(destPath) || destPath.startsWith("file:///");
+        if (!isContent && !isAbs) {
+          throw new Error("导出私钥目标必须是绝对路径");
+        }
+        if (destPath.includes(".vault_seal.key") || destPath.includes("/.pigeon_app_dir/")) {
+          throw new Error("禁止将私钥导出到应用数据目录内部");
+        }
+        db.exportedPrivateKeyFiles.set(destPath, db.identity.privateKey);
         return null;
+      }
       case "attachment_put_chunk":
         assertActiveWriteSession(typeof args.expectedSessionToken === "number" ? args.expectedSessionToken : undefined);
         ensureEpochMatches(args.expectedEpoch, false);
@@ -459,6 +839,64 @@ export function createMockTauriDb(): {
         }
         return null;
       }
+      case "core_create_wipe_verifier": {
+        const passphrase = String(args.passphrase ?? "");
+        const iters = typeof args.iters === "number" ? args.iters : 310_000;
+        if (passphrase.length < 6) throw new Error("备用口令至少需要 6 位字符");
+        if (!Number.isInteger(iters) || iters < MIN_WIPE_PBKDF2_ITERS || iters > MAX_WIPE_PBKDF2_ITERS) {
+          throw new Error("KDF 迭代次数超出安全边界");
+        }
+        const salt = crypto.getRandomValues(new Uint8Array(16));
+        const hash = await mockPbkdf2Sha256(passphrase, salt, iters);
+        return JSON.stringify({
+          v: 1,
+          alg: "PBKDF2-SHA256",
+          iters,
+          saltB64: u8ToB64(salt),
+          hashB64: u8ToB64(hash),
+        });
+      }
+      case "core_verify_wipe_passphrase": {
+        const passphrase = String(args.passphrase ?? "");
+        const storedRaw = typeof args.storedRaw === "string" ? args.storedRaw : null;
+        const inspected = inspectWipeVerifier(storedRaw);
+        if (inspected.state === "absent") return { status: "absent" };
+        if (inspected.state === "corrupted") return { status: "corrupted", reason: inspected.reason };
+        if (!passphrase) return { status: "mismatch" };
+        const actual = await mockPbkdf2Sha256(passphrase, inspected.salt, inspected.record.iters);
+        return mockConstTimeEq(actual, inspected.expectedHash) ? { status: "match" } : { status: "mismatch" };
+      }
+      case "core_create_primary_passphrase_verifier": {
+        const passphrase = String(args.passphrase ?? "");
+        const iters = typeof args.iters === "number" ? args.iters : 310_000;
+        if (!passphrase) return "";
+        if (!Number.isInteger(iters) || iters < MIN_WIPE_PBKDF2_ITERS || iters > MAX_WIPE_PBKDF2_ITERS) {
+          throw new Error("KDF 迭代次数超出安全边界");
+        }
+        const salt = crypto.getRandomValues(new Uint8Array(16));
+        const hash = await mockPbkdf2Sha256(`pigeon-primary-pass-v1:${passphrase}`, salt, iters);
+        return JSON.stringify({
+          v: 1,
+          alg: "PBKDF2-SHA256",
+          iters,
+          saltB64: u8ToB64(salt),
+          hashB64: u8ToB64(hash),
+        });
+      }
+      case "core_verify_primary_passphrase": {
+        const passphrase = String(args.passphrase ?? "");
+        const storedRaw = typeof args.storedRaw === "string" ? args.storedRaw : null;
+        const inspected = inspectWipeVerifier(storedRaw);
+        if (inspected.state === "absent") return { status: "absent" };
+        if (inspected.state === "corrupted") return { status: "corrupted", reason: inspected.reason };
+        if (!passphrase) return { status: "mismatch" };
+        const actual = await mockPbkdf2Sha256(
+          `pigeon-primary-pass-v1:${passphrase}`,
+          inspected.salt,
+          inspected.record.iters,
+        );
+        return mockConstTimeEq(actual, inspected.expectedHash) ? { status: "match" } : { status: "mismatch" };
+      }
       case "core_protect_keyring": {
         const keyringJson = String(args.keyringJson ?? "");
         const passphrase = String(args.passphrase ?? "");
@@ -469,6 +907,757 @@ export function createMockTauriDb(): {
         const stored = String(args.stored ?? "");
         const passphrase = String(args.passphrase ?? "");
         return unprotectKeyringDetailedWebCrypto(stored, passphrase);
+      }
+      case "core_pgp_init_session": {
+        const nextFloor = Math.max(pgpMinValidGen, pgpMaxSeenGen) + 1;
+        pgpMinValidGen = nextFloor;
+        pgpMaxSeenGen = nextFloor;
+        pgpSessionRev += 1;
+        pgpActive = null;
+        pgpStaged.clear();
+        pgpPendingKeys.clear();
+        pgpCancelledStageRequests.clear();
+        pgpActiveRendererId = `pgp_mock_r_${++pgpRendererSeq}`;
+        return { rendererId: pgpActiveRendererId, floor: pgpMinValidGen, sessionRev: pgpSessionRev };
+      }
+      case "core_pgp_generate_identity": {
+        const { rid, lockGen } = ensureRendererAndGen(args.rendererId, args.lockGen);
+        const resv = beginPendingIssuance(rid, lockGen);
+        try {
+          const curve = args.curve === "p256" ? "p256" : "curve25519";
+          const params =
+            curve === "p256"
+              ? { type: "ecc" as const, curve: "nistP256" as const }
+              : { type: "curve25519" as const };
+          const passphrase = typeof args.passphrase === "string" && args.passphrase.length > 0 ? args.passphrase : undefined;
+          const { privateKey, publicKey } = await openpgp.generateKey({
+            ...params,
+            userIDs: [{ name: String(args.name ?? ""), email: String(args.email ?? "") }],
+            passphrase,
+            format: "armored",
+          });
+          const key = await openpgp.readKey({ armoredKey: publicKey });
+          const privateKeyHandle = finishPendingIssuance(resv, privateKey)!;
+          return { publicKey, privateKey: privateKeyHandle, fingerprint: key.getFingerprint().toLowerCase() };
+        } catch (err) {
+          finishPendingIssuance(resv, null);
+          throw err;
+        }
+      }
+      case "core_pgp_inspect_public_key": {
+        const armored = String(args.armored ?? "").trim();
+        if (/BEGIN PGP PRIVATE KEY BLOCK/i.test(armored)) {
+          throw new Error("检测到私钥块，请仅提供公钥");
+        }
+        const key = await openpgp.readKey({ armoredKey: armored });
+        if (key.isPrivate()) throw new Error("检测到私钥，请仅提供公钥");
+        const uid = key.users.find((u) => u.userID)?.userID ?? { name: "", email: "" };
+        return {
+          fingerprint: key.getFingerprint().toLowerCase(),
+          name: uid.name ?? "",
+          email: uid.email ?? "",
+          keyId: mockKeyIdHex(key.getKeyID()) ?? "",
+        };
+      }
+      case "core_pgp_binary_public_key_to_armored": {
+        const bytes = strictB64ToU8(String(args.dataB64 ?? ""));
+        const key = await openpgp.readKey({ binaryKey: bytes });
+        if (key.isPrivate()) throw new Error("检测到二进制私钥文件，请仅提供公钥");
+        return key.armor();
+      }
+      case "core_pgp_binary_private_key_to_armored": {
+        const { rid, lockGen } = ensureRendererAndGen(args.rendererId, args.lockGen);
+        const resv = beginPendingIssuance(rid, lockGen);
+        try {
+          const bytes = strictB64ToU8(String(args.dataB64 ?? ""));
+          const key = await openpgp.readPrivateKey({ binaryKey: bytes });
+          return finishPendingIssuance(resv, key.armor())!;
+        } catch (err) {
+          finishPendingIssuance(resv, null);
+          throw err;
+        }
+      }
+      case "core_pgp_discard_pending_key": {
+        const rid = ensureRenderer(args.rendererId);
+        const token = String(args.keyHandle ?? "");
+        const existing = pgpPendingKeys.get(token);
+        if (existing && existing.rendererId === rid) {
+          pgpPendingKeys.delete(token);
+        }
+        return null;
+      }
+      case "core_pgp_import_identity": {
+        const { rid, lockGen } = ensureRendererAndGen(args.rendererId, args.lockGen);
+        const resv = beginPendingIssuance(rid, lockGen);
+        try {
+          const armoredPrivateKey = resolveKeyRefForAuth(rid, lockGen, String(args.armoredPrivateKey ?? ""));
+          const passphrase = String(args.passphrase ?? "");
+          if (/BEGIN PGP PUBLIC KEY BLOCK/i.test(armoredPrivateKey)) {
+            finishPendingIssuance(resv, null);
+            ensureRendererAndGen(rid, lockGen);
+            return { status: "corrupted", reason: "检测到公钥块，请提供私钥" };
+          }
+          let key: openpgp.PrivateKey;
+          try {
+            key = await openpgp.readPrivateKey({ armoredKey: armoredPrivateKey });
+          } catch (err) {
+            finishPendingIssuance(resv, null);
+            ensureRendererAndGen(rid, lockGen);
+            return { status: "corrupted", reason: err instanceof Error ? err.message : "私钥损坏" };
+          }
+          const hasPassphrase = !key.isDecrypted();
+          if (hasPassphrase) {
+            if (!passphrase) {
+              finishPendingIssuance(resv, null);
+              ensureRendererAndGen(rid, lockGen);
+              return { status: "passphrase_mismatch", reason: "该私钥受口令保护，请输入口令" };
+            }
+            try {
+              await openpgp.decryptKey({ privateKey: key, passphrase });
+            } catch (err) {
+              finishPendingIssuance(resv, null);
+              ensureRendererAndGen(rid, lockGen);
+              if (isMockWrongPassphraseError(err)) {
+                return { status: "passphrase_mismatch", reason: "口令错误，无法解锁私钥" };
+              }
+              return { status: "corrupted", reason: err instanceof Error ? err.message : "私钥解密失败" };
+            }
+          }
+          const uid = key.users.find((u) => u.userID)?.userID ?? { name: "", email: "" };
+          const handleToken = finishPendingIssuance(resv, armoredPrivateKey)!;
+          return {
+            status: "ok",
+            value: {
+              publicKey: key.toPublic().armor(),
+              privateKey: handleToken,
+              fingerprint: key.getFingerprint().toLowerCase(),
+              name: uid.name ?? "",
+              email: uid.email ?? "",
+              hasPassphrase,
+            },
+          };
+        } catch (err) {
+          finishPendingIssuance(resv, null);
+          throw err;
+        }
+      }
+      case "core_pgp_verify_passphrase": {
+        const { rid, lockGen } = ensureRendererAndGen(args.rendererId, args.lockGen);
+        const armoredPrivateKey = resolveKeyRefForAuth(rid, lockGen, String(args.armoredPrivateKey ?? ""));
+        const passphrase = String(args.passphrase ?? "");
+        if (/BEGIN PGP PUBLIC KEY BLOCK/i.test(armoredPrivateKey)) {
+          ensureRendererAndGen(rid, lockGen);
+          return { status: "corrupted", reason: "检测到公钥块，请提供私钥" };
+        }
+        let key: openpgp.PrivateKey;
+        try {
+          key = await openpgp.readPrivateKey({ armoredKey: armoredPrivateKey });
+        } catch (err) {
+          ensureRendererAndGen(rid, lockGen);
+          return { status: "corrupted", reason: err instanceof Error ? err.message : "私钥损坏" };
+        }
+        if (!key.isDecrypted()) {
+          if (!passphrase) {
+            ensureRendererAndGen(rid, lockGen);
+            return { status: "passphrase_mismatch", reason: "口令错误" };
+          }
+          try {
+            await openpgp.decryptKey({ privateKey: key, passphrase });
+          } catch (err) {
+            ensureRendererAndGen(rid, lockGen);
+            if (isMockWrongPassphraseError(err)) {
+              return { status: "passphrase_mismatch", reason: "口令错误" };
+            }
+            return { status: "corrupted", reason: err instanceof Error ? err.message : "私钥解密失败" };
+          }
+        }
+        ensureRendererAndGen(rid, lockGen);
+        return { status: "ok", value: null };
+      }
+      case "core_pgp_change_passphrase": {
+        const { rid, lockGen } = ensureRendererAndGen(args.rendererId, args.lockGen);
+        const resv = beginPendingIssuance(rid, lockGen);
+        try {
+          const armoredPrivateKey = resolveKeyRefForAuth(rid, lockGen, String(args.armoredPrivateKey ?? ""));
+          const oldPass = String(args.oldPass ?? "");
+          const newPass = String(args.newPass ?? "");
+          if (/BEGIN PGP PUBLIC KEY BLOCK/i.test(armoredPrivateKey)) {
+            finishPendingIssuance(resv, null);
+            ensureRendererAndGen(rid, lockGen);
+            return { status: "corrupted", reason: "检测到公钥块，请提供私钥" };
+          }
+          let key: openpgp.PrivateKey;
+          try {
+            key = await openpgp.readPrivateKey({ armoredKey: armoredPrivateKey });
+          } catch (err) {
+            finishPendingIssuance(resv, null);
+            ensureRendererAndGen(rid, lockGen);
+            return { status: "corrupted", reason: err instanceof Error ? err.message : "私钥损坏" };
+          }
+          let decrypted = key;
+          if (!key.isDecrypted()) {
+            if (!oldPass) {
+              finishPendingIssuance(resv, null);
+              ensureRendererAndGen(rid, lockGen);
+              return { status: "passphrase_mismatch", reason: "原口令错误" };
+            }
+            try {
+              decrypted = await openpgp.decryptKey({ privateKey: key, passphrase: oldPass });
+            } catch (err) {
+              finishPendingIssuance(resv, null);
+              ensureRendererAndGen(rid, lockGen);
+              if (isMockWrongPassphraseError(err)) {
+                return { status: "passphrase_mismatch", reason: "原口令错误" };
+              }
+              return { status: "corrupted", reason: err instanceof Error ? err.message : "私钥解密失败" };
+            }
+          }
+          const reEnc = newPass ? await openpgp.encryptKey({ privateKey: decrypted, passphrase: newPass }) : decrypted;
+          return { status: "ok", value: finishPendingIssuance(resv, reEnc.armor())! };
+        } catch (err) {
+          finishPendingIssuance(resv, null);
+          throw err;
+        }
+      }
+      case "core_pgp_export_protected_private_key": {
+        const activeFp = ensureActiveSessionFingerprint(args.rendererId, args.lockGen, args.sessionRev);
+        const rid = String(args.rendererId);
+        const lockGen = Number(args.lockGen);
+        const sessionRev = Number(args.sessionRev);
+        const rawRef = String(args.armoredPrivateKey ?? "");
+        if (rawRef === STORED_KEY_SENTINEL && db.identity) {
+          if (db.identity.fingerprint.toLowerCase().replace(/\s+/g, "") !== activeFp) {
+            throw new Error("活动解锁会话指纹与本机存储身份不一致，拒绝导出受保护备份私钥");
+          }
+        }
+        const armoredPrivateKey = resolveKeyRefForAuth(rid, lockGen, rawRef);
+        const oldPass = String(args.oldPass ?? "");
+        const backupPass = String(args.backupPass ?? "");
+        if (!backupPass || backupPass.length < 6) {
+          return { status: "corrupted", reason: "完整备份导出私钥必须使用至少 6 位非空加密口令" };
+        }
+        let key: openpgp.PrivateKey;
+        try {
+          key = await openpgp.readPrivateKey({ armoredKey: armoredPrivateKey });
+        } catch (err) {
+          return { status: "corrupted", reason: err instanceof Error ? err.message : "私钥损坏" };
+        }
+        let decrypted = key;
+        if (!key.isDecrypted()) {
+          if (!oldPass) return { status: "passphrase_mismatch", reason: "原口令错误" };
+          try {
+            decrypted = await openpgp.decryptKey({ privateKey: key, passphrase: oldPass });
+          } catch (err) {
+            if (isMockWrongPassphraseError(err)) {
+              return { status: "passphrase_mismatch", reason: "原口令错误" };
+            }
+            return { status: "corrupted", reason: err instanceof Error ? err.message : "私钥解密失败" };
+          }
+        }
+        const reEnc = await openpgp.encryptKey({ privateKey: decrypted, passphrase: backupPass });
+        if (ensureActiveSessionFingerprint(rid, lockGen, sessionRev) !== activeFp) {
+          throw new Error("备份私钥导出期间活动会话已变更，结果已丢弃");
+        }
+        return { status: "ok", value: reEnc.armor() };
+      }
+      case "core_pgp_stage_decrypt": {
+        const { rid, lockGen } = ensureRendererAndGen(args.rendererId, args.lockGen);
+        const requestId = String(args.requestId ?? "");
+        if (!requestId || requestId.length > 128) throw new Error("无效的暂存解密请求标识");
+        const reqKey = `${rid}\0${requestId}`;
+        if (pgpCancelledStageRequests.has(reqKey)) {
+          pgpCancelledStageRequests.delete(reqKey);
+          throw new Error("暂存解密请求已被取消，操作已中止");
+        }
+        if (
+          pgpInFlightStageRequests.has(reqKey) ||
+          [...pgpStaged.values()].some((v) => v.rendererId === rid && v.requestId === requestId)
+        ) {
+          throw new Error("重复的暂存解密请求标识");
+        }
+        if (pgpStaged.size + pgpInFlightStageRequests.size >= 32) {
+          throw new Error("暂存私钥句柄数量已达上限");
+        }
+        const armoredPrivateKey = resolveKeyRefForAuth(rid, lockGen, String(args.armoredPrivateKey ?? ""));
+        const passphrase = String(args.passphrase ?? "");
+        pgpInFlightStageRequests.add(reqKey);
+        try {
+          if (/BEGIN PGP PUBLIC KEY BLOCK/i.test(armoredPrivateKey)) {
+            if (pgpCancelledStageRequests.delete(reqKey)) throw new Error("暂存解密请求已被取消");
+            if (pgpActiveRendererId !== rid || lockGen < pgpMinValidGen) throw new Error("私钥解密期间会话已锁定");
+            return { status: "corrupted", reason: "检测到公钥块，请提供私钥" };
+          }
+          let key: openpgp.PrivateKey;
+          try {
+            key = await openpgp.readPrivateKey({ armoredKey: armoredPrivateKey });
+          } catch (err) {
+            if (pgpCancelledStageRequests.delete(reqKey)) throw new Error("暂存解密请求已被取消");
+            if (pgpActiveRendererId !== rid || lockGen < pgpMinValidGen) throw new Error("私钥解密期间会话已锁定");
+            return { status: "corrupted", reason: err instanceof Error ? err.message : "私钥损坏" };
+          }
+          let unlocked = key;
+          if (!key.isDecrypted()) {
+            if (!passphrase) {
+              if (pgpCancelledStageRequests.delete(reqKey)) throw new Error("暂存解密请求已被取消");
+              if (pgpActiveRendererId !== rid || lockGen < pgpMinValidGen) throw new Error("私钥解密期间会话已锁定");
+              return { status: "passphrase_mismatch", reason: "该私钥受口令保护，请输入口令" };
+            }
+            try {
+              unlocked = await openpgp.decryptKey({ privateKey: key, passphrase });
+            } catch (err) {
+              if (pgpCancelledStageRequests.delete(reqKey)) throw new Error("暂存解密请求已被取消");
+              if (pgpActiveRendererId !== rid || lockGen < pgpMinValidGen) throw new Error("私钥解密期间会话已锁定");
+              if (isMockWrongPassphraseError(err)) {
+                return { status: "passphrase_mismatch", reason: "口令错误，无法解锁私钥" };
+              }
+              return { status: "corrupted", reason: err instanceof Error ? err.message : "私钥解密失败" };
+            }
+          }
+          if (pgpCancelledStageRequests.delete(reqKey)) {
+            throw new Error("暂存私钥解密请求已取消，已安全丢弃暂存私钥");
+          }
+          if (pgpActiveRendererId !== rid || lockGen < pgpMinValidGen) {
+            throw new Error("私钥解密期间会话已锁定，已安全丢弃暂存私钥");
+          }
+          if (pgpStaged.size >= 32) throw new Error("暂存私钥句柄数量已达上限");
+          const handleId = `pgp_mock_h_${++pgpHandleSeq}`;
+          const stageSeq = ++pgpStageSeq;
+          const fingerprint = unlocked.getFingerprint().toLowerCase();
+          pgpMaxSeenGen = Math.max(pgpMaxSeenGen, lockGen);
+          pgpStaged.set(handleId, { key: unlocked, fingerprint, rendererId: rid, lockGen, stageSeq, requestId });
+          return { status: "ok", value: { handleId, fingerprint, lockGen, stageSeq } };
+        } finally {
+          pgpInFlightStageRequests.delete(reqKey);
+        }
+      }
+      case "core_pgp_cancel_stage_request": {
+        const rid = ensureRenderer(args.rendererId);
+        const requestId = String(args.requestId ?? "");
+        const lockGen = Number(args.lockGen);
+        if (!requestId || requestId.length > 128) throw new Error("无效的暂存解密请求标识");
+        let removed = 0;
+        for (const [k, v] of pgpStaged.entries()) {
+          if (v.rendererId === rid && v.requestId === requestId && v.lockGen === lockGen) {
+            pgpStaged.delete(k);
+            removed += 1;
+          }
+        }
+        const reqKey = `${rid}\0${requestId}`;
+        if (removed === 0 && lockGen >= pgpMinValidGen) {
+          pgpCancelledStageRequests.add(reqKey);
+        }
+        return removed;
+      }
+      case "core_pgp_commit_staged": {
+        const rid = ensureRenderer(args.rendererId);
+        const handleId = String(args.handleId ?? "");
+        const lockGen = Number(args.lockGen);
+        const expectedSessionRev = Number(args.expectedSessionRev);
+        const commitToken = String(args.commitToken ?? "");
+        if (!commitToken) throw new Error("无效的提交令牌");
+        if (lockGen < pgpMinValidGen) {
+          const existing = pgpStaged.get(handleId);
+          if (existing && existing.lockGen < pgpMinValidGen) pgpStaged.delete(handleId);
+          throw new Error("会话锁定代次已过期，拒绝提交暂存私钥");
+        }
+        if (expectedSessionRev !== pgpSessionRev) {
+          throw new Error("会话状态修订号已变更，拒绝乱序或过期提交");
+        }
+        const entry = pgpStaged.get(handleId);
+        if (!entry) throw new Error("暂存私钥句柄不存在或已被清理");
+        if (entry.rendererId !== rid || entry.lockGen !== lockGen) {
+          throw new Error("暂存私钥句柄与当前会话或锁定代次不匹配");
+        }
+        if (
+          pgpActive &&
+          !(lockGen > pgpActive.lockGen || (lockGen === pgpActive.lockGen && entry.stageSeq > pgpActive.stageSeq))
+        ) {
+          throw new Error("拒绝以更旧代次或更早暂存的私钥覆盖当前活动会话");
+        }
+        pgpStaged.delete(handleId);
+        pgpMaxSeenGen = Math.max(pgpMaxSeenGen, lockGen);
+        pgpSessionRev += 1;
+        pgpActive = { ...entry, sessionRev: pgpSessionRev, commitToken };
+        return { fingerprint: entry.fingerprint, sessionRev: pgpSessionRev };
+      }
+      case "core_pgp_revoke_commit_or_staged": {
+        const rid = ensureRenderer(args.rendererId);
+        const handleId = typeof args.handleId === "string" ? args.handleId : null;
+        const commitToken = String(args.commitToken ?? "");
+        const lockGen = Number(args.lockGen);
+        if (handleId) {
+          const st = pgpStaged.get(handleId);
+          if (st && st.rendererId === rid) pgpStaged.delete(handleId);
+        }
+        if (
+          pgpActive &&
+          pgpActive.rendererId === rid &&
+          pgpActive.lockGen === lockGen &&
+          commitToken.length > 0 &&
+          pgpActive.commitToken === commitToken
+        ) {
+          pgpActive = null;
+          pgpSessionRev += 1;
+        }
+        return pgpSessionRev;
+      }
+      case "core_pgp_discard_staged": {
+        const rid = ensureRenderer(args.rendererId);
+        const handleId = String(args.handleId ?? "");
+        const existing = pgpStaged.get(handleId);
+        if (existing && existing.rendererId === rid) pgpStaged.delete(handleId);
+        return null;
+      }
+      case "core_pgp_discard_staged_for_gen": {
+        const rid = ensureRenderer(args.rendererId);
+        const lockGen = Number(args.lockGen);
+        let removed = 0;
+        for (const [k, v] of pgpStaged.entries()) {
+          if (v.rendererId === rid && v.lockGen === lockGen) {
+            pgpStaged.delete(k);
+            removed += 1;
+          }
+        }
+        return removed;
+      }
+      case "core_pgp_lock": {
+        const rid = ensureRenderer(args.rendererId);
+        const minValidGen = Number(args.minValidGen);
+        if (!Number.isSafeInteger(minValidGen) || minValidGen < 0) throw new Error("无效的 minValidGen");
+        const prevFloor = pgpMinValidGen;
+        pgpMinValidGen = Math.max(pgpMinValidGen, minValidGen);
+        pgpMaxSeenGen = Math.max(pgpMaxSeenGen, pgpMinValidGen);
+        const droppedActive = pgpActive !== null && pgpActive.lockGen < pgpMinValidGen;
+        if (droppedActive) pgpActive = null;
+        if (droppedActive || pgpMinValidGen > prevFloor) {
+          pgpSessionRev += 1;
+        }
+        for (const [k, v] of pgpPendingKeys.entries()) {
+          if (v.lockGen < pgpMinValidGen) pgpPendingKeys.delete(k);
+        }
+        for (const [k, v] of pgpStaged.entries()) {
+          if (v.lockGen < pgpMinValidGen) pgpStaged.delete(k);
+        }
+        return { floor: pgpMinValidGen, sessionRev: pgpSessionRev };
+      }
+      case "core_pgp_encrypt_for": {
+        const rid = ensureRenderer(args.rendererId);
+        const lockGen = Number(args.lockGen);
+        const sessionRev = Number(args.sessionRev);
+        if (
+          lockGen < pgpMinValidGen ||
+          !pgpActive ||
+          pgpActive.rendererId !== rid ||
+          pgpActive.lockGen !== lockGen ||
+          pgpActive.sessionRev !== sessionRev
+        ) {
+          throw new Error("私钥未解锁或会话已锁定");
+        }
+        const signingKey = pgpActive.key;
+        const recipientPubArmor = String(args.recipientPubArmor ?? "");
+        if (/BEGIN PGP PRIVATE KEY BLOCK/i.test(recipientPubArmor)) throw new Error("收件人密钥不能是私钥");
+        const encKey = await openpgp.readKey({ armoredKey: recipientPubArmor });
+        if (encKey.isPrivate()) throw new Error("收件人密钥不能是私钥");
+        const msg = await openpgp.createMessage({ binary: new TextEncoder().encode(String(args.plaintext ?? "")) });
+        const ct = (await openpgp.encrypt({
+          message: msg,
+          encryptionKeys: encKey,
+          signingKeys: signingKey,
+          format: "binary",
+        })) as Uint8Array;
+        if (
+          pgpActiveRendererId !== rid ||
+          lockGen < pgpMinValidGen ||
+          !pgpActive ||
+          pgpActive.lockGen !== lockGen ||
+          pgpActive.sessionRev !== sessionRev
+        ) {
+          throw new Error("操作期间私钥会话已锁定");
+        }
+        return u8ToB64(ct);
+      }
+      case "core_pgp_encrypt_for_many": {
+        const rid = ensureRenderer(args.rendererId);
+        const lockGen = Number(args.lockGen);
+        const sessionRev = Number(args.sessionRev);
+        if (
+          lockGen < pgpMinValidGen ||
+          !pgpActive ||
+          pgpActive.rendererId !== rid ||
+          pgpActive.lockGen !== lockGen ||
+          pgpActive.sessionRev !== sessionRev
+        ) {
+          throw new Error("私钥未解锁或会话已锁定");
+        }
+        const signingKey = pgpActive.key;
+        const armors = Array.isArray(args.recipientPubArmors) ? (args.recipientPubArmors as string[]) : [];
+        if (armors.length === 0) throw new Error("没有可用的收件人公钥");
+        const encKeys = await Promise.all(
+          armors.map(async (a) => {
+            if (/BEGIN PGP PRIVATE KEY BLOCK/i.test(a)) throw new Error("收件人密钥不能是私钥");
+            const k = await openpgp.readKey({ armoredKey: a });
+            if (k.isPrivate()) throw new Error("收件人密钥不能是私钥");
+            return k;
+          }),
+        );
+        const msg = await openpgp.createMessage({ binary: new TextEncoder().encode(String(args.plaintext ?? "")) });
+        const ct = (await openpgp.encrypt({
+          message: msg,
+          encryptionKeys: encKeys,
+          signingKeys: signingKey,
+          format: "binary",
+        })) as Uint8Array;
+        if (
+          pgpActiveRendererId !== rid ||
+          lockGen < pgpMinValidGen ||
+          !pgpActive ||
+          pgpActive.lockGen !== lockGen ||
+          pgpActive.sessionRev !== sessionRev
+        ) {
+          throw new Error("操作期间私钥会话已锁定");
+        }
+        return u8ToB64(ct);
+      }
+      case "core_pgp_encrypt_with_staged": {
+        const rid = ensureRenderer(args.rendererId);
+        const handleId = String(args.handleId ?? "");
+        const lockGen = Number(args.lockGen);
+        const entry = pgpStaged.get(handleId);
+        if (lockGen < pgpMinValidGen || !entry || entry.rendererId !== rid || entry.lockGen !== lockGen) {
+          throw new Error("暂存私钥句柄不存在或已失效");
+        }
+        const stageSeq = entry.stageSeq;
+        const recipientPubArmor = String(args.recipientPubArmor ?? "");
+        if (/BEGIN PGP PRIVATE KEY BLOCK/i.test(recipientPubArmor)) throw new Error("收件人密钥不能是私钥");
+        const encKey = await openpgp.readKey({ armoredKey: recipientPubArmor });
+        if (encKey.isPrivate()) throw new Error("收件人密钥不能是私钥");
+        const msg = await openpgp.createMessage({ binary: new TextEncoder().encode(String(args.plaintext ?? "")) });
+        const ct = (await openpgp.encrypt({
+          message: msg,
+          encryptionKeys: encKey,
+          signingKeys: entry.key,
+          format: "binary",
+        })) as Uint8Array;
+        const after = pgpStaged.get(handleId);
+        if (
+          pgpActiveRendererId !== rid ||
+          lockGen < pgpMinValidGen ||
+          !after ||
+          after.lockGen !== lockGen ||
+          after.stageSeq !== stageSeq
+        ) {
+          throw new Error("加密期间暂存私钥句柄已释放或会话已锁定");
+        }
+        return u8ToB64(ct);
+      }
+      case "core_pgp_encrypt_with_armored": {
+        const { rid, lockGen } = ensureRendererAndGen(args.rendererId, args.lockGen);
+        const rawRef = String(args.senderPrivateKeyArmored ?? "");
+        const { armor: resolved, isPending } = resolveEphemeralOrPendingOnly(rid, lockGen, rawRef);
+        let signingKey = await openpgp.readPrivateKey({ armoredKey: resolved });
+        const pass = String(args.passphrase ?? "");
+        if (!signingKey.isDecrypted()) {
+          signingKey = await openpgp.decryptKey({ privateKey: signingKey, passphrase: pass });
+        }
+        const recipientPubArmor = String(args.recipientPubArmor ?? "");
+        if (/BEGIN PGP PRIVATE KEY BLOCK/i.test(recipientPubArmor)) throw new Error("收件人密钥不能是私钥");
+        const encKey = await openpgp.readKey({ armoredKey: recipientPubArmor });
+        if (encKey.isPrivate()) throw new Error("收件人密钥不能是私钥");
+        const msg = await openpgp.createMessage({ binary: new TextEncoder().encode(String(args.plaintext ?? "")) });
+        const ct = (await openpgp.encrypt({
+          message: msg,
+          encryptionKeys: encKey,
+          signingKeys: signingKey,
+          format: "binary",
+        })) as Uint8Array;
+        ensureRendererAndGen(rid, lockGen);
+        if (isPending && !pgpPendingKeys.has(rawRef)) {
+          throw new Error("操作期间待提交私钥句柄已释放，结果已丢弃");
+        }
+        return u8ToB64(ct);
+      }
+      case "core_pgp_decrypt_from": {
+        const rid = ensureRenderer(args.rendererId);
+        const lockGen = Number(args.lockGen);
+        const sessionRev = Number(args.sessionRev);
+        if (
+          lockGen < pgpMinValidGen ||
+          !pgpActive ||
+          pgpActive.rendererId !== rid ||
+          pgpActive.lockGen !== lockGen ||
+          pgpActive.sessionRev !== sessionRev
+        ) {
+          throw new Error("私钥未解锁或会话已锁定");
+        }
+        const decryptionKey = pgpActive.key;
+        const binary = strictB64ToU8(String(args.binaryB64 ?? ""));
+        const message = await openpgp.readMessage({ binaryMessage: binary });
+        let verificationKeys: openpgp.Key | undefined;
+        if (typeof args.verificationPubArmor === "string" && args.verificationPubArmor.length > 0) {
+          if (/BEGIN PGP PRIVATE KEY BLOCK/i.test(args.verificationPubArmor)) {
+            throw new Error("验签密钥不能是私钥");
+          }
+          const parsed = await openpgp.readKey({ armoredKey: args.verificationPubArmor });
+          if (parsed.isPrivate()) throw new Error("验签密钥不能是私钥");
+          verificationKeys = parsed;
+        }
+        const decryptedMsg = await message.decrypt([decryptionKey]);
+        const unwrapped = decryptedMsg.unwrapCompressed();
+        const lit = unwrapped.packets.findPacket(openpgp.enums.packet.literalData) as { format?: number } | undefined;
+        const isBin = lit?.format === openpgp.enums.literal.binary;
+        const verified = await openpgp.verify({
+          message: unwrapped,
+          verificationKeys: verificationKeys ?? [],
+          format: "binary",
+        });
+        const sigs = verified.signatures ?? [];
+        let signatureOk = false;
+        let verifiedSignerKeyId: string | null = null;
+        if (verificationKeys) {
+          for (const s of sigs) {
+            try {
+              if ((await s.verified) === true) {
+                signatureOk = true;
+                verifiedSignerKeyId = mockKeyIdHex(s.keyID);
+                break;
+              }
+            } catch {
+              // ignore
+            }
+          }
+        }
+        if (
+          pgpActiveRendererId !== rid ||
+          lockGen < pgpMinValidGen ||
+          !pgpActive ||
+          pgpActive.lockGen !== lockGen ||
+          pgpActive.sessionRev !== sessionRev
+        ) {
+          throw new Error("操作期间私钥会话已锁定");
+        }
+        const rawBytes = verified.data as Uint8Array;
+        const text = isBin
+          ? new TextDecoder("utf-8", { ignoreBOM: true }).decode(rawBytes)
+          : new TextDecoder("utf-8", { ignoreBOM: false }).decode(rawBytes).replace(/\r\n/g, "\n");
+        return {
+          text,
+          signatureOk,
+          signerKeyId: verifiedSignerKeyId ?? (sigs.length > 0 ? mockKeyIdHex(sigs[0].keyID) : null),
+        };
+      }
+      case "core_pgp_peek_signer_key_id": {
+        const binary = strictB64ToU8(String(args.binaryB64 ?? ""));
+        try {
+          const message = await openpgp.readMessage({ binaryMessage: binary });
+          const ids = message.getSigningKeyIDs();
+          return ids.length > 0 ? mockKeyIdHex(ids[0]) : null;
+        } catch {
+          return null;
+        }
+      }
+      case "core_pgp_sign_detached": {
+        const rid = ensureRenderer(args.rendererId);
+        const lockGen = Number(args.lockGen);
+        const sessionRev = Number(args.sessionRev);
+        if (
+          lockGen < pgpMinValidGen ||
+          !pgpActive ||
+          pgpActive.rendererId !== rid ||
+          pgpActive.lockGen !== lockGen ||
+          pgpActive.sessionRev !== sessionRev
+        ) {
+          throw new Error("私钥未解锁或会话已锁定");
+        }
+        const data = strictB64ToU8(String(args.dataB64 ?? ""));
+        const msg = await openpgp.createMessage({ binary: data });
+        const sig = (await openpgp.sign({
+          message: msg,
+          signingKeys: pgpActive.key,
+          detached: true,
+          format: "binary",
+        })) as Uint8Array;
+        if (
+          pgpActiveRendererId !== rid ||
+          lockGen < pgpMinValidGen ||
+          !pgpActive ||
+          pgpActive.lockGen !== lockGen ||
+          pgpActive.sessionRev !== sessionRev
+        ) {
+          throw new Error("操作期间私钥会话已锁定");
+        }
+        return u8ToB64(sig);
+      }
+      case "core_pgp_sign_detached_with_staged": {
+        const rid = ensureRenderer(args.rendererId);
+        const handleId = String(args.handleId ?? "");
+        const lockGen = Number(args.lockGen);
+        const entry = pgpStaged.get(handleId);
+        if (lockGen < pgpMinValidGen || !entry || entry.rendererId !== rid || entry.lockGen !== lockGen) {
+          throw new Error("暂存私钥句柄不存在或已失效");
+        }
+        const stageSeq = entry.stageSeq;
+        const data = strictB64ToU8(String(args.dataB64 ?? ""));
+        const msg = await openpgp.createMessage({ binary: data });
+        const sig = (await openpgp.sign({
+          message: msg,
+          signingKeys: entry.key,
+          detached: true,
+          format: "binary",
+        })) as Uint8Array;
+        const after = pgpStaged.get(handleId);
+        if (
+          pgpActiveRendererId !== rid ||
+          lockGen < pgpMinValidGen ||
+          !after ||
+          after.lockGen !== lockGen ||
+          after.stageSeq !== stageSeq
+        ) {
+          throw new Error("签名期间暂存私钥句柄已释放或会话已锁定");
+        }
+        return u8ToB64(sig);
+      }
+      case "core_pgp_sign_detached_with_armored": {
+        const { rid, lockGen } = ensureRendererAndGen(args.rendererId, args.lockGen);
+        const rawRef = String(args.armoredPrivateKey ?? "");
+        const { armor: resolved, isPending } = resolveEphemeralOrPendingOnly(rid, lockGen, rawRef);
+        const data = strictB64ToU8(String(args.dataB64 ?? ""));
+        let key = await openpgp.readPrivateKey({ armoredKey: resolved });
+        const pass = String(args.passphrase ?? "");
+        if (!key.isDecrypted()) key = await openpgp.decryptKey({ privateKey: key, passphrase: pass });
+        const msg = await openpgp.createMessage({ binary: data });
+        const sig = (await openpgp.sign({
+          message: msg,
+          signingKeys: key,
+          detached: true,
+          format: "binary",
+        })) as Uint8Array;
+        ensureRendererAndGen(rid, lockGen);
+        if (isPending && !pgpPendingKeys.has(rawRef)) {
+          throw new Error("操作期间待提交私钥句柄已释放，结果已丢弃");
+        }
+        return u8ToB64(sig);
+      }
+      case "core_pgp_verify_detached": {
+        const data = strictB64ToU8(String(args.dataB64 ?? ""));
+        const sigB64 = String(args.sigB64 ?? "");
+        const armoredPublicKey = String(args.armoredPublicKey ?? "");
+        try {
+          if (/BEGIN PGP PRIVATE KEY BLOCK/i.test(armoredPublicKey)) return false;
+          const key = await openpgp.readKey({ armoredKey: armoredPublicKey });
+          if (key.isPrivate()) return false;
+          const sigBytes = strictB64ToU8(sigB64);
+          if (sigBytes.byteLength === 0) return false;
+          const msg = await openpgp.createMessage({ binary: data });
+          const sig = await openpgp.readSignature({ binarySignature: sigBytes });
+          const res = await openpgp.verify({ message: msg, verificationKeys: key, signature: sig });
+          if (!res.signatures.length) return false;
+          return (await res.signatures[0].verified) === true;
+        } catch {
+          return false;
+        }
+      }
+      case "core_pgp_safety_number_v1": {
+        return mockSafetyNumberV1(String(args.fprA ?? ""), String(args.fprB ?? ""));
       }
       default:
         throw new Error(`Unexpected invoke: ${cmd}`);

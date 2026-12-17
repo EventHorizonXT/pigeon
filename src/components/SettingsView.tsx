@@ -4,6 +4,12 @@ import { useStore } from "../lib/store";
 import { fingerprintGroups } from "../lib/types";
 import { Avatar, BackButton, ConfirmDialog, CopyButton, Field, Icon, Modal, inputCls, primaryBtnCls, secondaryBtnCls } from "./common";
 import { saveTextFile } from "../lib/platform";
+import {
+  captureActiveSessionGuard,
+  exportIdentityPrivateKeyToPath,
+  hasNativeCoreBridge,
+  isUnlocked,
+} from "../lib/pgp";
 import { ALLOWED_FAILED_WIPE_LIMITS } from "../lib/wipeProtection";
 
 const APP_VERSION = typeof __APP_VERSION__ !== "undefined" ? __APP_VERSION__ : "26.12.15";
@@ -75,6 +81,19 @@ export default function SettingsView() {
 
   async function exportPrivateKey() {
     try {
+      if (!unlocked || !isUnlocked()) {
+        toast("导出私钥失败：请先解锁身份后再导出私钥", "error");
+        return;
+      }
+      if (hasNativeCoreBridge()) {
+        const sessionGuard = captureActiveSessionGuard();
+        const { save } = await import("@tauri-apps/plugin-dialog");
+        const path = await save({ defaultPath: `${identity!.name}.PGP私钥.asc` });
+        if (!path) return;
+        await exportIdentityPrivateKeyToPath(path, sessionGuard);
+        toast("经典 PGP 私钥已导出（不含 PQ 身份锚），请妥善保管", "success");
+        return;
+      }
       const path = await saveTextFile(`${identity!.name}.PGP私钥.asc`, identity!.privateKey);
       if (path) toast("经典 PGP 私钥已导出（不含 PQ 身份锚），请妥善保管", "success");
     } catch (e) {
@@ -209,7 +228,9 @@ export default function SettingsView() {
             {!identity.hasPassphrase && (
               <p className="mt-2 flex items-start gap-1.5 rounded-lg bg-peach px-3 py-2 text-[12px] leading-5 text-clay">
                 <Icon name="alert" size={14} className="mt-0.5 shrink-0" />
-                当前私钥以明文保存在本机数据库中。建议在下方设置口令加密保护。
+                {hasNativeCoreBridge()
+                  ? "当前私钥未设置解锁口令（新保存的本地密钥记录使用设备本地密钥封装存储，历史未迁移记录在重新保存或设置口令前仍按原格式读取）。建议在下方设置口令以提供独立解锁保护。"
+                  : "当前私钥以明文保存在本机浏览器存储中。建议在下方设置口令加密保护。"}
               </p>
             )}
           </Section>
@@ -290,7 +311,11 @@ export default function SettingsView() {
             {confirmRemovePass && (
               <ConfirmDialog
                 title="移除私钥口令？"
-                description="私钥将以明文保存在本机，启动密鸽时无需再输入口令，且已配置的备用抹除口令与错误次数保护会同步关闭。"
+                description={
+                  hasNativeCoreBridge()
+                    ? "移除口令后，本机将改用设备本地密钥封装保存私钥，启动密鸽时无需再输入口令，且已配置的备用重置口令与错误次数保护会同步关闭。"
+                    : "私钥将以明文保存在本机浏览器存储中，启动密鸽时无需再输入口令，且已配置的备用重置口令与错误次数保护会同步关闭。"
+                }
                 action="确认移除"
                 onConfirm={async () => { await changePass(oldPass, ""); setOldPass(""); }}
                 onClose={() => setConfirmRemovePass(false)}

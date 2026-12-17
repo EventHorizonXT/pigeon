@@ -80,7 +80,7 @@ pub fn random_bytes(len: usize) -> Result<Zeroizing<Vec<u8>>, CoreError> {
 }
 
 /// Fill a fixed-size array with cryptographically secure random bytes.
-pub(crate) fn random_array<const N: usize>() -> Result<Zeroizing<[u8; N]>, CoreError> {
+pub fn random_array<const N: usize>() -> Result<Zeroizing<[u8; N]>, CoreError> {
     let mut buf = Zeroizing::new([0u8; N]);
     OsRng
         .try_fill_bytes(buf.as_mut())

@@ -579,6 +579,142 @@ pub fn identity_update_guarded(
     }
 }
 
+/// 原子替换工作区时单条联系人初始消息输入（R2-P1-01）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReplacementMessageInput {
+    pub direction: String,
+    pub body: String,
+    pub msg_id: String,
+    pub blocks: Vec<String>,
+    pub signature_ok: bool,
+    pub status: String,
+    pub sender_fpr: String,
+    pub created_at: i64,
+}
+
+/// 原子替换工作区时单个联系人及关联消息输入（R2-P1-01）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReplacementContactInput {
+    pub name: String,
+    pub public_key: String,
+    pub fingerprint: String,
+    pub verified: bool,
+    pub created_at: i64,
+    pub messages: Vec<ReplacementMessageInput>,
+}
+
+/// 单事务原子提交完整替换工作区（新身份 + 校验设置 + 全部模板联系人与消息），
+/// 任何校验失败或写入异常均全事务回滚，杜绝留下半成品记录（R2-P1-01）。
+pub fn commit_replacement_workspace_atomic(
+    conn: &Connection,
+    identity: &Identity,
+    settings_entries: &[SettingEntry],
+    contacts: &[ReplacementContactInput],
+    expected_epoch: Option<&str>,
+) -> Result<IdentityGuardResult, String> {
+    conn.execute_batch("BEGIN IMMEDIATE;").map_err(|e| e.to_string())?;
+    let res = (|| -> Result<IdentityGuardResult, String> {
+        // R3-P1-02: 同一事务内强制校验全部工作区数据表均为空，杜绝旧联系人/消息/群组等残留数据带入新替换工作区
+        for (sql, label) in [
+            ("SELECT COUNT(*) FROM identity", "身份"),
+            ("SELECT COUNT(*) FROM contacts", "联系人"),
+            ("SELECT COUNT(*) FROM messages", "消息"),
+            ("SELECT COUNT(*) FROM groups", "群组"),
+            ("SELECT COUNT(*) FROM partial_messages", "分片缓存"),
+            ("SELECT COUNT(*) FROM file_transfers", "文件传输日志"),
+        ] {
+            let count: i64 = conn
+                .query_row(sql, [], |r| r.get(0))
+                .map_err(|e| e.to_string())?;
+            if count > 0 {
+                return Err(format!(
+                    "工作区非空（存在残留{label}数据），拒绝原子写入替换工作区"
+                ));
+            }
+        }
+        if let Some(exp) = expected_epoch.filter(|e| !e.is_empty() && *e != "__EMPTY__") {
+            let cur_epoch = read_workspace_epoch(conn)?;
+            if cur_epoch != exp {
+                return Err("工作区代次已变更，替换工作区提交已中止".into());
+            }
+        }
+        conn.execute(
+            "INSERT INTO identity (id, name, email, public_key, private_key, fingerprint, curve, has_passphrase, created_at, pq_keys, revoked_at)
+             VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                identity.name,
+                identity.email,
+                identity.public_key,
+                identity.private_key,
+                identity.fingerprint,
+                identity.curve,
+                identity.has_passphrase as i64,
+                identity.created_at,
+                identity.pq_keys,
+                identity.revoked_at
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+        for entry in settings_entries {
+            settings_set(conn, &entry.key, &entry.value)?;
+        }
+        settings_set(conn, FAILED_UNLOCK_COUNT_KEY, "0")?;
+        for contact in contacts {
+            conn.execute(
+                "INSERT INTO contacts (name, public_key, fingerprint, verified, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    contact.name,
+                    contact.public_key,
+                    contact.fingerprint,
+                    contact.verified as i64,
+                    contact.created_at
+                ],
+            )
+            .map_err(|e| e.to_string())?;
+            let contact_id = conn.last_insert_rowid();
+            for m in &contact.messages {
+                let blocks_json = serde_json::to_string(&m.blocks).map_err(|e| e.to_string())?;
+                conn.execute(
+                    "INSERT INTO messages (contact_id, group_id, direction, body, msg_id, blocks, signature_ok, status, sender_fpr, created_at)
+                     VALUES (?1, NULL, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                    params![
+                        contact_id,
+                        m.direction,
+                        m.body,
+                        m.msg_id,
+                        blocks_json,
+                        m.signature_ok as i64,
+                        m.status,
+                        m.sender_fpr,
+                        m.created_at
+                    ],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+        }
+        let prev_epoch = read_workspace_epoch(conn)?;
+        let next_epoch = next_epoch_token(if prev_epoch.is_empty() { None } else { Some(&prev_epoch) });
+        settings_set(conn, WORKSPACE_EPOCH_KEY, &next_epoch)?;
+        Ok(IdentityGuardResult {
+            identity: identity.clone(),
+            workspace_epoch: next_epoch,
+        })
+    })();
+    match res {
+        Ok(out) => {
+            conn.execute_batch("COMMIT;").map_err(|e| e.to_string())?;
+            Ok(out)
+        }
+        Err(e) => {
+            let _ = conn.execute_batch("ROLLBACK;");
+            Err(e)
+        }
+    }
+}
+
 /// 单事务原子恢复完整身份备份（身份 + 证书 + 吊销记录），拒绝覆盖非空身份，任意失败全事务回滚（P0-05）
 pub fn restore_full_backup_atomic(
     conn: &Connection,
@@ -1298,6 +1434,120 @@ pub fn write_text_file(path: &str, contents: &str) -> Result<(), String> {
     commit_atomic_temp(&temp, &dest)
 }
 
+/// 专用于私钥导出的安全原子落盘函数（R2-P0-01）：
+/// - 强制绝对路径（拒绝空路径与相对路径）
+/// - 规范化父目录与应用目录，严格禁止导出到 `app_dir` 内部或指向其内部的符号链接/目录
+/// - Unix 上以 `0o600` 创建并显式 `set_permissions(0o600)` 绕过 umask 放宽
+/// - 在原子 rename 前执行 `pre_commit_check` 复核实时会话授权，任意失败均删除临时文件并保持目标原文件不受影响
+pub fn write_private_text_file_atomic<F>(
+    path: &str,
+    app_dir: &std::path::Path,
+    contents: &str,
+    pre_commit_check: F,
+) -> Result<(), String>
+where
+    F: FnOnce() -> Result<(), String>,
+{
+    use std::io::Write;
+
+    let resolved = normalize_fs_path(path);
+    if resolved.is_empty() {
+        return Err("导出私钥目标路径为空".into());
+    }
+    let dest = std::path::PathBuf::from(&resolved);
+    if !dest.is_absolute() {
+        return Err("导出私钥目标必须是绝对路径".into());
+    }
+    let file_name = dest
+        .file_name()
+        .filter(|n| !n.is_empty() && *n != "." && *n != "..")
+        .ok_or_else(|| "导出私钥目标文件名无效".to_string())?;
+    let parent = dest
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| "导出私钥目标缺少有效父目录".to_string())?;
+
+    let canon_app_dir = std::fs::canonicalize(app_dir).unwrap_or_else(|_| app_dir.to_path_buf());
+    let canon_parent = std::fs::canonicalize(parent)
+        .map_err(|e| format!("导出目标父目录无效或不存在: {e}"))?;
+    if !canon_parent.is_dir() {
+        return Err("导出目标父路径不是有效目录".into());
+    }
+    if canon_parent.starts_with(&canon_app_dir) {
+        return Err("禁止将私钥导出到应用数据目录内部".into());
+    }
+
+    let safe_dest = canon_parent.join(file_name);
+    if safe_dest.starts_with(&canon_app_dir) {
+        return Err("禁止将私钥导出到应用数据目录内部".into());
+    }
+    match std::fs::symlink_metadata(&safe_dest) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err("禁止将私钥覆盖写入符号链接目标".into());
+            }
+            if !meta.file_type().is_file() {
+                return Err("导出目标必须是普通文件，禁止写入目录或特殊文件".into());
+            }
+            if std::fs::canonicalize(&safe_dest).is_ok_and(|c| c.starts_with(&canon_app_dir)) {
+                return Err("禁止将私钥导出到应用数据目录内部".into());
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("检查导出目标元信息失败: {e}")),
+    }
+
+    let temp = make_atomic_temp_path(&safe_dest)?;
+    let bytes = contents.as_bytes();
+    let write_res = (|| -> Result<(), String> {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts
+            .open(&temp)
+            .map_err(|e| format!("无法创建受保护的临时导出文件: {e}"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o600))
+                .map_err(|e| format!("设置导出文件仅属主可读写权限失败: {e}"))?;
+        }
+        file.write_all(bytes)
+            .map_err(|e| format!("写入导出私钥文件失败: {e}"))?;
+        file.sync_all()
+            .map_err(|e| format!("刷新导出私钥文件到磁盘失败: {e}"))?;
+        drop(file);
+        let meta = std::fs::metadata(&temp)
+            .map_err(|e| format!("校验临时导出私钥文件失败: {e}"))?;
+        if meta.len() != bytes.len() as u64 {
+            return Err(format!(
+                "导出私钥文件校验失败：预期 {} 字节，实际 {} 字节",
+                bytes.len(),
+                meta.len()
+            ));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if (meta.permissions().mode() & 0o777) != 0o600 {
+                return Err("导出私钥文件权限未达到仅属主可读写 (0600) 要求".into());
+            }
+        }
+        // 在原子替换落盘前最后一次复核实时活动会话授权
+        pre_commit_check()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&temp);
+        return Err(err);
+    }
+    commit_atomic_temp(&temp, &safe_dest)
+}
+
 // ---------- 二进制附件流式存储与安全覆写销毁 ----------
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1343,9 +1593,11 @@ fn attachments_root(app_dir: &std::path::Path) -> std::path::PathBuf {
     app_dir.join("attachments")
 }
 
+pub const VAULT_SEAL_KEY_FILE: &str = ".vault_seal.key";
+
 fn b64_encode(input: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(((input.len() + 2) / 3) * 4);
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
     let mut i = 0;
     while i + 3 <= input.len() {
         let n = ((input[i] as u32) << 16) | ((input[i + 1] as u32) << 8) | (input[i + 2] as u32);
@@ -1380,7 +1632,7 @@ pub fn b64_decode(input: &str) -> Result<Vec<u8>, String> {
     if bytes.is_empty() {
         return Ok(Vec::new());
     }
-    if bytes.len() % 4 != 0 {
+    if !bytes.len().is_multiple_of(4) {
         return Err("Base64 长度非法".into());
     }
     let val = |c: u8| -> Result<u8, String> {
@@ -1394,7 +1646,7 @@ pub fn b64_decode(input: &str) -> Result<Vec<u8>, String> {
         }
     };
     let mut out = Vec::with_capacity((bytes.len() / 4) * 3);
-    for chunk in bytes.chunks_exact(4) {
+    for chunk in bytes.as_chunks::<4>().0 {
         let a = val(chunk[0])?;
         let b = val(chunk[1])?;
         let pad2 = chunk[2] == b'=';
@@ -1847,11 +2099,9 @@ pub fn attachment_cleanup_unverified(
             let has_unverified = std::fs::symlink_metadata(root.join(format!("{fid}.unverified")))
                 .map(|m| m.file_type().is_file())
                 .unwrap_or(false);
-            if has_unverified && !has_verified && !keep.contains(fid) {
-                if shred_file(&path).is_ok() {
-                    let _ = std::fs::remove_file(root.join(format!("{fid}.unverified")));
-                    removed += 1;
-                }
+            if has_unverified && !has_verified && !keep.contains(fid) && shred_file(&path).is_ok() {
+                let _ = std::fs::remove_file(root.join(format!("{fid}.unverified")));
+                removed += 1;
             }
         }
     }
@@ -1985,9 +2235,8 @@ pub fn attachment_delete(app_dir: &std::path::Path, file_id: &str) -> Result<(),
 
 /// 不可逆销毁：覆盖全部表敏感字段 -> 删除记录 -> secure_delete + VACUUM -> 校验 WAL TRUNCATE checkpoint；
 /// 并独立执行不跟随符号链接的附件目录覆写清理，任何阶段错误均汇总上报（P0-06, P0-07, P0-08）
-pub fn secure_shred_all(
+pub fn check_shred_expected_epoch(
     conn: &Connection,
-    app_dir: &std::path::Path,
     expected_epoch: Option<&str>,
 ) -> Result<(), String> {
     if let Some(exp) = expected_epoch {
@@ -2002,6 +2251,15 @@ pub fn secure_shred_all(
             let _ = check_expected_epoch(conn, Some(exp))?;
         }
     }
+    Ok(())
+}
+
+pub fn secure_shred_all(
+    conn: &Connection,
+    app_dir: &std::path::Path,
+    expected_epoch: Option<&str>,
+) -> Result<(), String> {
+    check_shred_expected_epoch(conn, expected_epoch)?;
     let mut errs: Vec<String> = Vec::new();
 
     // 阶段 1：SQLite 逻辑清零 + secure_delete + VACUUM + WAL TRUNCATE checkpoint 强校验
@@ -2059,6 +2317,23 @@ pub fn secure_shred_all(
     if let Err(e) = std::fs::remove_dir(&staging_root) {
         if e.kind() != std::io::ErrorKind::NotFound {
             errs.push(format!("移除导出暂存目录失败: {e}"));
+        }
+    }
+    let seal_key_path = app_dir.join(VAULT_SEAL_KEY_FILE);
+    match std::fs::symlink_metadata(&seal_key_path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            if let Err(e) = std::fs::remove_file(&seal_key_path) {
+                errs.push(format!("移除本地封装密钥符号链接失败: {e}"));
+            }
+        }
+        Ok(_) => {
+            if let Err(e) = shred_file(&seal_key_path) {
+                errs.push(format!("清理本地封装密钥失败: {e}"));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            errs.push(format!("检查本地封装密钥失败: {e}"));
         }
     }
 

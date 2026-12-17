@@ -119,6 +119,26 @@ export interface SettingEntry {
   value: string;
 }
 
+export interface ReplacementMessageInput {
+  direction: Direction;
+  body: string;
+  msgId: string;
+  blocks: string[];
+  signatureOk: boolean;
+  status: Message["status"];
+  senderFpr: string;
+  createdAt: number;
+}
+
+export interface ReplacementContactInput {
+  name: string;
+  publicKey: string;
+  fingerprint: string;
+  verified: boolean;
+  createdAt: number;
+  messages: ReplacementMessageInput[];
+}
+
 export interface SettingsGuardResult {
   workspaceEpoch: string;
 }

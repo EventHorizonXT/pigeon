@@ -14,6 +14,7 @@ pub mod envelope;
 pub mod file_v1;
 pub mod kdf;
 pub mod local_crypto;
+pub mod pgp;
 pub mod pq;
 pub mod seal;
 

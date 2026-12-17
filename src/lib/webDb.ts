@@ -12,6 +12,7 @@ import type {
   Message,
   PartialMessage,
   PersistedFileTransfer,
+  ReplacementContactInput,
   SettingEntry,
 } from "./types";
 import { assertActiveWriteSession } from "./sessionFence";
@@ -458,6 +459,87 @@ export async function webDbInvoke<T>(cmd: string, args: Record<string, unknown> 
           await reqPromise(metaStore.put(String(item.value ?? ""), `setting:${String(item.key ?? "")}`));
         }
         await reqPromise(metaStore.put("0", FAILED_UNLOCK_COUNT_META_KEY));
+        await reqPromise(metaStore.put(nextEpoch, WORKSPACE_EPOCH_META_KEY));
+        await writeGateMeta(gateStore, {
+          exists: true,
+          hasPassphrase: !!id.hasPassphrase,
+          workspaceEpoch: nextEpoch,
+        });
+        return { identity: id, workspaceEpoch: nextEpoch };
+      });
+      return out as unknown as T;
+    }
+    case "commit_replacement_workspace_atomic": {
+      // 单事务原子提交替换工作区（身份 + 设置 + 全部联系人与初始消息），任一步骤异常全事务回滚（R2-P1-01）
+      const id = { ...(args.identity as Identity) };
+      const entries = Array.isArray(args.settingsEntries) ? (args.settingsEntries as SettingEntry[]) : [];
+      const contacts = Array.isArray(args.contacts) ? (args.contacts as ReplacementContactInput[]) : [];
+      const expectedEpoch = typeof args.expectedEpoch === "string" ? args.expectedEpoch : undefined;
+      const out = await runTx(
+        [STORE_META, STORE_GATE, STORE_CONTACTS, STORE_MESSAGES, STORE_GROUPS, STORE_PARTIALS, STORE_FILE_TRANSFERS],
+        "readwrite",
+        async (tx) => {
+          const metaStore = tx.objectStore(STORE_META);
+          const gateStore = tx.objectStore(STORE_GATE);
+          const contactStore = tx.objectStore(STORE_CONTACTS);
+          const messageStore = tx.objectStore(STORE_MESSAGES);
+          const groupStore = tx.objectStore(STORE_GROUPS);
+          const partialStore = tx.objectStore(STORE_PARTIALS);
+          const transferStore = tx.objectStore(STORE_FILE_TRANSFERS);
+          // R3-P1-02: 同一事务内强制校验身份与全部工作区数据仓均为空，杜绝残留联系人/消息/群组被带入替换工作区
+          const [existing, contactCount, msgCount, groupCount, partialCount, transferCount] = await Promise.all([
+            reqPromise<Identity | undefined>(metaStore.get("identity")),
+            reqPromise<number>(contactStore.count()),
+            reqPromise<number>(messageStore.count()),
+            reqPromise<number>(groupStore.count()),
+            reqPromise<number>(partialStore.count()),
+            reqPromise<number>(transferStore.count()),
+          ]);
+          if (existing) {
+            throw new Error("本机已存在身份，拒绝原子写入替换工作区");
+          }
+          if (contactCount > 0 || msgCount > 0 || groupCount > 0 || partialCount > 0 || transferCount > 0) {
+            throw new Error("工作区非空（存在残留联系人、消息、群组或传输记录），拒绝原子写入替换工作区");
+          }
+        const prevEpoch = await reqPromise<string | undefined>(metaStore.get(WORKSPACE_EPOCH_META_KEY));
+        if (expectedEpoch && expectedEpoch !== "__EMPTY__" && (prevEpoch ?? "") !== expectedEpoch) {
+          throw new WorkspaceEpochMismatchError("工作区代次已变更，替换工作区提交已中止");
+        }
+        const nextEpoch = nextEpochToken(prevEpoch);
+        await reqPromise(metaStore.put(id, "identity"));
+        for (const item of entries) {
+          await reqPromise(metaStore.put(String(item.value ?? ""), `setting:${String(item.key ?? "")}`));
+        }
+        await reqPromise(metaStore.put("0", FAILED_UNLOCK_COUNT_META_KEY));
+        for (const c of contacts) {
+          const contactId = Number(
+            await reqPromise(
+              contactStore.add({
+                name: c.name,
+                publicKey: c.publicKey,
+                fingerprint: c.fingerprint,
+                verified: !!c.verified,
+                createdAt: c.createdAt,
+              }),
+            ),
+          );
+          for (const m of c.messages ?? []) {
+            await reqPromise(
+              messageStore.add({
+                contactId,
+                groupId: null,
+                direction: m.direction,
+                body: m.body,
+                msgId: m.msgId,
+                blocks: [...m.blocks],
+                signatureOk: !!m.signatureOk,
+                status: m.status,
+                senderFpr: m.senderFpr,
+                createdAt: m.createdAt,
+              }),
+            );
+          }
+        }
         await reqPromise(metaStore.put(nextEpoch, WORKSPACE_EPOCH_META_KEY));
         await writeGateMeta(gateStore, {
           exists: true,

@@ -1,0 +1,287 @@
+{
+  "producer": "rust-pigeon-core-phase3",
+  "keys": {
+    "aliceCurve25519Protected": {
+      "label": "aliceCurve25519Protected",
+      "curve": "curve25519",
+      "passphrase": "AlicePass#2026",
+      "hasPassphrase": true,
+      "publicKey": "-----BEGIN PGP PUBLIC KEY BLOCK-----\n\nxiYEayOo5xtC4kEQGjuqZCRkfv/4BQnIo1j7J8NmaU+g/VNe/90Kwc0ZQWxpY2Ug\nPGFsaWNlQGV4YW1wbGUuY29tPsJ/BBAbCAArAhkBBQJrI6jnAhsDAQsBFQEWAScW\nIQSl4Wl2uxj2/bTz/WESx5LOtzcj7wAKCRASx5LOtzcj7xjvp2DonunSF96CIJPL\ndOUUuNTl9CvSp5/vwlWU/u9XVkmg/c4qrnJW+eo91Ed9fZmDPSdLL0Lc61fxW7Mk\ne3tbCM4mBGsjqOcZyE1rv+OJlQxW2lf2N5fgWVXble60h0LMR8sD6y8tWzfCdAQY\nGwgAIAUCayOo5wIbDBYhBKXhaXa7GPb9tPP9YRLHks63NyPvAAoJEBLHks63NyPv\n34y3gQebNVDzRrdZjJV0bvUon7SZu2XeSe0io8TavI8QSY6OTitF805mQUX/iw0Q\nIE8neYE9i5jAfr9MJ7Vfw+MC\n=lnIT\n-----END PGP PUBLIC KEY BLOCK-----\n",
+      "privateKey": "-----BEGIN PGP PRIVATE KEY BLOCK-----\n\nxXcEayOo5xtC4kEQGjuqZCRkfv/4BQnIo1j7J8NmaU+g/VNe/90Kwf4JAwgq7dD3\nR4b5RuDY++s0Oxv7Zk3j6Z+8z374ZSoNHcvMxFXtzhvWkbMybm9ghh6/6SwKRgMf\nqygSFYoUOXdV1dI1SZjfBh0RcNaLU0e7S80ZQWxpY2UgPGFsaWNlQGV4YW1wbGUu\nY29tPsJ/BBAbCAArAhkBBQJrI6jnAhsDAQsBFQEWAScWIQSl4Wl2uxj2/bTz/WES\nx5LOtzcj7wAKCRASx5LOtzcj7xjvp2DonunSF96CIJPLdOUUuNTl9CvSp5/vwlWU\n/u9XVkmg/c4qrnJW+eo91Ed9fZmDPSdLL0Lc61fxW7Mke3tbCMd3BGsjqOcZyE1r\nv+OJlQxW2lf2N5fgWVXble60h0LMR8sD6y8tWzf+CQMIkSWpIDxuetXgJ14D/UsC\nic36UnWPiLD0UaIGUq2vSgURWyNGj9b4goamCRAG8EYp1i7WYUtA3GLf55tXL0Le\nJZ61wG/0E06YZwH6CQ3CdAQYGwgAIAUCayOo5wIbDBYhBKXhaXa7GPb9tPP9YRLH\nks63NyPvAAoJEBLHks63NyPv34y3gQebNVDzRrdZjJV0bvUon7SZu2XeSe0io8Ta\nvI8QSY6OTitF805mQUX/iw0QIE8neYE9i5jAfr9MJ7Vfw+MC\n=ud42\n-----END PGP PRIVATE KEY BLOCK-----\n",
+      "binaryPublicKeyB64": "xiYEayOo5xtC4kEQGjuqZCRkfv/4BQnIo1j7J8NmaU+g/VNe/90Kwc0ZQWxpY2UgPGFsaWNlQGV4YW1wbGUuY29tPsJ/BBAbCAArAhkBBQJrI6jnAhsDAQsBFQEWAScWIQSl4Wl2uxj2/bTz/WESx5LOtzcj7wAKCRASx5LOtzcj7xjvp2DonunSF96CIJPLdOUUuNTl9CvSp5/vwlWU/u9XVkmg/c4qrnJW+eo91Ed9fZmDPSdLL0Lc61fxW7Mke3tbCM4mBGsjqOcZyE1rv+OJlQxW2lf2N5fgWVXble60h0LMR8sD6y8tWzfCdAQYGwgAIAUCayOo5wIbDBYhBKXhaXa7GPb9tPP9YRLHks63NyPvAAoJEBLHks63NyPv34y3gQebNVDzRrdZjJV0bvUon7SZu2XeSe0io8TavI8QSY6OTitF805mQUX/iw0QIE8neYE9i5jAfr9MJ7Vfw+MC",
+      "binaryPrivateKeyB64": "xXcEayOo5xtC4kEQGjuqZCRkfv/4BQnIo1j7J8NmaU+g/VNe/90Kwf4JAwgq7dD3R4b5RuDY++s0Oxv7Zk3j6Z+8z374ZSoNHcvMxFXtzhvWkbMybm9ghh6/6SwKRgMfqygSFYoUOXdV1dI1SZjfBh0RcNaLU0e7S80ZQWxpY2UgPGFsaWNlQGV4YW1wbGUuY29tPsJ/BBAbCAArAhkBBQJrI6jnAhsDAQsBFQEWAScWIQSl4Wl2uxj2/bTz/WESx5LOtzcj7wAKCRASx5LOtzcj7xjvp2DonunSF96CIJPLdOUUuNTl9CvSp5/vwlWU/u9XVkmg/c4qrnJW+eo91Ed9fZmDPSdLL0Lc61fxW7Mke3tbCMd3BGsjqOcZyE1rv+OJlQxW2lf2N5fgWVXble60h0LMR8sD6y8tWzf+CQMIkSWpIDxuetXgJ14D/UsCic36UnWPiLD0UaIGUq2vSgURWyNGj9b4goamCRAG8EYp1i7WYUtA3GLf55tXL0LeJZ61wG/0E06YZwH6CQ3CdAQYGwgAIAUCayOo5wIbDBYhBKXhaXa7GPb9tPP9YRLHks63NyPvAAoJEBLHks63NyPv34y3gQebNVDzRrdZjJV0bvUon7SZu2XeSe0io8TavI8QSY6OTitF805mQUX/iw0QIE8neYE9i5jAfr9MJ7Vfw+MC",
+      "fingerprint": "a5e16976bb18f6fdb4f3fd6112c792ceb73723ef",
+      "keyId": "12C792CEB73723EF",
+      "name": "Alice",
+      "email": "alice@example.com"
+    },
+    "bobCurve25519Plain": {
+      "label": "bobCurve25519Plain",
+      "curve": "curve25519",
+      "passphrase": "",
+      "hasPassphrase": false,
+      "publicKey": "-----BEGIN PGP PUBLIC KEY BLOCK-----\n\nxiYEayOo6BtQKdcOk0eoy2xJvALt9RVW7b+7SsDR3v4XDHXUicCPHs0VQm9iIDxi\nb2JAZXhhbXBsZS5jb20+wn8EEBsIACsCGQEFAmsjqOgCGwMBCwEVARYBJxYhBPkg\ne9pV1gMKAKFZtZErKuksi25WAAoJEJErKuksi25WonDGHDf77ivzhOqJ5B3EApo7\nSOI+XuurPkyMu/zWzKRjM4+8njrQBEiN5djhQ6pGy771k9PiQI+kcBIs56QSo58I\nziYEayOo6BlA+sGoGrtzfFE0WFcdYSnDd2R/XqpWklxlVQPOkB2gRcJ0BBgbCAAg\nBQJrI6joAhsMFiEE+SB72lXWAwoAoVm1kSsq6SyLblYACgkQkSsq6SyLblY6DO3g\nYltIs3Z05n9gLl/K6ffNIhpxkwUC9bYYIVPFVzmeO3WVwIjADSTgelVMTbR2aWoy\ns50nrnEv6YT2jeU8Gwk=\n=wakh\n-----END PGP PUBLIC KEY BLOCK-----\n",
+      "privateKey": "-----BEGIN PGP PRIVATE KEY BLOCK-----\n\nxUkEayOo6BtQKdcOk0eoy2xJvALt9RVW7b+7SsDR3v4XDHXUicCPHgDt2bxUzIcc\nqIkWYW2czZfrJZUtILG/Z44jCjf7TCHfZw/DzRVCb2IgPGJvYkBleGFtcGxlLmNv\nbT7CfwQQGwgAKwIZAQUCayOo6AIbAwELARUBFgEnFiEE+SB72lXWAwoAoVm1kSsq\n6SyLblYACgkQkSsq6SyLblaicMYcN/vuK/OE6onkHcQCmjtI4j5e66s+TIy7/NbM\npGMzj7yeOtAESI3l2OFDqkbLvvWT0+JAj6RwEiznpBKjnwjHSQRrI6joGUD6waga\nu3N8UTRYVx1hKcN3ZH9eqlaSXGVVA86QHaBFAAiQRxjzEuEsNUp0mSJHKm7rt2cP\nOA0olvB7rM8O7PN7Df/CdAQYGwgAIAUCayOo6AIbDBYhBPkge9pV1gMKAKFZtZEr\nKuksi25WAAoJEJErKuksi25WOgzt4GJbSLN2dOZ/YC5fyun3zSIacZMFAvW2GCFT\nxVc5njt1lcCIwA0k4HpVTE20dmlqMrOdJ65xL+mE9o3lPBsJ\n=ilBT\n-----END PGP PRIVATE KEY BLOCK-----\n",
+      "binaryPublicKeyB64": "xiYEayOo6BtQKdcOk0eoy2xJvALt9RVW7b+7SsDR3v4XDHXUicCPHs0VQm9iIDxib2JAZXhhbXBsZS5jb20+wn8EEBsIACsCGQEFAmsjqOgCGwMBCwEVARYBJxYhBPkge9pV1gMKAKFZtZErKuksi25WAAoJEJErKuksi25WonDGHDf77ivzhOqJ5B3EApo7SOI+XuurPkyMu/zWzKRjM4+8njrQBEiN5djhQ6pGy771k9PiQI+kcBIs56QSo58IziYEayOo6BlA+sGoGrtzfFE0WFcdYSnDd2R/XqpWklxlVQPOkB2gRcJ0BBgbCAAgBQJrI6joAhsMFiEE+SB72lXWAwoAoVm1kSsq6SyLblYACgkQkSsq6SyLblY6DO3gYltIs3Z05n9gLl/K6ffNIhpxkwUC9bYYIVPFVzmeO3WVwIjADSTgelVMTbR2aWoys50nrnEv6YT2jeU8Gwk=",
+      "binaryPrivateKeyB64": "xUkEayOo6BtQKdcOk0eoy2xJvALt9RVW7b+7SsDR3v4XDHXUicCPHgDt2bxUzIccqIkWYW2czZfrJZUtILG/Z44jCjf7TCHfZw/DzRVCb2IgPGJvYkBleGFtcGxlLmNvbT7CfwQQGwgAKwIZAQUCayOo6AIbAwELARUBFgEnFiEE+SB72lXWAwoAoVm1kSsq6SyLblYACgkQkSsq6SyLblaicMYcN/vuK/OE6onkHcQCmjtI4j5e66s+TIy7/NbMpGMzj7yeOtAESI3l2OFDqkbLvvWT0+JAj6RwEiznpBKjnwjHSQRrI6joGUD6wagau3N8UTRYVx1hKcN3ZH9eqlaSXGVVA86QHaBFAAiQRxjzEuEsNUp0mSJHKm7rt2cPOA0olvB7rM8O7PN7Df/CdAQYGwgAIAUCayOo6AIbDBYhBPkge9pV1gMKAKFZtZErKuksi25WAAoJEJErKuksi25WOgzt4GJbSLN2dOZ/YC5fyun3zSIacZMFAvW2GCFTxVc5njt1lcCIwA0k4HpVTE20dmlqMrOdJ65xL+mE9o3lPBsJ",
+      "fingerprint": "f9207bda55d6030a00a159b5912b2ae92c8b6e56",
+      "keyId": "912B2AE92C8B6E56",
+      "name": "Bob",
+      "email": "bob@example.com"
+    },
+    "carolP256Protected": {
+      "label": "carolP256Protected",
+      "curve": "p256",
+      "passphrase": "CarolP256#2026",
+      "hasPassphrase": true,
+      "publicKey": "-----BEGIN PGP PUBLIC KEY BLOCK-----\n\nxlIEayOo6BMIKoZIzj0DAQcCAwQ6UIy8cWxXu6jr/EvmKZTSXSeEPArj8IzMEKNU\ne0WSgzvE5NilsAjaUnrdXhbC2FVlbLKnM25FLLEeLBx2m1c+zRlDYXJvbCA8Y2Fy\nb2xAZXhhbXBsZS5jb20+woMEEBMIACsCGQEFAmsjqOgCGwMBCwEVARYBJxYhBK3m\n122HSxNNY1WXTd9HSnhvyumJAAoJEN9HSnhvyumJ0z0BAKr1jHeVb5CBMhh6AW4z\nl7TVtGFTQ1WE3tSnjwJQ1a5FAQC0QkMARV9RcZ9BH9lkegR6sJ8W7Wj6+jjyrWXO\npPY0BM5WBGsjqOgSCCqGSM49AwEHAgMEb/lKlKBDSGauRlWL+gfnrLMcGeY8zj4l\nsGv9qhLUDCkShDZxpmDu7glPUNUZySCDZGxtk+NwC3GWYogENEp/lgMBCAfCeAQY\nEwgAIAUCayOo6AIbDBYhBK3m122HSxNNY1WXTd9HSnhvyumJAAoJEN9HSnhvyumJ\naz4BAJF0CHO/ZpElSj2hDz2Cfaq/RVmp95Iw1IE/JTYN2TXdAP0d2ZqheCNaqyXG\n+YHXRicIGdhINuQSWf0Qi58E0Kpjuw==\n=dcmc\n-----END PGP PUBLIC KEY BLOCK-----\n",
+      "privateKey": "-----BEGIN PGP PRIVATE KEY BLOCK-----\n\nxaUEayOo6BMIKoZIzj0DAQcCAwQ6UIy8cWxXu6jr/EvmKZTSXSeEPArj8IzMEKNU\ne0WSgzvE5NilsAjaUnrdXhbC2FVlbLKnM25FLLEeLBx2m1c+/gkDCIH/e0FFibaF\n4PbHc0P36CnNizLncGpPsWvS82EX8uEs3I3VQwVPM+o4KOrMrR8kZf4WO+IrixY5\n4y4ip5y4N1ZJZR1RGHDqTj6gvD8RDvHNGUNhcm9sIDxjYXJvbEBleGFtcGxlLmNv\nbT7CgwQQEwgAKwIZAQUCayOo6AIbAwELARUBFgEnFiEErebXbYdLE01jVZdN30dK\neG/K6YkACgkQ30dKeG/K6YnTPQEAqvWMd5VvkIEyGHoBbjOXtNW0YVNDVYTe1KeP\nAlDVrkUBALRCQwBFX1Fxn0Ef2WR6BHqwnxbtaPr6OPKtZc6k9jQEx6kEayOo6BII\nKoZIzj0DAQcCAwRv+UqUoENIZq5GVYv6B+essxwZ5jzOPiWwa/2qEtQMKRKENnGm\nYO7uCU9Q1RnJIINkbG2T43ALcZZiiAQ0Sn+WAwEIB/4JAwiMwGij76qKL+DWvKa9\nsEdGE7AQo3jXb42goZJdK9k6SiUFqk9zuMqmcgzyu4OGBXW96qWZZ6s21d+ziIg9\nP1OuRVqBBL0MD53mUyZYzsAIwngEGBMIACAFAmsjqOgCGwwWIQSt5tdth0sTTWNV\nl03fR0p4b8rpiQAKCRDfR0p4b8rpiWs+AQCRdAhzv2aRJUo9oQ89gn2qv0VZqfeS\nMNSBPyU2Ddk13QD9HdmaoXgjWqslxvmB10YnCBnYSDbkEln9EIufBNCqY7s=\n=Rgll\n-----END PGP PRIVATE KEY BLOCK-----\n",
+      "binaryPublicKeyB64": "xlIEayOo6BMIKoZIzj0DAQcCAwQ6UIy8cWxXu6jr/EvmKZTSXSeEPArj8IzMEKNUe0WSgzvE5NilsAjaUnrdXhbC2FVlbLKnM25FLLEeLBx2m1c+zRlDYXJvbCA8Y2Fyb2xAZXhhbXBsZS5jb20+woMEEBMIACsCGQEFAmsjqOgCGwMBCwEVARYBJxYhBK3m122HSxNNY1WXTd9HSnhvyumJAAoJEN9HSnhvyumJ0z0BAKr1jHeVb5CBMhh6AW4zl7TVtGFTQ1WE3tSnjwJQ1a5FAQC0QkMARV9RcZ9BH9lkegR6sJ8W7Wj6+jjyrWXOpPY0BM5WBGsjqOgSCCqGSM49AwEHAgMEb/lKlKBDSGauRlWL+gfnrLMcGeY8zj4lsGv9qhLUDCkShDZxpmDu7glPUNUZySCDZGxtk+NwC3GWYogENEp/lgMBCAfCeAQYEwgAIAUCayOo6AIbDBYhBK3m122HSxNNY1WXTd9HSnhvyumJAAoJEN9HSnhvyumJaz4BAJF0CHO/ZpElSj2hDz2Cfaq/RVmp95Iw1IE/JTYN2TXdAP0d2ZqheCNaqyXG+YHXRicIGdhINuQSWf0Qi58E0Kpjuw==",
+      "binaryPrivateKeyB64": "xaUEayOo6BMIKoZIzj0DAQcCAwQ6UIy8cWxXu6jr/EvmKZTSXSeEPArj8IzMEKNUe0WSgzvE5NilsAjaUnrdXhbC2FVlbLKnM25FLLEeLBx2m1c+/gkDCIH/e0FFibaF4PbHc0P36CnNizLncGpPsWvS82EX8uEs3I3VQwVPM+o4KOrMrR8kZf4WO+IrixY54y4ip5y4N1ZJZR1RGHDqTj6gvD8RDvHNGUNhcm9sIDxjYXJvbEBleGFtcGxlLmNvbT7CgwQQEwgAKwIZAQUCayOo6AIbAwELARUBFgEnFiEErebXbYdLE01jVZdN30dKeG/K6YkACgkQ30dKeG/K6YnTPQEAqvWMd5VvkIEyGHoBbjOXtNW0YVNDVYTe1KePAlDVrkUBALRCQwBFX1Fxn0Ef2WR6BHqwnxbtaPr6OPKtZc6k9jQEx6kEayOo6BIIKoZIzj0DAQcCAwRv+UqUoENIZq5GVYv6B+essxwZ5jzOPiWwa/2qEtQMKRKENnGmYO7uCU9Q1RnJIINkbG2T43ALcZZiiAQ0Sn+WAwEIB/4JAwiMwGij76qKL+DWvKa9sEdGE7AQo3jXb42goZJdK9k6SiUFqk9zuMqmcgzyu4OGBXW96qWZZ6s21d+ziIg9P1OuRVqBBL0MD53mUyZYzsAIwngEGBMIACAFAmsjqOgCGwwWIQSt5tdth0sTTWNVl03fR0p4b8rpiQAKCRDfR0p4b8rpiWs+AQCRdAhzv2aRJUo9oQ89gn2qv0VZqfeSMNSBPyU2Ddk13QD9HdmaoXgjWqslxvmB10YnCBnYSDbkEln9EIufBNCqY7s=",
+      "fingerprint": "ade6d76d874b134d6355974ddf474a786fcae989",
+      "keyId": "DF474A786FCAE989",
+      "name": "Carol",
+      "email": "carol@example.com"
+    },
+    "daveP256Plain": {
+      "label": "daveP256Plain",
+      "curve": "p256",
+      "passphrase": "",
+      "hasPassphrase": false,
+      "publicKey": "-----BEGIN PGP PUBLIC KEY BLOCK-----\n\nxlIEayOo6hMIKoZIzj0DAQcCAwRPTNfoiNeWXn6hwM0cOSGbQRLKF0F+mQ/wo6LA\ngz4GMqfXOj9MvFmPUNQQIYJLz6C6RKvZDVMopNCWcXPMls64zRdEYXZlIDxkYXZl\nQGV4YW1wbGUuY29tPsKDBBATCAArAhkBBQJrI6jqAhsDAQsBFQEWAScWIQR4q5cj\nAywUJYca5j++C5WG6NX5+gAKCRC+C5WG6NX5+r6vAQD0hXhk4e0qQO/OmY//yGCa\nk5vVYDAcEaHT5BPigA8CaQEAuGEp0tUU8cSciENvZduGKAK6RNajTmW77FnLqWK1\nWknOVgRrI6jqEggqhkjOPQMBBwIDBGVqbp8AkMtg+mFQ89ERi9aF3LPDDyKOQiQO\nFb5Xr7g+3k4VKzzFJJiZaHawEXUCLQfESS4dZGdYgpyqrcl0y7kDAQgHwngEGBMI\nACAFAmsjqOoCGwwWIQR4q5cjAywUJYca5j++C5WG6NX5+gAKCRC+C5WG6NX5+vs8\nAQC5+fcSlObc5QoGcuushrQgXNnQeH1US9U8oKHCTa3sQQD/cM/zm8do3/DyaS+l\ns3maWsQEdK4DV79GYKh2Kh4Lo/k=\n=IYOb\n-----END PGP PUBLIC KEY BLOCK-----\n",
+      "privateKey": "-----BEGIN PGP PRIVATE KEY BLOCK-----\n\nxXcEayOo6hMIKoZIzj0DAQcCAwRPTNfoiNeWXn6hwM0cOSGbQRLKF0F+mQ/wo6LA\ngz4GMqfXOj9MvFmPUNQQIYJLz6C6RKvZDVMopNCWcXPMls64AAD+PBRsRKVbGVwC\n320xeczYhe0Sd+2hZkB5k9CLqUN0CN4P680XRGF2ZSA8ZGF2ZUBleGFtcGxlLmNv\nbT7CgwQQEwgAKwIZAQUCayOo6gIbAwELARUBFgEnFiEEeKuXIwMsFCWHGuY/vguV\nhujV+foACgkQvguVhujV+fq+rwEA9IV4ZOHtKkDvzpmP/8hgmpOb1WAwHBGh0+QT\n4oAPAmkBALhhKdLVFPHEnIhDb2XbhigCukTWo05lu+xZy6litVpJx3sEayOo6hII\nKoZIzj0DAQcCAwRlam6fAJDLYPphUPPREYvWhdyzww8ijkIkDhW+V6+4Pt5OFSs8\nxSSYmWh2sBF1Ai0HxEkuHWRnWIKcqq3JdMu5AwEIBwAA/jLGgubo8o13OIRbOdXR\ngcUMJA7LIx44HhbalvTfRQq4EHjCeAQYEwgAIAUCayOo6gIbDBYhBHirlyMDLBQl\nhxrmP74LlYbo1fn6AAoJEL4LlYbo1fn6+zwBALn59xKU5tzlCgZy66yGtCBc2dB4\nfVRL1TygocJNrexBAP9wz/Obx2jf8PJpL6WzeZpaxAR0rgNXv0ZgqHYqHguj+Q==\n=ws11\n-----END PGP PRIVATE KEY BLOCK-----\n",
+      "binaryPublicKeyB64": "xlIEayOo6hMIKoZIzj0DAQcCAwRPTNfoiNeWXn6hwM0cOSGbQRLKF0F+mQ/wo6LAgz4GMqfXOj9MvFmPUNQQIYJLz6C6RKvZDVMopNCWcXPMls64zRdEYXZlIDxkYXZlQGV4YW1wbGUuY29tPsKDBBATCAArAhkBBQJrI6jqAhsDAQsBFQEWAScWIQR4q5cjAywUJYca5j++C5WG6NX5+gAKCRC+C5WG6NX5+r6vAQD0hXhk4e0qQO/OmY//yGCak5vVYDAcEaHT5BPigA8CaQEAuGEp0tUU8cSciENvZduGKAK6RNajTmW77FnLqWK1WknOVgRrI6jqEggqhkjOPQMBBwIDBGVqbp8AkMtg+mFQ89ERi9aF3LPDDyKOQiQOFb5Xr7g+3k4VKzzFJJiZaHawEXUCLQfESS4dZGdYgpyqrcl0y7kDAQgHwngEGBMIACAFAmsjqOoCGwwWIQR4q5cjAywUJYca5j++C5WG6NX5+gAKCRC+C5WG6NX5+vs8AQC5+fcSlObc5QoGcuushrQgXNnQeH1US9U8oKHCTa3sQQD/cM/zm8do3/DyaS+ls3maWsQEdK4DV79GYKh2Kh4Lo/k=",
+      "binaryPrivateKeyB64": "xXcEayOo6hMIKoZIzj0DAQcCAwRPTNfoiNeWXn6hwM0cOSGbQRLKF0F+mQ/wo6LAgz4GMqfXOj9MvFmPUNQQIYJLz6C6RKvZDVMopNCWcXPMls64AAD+PBRsRKVbGVwC320xeczYhe0Sd+2hZkB5k9CLqUN0CN4P680XRGF2ZSA8ZGF2ZUBleGFtcGxlLmNvbT7CgwQQEwgAKwIZAQUCayOo6gIbAwELARUBFgEnFiEEeKuXIwMsFCWHGuY/vguVhujV+foACgkQvguVhujV+fq+rwEA9IV4ZOHtKkDvzpmP/8hgmpOb1WAwHBGh0+QT4oAPAmkBALhhKdLVFPHEnIhDb2XbhigCukTWo05lu+xZy6litVpJx3sEayOo6hIIKoZIzj0DAQcCAwRlam6fAJDLYPphUPPREYvWhdyzww8ijkIkDhW+V6+4Pt5OFSs8xSSYmWh2sBF1Ai0HxEkuHWRnWIKcqq3JdMu5AwEIBwAA/jLGgubo8o13OIRbOdXRgcUMJA7LIx44HhbalvTfRQq4EHjCeAQYEwgAIAUCayOo6gIbDBYhBHirlyMDLBQlhxrmP74LlYbo1fn6AAoJEL4LlYbo1fn6+zwBALn59xKU5tzlCgZy66yGtCBc2dB4fVRL1TygocJNrexBAP9wz/Obx2jf8PJpL6WzeZpaxAR0rgNXv0ZgqHYqHguj+Q==",
+      "fingerprint": "78ab9723032c1425871ae63fbe0b9586e8d5f9fa",
+      "keyId": "BE0B9586E8D5F9FA",
+      "name": "Dave",
+      "email": "dave@example.com"
+    }
+  },
+  "uidCases": [
+    {
+      "label": "name_and_email",
+      "publicKey": "-----BEGIN PGP PUBLIC KEY BLOCK-----\n\nxiYEayOo6hv+uu+ibJo9ufs679jBB/TdHjtjqXZ+SOFRGPrMPimSFM0ZQWxpY2Ug\nPGFsaWNlQGV4YW1wbGUuY29tPsJ/BBAbCAArAhkBBQJrI6jqAhsDAQsBFQEWAScW\nIQSOvcD1LRAwecbpEIINSNwO1TDJpgAKCRANSNwO1TDJpnMWsxlTapp7K5SDMyha\np+T5z1Apjwen7CXd6ky3IypF6K1lN7KZUxPp1BwYNKEr2WaLxT6QFkOO0PN8Eytd\npYKCCc4mBGsjqOoZPtZar1tc1I+hxLQN0ijmdxRWrUt41YfodXaecQfggAXCdAQY\nGwgAIAUCayOo6gIbDBYhBI69wPUtEDB5xukQgg1I3A7VMMmmAAoJEA1I3A7VMMmm\nZebZykggFsgcqvjLoywR7ky/OAShmqb7Kf1jZXWbmZcg8PvJrLJT8WLZuRWUnUVt\nZsoFYh16Ie6Wv2gjR3It6nIA\n=+DO2\n-----END PGP PUBLIC KEY BLOCK-----\n",
+      "fingerprint": "8ebdc0f52d103079c6e910820d48dc0ed530c9a6",
+      "keyId": "0D48DC0ED530C9A6",
+      "expectedName": "Alice",
+      "expectedEmail": "alice@example.com"
+    },
+    {
+      "label": "name_only",
+      "publicKey": "-----BEGIN PGP PUBLIC KEY BLOCK-----\n\nxiYEayOo6htLmhTZP5wU0IZR4JT41gU0dLchFPXIYdLFpgBGa5jP6c0FQ2Fyb2zC\nfwQQGwgAKwIZAQUCayOo6gIbAwELARUBFgEnFiEEtq9wD4POAboMHm+H3I4YRTm2\nfbEACgkQ3I4YRTm2fbFstWIfzB7HLAdxYRU88d2VCYiCTZzuYJ/RTnJfj8BbeOnw\n6/xUmwYi9Z5gXdsr4ZC6YQ0GXGZVbGJDHtaIozoJ6wbOJgRrI6jqGQwb/aIHyXos\nWPseP3Japn2/nKiZ0J7UkdanwP+tD3MjwnQEGBsIACAFAmsjqOoCGwwWIQS2r3AP\ng84Bugweb4fcjhhFObZ9sQAKCRDcjhhFObZ9sRJ29eR6olxLf8LZkjfHEs6vJX2r\nTHDOO9OBF+nCOHpAoDxFW5K1K4GPSCC2pjqywQqt1jGVODCbWufyqqrpKAfqBQ==\n=sPVc\n-----END PGP PUBLIC KEY BLOCK-----\n",
+      "fingerprint": "b6af700f83ce01ba0c1e6f87dc8e184539b67db1",
+      "keyId": "DC8E184539B67DB1",
+      "expectedName": "",
+      "expectedEmail": ""
+    },
+    {
+      "label": "email_only",
+      "publicKey": "-----BEGIN PGP PUBLIC KEY BLOCK-----\n\nxiYEayOo6htOUuhvseQ9a+DQPrvHRynx4a8r5HfLSZK2u8FBW9dJ+80SPG9ubHlA\nZXhhbXBsZS5jb20+wn8EEBsIACsCGQEFAmsjqOoCGwMBCwEVARYBJxYhBEUHh3ZZ\nUSQwrT/jTaLQ6dYZh30CAAoJEKLQ6dYZh30CCXKTw0jwvYyPPXyw/5OKW60v1rEQ\n/b59ojw93H/KxrXVk2uRRFJeP0CViZj5extxLkNKdHatXonCBit2ozE7lgYBziYE\nayOo6hm3qnmLH0pXQemfto1n8MyNriyzOfIpsKEYijd+sYMuCsJ0BBgbCAAgBQJr\nI6jqAhsMFiEERQeHdllRJDCtP+NNotDp1hmHfQIACgkQotDp1hmHfQJKW5nleaab\ne9oGglO8GJExZYxjuTQNx/zlzgacaOJbVXiLNW0By6QH6/8nBZCovIxH/I25I7lM\nJPeOWbTlLfmUZQI=\n=RLWG\n-----END PGP PUBLIC KEY BLOCK-----\n",
+      "fingerprint": "4507877659512430ad3fe34da2d0e9d619877d02",
+      "keyId": "A2D0E9D619877D02",
+      "expectedName": "",
+      "expectedEmail": "only@example.com"
+    },
+    {
+      "label": "cjk_with_comment",
+      "publicKey": "-----BEGIN PGP PUBLIC KEY BLOCK-----\n\nxiYEayOo6ht9rlHi8U4krB7D/vr6sPxuzSrxeP3FhdvWQ358nQ/7X80d5byg5LiJ\nIChEZXYpIDx6c0BleGFtcGxlLmNvbT7CfwQQGwgAKwIZAQUCayOo6gIbAwELARUB\nFgEnFiEEL+wzECK1FqI2KsvcKyXRjMIi7n4ACgkQKyXRjMIi7n4SOL7yZgWd/+vC\nvkpzNBR1x6ou/8h2RaBBfFTfw6N7upvchnlY1MmUeJS5uDsgTE5gzbFICWNl9ECD\noTs0+Np3yQfOJgRrI6jqGfMZhThABcQvt61/C5Wt8EcfAXko+CDX9ZXAKS9zRClw\nwnQEGBsIACAFAmsjqOoCGwwWIQQv7DMQIrUWojYqy9wrJdGMwiLufgAKCRArJdGM\nwiLufsVg2viFA46vJxP9BLyFDRLS4OWzDrRgBzN3aWLDbu4LjQVRnw7S+1Zpo+SY\nK6NJ6JzzvxaIQ5RCL+EJ/c7dJ69LCA==\n=z3gR\n-----END PGP PUBLIC KEY BLOCK-----\n",
+      "fingerprint": "2fec331022b516a2362acbdc2b25d18cc222ee7e",
+      "keyId": "2B25D18CC222EE7E",
+      "expectedName": "张三",
+      "expectedEmail": "zs@example.com"
+    },
+    {
+      "label": "empty_uid",
+      "publicKey": "-----BEGIN PGP PUBLIC KEY BLOCK-----\n\nxiYEayOo6hvcAr68Sf3fdJMqy0CLPQtimgec0oFT1wp4b1oAA7XH6c0Awn8EEBsI\nACsCGQEFAmsjqOoCGwMBCwEVARYBJxYhBDJE9kOVyZllN4kcDdt8WrONG0VqAAoJ\nENt8WrONG0VqtHi5u5Mm67ygkoxnuG6gWffdAlWzZz7pk7OQ6Upk4DXSZ1WYtPlu\nxTZ1nCgbzgXrM5S1epxpeQ7oMMB1fwrEODkJziYEayOo6hme+H7p9pm38mZfcGv5\ndUwUYO4bxIbydGI5ROlGUft1WcJ0BBgbCAAgBQJrI6jqAhsMFiEEMkT2Q5XJmWU3\niRwN23xas40bRWoACgkQ23xas40bRWoJ3XjCZxeGEYNKFKTBsXmveZd8lauR8Ot4\nZJr4U2kmcpkxODXKthXE16kM1clUM5e6AdvlYPzQbqRWqYUwWJnzMwI=\n=nXNp\n-----END PGP PUBLIC KEY BLOCK-----\n",
+      "fingerprint": "3244f64395c9996537891c0ddb7c5ab38d1b456a",
+      "keyId": "DB7C5AB38D1B456A",
+      "expectedName": "",
+      "expectedEmail": ""
+    }
+  ],
+  "passphraseChanges": {
+    "fingerprint": "f9207bda55d6030a00a159b5912b2ae92c8b6e56",
+    "protectedFromPlain": "-----BEGIN PGP PRIVATE KEY BLOCK-----\n\nxXcEayOo6BtQKdcOk0eoy2xJvALt9RVW7b+7SsDR3v4XDHXUicCPHv4JAwiFI/Jt\np3E9T+Ads6acWAem3+KoYeb4E5rcOlQ7gR7eCo/ZbCpmctznSEKzg1pX/35ZG2on\nIHMie5B5HUCEg2n1QVfiMNFXwVd5ntVTz80VQm9iIDxib2JAZXhhbXBsZS5jb20+\nwn8EEBsIACsCGQEFAmsjqOgCGwMBCwEVARYBJxYhBPkge9pV1gMKAKFZtZErKuks\ni25WAAoJEJErKuksi25WonDGHDf77ivzhOqJ5B3EApo7SOI+XuurPkyMu/zWzKRj\nM4+8njrQBEiN5djhQ6pGy771k9PiQI+kcBIs56QSo58Ix3cEayOo6BlA+sGoGrtz\nfFE0WFcdYSnDd2R/XqpWklxlVQPOkB2gRf4JAwhwyb7KDeqIrODOXuyk4cZQCObF\n+zD7UmI8FuazyhLifq/8R5FAUunUMZxAJxXt+xY5a4+R6j+9QeqzTBEFw9OUbcQc\n77tiHqe+fiWqxcJ0BBgbCAAgBQJrI6joAhsMFiEE+SB72lXWAwoAoVm1kSsq6SyL\nblYACgkQkSsq6SyLblY6DO3gYltIs3Z05n9gLl/K6ffNIhpxkwUC9bYYIVPFVzme\nO3WVwIjADSTgelVMTbR2aWoys50nrnEv6YT2jeU8Gwk=\n=nGg7\n-----END PGP PRIVATE KEY BLOCK-----\n",
+    "protectedFromPlainPass": "BobAdded#1",
+    "changedPassKey": "-----BEGIN PGP PRIVATE KEY BLOCK-----\n\nxXcEayOo6BtQKdcOk0eoy2xJvALt9RVW7b+7SsDR3v4XDHXUicCPHv4JAwjvAJAa\nbovl3eDht3BzgS+LWuJUjtN54GBfcNzEoF3/UZmvaJ3f1IREcPcACMc6+wyzg1Mx\nZ7nCZmULr+Pjl8+AasEXgKpUlXeRhJGB180VQm9iIDxib2JAZXhhbXBsZS5jb20+\nwn8EEBsIACsCGQEFAmsjqOgCGwMBCwEVARYBJxYhBPkge9pV1gMKAKFZtZErKuks\ni25WAAoJEJErKuksi25WonDGHDf77ivzhOqJ5B3EApo7SOI+XuurPkyMu/zWzKRj\nM4+8njrQBEiN5djhQ6pGy771k9PiQI+kcBIs56QSo58Ix3cEayOo6BlA+sGoGrtz\nfFE0WFcdYSnDd2R/XqpWklxlVQPOkB2gRf4JAwgvOTY4tmndiODpoVstC/jqWvj8\ngNI5HNbhnw4R3wbFd8Aesmbgk4Z75bdjTYpu7ajvEKWdyZ/m/1BP5PHYdapnnoRl\nGTgJ72cTRjf8KcJ0BBgbCAAgBQJrI6joAhsMFiEE+SB72lXWAwoAoVm1kSsq6SyL\nblYACgkQkSsq6SyLblY6DO3gYltIs3Z05n9gLl/K6ffNIhpxkwUC9bYYIVPFVzme\nO3WVwIjADSTgelVMTbR2aWoys50nrnEv6YT2jeU8Gwk=\n=RZlH\n-----END PGP PRIVATE KEY BLOCK-----\n",
+    "changedPassNew": "BobRotated#2",
+    "changedPassOld": "BobAdded#1",
+    "strippedToPlain": "-----BEGIN PGP PRIVATE KEY BLOCK-----\n\nxUkEayOo6BtQKdcOk0eoy2xJvALt9RVW7b+7SsDR3v4XDHXUicCPHgDt2bxUzIcc\nqIkWYW2czZfrJZUtILG/Z44jCjf7TCHfZw/DzRVCb2IgPGJvYkBleGFtcGxlLmNv\nbT7CfwQQGwgAKwIZAQUCayOo6AIbAwELARUBFgEnFiEE+SB72lXWAwoAoVm1kSsq\n6SyLblYACgkQkSsq6SyLblaicMYcN/vuK/OE6onkHcQCmjtI4j5e66s+TIy7/NbM\npGMzj7yeOtAESI3l2OFDqkbLvvWT0+JAj6RwEiznpBKjnwjHSQRrI6joGUD6waga\nu3N8UTRYVx1hKcN3ZH9eqlaSXGVVA86QHaBFAAiQRxjzEuEsNUp0mSJHKm7rt2cP\nOA0olvB7rM8O7PN7Df/CdAQYGwgAIAUCayOo6AIbDBYhBPkge9pV1gMKAKFZtZEr\nKuksi25WAAoJEJErKuksi25WOgzt4GJbSLN2dOZ/YC5fyun3zSIacZMFAvW2GCFT\nxVc5njt1lcCIwA0k4HpVTE20dmlqMrOdJ65xL+mE9o3lPBsJ\n=ilBT\n-----END PGP PRIVATE KEY BLOCK-----\n"
+  },
+  "messages": [
+    {
+      "label": "single_curve25519_cjk_emoji_crlf",
+      "senderLabel": "aliceCurve25519Protected",
+      "recipientLabels": [
+        "bobCurve25519Plain"
+      ],
+      "plaintextInput": "你好，密鸽🕊️！\nline2\r\nline3\n",
+      "expectedDecryptedText": "你好，密鸽🕊️！\nline2\r\nline3\n",
+      "binaryB64": "wVQDnexbiapHDCEZ8l4kB9Yx8LtY+JvlieVseplVB0UeR/2c8BK7HTTc9CEpCWJ8cvl681uRVDCenbERrNgTVGbZFK7tt+/ugO/akbiTtjqyxaSjeAnSwBoB8JNGJgqMojqjlBvUF0R0Gf3aCg8BAC/1o7AkD0CjwDHKxQCs+4JbIlQXHsxO1eSUkcFOmKs79p4urseIm5xEOX0+evo2yy7NCTd0bUgJxJEaWQ8/kdF6z3SzxVa2plOd1WRobugcKGX2MlaqPrAeg9kXG/ge/hzQwpdZtB6I71Z+Y/2foNILj7ORJ2h8TfXKsHMNTZOIetoh9YwWgO3y+2Xkv9ArHATPcmB+0JRkKKLwenJu2CsTsBDgpnl3PlTjlPRPdicguKSWi4yGoi6on0R7FhqYFt7n/w==",
+      "expectedSignerKeyId": "12C792CEB73723EF",
+      "isContextPayload": false
+    },
+    {
+      "label": "single_mixed_crlf_lf_lone_cr",
+      "senderLabel": "aliceCurve25519Protected",
+      "recipientLabels": [
+        "bobCurve25519Plain"
+      ],
+      "plaintextInput": "x\r\ny\nz\rw",
+      "expectedDecryptedText": "x\r\ny\nz\rw",
+      "binaryB64": "wVQDnexbiapHDCEZTCUYD8j9h+gcW17l98299Q5h1HPBG8gYKaS8pCDZHX8pCSkTCJ4kMK8xPwayZpyz/uuIum7AUnRGPcOagoAdfsrDiDeVF9ambzvSuwFsiKd9YnaWdCk6HurJYVVsIbIl40BXkkJyqfqfTupPFacm8rgE+dtwMrFSWe/769XmqzgZJg09p6dI492rNNF263pfdNYfU6rGrk6zU2HthAJE35l5GrIT8W9REPLCxuUMEN2B3oUvyIxs71D8Z7Kcm7jamj1IlBEgVxC/AzQuRspCSQkhisGqIWTAB7i072FRljyR/2sUuPxJNV1uk//ZTvW0ip4UkNPCSZyWvSyPaheu/Cn9LAxzW78=",
+      "expectedSignerKeyId": "12C792CEB73723EF",
+      "isContextPayload": false
+    },
+    {
+      "label": "single_curve25519_to_p256_empty",
+      "senderLabel": "aliceCurve25519Protected",
+      "recipientLabels": [
+        "carolP256Protected"
+      ],
+      "plaintextInput": "",
+      "expectedDecryptedText": "",
+      "binaryB64": "wX4DgCJJUJUwLk4SAgMEK7sc61y+zklvQRuUHtPMNunkojXtJtm83aTpg2pi71LBB4ToI9Zm+A36BzI+He+hwXMWsofJ/59nJq57woH3djC/jPH8P+n2uXSGbd/DxR4Z5H/MvQFm9Grr60Xxng04apT3NRc7W6ovzK/bT2wMJ4HSswFBFpWG2S9vGEYvsqqOLWqM00kKgnlfv7ZXOsIHPyfelhHk+fBlfJMoEYIUnmGqfUa0dH4HhUUmeThgm6ki8pp5VhzEKPNHgu4YI7htIllqggzFHJdafT+le68Qgkgks6+i1mc5kSRcA/TNRrp+AZDE5XIJPxh/P2sL0fUxcZMayMWnveiY48knZ5/reLcTzWMSy5XAyioTCg30KMSdsqP4KGENKuiG1UDSnGgPMT5oxT3X",
+      "expectedSignerKeyId": "12C792CEB73723EF",
+      "isContextPayload": false
+    },
+    {
+      "label": "single_p256_bom",
+      "senderLabel": "carolP256Protected",
+      "recipientLabels": [
+        "daveP256Plain"
+      ],
+      "plaintextInput": "﻿﻿double-bom-and-mid﻿bom",
+      "expectedDecryptedText": "﻿﻿double-bom-and-mid﻿bom",
+      "binaryB64": "wX4D287qYbg+aHoSAgME8mRzYSS5xWxd2IFg4QtjXXIAEjVoYGu8uWdRYEkFQ9+G4jps9P6lsDg/N6C2L3zxEMnPoKBIdYJoCDeZmdD2qDB4YTLk/p4XBAi1r4lmjlth6Nql+dzy025MLxKdaYC429fXE56cG842d9rL0mR7qXbSwBUB0IuJBqr2HyVZ6F/T+ezpmlQxLn/7zVpEkzwiu/t1Lb0l9jfUBoatOlSB1heD+AOziYPRS1+N2YrJ+6fARXXZkMCD45tCGIM3TVJ2oGSNyedifa/R1ma8N7kvfLx8lUTaeHorh5w/eyw99vLtQXwQ6kNSkWBItrZcI5RZm7BpV9HalU+jk/xK9wNPYvJ7mHlQsBtOjX05Pt/i6lvZ5kEqY2/k/4zkPfRkrfFq8+8KDFUnaIcmsxuj/g5EXgxhvnM6jeAXiZSwKasGhixHCnvCJVqV8uU=",
+      "expectedSignerKeyId": "DF474A786FCAE989",
+      "isContextPayload": false
+    },
+    {
+      "label": "single_ctx_v1_payload",
+      "senderLabel": "aliceCurve25519Protected",
+      "recipientLabels": [
+        "carolP256Protected"
+      ],
+      "plaintextInput": "{\"v\":1,\"magic\":\"PIGEON_CTX_V1\",\"text\":\"上下文密文\\n第二行🕊️\",\"ts\":1734400000000,\"from\":\"a5e16976bb18f6fdb4f3fd6112c792ceb73723ef\",\"roomId\":\"room-phase3\",\"msgId\":\"MSG-PHASE3-001\",\"recipients\":[\"ade6d76d874b134d6355974ddf474a786fcae989\",\"f9207bda55d6030a00a159b5912b2ae92c8b6e56\"]}",
+      "expectedDecryptedText": "{\"v\":1,\"magic\":\"PIGEON_CTX_V1\",\"text\":\"上下文密文\\n第二行🕊️\",\"ts\":1734400000000,\"from\":\"a5e16976bb18f6fdb4f3fd6112c792ceb73723ef\",\"roomId\":\"room-phase3\",\"msgId\":\"MSG-PHASE3-001\",\"recipients\":[\"ade6d76d874b134d6355974ddf474a786fcae989\",\"f9207bda55d6030a00a159b5912b2ae92c8b6e56\"]}",
+      "binaryB64": "wX4DgCJJUJUwLk4SAgME9bUsDqc7KZlln3N8VDebzp/pVXew3fUL5cKXcPGMsYzDFADZrOEFpoGcImroRg3NuFNcSzQTpRbP15n9iHCQgzC3eJF0e/q2PTBr27IE7aFYkEVCaitQTvZKxWDtTDANZrqQg/1wso1GGhzBJxyAx6DSwRgBTVC2JO4KCuDiFWUIWjfWGi0o+ptpWbI0wgfuayShw3k+IYHe24Rcd9CQPWsvcr+7PVfA1u6ym/vgI+uhl+LHnRIvc5MMAM3NnQKYDZ8sc92u+RMEsrlWfh28QNDBQxMl+x5ejz8gPwDkvAPUwWCAp4gYc4q1skPQWH0bqqq2hVY6tZXrFhTUqi/bsjjD6P9bRf/kKl0M/4yVDU8M6LIGTJYIuwpaorCqlLBoMIVNTqBpDZ+m9mQtdmpAZYD7NFJJIX9HW7JoSAz0fxGh9RreRi61/ZCWvhl3Kc0aRChGEZh7+6i2YFYg1EkVd4YS/xAM6+gTVxr0yBYSp2mR0JPeGdP5SAERSjR3U9zArlrbVE9umJBvNayOBq07uOefT7PhgNUEkDJrSLaxtZcg/EDdcgjsCbbIRU1gAGl2A+5sN3dAXiTHfnxU0bSQa+ekHr40DAIjmBuU+3siVfqLfa6H0XFqW8CciXFKbdtKm5bbiLjCfkfGCCofn1o2i+A+f51btp/vV8i7knHh2VkkvYz8qeETDazF327IUiVrXWbp7Bnnsdr+6dwkoajWxkHbVBxGbp0VY3uLU6ivUqS17B/yv20LKT2YcE4WonmmyP1ornsbw2v5nw5j",
+      "expectedSignerKeyId": "12C792CEB73723EF",
+      "isContextPayload": true
+    },
+    {
+      "label": "multi_recipient_mixed_curve25519_and_p256",
+      "senderLabel": "aliceCurve25519Protected",
+      "recipientLabels": [
+        "aliceCurve25519Protected",
+        "bobCurve25519Plain",
+        "carolP256Protected",
+        "daveP256Plain"
+      ],
+      "plaintextInput": "群组混合曲线测试 Curve25519 + P-256\nlineB",
+      "expectedDecryptedText": "群组混合曲线测试 Curve25519 + P-256\nlineB",
+      "binaryB64": "wVQDxd7XQQvPOjwZuJIdnYVdBPjD+m03kmmmdFGB2T846QHzy/e3YluodDkpCZ9qb6A9MsiqdJPzk6r/L6adSMhYwAlq9fhxkkA2ssL4f5z7tHRs9LLBVAOd7FuJqkcMIRkOIsxn1meGRt0eDPMLoiIZ1fxmojlXTl8Mg3ZrUw9MfykJ+RIpelMEX/pgFO4qkugjGqk/kX5YfUVUV+C2UDE9O+Askdw+uTq0YsF+A4AiSVCVMC5OEgIDBJOZZAYEZgcQw7tNCr8XJn+txyKuUkneQNS0s0BKP4G1TLOaD2aolCUqqOJk4oVOUdSogXYiMH6XKKS+a3VniP8we+b7JpBCC4mEASqIk+in2opxaIcOw7m/FjQSFN8ZhANbFuLMJLTMy32ojaPcJ3i8wX4D287qYbg+aHoSAgMEZwKghJ+vOfVygxfmxjBd1Jz/L+8n+m6iDjgYN9xt+iI4k8v3vaqgy2M3/Zw4cXmwsrVSY5i4GO8kT8rmiS7OOTAqtiWN9Zc22BD1HIrQkEhYCFUBTBf73CCua0V9FxcPJ9lVilRuBBMBP3xVoR3oiZ3SwCQBPrZnGmvIARIwHZWr+QmYArljusE0djGZucPcmAYuGuJcrFk07uUwyEJuqHZiWtL7vDuQK/GCSORNWP+dZfHbUp0XpDzqNkErfzCDYiembZHdIpPzYJ2OUW9peNpnL3nFjzfUin3dplJ0Oe0wokIAHceAmvb1wPWXTDzNeIpeKcpm5g+4HJrPdq81saZ0Xk/dikDpOXlPZbiVfzHy1iKMxPWfv+SS+5foBDnYJcHa+PrdhMzR5Fx7k8x8tZNno5uJfz+CT1Nfpho0/b4FilxW3OKYGGmNkMPpFL8YWlgxhMPt32c=",
+      "expectedSignerKeyId": "12C792CEB73723EF",
+      "isContextPayload": false
+    }
+  ],
+  "detachedSigs": [
+    {
+      "label": "bundle_v2_pgp_binding",
+      "signerLabel": "aliceCurve25519Protected",
+      "dataB64": "eyJkb21haW4iOiJwaWdlb24tYnVuZGxlLXBncC1iaW5kaW5nLXYyIiwiZWRQayI6IkFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUE9IiwiZ2VuIjoxLCJrZW1QayI6IkNDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0M9IiwibWxkc2FQayI6IkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkI9IiwicGdwRnByIjoiYTVlMTY5NzZiYjE4ZjZmZGI0ZjNmZDYxMTJjNzkyY2ViNzM3MjNlZiIsInYiOjIsInhQayI6IkREREREREREREREREREREREREREREREREREREREREREREREREREREREREQ9In0=",
+      "sigB64": "wnEEABsIAB0WIQSl4Wl2uxj2/bTz/WESx5LOtzcj7wUCayOo8QAKCRASx5LOtzcj70KDVUrZeQ5oY9Xo5J3XjC666qpnVG4tX/N3Uqev/kjHDOaZNwvJbE4rPcAMkv3lmbhEhwlSqJxnCpndAcxsqbv7Bg=="
+    },
+    {
+      "label": "pigeon_relay_auth_curve25519",
+      "signerLabel": "aliceCurve25519Protected",
+      "dataB64": "cGlnZW9uLWF1dGg6YTVlMTY5NzZiYjE4ZjZmZGI0ZjNmZDYxMTJjNzkyY2ViNzM3MjNlZjpub25jZS1waGFzZTMtYWJjMTIz",
+      "sigB64": "wnEEABsIAB0WIQSl4Wl2uxj2/bTz/WESx5LOtzcj7wUCayOo8gAKCRASx5LOtzcj73jvgjFwpU1NlcSM7RYfk1ly66w0K0qkPFFbAQgPi/w88vor9aVu22Dc1fmf42geqjvvnudWdD//DZ23NKpcFMzGCA=="
+    },
+    {
+      "label": "pigeon_relay_register_p256",
+      "signerLabel": "carolP256Protected",
+      "dataB64": "cGlnZW9uLXJlZ2lzdGVyOmFkZTZkNzZkODc0YjEzNGQ2MzU1OTc0ZGRmNDc0YTc4NmZjYWU5ODk6bm9uY2UtcDI1Ni14eXo3ODk=",
+      "sigB64": "wnUEABMIAB0WIQSt5tdth0sTTWNVl03fR0p4b8rpiQUCayOo8gAKCRDfR0p4b8rpiWwKAP0cHosN2COcyXwKvnNqfRWJJ15TGroDtWKNHNe2uLIPxwEA4i4cl+4eK1wB5U4JQtbwUIkDXB0P6TgHB7IbcIPRrAs="
+    }
+  ],
+  "unencryptedSigned": {
+    "signerLabel": "bobCurve25519Plain",
+    "expectedSignerKeyId": "912B2AE92C8B6E56",
+    "binaryB64": "xA0DAAgbkSsq6SyLblYByx1iAGsjqPJ1bmVuY3J5cHRlZC1zaWduZWQtcGVla8JxBAAbCAAdFiEE+SB72lXWAwoAoVm1kSsq6SyLblYFAmsjqPIACgkQkSsq6SyLblYKTCGV+eSrANDldXrgJRvwAKt5lp6YAZ+e7q3uSolu3T603M3KrMJbK4l7Zx84fbrSPNdEmWn6sf40ymH7Rffw7A8="
+  },
+  "contextCases": [
+    {
+      "label": "valid_context_payload",
+      "encoded": "{\"v\":1,\"magic\":\"PIGEON_CTX_V1\",\"text\":\"上下文密文\\n第二行🕊️\",\"ts\":1734400000000,\"from\":\"a5e16976bb18f6fdb4f3fd6112c792ceb73723ef\",\"roomId\":\"room-phase3\",\"msgId\":\"MSG-PHASE3-001\",\"recipients\":[\"ade6d76d874b134d6355974ddf474a786fcae989\",\"f9207bda55d6030a00a159b5912b2ae92c8b6e56\"]}",
+      "expectedText": "上下文密文\n第二行🕊️",
+      "expectedCtx": {
+        "v": 1,
+        "magic": "PIGEON_CTX_V1",
+        "text": "上下文密文\n第二行🕊️",
+        "ts": 1734400000000,
+        "from": "a5e16976bb18f6fdb4f3fd6112c792ceb73723ef",
+        "roomId": "room-phase3",
+        "msgId": "MSG-PHASE3-001",
+        "recipients": [
+          "ade6d76d874b134d6355974ddf474a786fcae989",
+          "f9207bda55d6030a00a159b5912b2ae92c8b6e56"
+        ]
+      }
+    },
+    {
+      "label": "plain_text_fallback",
+      "encoded": "just plain text",
+      "expectedText": "just plain text",
+      "expectedCtx": null
+    },
+    {
+      "label": "invalid_version_fallback",
+      "encoded": "{\"v\":2,\"magic\":\"PIGEON_CTX_V1\",\"text\":\"bad\",\"from\":\"a\",\"ts\":1}",
+      "expectedText": "{\"v\":2,\"magic\":\"PIGEON_CTX_V1\",\"text\":\"bad\",\"from\":\"a\",\"ts\":1}",
+      "expectedCtx": null
+    },
+    {
+      "label": "missing_ts_fallback",
+      "encoded": "{\"v\":1,\"magic\":\"PIGEON_CTX_V1\",\"text\":\"no-ts\",\"from\":\"a\"}",
+      "expectedText": "{\"v\":1,\"magic\":\"PIGEON_CTX_V1\",\"text\":\"no-ts\",\"from\":\"a\"}",
+      "expectedCtx": null
+    },
+    {
+      "label": "string_ts_fallback",
+      "encoded": "{\"v\":1,\"magic\":\"PIGEON_CTX_V1\",\"text\":\"str-ts\",\"from\":\"a\",\"ts\":\"123\"}",
+      "expectedText": "{\"v\":1,\"magic\":\"PIGEON_CTX_V1\",\"text\":\"str-ts\",\"from\":\"a\",\"ts\":\"123\"}",
+      "expectedCtx": null
+    },
+    {
+      "label": "extra_fields_stripped",
+      "encoded": "{\"v\":1,\"magic\":\"PIGEON_CTX_V1\",\"text\":\"hi\",\"from\":\"aa\",\"ts\":1734400000000,\"extraField\":99}",
+      "expectedText": "hi",
+      "expectedCtx": {
+        "v": 1,
+        "magic": "PIGEON_CTX_V1",
+        "text": "hi",
+        "ts": 1734400000000,
+        "from": "aa"
+      }
+    }
+  ],
+  "safetyNumbers": [
+    {
+      "fprA": "a5e16976bb18f6fdb4f3fd6112c792ceb73723ef",
+      "fprB": "f9207bda55d6030a00a159b5912b2ae92c8b6e56",
+      "expected": "77104 86296 02876 10035 38016 85454 36782 30830 18279 37357 30372 80995"
+    },
+    {
+      "fprA": "  F9207BDA55D6030A00A159B5912B2AE92C8B6E56  ",
+      "fprB": "a5e16976bb18f6fdb4f3 fd6112c792ceb73723ef",
+      "expected": "77104 86296 02876 10035 38016 85454 36782 30830 18279 37357 30372 80995"
+    },
+    {
+      "fprA": "AΣ 0123",
+      "fprB": "FFFF 9999",
+      "expected": "99211 98946 45230 70251 44993 38714 16917 56430 76263 51800 20492 20232"
+    }
+  ]
+}

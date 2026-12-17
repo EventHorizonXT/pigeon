@@ -91,7 +91,7 @@ pub(crate) fn is_ecmascript_whitespace(c: char) -> bool {
     )
 }
 
-fn trim_ecmascript_whitespace(s: &str) -> &str {
+pub(crate) fn trim_ecmascript_whitespace(s: &str) -> &str {
     s.trim_matches(is_ecmascript_whitespace)
 }
 
