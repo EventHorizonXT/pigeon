@@ -5,6 +5,7 @@ import { crc32Hex } from "./crc32";
 
 export const BEGIN = "-----BEGIN PIGEON MESSAGE-----";
 export const END = "-----END PIGEON MESSAGE-----";
+export const MAX_ENVELOPE_BLOCKS = 100_000;
 const WRAP = 76;
 
 // Crockford Base32，去除易混淆的 I/L/O/U，8 字符 ≈ 40bit 消息 ID
@@ -58,6 +59,9 @@ export function splitMessage(binary: Uint8Array, opts?: { chunkSize?: number; ms
   const chunkSize = Math.max(64, opts?.chunkSize ?? 1200);
   const msgId = opts?.msgId ?? randomMsgId();
   const total = Math.max(1, Math.ceil(binary.length / chunkSize));
+  if (total > MAX_ENVELOPE_BLOCKS) {
+    throw new Error(`消息分块数（${total}）超过协议上限（${MAX_ENVELOPE_BLOCKS}）`);
+  }
   const drafts: BlockDraft[] = [];
   for (let i = 0; i < total; i++) {
     const chunk = binary.subarray(i * chunkSize, Math.min((i + 1) * chunkSize, binary.length));
@@ -99,6 +103,9 @@ export function splitMessageForNetwork(
   limits: NetworkBlockLimits,
   opts?: { preferredChunkSize?: number; msgId?: string },
 ): BlockDraft[] {
+  if (!Number.isFinite(limits.maxBlocks) || limits.maxBlocks < 1 || !Number.isFinite(limits.maxBlockBytes) || limits.maxBlockBytes < 1) {
+    throw new Error("无效的服务端分块限制（maxBlocks 与 maxBlockBytes 必须大于 0）");
+  }
   const safeMaxChunk = maxRawChunkForBlockLimit(limits.maxBlockBytes);
   const minNeededChunk = Math.ceil(Math.max(1, binary.length) / Math.max(1, limits.maxBlocks));
   if (minNeededChunk > safeMaxChunk) {
@@ -110,12 +117,16 @@ export function splitMessageForNetwork(
   if (chunkSize < minNeededChunk) {
     chunkSize = minNeededChunk;
   }
-  let drafts = splitMessage(binary, { chunkSize, msgId: opts?.msgId });
+  const stableMsgId = opts?.msgId ?? randomMsgId();
+  let drafts = splitMessage(binary, { chunkSize, msgId: stableMsgId });
   const enc = new TextEncoder();
   // 防御性校验：万一某块 UTF-8 字节略超上限，微调缩小重试
   while (drafts.some((d) => enc.encode(d.text).byteLength > limits.maxBlockBytes) && chunkSize > 64) {
     chunkSize = Math.max(64, chunkSize - 64);
-    drafts = splitMessage(binary, { chunkSize, msgId: opts?.msgId });
+    drafts = splitMessage(binary, { chunkSize, msgId: stableMsgId });
+  }
+  if (drafts.some((d) => enc.encode(d.text).byteLength > limits.maxBlockBytes)) {
+    throw new Error(`单块编码长度超过服务端上限（${limits.maxBlockBytes} B）`);
   }
   if (drafts.length > limits.maxBlocks) {
     throw new Error(`消息分块数（${drafts.length}）超过服务端上限（${limits.maxBlocks}）`);
@@ -208,7 +219,7 @@ function parseEnvelope(inner: string): ParsedBlock {
     total,
     expectedCrc,
   };
-  if (!msgId || !total || index < 1 || index > total || !headerOk) {
+  if (!msgId || !total || total > MAX_ENVELOPE_BLOCKS || index < 1 || index > total || !headerOk) {
     return { ...base, payload: null, ok: false, error: "bad-header" };
   }
   const b64 = payloadLines.join("");
@@ -244,7 +255,7 @@ export function assemble(blocks: ParsedBlock[]): Assembly {
   // total 以出现过的最大值为准，且要求所有块 total 一致
   const totals = new Set(blocks.map((b) => b.total));
   const total = Math.max(...totals);
-  const inconsistent = totals.size !== 1;
+  const inconsistent = totals.size !== 1 || total === 0 || total > MAX_ENVELOPE_BLOCKS;
   const msgId = blocks.find((b) => b.msgId)?.msgId ?? "";
 
   const byIndex = new Map<number, ParsedBlock>();
@@ -260,8 +271,10 @@ export function assemble(blocks: ParsedBlock[]): Assembly {
   const have = [...byIndex.keys()].sort((a, b) => a - b);
   for (const idx of [...corrupt]) if (byIndex.has(idx)) corrupt.delete(idx);
   const missing: number[] = [];
-  for (let i = 1; i <= total; i++) {
-    if (!byIndex.has(i)) missing.push(i);
+  if (total <= MAX_ENVELOPE_BLOCKS) {
+    for (let i = 1; i <= total; i++) {
+      if (!byIndex.has(i)) missing.push(i);
+    }
   }
 
   const complete = !inconsistent && missing.length === 0 && corrupt.size === 0;

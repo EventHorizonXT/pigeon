@@ -205,10 +205,11 @@ jobs:
         run: npm ci && npm run typecheck && npm test && npm run build
       - name: Serverless 房间同步校验、类型检查与全量测试
         run: cd pigeon-room && npm ci && npm run check:sync && npm run typecheck && npm test
-      - name: Rust 客户端与经典中继服务端测试
+      - name: Rust 核心密码库、客户端与经典中继服务端测试
         run: |
-          (cd src-tauri && cargo test)
-          (cd pigeon-relay && cargo test --features testing)
+          (cd pigeon-core && cargo test --locked)
+          (cd src-tauri && cargo test --locked)
+          (cd pigeon-relay && cargo test --locked --features testing)
 
   windows:
     needs: [prepare-release, verify-gate]

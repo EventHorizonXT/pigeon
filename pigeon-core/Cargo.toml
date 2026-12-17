@@ -1,0 +1,29 @@
+[package]
+name = "pigeon-core"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+license = "MIT"
+description = "Pure-Rust post-quantum cryptography and protocol core for Pigeon (zero Tauri/UI/C dependencies)"
+
+[dependencies]
+base64 = "0.22"
+chacha20poly1305 = "0.10"
+ed25519-dalek = { version = "2", features = ["zeroize"] }
+fips203 = { version = "0.5", default-features = false, features = ["ml-kem-768", "default-rng"] }
+fips204 = { version = "0.5", default-features = false, features = ["ml-dsa-65", "default-rng"] }
+hex = "0.4"
+hkdf = "0.12"
+pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
+rand_core = { version = "0.6", features = ["getrandom"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["float_roundtrip"] }
+sha2 = "0.10"
+sha3 = { version = "0.10", features = ["zeroize"] }
+subtle = "2.6"
+thiserror = "2"
+x25519-dalek = { version = "2", features = ["static_secrets", "zeroize"] }
+zeroize = { version = "1.8", features = ["zeroize_derive"] }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+getrandom = { version = "0.2", features = ["js"] }

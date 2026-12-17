@@ -7,6 +7,7 @@ import {
   dsaSign,
   dsaVerify,
   deriveKey,
+  ed25519Verify,
   kemDecapsulate,
   kemEncapsulate,
   kemKeygen,
@@ -188,7 +189,7 @@ export function dualSign(keys: SignKeys, message: Uint8Array): SigPair {
 
 export function dualVerify(edPk: Uint8Array, pqPk: Uint8Array, message: Uint8Array, sigs: SigPair): boolean {
   try {
-    const okEd = ed.ed25519.verify(unb64(sigs.ed), message, edPk);
+    const okEd = ed25519Verify(edPk, message, unb64(sigs.ed));
     const okPq = dsaVerify(pqPk, message, unb64(sigs.pq));
     return okEd && okPq;
   } catch {

@@ -17,7 +17,24 @@ const ATT_FLAG_FINAL = 0x01;
 export const MAX_AT_REST_FRAME_BODY_BYTES = 2 * 1024 * 1024;
 
 const textEncoder = new TextEncoder();
-const textDecoder = new TextDecoder();
+// P2-03: 严格 UTF-8 解码并保留前导 U+FEFF BOM（与 Rust String::from_utf8 逐字节对齐）
+const textDecoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+
+function decodeStrictLocalB64(raw: string): Uint8Array {
+  if (typeof raw !== "string" || raw.length === 0 || raw.length % 4 !== 0 || !/^[A-Za-z0-9+/]+={0,2}$/.test(raw)) {
+    throw new LocalAttachmentIntegrityError("本地加密记录 Base64 损坏");
+  }
+  try {
+    const bytes = unb64(raw);
+    if (b64(bytes) !== raw) {
+      throw new LocalAttachmentIntegrityError("本地加密记录 Base64 非规范编码");
+    }
+    return bytes;
+  } catch (err) {
+    if (err instanceof LocalAttachmentIntegrityError) throw err;
+    throw new LocalAttachmentIntegrityError("本地加密记录 Base64 损坏");
+  }
+}
 
 export class LocalCryptoUnavailableError extends Error {
   constructor(message = "本地数据密钥未解锁，已拒绝写入明文") {
@@ -107,12 +124,22 @@ export function decryptLocalString(
     return stored;
   }
   const key = requireValidDek(dek);
-  const packed = unb64(stored.slice(LOCAL_ENC_PREFIX.length));
+  const packed = decodeStrictLocalB64(stored.slice(LOCAL_ENC_PREFIX.length));
   if (packed.length < 24 + 16) throw new LocalAttachmentIntegrityError("本地加密记录长度损坏");
   const nonce = packed.subarray(0, 24);
   const ct = packed.subarray(24);
   const aad = textEncoder.encode(`pigeon-local-str-v1:${aadScope}`);
-  return textDecoder.decode(aeadDecrypt(key, nonce, ct, aad));
+  let plainBytes: Uint8Array;
+  try {
+    plainBytes = aeadDecrypt(key, nonce, ct, aad);
+  } catch {
+    throw new LocalAttachmentIntegrityError("本地加密记录 AEAD 认证失败");
+  }
+  try {
+    return textDecoder.decode(plainBytes);
+  } catch {
+    throw new LocalAttachmentIntegrityError("本地加密记录 UTF-8 编码损坏");
+  }
 }
 
 export function isLocalEncryptedString(raw: string | null | undefined): boolean {

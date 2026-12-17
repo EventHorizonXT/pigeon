@@ -4,6 +4,7 @@ node_modules/
 # Build outputs
 dist/
 release/
+pigeon-core/target/
 src-tauri/target/
 src-tauri/gen/
 pigeon-relay/target/

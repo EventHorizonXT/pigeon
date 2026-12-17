@@ -19,9 +19,13 @@ export const ATTACHMENT_MESSAGE_PREFIX = "__PIGEON_ATTACHMENT_V1__:";
 export const MAX_FILE_CHUNKS = 1_000_000;
 
 /** 旧版整包 JSON 离线文件最大允许直接读入文本的体积上限（32 MiB；超过请使用流式 PF1 离线格式） */
-const MAX_LEGACY_OFFLINE_JSON_BYTES = 32 * 1024 * 1024;
+export const MAX_LEGACY_OFFLINE_JSON_BYTES = 32 * 1024 * 1024;
+
+/** PF1 流式 NDJSON 单行内容最大 UTF-8 字节数（4 MiB，不含行尾 \n 及紧邻 \n 前的单个 \r，且在 trim 前计量） */
+export const MAX_OFFLINE_STREAM_LINE_BYTES = 4 * 1024 * 1024;
 
 const textEncoder = new TextEncoder();
+const fatalUtf8Decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
 export interface AttachmentDescriptor {
   fileId: string;
@@ -453,12 +457,30 @@ export function buildOfflineCipherFile(
   return lines.join("");
 }
 
+function isJsonWsCode(code: number): boolean {
+  return code === 0x20 || code === 0x09 || code === 0x0d || code === 0x0a;
+}
+
+/** Trim only RFC 8259 ASCII JSON whitespace; never silently strip U+FEFF (BOM). */
+function trimJsonWs(str: string): string {
+  let start = 0;
+  let end = str.length;
+  while (start < end && isJsonWsCode(str.charCodeAt(start))) start += 1;
+  while (end > start && isJsonWsCode(str.charCodeAt(end - 1))) end -= 1;
+  return start === 0 && end === str.length ? str : str.slice(start, end);
+}
+
+/** Strip at most one file-initial UTF-8 BOM (U+FEFF) at offset 0. */
+function stripSingleLeadingBom(str: string): string {
+  return str.length > 0 && str.charCodeAt(0) === 0xfeff ? str.slice(1) : str;
+}
+
 function validateChunkEntry(c: unknown): OfflineEncryptedChunk {
   const obj = c as Partial<OfflineEncryptedChunk>;
   if (
     !obj ||
     typeof obj.idx !== "number" ||
-    !Number.isInteger(obj.idx) ||
+    !Number.isSafeInteger(obj.idx) ||
     obj.idx < 0 ||
     obj.idx >= MAX_FILE_CHUNKS ||
     typeof obj.nonceB64 !== "string" ||
@@ -466,42 +488,73 @@ function validateChunkEntry(c: unknown): OfflineEncryptedChunk {
   ) {
     throw new Error("加密文件包含损坏的分片记录");
   }
-  return { idx: obj.idx, nonceB64: obj.nonceB64, ctB64: obj.ctB64 };
+  return { idx: obj.idx === 0 ? 0 : obj.idx, nonceB64: obj.nonceB64, ctB64: obj.ctB64 };
 }
 
-export function parseOfflineCipherFile(raw: string): OfflineEncryptedFileEnvelope {
-  const trimmed = raw.trim();
-  if (!trimmed) throw new Error("加密文件内容为空");
-
-  // 检测新版流式 NDJSON（第一行含 pigeon-offline-stream）
-  const firstNl = trimmed.indexOf("\n");
-  if (firstNl > 0) {
-    try {
-      const hdr = JSON.parse(trimmed.slice(0, firstNl)) as {
-        kind?: string;
-        v?: number;
-        manifestBlocks?: unknown;
-      };
-      if (hdr?.kind === "pigeon-offline-stream" && hdr.v === 1 && Array.isArray(hdr.manifestBlocks) && hdr.manifestBlocks.length > 0) {
-        const chunks: OfflineEncryptedChunk[] = [];
-        const rest = trimmed.slice(firstNl + 1).split("\n");
-        for (const line of rest) {
-          const s = line.trim();
-          if (!s) continue;
-          chunks.push(validateChunkEntry(JSON.parse(s)));
-        }
-        if (chunks.length === 0) throw new Error("加密文件缺少密文分片");
-        return {
-          kind: "pigeon-offline-file",
-          v: 1,
-          manifestBlocks: hdr.manifestBlocks as string[],
-          chunks,
-        };
+function utf8ByteLength(str: string): number {
+  let bytes = 0;
+  for (let i = 0; i < str.length; i++) {
+    const code = str.charCodeAt(i);
+    if (code < 0x80) {
+      bytes += 1;
+    } else if (code < 0x800) {
+      bytes += 2;
+    } else if (code >= 0xd800 && code <= 0xdbff && i + 1 < str.length) {
+      const next = str.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        bytes += 4;
+        i += 1;
+      } else {
+        bytes += 3;
       }
-    } catch (e) {
-      if (e instanceof Error && (e.message.includes("损坏") || e.message.includes("缺少"))) throw e;
+    } else {
+      bytes += 3;
     }
   }
+  return bytes;
+}
+
+function validateManifestBlocks(val: unknown): string[] {
+  if (!Array.isArray(val) || val.length === 0) {
+    throw new Error("离线加密文件头部缺少 manifestBlocks");
+  }
+  const out: string[] = [];
+  for (const item of val) {
+    if (typeof item !== "string") {
+      throw new Error("离线加密文件 manifestBlocks 包含非字符串项");
+    }
+    out.push(item);
+  }
+  return out;
+}
+
+/**
+ * Inspect a parsed JSON value for top-level `"kind": "pigeon-offline-stream"`.
+ * Returns `manifestBlocks` if classified as a valid PF1 streaming header, `null` if the
+ * JSON value is not a PF1 stream header (so callers fall back to legacy single-object JSON),
+ * or throws if top-level `"kind"` IS `"pigeon-offline-stream"` but `v` / `manifestBlocks` are invalid.
+ */
+function tryParsePf1StreamHeader(parsed: unknown): string[] | null {
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return null;
+  }
+  const obj = parsed as Record<string, unknown>;
+  if (obj.kind !== "pigeon-offline-stream") {
+    return null;
+  }
+  if (typeof obj.v !== "number" || !Number.isSafeInteger(obj.v) || obj.v !== 1) {
+    throw new Error("不支持的离线加密文件版本");
+  }
+  return validateManifestBlocks(obj.manifestBlocks);
+}
+
+function parseLegacyOfflineJsonString(raw: string): OfflineEncryptedFileEnvelope {
+  if (utf8ByteLength(raw) > MAX_LEGACY_OFFLINE_JSON_BYTES) {
+    throw new Error("旧版整包 JSON 格式离线文件超过 32 MiB 内存上限，请使用新版密鸽重新导出流式 .pigeon-file");
+  }
+  // Tolerate at most one file-initial UTF-8 BOM at offset 0 (raw UTF-8 byte count above is unchanged).
+  const trimmed = trimJsonWs(stripSingleLeadingBom(raw));
+  if (!trimmed) throw new Error("加密文件内容为空");
 
   let parsed: unknown;
   try {
@@ -509,24 +562,215 @@ export function parseOfflineCipherFile(raw: string): OfflineEncryptedFileEnvelop
   } catch {
     throw new Error("不是有效的密鸽加密文件（JSON 格式损坏）");
   }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error("加密文件格式无效或缺少必要密文分片");
+  }
   const obj = parsed as Partial<OfflineEncryptedFileEnvelope>;
   if (
-    obj?.kind !== "pigeon-offline-file" ||
+    obj.kind !== "pigeon-offline-file" ||
+    typeof obj.v !== "number" ||
+    !Number.isSafeInteger(obj.v) ||
     obj.v !== 1 ||
-    !Array.isArray(obj.manifestBlocks) ||
-    obj.manifestBlocks.length === 0 ||
     !Array.isArray(obj.chunks) ||
     obj.chunks.length === 0
   ) {
     throw new Error("加密文件格式无效或缺少必要密文分片");
   }
+  const manifestBlocks = validateManifestBlocks(obj.manifestBlocks);
+  if (obj.chunks.length > MAX_FILE_CHUNKS) {
+    throw new Error("加密文件分片数量超出协议上限");
+  }
   const chunks = obj.chunks.map(validateChunkEntry);
   return {
     kind: "pigeon-offline-file",
     v: 1,
-    manifestBlocks: obj.manifestBlocks,
+    manifestBlocks,
     chunks,
   };
+}
+
+function joinByteParts(parts: Uint8Array[], totalLen: number): Uint8Array {
+  if (totalLen === 0 || parts.length === 0) return new Uint8Array(0);
+  if (parts.length === 1) return parts[0];
+  const out = new Uint8Array(totalLen);
+  let off = 0;
+  for (const p of parts) {
+    out.set(p, off);
+    off += p.byteLength;
+  }
+  return out;
+}
+
+type BlobLineResult =
+  | { kind: "eof" }
+  | { kind: "too_long" }
+  | { kind: "line"; content: Uint8Array; rawBytesLen: number };
+
+class BlobLineReader {
+  private readonly source: Blob;
+  private readonly sliceLen: number;
+  private readonly signal?: AbortSignal;
+  private offset = 0;
+  private slice: Uint8Array = new Uint8Array(0);
+  private slicePos = 0;
+
+  constructor(source: Blob, sliceLen = 256 * 1024, signal?: AbortSignal) {
+    this.source = source;
+    this.sliceLen = sliceLen;
+    this.signal = signal;
+  }
+
+  async readBoundedLine(maxContentBytes: number): Promise<BlobLineResult> {
+    const parts: Uint8Array[] = [];
+    let totalLen = 0;
+    const maxBeforeNl = maxContentBytes + 1;
+
+    while (true) {
+      if (this.slicePos >= this.slice.byteLength) {
+        if (this.offset >= this.source.size) {
+          if (totalLen === 0) return { kind: "eof" };
+          // EOF without trailing '\n': do NOT strip any trailing '\r'.
+          if (totalLen > maxContentBytes) return { kind: "too_long" };
+          return { kind: "line", content: joinByteParts(parts, totalLen), rawBytesLen: totalLen };
+        }
+        if (this.signal?.aborted) throw new Error("已取消导入");
+        this.slice = await readSliceBytes(this.source, this.offset, this.sliceLen);
+        this.offset += this.slice.byteLength;
+        this.slicePos = 0;
+        if (this.slice.byteLength === 0) {
+          if (totalLen === 0) return { kind: "eof" };
+          if (totalLen > maxContentBytes) return { kind: "too_long" };
+          return { kind: "line", content: joinByteParts(parts, totalLen), rawBytesLen: totalLen };
+        }
+      }
+
+      const nlIdx = this.slice.indexOf(0x0a, this.slicePos);
+      if (nlIdx !== -1) {
+        const segLen = nlIdx - this.slicePos;
+        if (totalLen + segLen > maxBeforeNl) {
+          return { kind: "too_long" };
+        }
+        if (segLen > 0) {
+          parts.push(this.slice.subarray(this.slicePos, nlIdx));
+          totalLen += segLen;
+        }
+        this.slicePos = nlIdx + 1;
+        const rawBytesLen = totalLen + 1;
+        let content = joinByteParts(parts, totalLen);
+        if (content.byteLength > 0 && content[content.byteLength - 1] === 0x0d) {
+          content = content.subarray(0, content.byteLength - 1);
+        }
+        if (content.byteLength > maxContentBytes) {
+          return { kind: "too_long" };
+        }
+        return { kind: "line", content, rawBytesLen };
+      }
+
+      const rem = this.slice.byteLength - this.slicePos;
+      if (totalLen + rem > maxBeforeNl) {
+        return { kind: "too_long" };
+      }
+      parts.push(this.slice.subarray(this.slicePos));
+      totalLen += rem;
+      this.slicePos = this.slice.byteLength;
+    }
+  }
+}
+
+export function parseOfflineCipherFile(raw: string): OfflineEncryptedFileEnvelope {
+  let pos = 0;
+  let leadingBlankBytes = 0;
+  let pf1ManifestBlocks: string[] | null = null;
+
+  const readNextStringLine = (): { content: string; contentBytes: number; rawBytes: number } | null => {
+    if (pos >= raw.length) return null;
+    const nl = raw.indexOf("\n", pos);
+    if (nl === -1) {
+      const content = raw.slice(pos);
+      pos = raw.length;
+      const contentBytes = utf8ByteLength(content);
+      return { content, contentBytes, rawBytes: contentBytes };
+    }
+    const strippedCr = nl > pos && raw.charCodeAt(nl - 1) === 0x0d;
+    const content = raw.slice(pos, strippedCr ? nl - 1 : nl);
+    pos = nl + 1;
+    const contentBytes = utf8ByteLength(content);
+    return { content, contentBytes, rawBytes: contentBytes + (strippedCr ? 2 : 1) };
+  };
+
+  // Phase 1: Classify strictly by parsed top-level JSON `"kind"` on the first non-blank line
+  // Tolerates at most one file-initial UTF-8 BOM at offset 0 without altering raw UTF-8 byte limits.
+  let isFirstLine = true;
+  while (true) {
+    const next = readNextStringLine();
+    if (!next) {
+      throw new Error("加密文件内容为空");
+    }
+    if (next.contentBytes > MAX_OFFLINE_STREAM_LINE_BYTES) {
+      break;
+    }
+    let contentForParse = next.content;
+    if (isFirstLine) {
+      isFirstLine = false;
+      contentForParse = stripSingleLeadingBom(contentForParse);
+    }
+    const trimmed = trimJsonWs(contentForParse);
+    if (!trimmed) {
+      leadingBlankBytes += next.rawBytes;
+      if (leadingBlankBytes > MAX_LEGACY_OFFLINE_JSON_BYTES) {
+        throw new Error("离线加密文件头部空白异常过大（超过 32 MiB）");
+      }
+      continue;
+    }
+    let parsed: unknown;
+    let parsedOk = false;
+    try {
+      parsed = JSON.parse(trimmed);
+      parsedOk = true;
+    } catch {
+      parsedOk = false;
+    }
+    if (parsedOk) {
+      const mb = tryParsePf1StreamHeader(parsed);
+      if (mb) {
+        pf1ManifestBlocks = mb;
+      }
+    }
+    break;
+  }
+
+  if (pf1ManifestBlocks) {
+    const chunks: OfflineEncryptedChunk[] = [];
+    while (true) {
+      const next = readNextStringLine();
+      if (!next) break;
+      if (next.contentBytes > MAX_OFFLINE_STREAM_LINE_BYTES) {
+        throw new Error("离线加密文件单行记录异常过大（超过 4 MiB）");
+      }
+      const s = trimJsonWs(next.content);
+      if (!s) continue;
+      let val: unknown;
+      try {
+        val = JSON.parse(s);
+      } catch {
+        throw new Error("离线加密文件流包含损坏的 JSON 行");
+      }
+      chunks.push(validateChunkEntry(val));
+      if (chunks.length > MAX_FILE_CHUNKS) {
+        throw new Error("加密文件分片数量超出协议上限");
+      }
+    }
+    if (chunks.length === 0) throw new Error("加密文件缺少密文分片");
+    return {
+      kind: "pigeon-offline-file",
+      v: 1,
+      manifestBlocks: pf1ManifestBlocks,
+      chunks,
+    };
+  }
+
+  // Phase 2: Legacy single-object JSON fallback (strictly bounded to 32 MiB UTF-8 bytes)
+  return parseLegacyOfflineJsonString(raw);
 }
 
 /**
@@ -550,82 +794,113 @@ export async function streamParseOfflineCipherFile(
     return { chunkCount: env.chunks.length };
   }
 
-  // 探测文件头部判断是否为新版 NDJSON 流式格式
-  const probeBytes = await readSliceBytes(source, 0, Math.min(source.size, 2048));
-  const probeText = new TextDecoder().decode(probeBytes).trimStart();
-  const isStreamNdjson = probeText.includes('"pigeon-offline-stream"');
+  // Phase 1: Byte-exact line scanning to classify PF1 strictly by parsed top-level JSON `"kind"`
+  // on the first non-blank line (mirrors pigeon-core/src/file_v1.rs byte-for-byte).
+  // Tolerates at most one file-initial UTF-8 BOM at offset 0 without altering raw UTF-8 byte limits.
+  const lineReader = new BlobLineReader(source, 256 * 1024, signal);
+  let leadingBlankBytes = 0;
+  let pf1ManifestBlocks: string[] | null = null;
+  let isFirstLine = true;
 
-  if (!isStreamNdjson) {
-    if (source.size > MAX_LEGACY_OFFLINE_JSON_BYTES) {
-      throw new Error("旧版整包 JSON 格式离线文件超过 32 MiB 内存上限，请使用新版密鸽重新导出流式 .pigeon-file");
+  while (true) {
+    const res = await lineReader.readBoundedLine(MAX_OFFLINE_STREAM_LINE_BYTES);
+    if (res.kind === "eof") {
+      throw new Error("加密文件内容为空");
     }
-    const raw = await source.text();
-    const env = parseOfflineCipherFile(raw);
-    await handlers.onHeader(env.manifestBlocks);
-    for (const c of env.chunks) {
-      if (signal?.aborted) throw new Error("已取消导入");
-      await handlers.onChunk(c);
+    if (res.kind === "too_long") {
+      break;
     }
-    return { chunkCount: env.chunks.length };
-  }
-
-  // 流式按 256 KiB 分片逐行解析 NDJSON（恒定内存）
-  const decoder = new TextDecoder("utf-8");
-  const sliceLen = 256 * 1024;
-  let offset = 0;
-  let carry = "";
-  let gotHeader = false;
-  let chunkCount = 0;
-
-  const processLine = async (rawLine: string) => {
-    const line = rawLine.trim();
-    if (!line) return;
-    if (signal?.aborted) throw new Error("已取消导入");
-    let obj: Record<string, unknown>;
+    let text: string;
     try {
-      obj = JSON.parse(line) as Record<string, unknown>;
+      text = fatalUtf8Decoder.decode(res.content);
     } catch {
-      throw new Error("离线加密文件流包含损坏的 JSON 行");
+      throw new Error("离线加密文件包含非法 UTF-8 字节");
     }
-    if (!gotHeader) {
-      if (
-        obj.kind !== "pigeon-offline-stream" ||
-        obj.v !== 1 ||
-        !Array.isArray(obj.manifestBlocks) ||
-        obj.manifestBlocks.length === 0
-      ) {
-        throw new Error("离线加密文件头部格式无效");
+    if (isFirstLine) {
+      isFirstLine = false;
+      text = stripSingleLeadingBom(text);
+    }
+    const trimmed = trimJsonWs(text);
+    if (!trimmed) {
+      leadingBlankBytes += res.rawBytesLen;
+      if (leadingBlankBytes > MAX_LEGACY_OFFLINE_JSON_BYTES) {
+        throw new Error("离线加密文件头部空白异常过大（超过 32 MiB）");
       }
-      gotHeader = true;
-      await handlers.onHeader(obj.manifestBlocks as string[]);
-      return;
+      continue;
     }
-    const chunk = validateChunkEntry(obj);
-    await handlers.onChunk(chunk);
-    chunkCount += 1;
-  };
+    let parsed: unknown;
+    let parsedOk = false;
+    try {
+      parsed = JSON.parse(trimmed);
+      parsedOk = true;
+    } catch {
+      parsedOk = false;
+    }
+    if (parsedOk) {
+      const mb = tryParsePf1StreamHeader(parsed);
+      if (mb) {
+        pf1ManifestBlocks = mb;
+      }
+    }
+    break;
+  }
 
-  while (offset < source.size) {
+  if (pf1ManifestBlocks) {
     if (signal?.aborted) throw new Error("已取消导入");
-    const bytes = await readSliceBytes(source, offset, sliceLen);
-    offset += bytes.byteLength;
-    carry += decoder.decode(bytes, { stream: offset < source.size });
-    let nlIdx = carry.indexOf("\n");
-    while (nlIdx !== -1) {
-      const line = carry.slice(0, nlIdx);
-      carry = carry.slice(nlIdx + 1);
-      await processLine(line);
-      nlIdx = carry.indexOf("\n");
+    await handlers.onHeader(pf1ManifestBlocks);
+    let chunkCount = 0;
+
+    while (true) {
+      const res = await lineReader.readBoundedLine(MAX_OFFLINE_STREAM_LINE_BYTES);
+      if (res.kind === "eof") break;
+      if (res.kind === "too_long") {
+        throw new Error("离线加密文件单行记录异常过大（超过 4 MiB）");
+      }
+      if (signal?.aborted) throw new Error("已取消导入");
+      let text: string;
+      try {
+        text = fatalUtf8Decoder.decode(res.content);
+      } catch {
+        throw new Error("离线加密文件包含非法 UTF-8 字节");
+      }
+      const trimmed = trimJsonWs(text);
+      if (!trimmed) continue;
+      let obj: unknown;
+      try {
+        obj = JSON.parse(trimmed);
+      } catch {
+        throw new Error("离线加密文件流包含损坏的 JSON 行");
+      }
+      const chunk = validateChunkEntry(obj);
+      chunkCount += 1;
+      if (chunkCount > MAX_FILE_CHUNKS) {
+        throw new Error("离线加密文件分片数量超出协议上限");
+      }
+      await handlers.onChunk(chunk);
     }
-    if (carry.length > 4 * 1024 * 1024) {
-      throw new Error("离线加密文件单行记录异常过大（超过 4 MiB）");
+
+    if (chunkCount === 0) {
+      throw new Error("离线加密文件不完整或缺少密文分片");
     }
+    return { chunkCount };
   }
-  if (carry.trim()) {
-    await processLine(carry);
+
+  // Phase 2: Legacy single-object JSON fallback (read full Blob bytes up to 32 MiB)
+  if (source.size > MAX_LEGACY_OFFLINE_JSON_BYTES) {
+    throw new Error("旧版整包 JSON 格式离线文件超过 32 MiB 内存上限，请使用新版密鸽重新导出流式 .pigeon-file");
   }
-  if (!gotHeader || chunkCount === 0) {
-    throw new Error("离线加密文件不完整或缺少密文分片");
+  const fullBytes = await readSliceBytes(source, 0, source.size);
+  let raw: string;
+  try {
+    raw = fatalUtf8Decoder.decode(fullBytes);
+  } catch {
+    throw new Error("离线加密文件包含非法 UTF-8 字节");
   }
-  return { chunkCount };
+  const env = parseLegacyOfflineJsonString(raw);
+  await handlers.onHeader(env.manifestBlocks);
+  for (const c of env.chunks) {
+    if (signal?.aborted) throw new Error("已取消导入");
+    await handlers.onChunk(c);
+  }
+  return { chunkCount: env.chunks.length };
 }

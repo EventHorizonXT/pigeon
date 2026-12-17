@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use tauri::Manager;
 use tauri_plugin_fs::{FilePath, FsExt, OpenOptions as FsOpenOptions};
+use zeroize::Zeroizing;
 
 struct AppDataDir(PathBuf);
 
@@ -612,6 +613,64 @@ fn attachment_delete(
     })
 }
 
+// ---------- pigeon-core 原生加速命令（纯 Rust 密码核心，后台线程池执行；仅覆盖 Rust 侧口令缓冲零化，IPC JSON 与 JS 字符串不在零化边界内） ----------
+
+#[tauri::command]
+async fn core_create_wipe_verifier(
+    passphrase: String,
+    iters: Option<u32>,
+) -> Result<String, String> {
+    let pass = Zeroizing::new(passphrase);
+    let cost = iters.unwrap_or(pigeon_core::kdf::DEFAULT_PBKDF2_ITERS);
+    tauri::async_runtime::spawn_blocking(move || {
+        pigeon_core::kdf::create_wipe_verifier(&pass, cost).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("KDF 计算任务异常中止: {e}"))?
+}
+
+#[tauri::command]
+async fn core_verify_wipe_passphrase(
+    passphrase: String,
+    stored_raw: Option<String>,
+) -> Result<pigeon_core::kdf::PassphraseVerifyOutcome, String> {
+    let pass = Zeroizing::new(passphrase);
+    tauri::async_runtime::spawn_blocking(move || {
+        pigeon_core::kdf::verify_wipe_passphrase_detailed(&pass, stored_raw.as_deref())
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("KDF 校验任务异常中止: {e}"))?
+}
+
+#[tauri::command]
+async fn core_create_primary_passphrase_verifier(
+    passphrase: String,
+    iters: Option<u32>,
+) -> Result<String, String> {
+    let pass = Zeroizing::new(passphrase);
+    let cost = iters.unwrap_or(pigeon_core::kdf::DEFAULT_PBKDF2_ITERS);
+    tauri::async_runtime::spawn_blocking(move || {
+        pigeon_core::kdf::create_primary_passphrase_verifier(&pass, cost).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("KDF 计算任务异常中止: {e}"))?
+}
+
+#[tauri::command]
+async fn core_verify_primary_passphrase(
+    passphrase: String,
+    stored_raw: Option<String>,
+) -> Result<pigeon_core::kdf::PassphraseVerifyOutcome, String> {
+    let pass = Zeroizing::new(passphrase);
+    tauri::async_runtime::spawn_blocking(move || {
+        pigeon_core::kdf::verify_primary_passphrase_detailed(&pass, stored_raw.as_deref())
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("KDF 校验任务异常中止: {e}"))?
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -675,6 +734,10 @@ pub fn run() {
             attachment_read_chunk,
             attachment_save_to_path,
             attachment_delete,
+            core_create_wipe_verifier,
+            core_verify_wipe_passphrase,
+            core_create_primary_passphrase_verifier,
+            core_verify_primary_passphrase,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
@@ -766,5 +829,95 @@ mod tests {
         assert!(check_expected_epoch_in_tx(&conn, Some(&rotated.workspace_epoch)).is_ok());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn core_kdf_native_commands_roundtrip_and_fail_closed() {
+        use pigeon_core::kdf::PassphraseVerifyOutcome;
+        tauri::async_runtime::block_on(async {
+            let wipe_json = core_create_wipe_verifier("burn-998877".into(), Some(12_000))
+                .await
+                .unwrap();
+            assert!(!wipe_json.contains("burn-998877"));
+            assert_eq!(
+                core_verify_wipe_passphrase("burn-998877".into(), Some(wipe_json.clone()))
+                    .await
+                    .unwrap(),
+                PassphraseVerifyOutcome::Match
+            );
+            assert_eq!(
+                core_verify_wipe_passphrase("burn-998878".into(), Some(wipe_json.clone()))
+                    .await
+                    .unwrap(),
+                PassphraseVerifyOutcome::Mismatch
+            );
+            assert_eq!(
+                core_verify_primary_passphrase("burn-998877".into(), Some(wipe_json.clone()))
+                    .await
+                    .unwrap(),
+                PassphraseVerifyOutcome::Mismatch
+            );
+
+            // Fail-closed validation on short passphrase and out-of-bounds iterations
+            assert!(core_create_wipe_verifier("12345".into(), Some(12_000))
+                .await
+                .is_err());
+            assert!(core_create_wipe_verifier("123456".into(), Some(9_999))
+                .await
+                .is_err());
+            assert!(core_create_wipe_verifier("123456".into(), Some(1_000_001))
+                .await
+                .is_err());
+
+            // Absent, corrupted, and oversized verifiers stay distinct from Mismatch
+            assert_eq!(
+                core_verify_wipe_passphrase("burn-998877".into(), None)
+                    .await
+                    .unwrap(),
+                PassphraseVerifyOutcome::Absent
+            );
+            assert!(matches!(
+                core_verify_wipe_passphrase("burn-998877".into(), Some("{bad".into()))
+                    .await
+                    .unwrap(),
+                PassphraseVerifyOutcome::Corrupted { .. }
+            ));
+            assert!(matches!(
+                core_verify_wipe_passphrase("burn-998877".into(), Some("a".repeat(4097)))
+                    .await
+                    .unwrap(),
+                PassphraseVerifyOutcome::Corrupted { .. }
+            ));
+
+            // Primary verifier domain separation & distinct corrupted outcome
+            let primary_json =
+                core_create_primary_passphrase_verifier("PrimaryPass#42".into(), Some(12_000))
+                    .await
+                    .unwrap();
+            assert_eq!(
+                core_verify_primary_passphrase("PrimaryPass#42".into(), Some(primary_json.clone()))
+                    .await
+                    .unwrap(),
+                PassphraseVerifyOutcome::Match
+            );
+            assert_eq!(
+                core_verify_wipe_passphrase("PrimaryPass#42".into(), Some(primary_json))
+                    .await
+                    .unwrap(),
+                PassphraseVerifyOutcome::Mismatch
+            );
+            assert!(matches!(
+                core_verify_primary_passphrase("PrimaryPass#42".into(), Some("{corrupted".into()))
+                    .await
+                    .unwrap(),
+                PassphraseVerifyOutcome::Corrupted { .. }
+            ));
+            assert_eq!(
+                core_create_primary_passphrase_verifier("".into(), Some(12_000))
+                    .await
+                    .unwrap(),
+                ""
+            );
+        });
     }
 }

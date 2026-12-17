@@ -21,6 +21,14 @@ import {
 } from "./types";
 import { sha256 as nobleSha256 } from "@noble/hashes/sha2.js";
 import * as pgp from "./pgp";
+
+/** 专用于标识解锁/工作区准备阶段因会话被锁定而中止，严禁被普通迁移 catch 吞掉（R3-P2-01） */
+class UnlockCancelledError extends Error {
+  constructor(message = "解锁过程中会话已被锁定，操作已中止") {
+    super(message);
+    this.name = "UnlockCancelledError";
+  }
+}
 import {
   FILE_CHUNK_SIZE,
   NET_FILE_BLOCK_SIZE,
@@ -67,8 +75,9 @@ import {
   parseFailedUnlockCount,
   parseFailedWipeLimit,
   parseWipeVerifier,
-  verifyPrimaryPassphrase,
+  verifyPrimaryPassphraseDetailed,
   verifyWipePassphrase,
+  verifyWipePassphraseDetailed,
 } from "./wipeProtection";
 import { generateMundaneWorkspaceSeed } from "./decoyTemplates";
 import {
@@ -89,6 +98,7 @@ import {
   type ParsedBlock,
 } from "./envelope";
 import {
+  KeyringPassphraseError,
   b64,
   buildBundle,
   bundlePgpBindingPayload,
@@ -731,54 +741,64 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
     }
   }, []);
 
-  const hydrateSessionTokens = useCallback(async (dek: Uint8Array | null) => {
-    sessionTokensRef.current.clear();
-    let migrated = false;
-    const legacyKeysToRemove: string[] = [];
-    try {
-      const raw = await tauri.settingsGet(ENCRYPTED_TOKENS_KEY);
-      if (raw) {
-        const plain = decryptLocalString(dek, raw, "tokens");
-        const obj = JSON.parse(plain) as Record<string, string>;
-        for (const [k, v] of Object.entries(obj)) {
-          if (typeof v === "string" && v) sessionTokensRef.current.set(k, v);
-        }
-      }
-    } catch {
-      // 忽略损坏令牌缓存，下次将重新挑战认证
-    }
-    // P1-05: 先把旧版 localStorage 令牌写入加密存储并确认落盘成功，再清除明文键，防止先删后写失败丢令牌
-    try {
-      if (typeof localStorage !== "undefined") {
-        for (let i = 0; i < localStorage.length; i++) {
-          const k = localStorage.key(i);
-          if (k && (k.startsWith(RELAY_TOKEN_PREFIX) || k.startsWith(ROOM_TOKEN_PREFIX))) {
-            const v = localStorage.getItem(k);
-            if (v && !sessionTokensRef.current.has(k)) {
-              sessionTokensRef.current.set(k, v);
-              migrated = true;
-            }
-            legacyKeysToRemove.push(k);
+  const hydrateSessionTokens = useCallback(
+    async (dek: Uint8Array | null, assertNotCancelled?: () => void) => {
+      assertNotCancelled?.();
+      sessionTokensRef.current.clear();
+      let migrated = false;
+      const legacyKeysToRemove: string[] = [];
+      try {
+        const raw = await tauri.settingsGet(ENCRYPTED_TOKENS_KEY);
+        assertNotCancelled?.();
+        if (raw) {
+          const plain = decryptLocalString(dek, raw, "tokens");
+          const obj = JSON.parse(plain) as Record<string, string>;
+          for (const [k, v] of Object.entries(obj)) {
+            if (typeof v === "string" && v) sessionTokensRef.current.set(k, v);
           }
         }
+      } catch (err) {
+        if (err instanceof UnlockCancelledError) throw err;
+        // 忽略损坏令牌缓存，下次将重新挑战认证
       }
-    } catch {
-      // 忽略
-    }
-    if (migrated && dek) {
-      const saved = await persistSessionTokens(dek);
-      if (!saved) return;
-    }
-    if (legacyKeysToRemove.length > 0 && dek) {
+      assertNotCancelled?.();
+      // P1-05: 先把旧版 localStorage 令牌写入加密存储并确认落盘成功，再清除明文键，防止先删后写失败丢令牌
       try {
         if (typeof localStorage !== "undefined") {
-          for (const k of legacyKeysToRemove) localStorage.removeItem(k);
+          for (let i = 0; i < localStorage.length; i++) {
+            const k = localStorage.key(i);
+            if (k && (k.startsWith(RELAY_TOKEN_PREFIX) || k.startsWith(ROOM_TOKEN_PREFIX))) {
+              const v = localStorage.getItem(k);
+              if (v && !sessionTokensRef.current.has(k)) {
+                sessionTokensRef.current.set(k, v);
+                migrated = true;
+              }
+              legacyKeysToRemove.push(k);
+            }
+          }
         }
       } catch {
         // 忽略
       }
-    }
-  }, [persistSessionTokens]);
+      if (migrated && dek) {
+        assertNotCancelled?.();
+        const saved = await persistSessionTokens(dek);
+        assertNotCancelled?.();
+        if (!saved) return;
+      }
+      if (legacyKeysToRemove.length > 0 && dek) {
+        assertNotCancelled?.();
+        try {
+          if (typeof localStorage !== "undefined") {
+            for (const k of legacyKeysToRemove) localStorage.removeItem(k);
+          }
+        } catch {
+          // 忽略
+        }
+      }
+    },
+    [persistSessionTokens],
+  );
 
   const cleanupAttachmentsFromMessages = useCallback(
     async (msgs: Message[], convScope?: { contactId?: number | null; groupId?: string | null }) => {
@@ -4317,10 +4337,13 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
    * - 仅在 file_transfer_list 可信返回后才执行孤儿清理，读取失败或单条日志解密失败一律保留磁盘分片
    */
   const prepareUnlockedWorkspace = useCallback(
-    async (dek: Uint8Array, wsEpoch: string, startEpoch: number) => {
+    async (dek: Uint8Array, wsEpoch: string, startEpoch: number, assertNotCancelled?: () => void) => {
       const ensureStillActive = () => {
+        if (assertNotCancelled) {
+          assertNotCancelled();
+        }
         if (sessionEpochRef.current !== startEpoch) {
-          throw new Error("解锁过程中会话已被锁定，工作区加载已中止");
+          throw new UnlockCancelledError("解锁过程中会话已被锁定，工作区加载已中止");
         }
       };
       const [
@@ -4361,7 +4384,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
           // 忽略损坏的已终验分片摘要索引
         }
       }
-      await hydrateSessionTokens(dek);
+      await hydrateSessionTokens(dek, ensureStillActive);
       ensureStillActive();
 
       const nextSettings: AppSettings = {
@@ -4404,8 +4427,10 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
               incomingReferencedStorageIds.add(curSid);
               if (att.fileId !== curSid) incomingReferencedStorageIds.add(att.fileId);
             } else if (rawRow.direction === "out" && rawRow.status === "sending") {
-              // NEW9-P1-01: 锁屏或异常退出时中断在 sending 的外发附件消息，在下次授权解锁时统一收敛为 failed
+              // NEW9-P1-01 & R3-P2-01: 锁屏或异常退出时中断在 sending 的外发附件消息，在下次授权解锁时统一收敛为 failed
+              ensureStillActive();
               await tauri.messageSetStatus(rawRow.id, "failed").catch(() => {});
+              ensureStillActive();
               rowStatus = "failed";
             }
             const list = legacySlotRefs.get(curSid) ?? [];
@@ -4413,15 +4438,19 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
             legacySlotRefs.set(curSid, list);
           }
           if (wasPlain) {
+            ensureStillActive();
             try {
               const encBody = encryptLocalString(dek, plainBody, "msg");
+              ensureStillActive();
               await tauri.messageUpdateBody(rawRow.id, encBody, wsEpoch || undefined);
             } catch (err) {
+              if (err instanceof UnlockCancelledError) throw err;
               const msg = err instanceof Error ? err.message : String(err);
               if (!/unknown|unsupported|未实现|未知/i.test(msg)) {
                 migrationWarnings += 1;
               }
             }
+            ensureStillActive();
           }
           out.push({ ...rawRow, status: rowStatus, body: plainBody });
         }
@@ -4429,13 +4458,22 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       };
 
       for (const c of cs) {
+        ensureStillActive();
         const listKey = String(c.id);
-        loadedMessages[listKey] = await loadRows(await tauri.messagesList(c.id), `c:${c.id}`, listKey);
+        const rows = await tauri.messagesList(c.id);
+        ensureStillActive();
+        loadedMessages[listKey] = await loadRows(rows, `c:${c.id}`, listKey);
       }
       for (const g of gs) {
-        loadedMessages[g.id] = await loadRows(await tauri.messagesListByGroup(g.id), `g:${g.id}`, g.id);
+        ensureStillActive();
+        const rows = await tauri.messagesListByGroup(g.id);
+        ensureStillActive();
+        loadedMessages[g.id] = await loadRows(rows, `g:${g.id}`, g.id);
       }
-      loadedMessages[UNKNOWN_KEY] = await loadRows(await tauri.messagesList(null), "unknown", UNKNOWN_KEY);
+      ensureStillActive();
+      const unknownRows = await tauri.messagesList(null);
+      ensureStillActive();
+      loadedMessages[UNKNOWN_KEY] = await loadRows(unknownRows, "unknown", UNKNOWN_KEY);
       ensureStillActive();
 
       // 2. NEW-P0-01 & NEW2-P1-03: 按所有权索引逐槽流式迁移遗留明文附件（O(1) 内存、支持 0 字节认证终帧、整批切换全部引用后再删旧槽）
@@ -4443,6 +4481,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         ensureStillActive();
         try {
           const info = await tauri.attachmentInfo(curSid);
+          ensureStillActive();
           if (!info.exists || !(info.legacy || info.format === "plain")) continue;
 
           const primaryRef = refs[0];
@@ -4474,15 +4513,18 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
 
           if (!inTauri() && typeof indexedDB !== "undefined") {
             const { iterateWebAttachmentChunks } = await import("./webDb");
+            ensureStillActive();
             // Web 遗留分片数量轻量统计（不保留明文数组），再流式逐片加密
             let webChunkCount = 0;
             await iterateWebAttachmentChunks(curSid, async () => {
               ensureStillActive();
               webChunkCount += 1;
             });
+            ensureStillActive();
             migTotal = webChunkCount === 0 && info.size === 0 ? 1 : webChunkCount;
             if (webChunkCount === 0 && info.size === 0) {
               const encEmpty = encryptLocalAttachmentChunk(dek, targetSid, 0, new Uint8Array(0), 1);
+              ensureStillActive();
               await tauri.attachmentPutChunk(targetSid, 0, bytesToBase64(encEmpty), wsEpoch || undefined);
             } else {
               let idx = 0;
@@ -4491,6 +4533,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                 hasher.update(stored);
                 plainTotal += stored.byteLength;
                 const encChunk = encryptLocalAttachmentChunk(dek, targetSid, idx, stored, migTotal);
+                ensureStillActive();
                 await tauri.attachmentPutChunk(targetSid, idx, bytesToBase64(encChunk), wsEpoch || undefined);
                 idx += 1;
               });
@@ -4501,6 +4544,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
             migTotal = expectedMigTotal;
             if (info.size === 0) {
               const encEmpty = encryptLocalAttachmentChunk(dek, targetSid, 0, new Uint8Array(0), 1);
+              ensureStillActive();
               await tauri.attachmentPutChunk(targetSid, 0, bytesToBase64(encEmpty), wsEpoch || undefined);
             } else {
               let offset = 0;
@@ -4513,6 +4557,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                 while (acc.byteLength < targetLen && offset < info.size) {
                   ensureStillActive();
                   const part = await tauri.attachmentReadChunk(curSid, offset, targetLen - acc.byteLength);
+                  ensureStillActive();
                   const bytes = part.dataB64 ? unb64(part.dataB64) : new Uint8Array(0);
                   if (bytes.byteLength === 0) {
                     hitEof = true;
@@ -4537,6 +4582,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                 plainTotal += acc.byteLength;
                 const encChunk = encryptLocalAttachmentChunk(dek, targetSid, chunkIdx, acc, expectedMigTotal);
                 zeroizeBytes(acc);
+                ensureStillActive();
                 await tauri.attachmentPutChunk(targetSid, chunkIdx, bytesToBase64(encChunk), wsEpoch || undefined);
                 chunkIdx += 1;
                 if (hitEof) break;
@@ -4545,6 +4591,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
             }
           }
 
+          ensureStillActive();
           const digestHex = toHex(hasher.digest());
           const matchesDescriptor =
             plainTotal === primaryAtt.size &&
@@ -4552,15 +4599,21 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
             (!primaryAtt.sha256 || digestHex === primaryAtt.sha256.toLowerCase());
 
           if (!matchesDescriptor) {
+            ensureStillActive();
             await tauri.attachmentDelete(targetSid, wsEpoch || undefined).catch(() => {});
+            ensureStillActive();
             migrationWarnings += 1;
             continue;
           }
 
+          ensureStillActive();
           await tauri.attachmentAssemble(targetSid, migTotal, wsEpoch || undefined);
+          ensureStillActive();
           const readbackOk = await verifyAssembledFileIntegrity(targetSid, primaryAtt.size, digestHex, migTotal, dek);
+          ensureStillActive();
           if (!readbackOk) {
             await tauri.attachmentDelete(targetSid, wsEpoch || undefined).catch(() => {});
+            ensureStillActive();
             migrationWarnings += 1;
             continue;
           }
@@ -4575,6 +4628,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
             },
             wsEpoch || undefined,
           );
+          ensureStillActive();
 
           // 整批更新共用该旧槽的全部消息引用；仅当全部引用更新成功才移除旧槽（NEW-P0-01）
           let allRefsUpdated = true;
@@ -4583,28 +4637,34 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
             const updatedBody = encodeAttachmentMessage({ ...ref.att, storageId: targetSid, sha256: digestHex });
             const encUpdated = encryptLocalString(dek, updatedBody, "msg");
             try {
+              ensureStillActive();
               await tauri.messageUpdateBody(ref.row.id, encUpdated, wsEpoch || undefined);
               loadedMessages[ref.listKey][ref.idxInList] = {
                 ...loadedMessages[ref.listKey][ref.idxInList],
                 body: updatedBody,
               };
-            } catch {
+            } catch (err) {
+              if (err instanceof UnlockCancelledError) throw err;
               allRefsUpdated = false;
               migrationWarnings += 1;
             }
+            ensureStillActive();
           }
           if (allRefsUpdated) {
+            ensureStillActive();
             await tauri.attachmentDelete(curSid, wsEpoch || undefined).catch(() => {});
+            ensureStillActive();
           }
         } catch (migErr) {
           // 若是会话已锁定则立即向上传播中止解锁；否则保留原附件并记入告警留待下次解锁重入
-          if (sessionEpochRef.current !== startEpoch) throw migErr;
+          if (migErr instanceof UnlockCancelledError || sessionEpochRef.current !== startEpoch) throw migErr;
           migrationWarnings += 1;
         }
       }
       ensureStillActive();
 
       const loadedPartials = await tauri.partialList();
+      ensureStillActive();
       let loadedCerts: Cert[] = [];
       if (certsRaw) {
         try {
@@ -4636,6 +4696,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
             let endpointsMigrated = false;
             const seenGroupUrls = new Map<string, string>();
             for (let i = 0; i < loadedEndpoints.length; i += 1) {
+              ensureStillActive();
               const ep = loadedEndpoints[i];
               if (ep.mode !== "group" || !ep.groupId) continue;
               const prevUrl = seenGroupUrls.get(ep.groupId);
@@ -4647,6 +4708,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                 if (!groupReady) {
                   const baseGroup = gs.find((g) => g.id === ep.groupId);
                   try {
+                    ensureStillActive();
                     const savedG = await tauri.groupUpsert({
                       id: remappedGid,
                       name: ep.name || baseGroup?.name || "加密群聊",
@@ -4654,10 +4716,12 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                       members: baseGroup?.members ?? [],
                       createdAt: ep.createdAt || Date.now(),
                     });
+                    ensureStillActive();
                     gs.push(savedG);
                     loadedMessages[remappedGid] = loadedMessages[remappedGid] ?? [];
                     groupReady = true;
-                  } catch {
+                  } catch (err) {
+                    if (err instanceof UnlockCancelledError) throw err;
                     migrationWarnings += 1;
                   }
                 }
@@ -4672,9 +4736,11 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
             }
             // NEW4-P1-02: 对所有群房间端点兜底核验本地 groups 记录是否存在，缺失则离线自动补建并在失败时记录重试警告
             for (const ep of loadedEndpoints) {
+              ensureStillActive();
               if (ep.mode !== "group" || !ep.groupId) continue;
               if (!gs.some((g) => g.id === ep.groupId)) {
                 try {
+                  ensureStillActive();
                   const savedG = await tauri.groupUpsert({
                     id: ep.groupId,
                     name: ep.name || "加密群聊",
@@ -4682,23 +4748,29 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                     members: [],
                     createdAt: ep.createdAt || Date.now(),
                   });
+                  ensureStillActive();
                   gs.push(savedG);
                   loadedMessages[ep.groupId] = loadedMessages[ep.groupId] ?? [];
-                } catch {
+                } catch (err) {
+                  if (err instanceof UnlockCancelledError) throw err;
                   migrationWarnings += 1;
                 }
               }
             }
-            // P1-05 & P1-29: 旧版明文或已重映射的 roomEndpoints 自动加密落盘，失败记入 migrationWarnings
+            // P1-05 & P1-29 & R3-P2-01: 旧版明文或已重映射的 roomEndpoints 自动加密落盘，写入前必须复核会话未取消
             if (epWasPlain || endpointsMigrated) {
+              ensureStillActive();
               try {
                 await tauri.settingsSet("roomEndpoints", encryptLocalString(dek, JSON.stringify(loadedEndpoints), "endpoints"));
-              } catch {
+              } catch (err) {
+                if (err instanceof UnlockCancelledError) throw err;
                 migrationWarnings += 1;
               }
+              ensureStillActive();
             }
           }
-        } catch {
+        } catch (err) {
+          if (err instanceof UnlockCancelledError) throw err;
           loadedEndpoints = [];
         }
       }
@@ -4723,9 +4795,12 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       let transferListTrusted = false;
 
       try {
+        ensureStillActive();
         const persisted = await tauri.fileTransferList();
+        ensureStillActive();
         transferListTrusted = true;
         for (const rec of persisted) {
+          ensureStillActive();
           if (rec.direction !== "in" || rec.verified) {
             keepStorageIds.add(rec.storageId);
             continue;
@@ -4752,7 +4827,9 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                 const skippedCompleted = chunksToAdd.length - liveChunks.length;
                 if (liveChunks.length === 0) {
                   // 该 OOO 行内的全部分片均已属于已终验文件，直接安全退休而不占内存或配额
+                  ensureStillActive();
                   await tauri.fileTransferDelete(rec.storageId, wsEpoch || undefined).catch(() => {});
+                  ensureStillActive();
                   continue;
                 }
                 let entry = nextOooMap.get(oooData.oooKey);
@@ -4774,6 +4851,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                   const candidateSplit = new Map<string, string>();
                   let allSplitOk = true;
                   for (const c of liveChunks) {
+                    ensureStillActive();
                     const ck = makeOooChunkKey(c);
                     const splitSid = `ooo_${oooData.oooKey}:${ck}`;
                     try {
@@ -4798,7 +4876,8 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                       );
                       candidateSplit.set(ck, splitSid);
                       keepStorageIds.add(splitSid);
-                    } catch {
+                    } catch (err) {
+                      if (err instanceof UnlockCancelledError) throw err;
                       allSplitOk = false;
                     }
                   }
@@ -4807,7 +4886,9 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                     splitMap = candidateSplit;
                     const splitSids = new Set(candidateSplit.values());
                     if (!splitSids.has(rec.storageId)) {
+                      ensureStillActive();
                       await tauri.fileTransferDelete(rec.storageId, wsEpoch || undefined).catch(() => {});
+                      ensureStillActive();
                     }
                   }
                 }
@@ -4870,17 +4951,20 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
             if (idxSet.size >= data.manifest.totalChunks) {
               readyToFinalize.push(rec.storageId);
             }
-          } catch {
+          } catch (err) {
+            if (err instanceof UnlockCancelledError) throw err;
             // NEW-P0-04: 单条日志解密失败时隔离保留（绝不自动删除日志或分片）
           }
         }
-      } catch {
+      } catch (err) {
+        if (err instanceof UnlockCancelledError) throw err;
         // NEW-P0-04: 列表读取失败时 transferListTrusted 保持 false，完全跳过自动清理！
         transferListTrusted = false;
       }
       ensureStillActive();
 
       if (transferListTrusted) {
+        ensureStillActive();
         await tauri.attachmentCleanupUnverified([...keepStorageIds], wsEpoch || undefined).catch(() => {});
       }
       ensureStillActive();
@@ -5962,41 +6046,55 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
           throw new Error("本机身份已不存在或已在其他窗口被清理");
         }
 
-        // 1. 先检查备用抹除口令（P0-03 & P1-28）：
-        //    - 验证器损坏时显式提醒用户重新配置，不静默忽略也不误抹
-        //    - 命中备用抹除口令时，优先以独立主口令证明、PGP 主私钥与 PQ 密钥环交叉核对；主私钥受损或状态不明时绝不触发抹除！
+        // 1. 先检查备用抹除口令（P0-03 & P1-28 & P1-01）：
+        //    - 主口令证明（primary_pass_verifier_v1）与可选备用抹除验证器（wipe_pass_verifier_v1）在错误口令计数策略上相互独立：
+        //      (a) primary_pass_verifier_v1 损坏/不可判定时，必须暂停输错计数递增与自动抹除（P0-01）；
+        //      (b) 仅 wipe_pass_verifier_v1 损坏且主口令证明完好并明确判定 mismatch 时，正常输错阈值计数照常进行（防止破坏可选备用记录削弱暴力破解防护）；
+        //      (c) 输入正确主口令时，即使 wipe_pass_verifier_v1 损坏也正常解锁并显式提示用户重新配置。
+        //    - 命中备用抹除口令时，优先以独立主口令证明、PGP 主私钥与 PQ 密钥环交叉核对；主私钥或独立主口令证明受损/状态不明时绝不触发抹除！
         let clearCollidingWipeVerifier = false;
         let wipeVerifierCorrupted = false;
+        const primaryInspection = inspectWipeVerifier(freshPrimaryRaw);
         if (freshWipeRaw) {
-          const inspected = inspectWipeVerifier(freshWipeRaw);
-          if (inspected.state === "corrupted") {
+          const wipeOutcome = await verifyWipePassphraseDetailed(passphrase, freshWipeRaw);
+          if (wipeOutcome.status === "corrupted") {
             wipeVerifierCorrupted = true;
-          } else if (inspected.state === "valid" && (await verifyWipePassphrase(passphrase, freshWipeRaw))) {
+          } else if (wipeOutcome.status === "match") {
             let alsoValidPrimary = false;
             let primaryUncertainOrCorrupted = false;
-            if (freshPrimaryRaw && (await verifyPrimaryPassphrase(passphrase, freshPrimaryRaw))) {
+            const primaryOutcome = await verifyPrimaryPassphraseDetailed(passphrase, freshPrimaryRaw);
+            if (primaryOutcome.status === "match") {
               alsoValidPrimary = true;
             } else {
+              if (primaryOutcome.status === "corrupted") {
+                primaryUncertainOrCorrupted = true;
+              }
               try {
                 await pgp.verifyPassphraseLocal(current.privateKey, passphrase);
                 alsoValidPrimary = true;
+                primaryUncertainOrCorrupted = false;
               } catch (priErr) {
                 if (!pgp.isPassphraseMismatchError(priErr)) {
                   primaryUncertainOrCorrupted = true;
                 } else if (current.pqKeys) {
-                  const pqMatched = await unprotectKeyring(current.pqKeys, passphrase)
-                    .then(() => true)
-                    .catch(() => false);
-                  if (pqMatched) alsoValidPrimary = true;
+                  try {
+                    await unprotectKeyring(current.pqKeys, passphrase);
+                    alsoValidPrimary = true;
+                    primaryUncertainOrCorrupted = false;
+                  } catch (pqErr) {
+                    if (!(pqErr instanceof KeyringPassphraseError)) {
+                      primaryUncertainOrCorrupted = true;
+                    }
+                  }
                 }
               }
             }
-            if (!alsoValidPrimary && !primaryUncertainOrCorrupted && !freshPrimaryRaw && !current.pqKeys) {
+            if (!alsoValidPrimary && !primaryUncertainOrCorrupted && primaryOutcome.status !== "mismatch" && !current.pqKeys) {
               // P0-01 & P0-03: 缺少独立主口令锚点与 PQ 密钥环时，无法排除 PGP 私钥位翻转导致主口令校验误报不匹配，保守中止抹除
               primaryUncertainOrCorrupted = true;
             }
             if (primaryUncertainOrCorrupted) {
-              throw new pgp.KeyringCorruptedError("主私钥数据异常或缺少独立主口令校验锚点，无法核验口令冲突，已中止自动抹除");
+              throw new pgp.KeyringCorruptedError("主私钥或独立主口令校验记录异常，无法核验口令冲突，已中止自动抹除");
             }
             if (!alsoValidPrimary) {
               await executeSecureWipeAndResetInternal(
@@ -6015,27 +6113,37 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         try {
           decryptedPgp = await pgp.decryptPrivateKeyLocal(current.privateKey, passphrase);
         } catch (e) {
-          // P0-01: OpenPGP.js 对受损/位翻转私钥包校验失败也会报 Incorrect key passphrase；
-          // 必须先用独立主口令证明及 PQ 密钥环交叉复核——只要任一证明口令正确，则判定为“私钥数据损坏”，绝不计数、绝不抹除！
+          // P0-01 & P1-01: OpenPGP.js 对受损/位翻转私钥包校验失败也会报 Incorrect key passphrase；
+          // 必须先用独立主口令证明及 PQ 密钥环交叉复核——任一证明通过即判为私钥损坏，若证明记录本身受损/不可判定亦必须暂停计数与抹除！
           if (pgp.isPassphraseMismatchError(e)) {
-            const provedByPrimary = Boolean(
-              freshPrimaryRaw && (await verifyPrimaryPassphrase(passphrase, freshPrimaryRaw)),
-            );
-            const provedByPq =
-              !provedByPrimary && current.pqKeys
-                ? await unprotectKeyring(current.pqKeys, passphrase)
-                    .then(() => true)
-                    .catch(() => false)
-                : false;
+            const primaryOutcome = await verifyPrimaryPassphraseDetailed(passphrase, freshPrimaryRaw);
+            const provedByPrimary = primaryOutcome.status === "match";
+            let provedByPq = false;
+            let pqCorrupted = false;
+            if (!provedByPrimary && current.pqKeys) {
+              try {
+                await unprotectKeyring(current.pqKeys, passphrase);
+                provedByPq = true;
+              } catch (pqErr) {
+                if (!(pqErr instanceof KeyringPassphraseError)) {
+                  pqCorrupted = true;
+                }
+              }
+            }
             if (provedByPrimary || provedByPq) {
               throw new pgp.KeyringCorruptedError(
                 "主口令校验通过，但本地 PGP 私钥数据已损坏，无法解密（未计入输错次数，也未触发自动抹除）",
               );
             }
+            if (primaryOutcome.status === "corrupted" || pqCorrupted) {
+              throw new pgp.KeyringCorruptedError(
+                "独立主口令校验记录或抗量子密钥环已损坏，无法区分口令错误与数据损坏，已暂停输错计数与自动抹除",
+              );
+            }
           }
           if (pgp.isPassphraseMismatchError(e) && activeLimit > 0) {
-            // P0-01: 若旧版/异常库既无独立主口令校验证明又无 PQ 密钥环，无法区分口令输错与 PGP 私钥位翻转损坏，保守拒绝破坏性计数与自动抹除
-            if (!freshPrimaryRaw && !current.pqKeys) {
+            // P0-01: 若旧版/异常库既无有效独立主口令校验证明又无 PQ 密钥环，无法区分口令输错与 PGP 私钥位翻转损坏，保守拒绝破坏性计数与自动抹除
+            if (primaryInspection.state !== "valid" && !current.pqKeys) {
               throw new pgp.PassphraseMismatchError(
                 "口令校验未通过（当前身份缺少独立主口令校验锚点，为防私钥损坏误抹已暂停自动计数）",
               );
@@ -6080,29 +6188,33 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
           throw e;
         }
 
-        // 3. 第二阶段：PGP 主口令已通过。全部准备工作在局部对象完成，所有 await 完成后再做最终同步代次核对并提交（NEW-P0-03, P0-01, P0-08, P1-02）
+        // 3. 第二阶段：PGP 主口令已通过。全部准备工作在局部对象完成，每次 await 后与任何持久化写入前均复核会话代次（NEW-P0-03, P0-01, P0-08, P1-02, NEW-P2-01, R3-P2-01）
+        const assertUnlockNotCancelled = () => {
+          if (sessionEpochRef.current !== startEpoch) {
+            throw new UnlockCancelledError("解锁过程中会话已被锁定，操作已中止");
+          }
+        };
         let nextKeyring: PqKeyring;
         let activeId = current;
         let expectedWsEpoch = gate.workspaceEpoch;
         let dek: Uint8Array | null = null;
         try {
+          assertUnlockNotCancelled();
           if (current.pqKeys) {
             nextKeyring = await unprotectKeyring(current.pqKeys, passphrase);
           } else {
             nextKeyring = createKeyring();
             const pqKeys = await protectKeyring(nextKeyring, passphrase);
+            assertUnlockNotCancelled();
             activeId = await tauri.identitySave({ ...current, pqKeys }, expectedWsEpoch || undefined);
             expectedWsEpoch = (await fetchGateStatus()).workspaceEpoch;
           }
-          if (sessionEpochRef.current !== startEpoch) {
-            throw new Error("解锁过程中会话已被锁定，操作已中止");
-          }
+          assertUnlockNotCancelled();
           dek = deriveLocalDek(nextKeyring);
           const sigRes = await ensureMyBundlePgpSig(activeId, nextKeyring, decryptedPgp);
-          const prep = await prepareUnlockedWorkspace(dek, expectedWsEpoch, startEpoch);
-          if (sessionEpochRef.current !== startEpoch) {
-            throw new Error("解锁过程中会话已被锁定，操作已中止");
-          }
+          assertUnlockNotCancelled();
+          const prep = await prepareUnlockedWorkspace(dek, expectedWsEpoch, startEpoch, assertUnlockNotCancelled);
+          assertUnlockNotCancelled();
 
           // P0-08: 原子重置失败计数并同步推进工作区代次（使同代次挂起的旧抹除决定立即失效，跨窗口变更直接中止解锁）
           try {
@@ -6113,24 +6225,30 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
           } catch (rstErr) {
             const msg = rstErr instanceof Error ? rstErr.message : String(rstErr);
             if (/unknown|unsupported|未实现|未知/i.test(msg)) {
+              assertUnlockNotCancelled();
               await tauri.settingsSet(FAILED_UNLOCK_COUNT_KEY, "0");
             } else {
               throw rstErr;
             }
           }
+          assertUnlockNotCancelled();
 
-          // P0-01 & P0-03: 按需清除冲突的备用口令验证器或补齐历史身份缺失的独立主口令校验证明（严禁吞掉代次冲突错误）
+          // P0-01 & P0-03 & NEW-P2-01: 按需清除冲突的备用口令验证器或补齐/修复独立主口令校验证明
+          // （严禁吞掉代次冲突错误；每次 KDF/await 返回后及任何写盘前都必须复核会话代次，避免已取消的解锁晚到写盘）
           const postSettingsBatch: Array<{ key: string; value: string }> = [];
           if (clearCollidingWipeVerifier) {
             postSettingsBatch.push({ key: WIPE_VERIFIER_KEY, value: "" });
           }
-          if (passphrase && !freshPrimaryRaw) {
+          if (passphrase && primaryInspection.state !== "valid") {
+            const repairedPrimary = await createPrimaryPassphraseVerifier(passphrase);
+            assertUnlockNotCancelled();
             postSettingsBatch.push({
               key: PRIMARY_PASSPHRASE_VERIFIER_KEY,
-              value: await createPrimaryPassphraseVerifier(passphrase),
+              value: repairedPrimary,
             });
           }
           if (postSettingsBatch.length > 0) {
+            assertUnlockNotCancelled();
             try {
               const res = await tauri.settingsBatchSetGuarded(
                 postSettingsBatch,
@@ -6142,12 +6260,14 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
               const msg = batchErr instanceof Error ? batchErr.message : String(batchErr);
               if (/unknown|unsupported|未实现|未知/i.test(msg)) {
                 for (const item of postSettingsBatch) {
+                  assertUnlockNotCancelled();
                   await tauri.settingsSet(item.key, item.value);
                 }
               } else {
                 throw batchErr;
               }
             }
+            assertUnlockNotCancelled();
             if (clearCollidingWipeVerifier) {
               wipeVerifierRawRef.current = null;
             }

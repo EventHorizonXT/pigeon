@@ -5,15 +5,17 @@
 // 签名：Ed25519（经典）+ ML-DSA-65（FIPS 204）双签，验证需两者同时通过。
 import { ml_kem768 } from "@noble/post-quantum/ml-kem.js";
 import { ml_dsa65 } from "@noble/post-quantum/ml-dsa.js";
-import { x25519 } from "@noble/curves/ed25519.js";
+import { ed25519, x25519 } from "@noble/curves/ed25519.js";
 import { hkdf } from "@noble/hashes/hkdf.js";
 import { sha3_256 } from "@noble/hashes/sha3.js";
-import { sha256 } from "@noble/hashes/sha2.js";
+import { sha256, sha512 } from "@noble/hashes/sha2.js";
 import { xchacha20poly1305 } from "@noble/ciphers/chacha.js";
 import { randomBytes } from "@noble/hashes/utils.js";
 
 export const PQ_VERSION = "PigeonPQ-v1";
+export const HKDF_MAX_OUTPUT_LEN = 255 * 32;
 const DOM_SEP = new TextEncoder().encode("pigeon/hybrid-kem/X25519-MLKEM768/v1");
+const ED25519_L = 0x1000000000000000000000000000000014def9dea2f79cd65812631a5cf5d3edn;
 
 export function randomSeed(len = 32): Uint8Array {
   return randomBytes(len);
@@ -79,6 +81,9 @@ export function hybridCombine(
 // ---------- HKDF（每收件人派生） ----------
 
 export function deriveKey(ikm: Uint8Array, salt: Uint8Array, info: string, length = 32): Uint8Array {
+  if (!Number.isInteger(length) || length < 1 || length > HKDF_MAX_OUTPUT_LEN) {
+    throw new RangeError(`HKDF output length must be an integer in 1..=${HKDF_MAX_OUTPUT_LEN}, got ${length}`);
+  }
   return hkdf(sha256, ikm, salt, new TextEncoder().encode(info), length);
 }
 
@@ -110,6 +115,47 @@ export function dsaSign(secretKey: Uint8Array, message: Uint8Array): Uint8Array 
 export function dsaVerify(publicKey: Uint8Array, message: Uint8Array, signature: Uint8Array): boolean {
   try {
     return ml_dsa65.verify(signature, message, publicKey);
+  } catch {
+    return false;
+  }
+}
+
+// ---------- Ed25519 严格无余因子验签（与 Rust `pigeon-core::pq::ed25519_verify` 逐规则等价） ----------
+
+function bytesToBigIntLE(bytes: Uint8Array): bigint {
+  let out = 0n;
+  for (let i = bytes.length - 1; i >= 0; i--) {
+    out = (out << 8n) | BigInt(bytes[i]);
+  }
+  return out;
+}
+
+/**
+ * 密鸽 Ed25519 严格无余因子验签配置文件（Pigeon Ed25519 Strict Profile）：
+ * 1. 公钥 32B、签名 64B；
+ * 2. A 与 R 均为规范编码（0 <= y < 2^255 - 19，拒绝 x=0 且符号位为 1）的曲线点；
+ * 3. 标量 S 满足 0 <= S < L；
+ * 4. 拒绝小阶公钥 A 与小阶承诺点 R（!A.isSmallOrder() && !R.isSmallOrder()）；
+ * 5. 校验无余因子方程 [S]B == R + [k]A（k = SHA-512(R || A || M) mod L）。
+ */
+export function ed25519Verify(publicKey: Uint8Array, message: Uint8Array, signature: Uint8Array): boolean {
+  if (!(publicKey instanceof Uint8Array) || publicKey.byteLength !== 32) return false;
+  if (!(signature instanceof Uint8Array) || signature.byteLength !== 64) return false;
+  const rBytes = signature.subarray(0, 32);
+  const s = bytesToBigIntLE(signature.subarray(32, 64));
+  if (s >= ED25519_L) return false;
+  try {
+    const A = ed25519.Point.fromBytes(publicKey, false);
+    const R = ed25519.Point.fromBytes(rBytes, false);
+    if (A.isSmallOrder() || R.isSmallOrder()) return false;
+    const hInput = new Uint8Array(64 + message.byteLength);
+    hInput.set(rBytes, 0);
+    hInput.set(publicKey, 32);
+    hInput.set(message, 64);
+    const k = bytesToBigIntLE(sha512(hInput)) % ED25519_L;
+    const SB = ed25519.Point.BASE.multiplyUnsafe(s);
+    const RkA = R.add(A.multiplyUnsafe(k));
+    return RkA.equals(SB);
   } catch {
     return false;
   }
