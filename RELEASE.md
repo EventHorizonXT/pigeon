@@ -55,6 +55,7 @@ brew install cocoapods
 rustup target add aarch64-apple-ios
 rustup component add llvm-tools
 IPHONEOS_DEPLOYMENT_TARGET=16.4 npm run tauri -- ios init --ci
+node scripts/sync-mobile-icons.mjs --ios
 IPHONEOS_DEPLOYMENT_TARGET=16.4 npm run tauri -- ios build --target aarch64 --no-sign --archive-only --ci
 ```
 

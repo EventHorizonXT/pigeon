@@ -14,7 +14,7 @@
 2. 等待首次部署完成后，进入 Cloudflare Dashboard → **Workers & Pages** → 你的 Worker → **Settings → Variables and Secrets**：
    - 修改 `ROOM_MODE`：`dm`（双人私聊，满 2 人自动锁房）或 `group`（多人群聊）
    - 修改 `ROOM_NAME`：房间显示名
-   - 添加加密 Secret **`ROOM_SECRET`**：粘贴你在密鸽 App「部署节点」里生成的高熵随机口令
+   - 添加加密 Secret **`ROOM_SECRET`**：粘贴你在密鸽 App「**新建房间**」→「**部署独立房间**」里生成的高熵随机口令
    - （可选）填写 `ALLOWED_FPRS`：逗号或换行分隔的 PGP 指纹白名单
 3. 复制你的 Worker 域名（如 `https://pigeon-dm-alice.<your-subdomain>.workers.dev`），在密鸽客户端点击「**加入房间**」粘贴地址与口令即可开始加密通信。
 

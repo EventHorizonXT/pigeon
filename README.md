@@ -29,7 +29,7 @@
 
 > **使用步骤**：
 > 1. 在本仓库右上角点个 **Star** ⭐ 收藏，方便后续给新的好友或群聊快速开房间；
-> 2. 在密鸽 App 侧栏点击「**部署节点**」，生成你的高熵 `ROOM_SECRET` 并选择 `dm`（私聊）或 `group`（群聊）；
+> 2. 在密鸽 App 侧栏点击「**新建房间**」→「**部署独立房间**」，生成你的高熵 `ROOM_SECRET` 并选择 `dm`（私聊）或 `group`（群聊）；
 > 3. 点击上方 **Deploy to Cloudflare**（部署后在 Worker 的 *Settings → Variables and Secrets* 添加 `ROOM_MODE`、`ROOM_NAME` 与加密变量 `ROOM_SECRET`）或 **Deploy with Vercel**（在弹窗中直接填入房间变量与 Upstash Redis 凭证）；
 > 4. 复制部署好的域名，在 App 内点击「**加入房间**」粘贴地址与口令，自动完成抗量子密钥束交换并开始加密通信。
 

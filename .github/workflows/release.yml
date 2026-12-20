@@ -425,6 +425,7 @@ jobs:
       - name: 初始化并构建 Android arm64 APK
         run: |
           npm run tauri -- android init --ci
+          node scripts/sync-mobile-icons.mjs --android
           npm run tauri -- android build --apk --target aarch64 --ci
       - name: 对齐、签名并核验签名证书指纹（P1-24）
         env:
@@ -527,6 +528,7 @@ jobs:
           IPHONEOS_DEPLOYMENT_TARGET: "16.4"
         run: |
           npm run tauri -- ios init --ci
+          node scripts/sync-mobile-icons.mjs --ios
           npm run tauri -- ios build --target aarch64 --no-sign --archive-only --ci
       - name: 打包未签名 .ipa 与 .xcarchive.tar.gz
         run: |

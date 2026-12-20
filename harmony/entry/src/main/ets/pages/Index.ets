@@ -7,6 +7,18 @@ import { webview } from "@kit.ArkWeb";
 struct Index {
   controller: webview.WebviewController = new webview.WebviewController();
 
+  onBackPress(): boolean {
+    try {
+      if (this.controller.accessBackward()) {
+        this.controller.backward();
+        return true;
+      }
+    } catch {
+      // WebView 尚未挂载时交由系统默认返回处理
+    }
+    return false;
+  }
+
   build() {
     Column() {
       Web({

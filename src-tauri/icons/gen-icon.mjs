@@ -59,7 +59,13 @@ try {
   }
 
   const xcode = join(root, "src-tauri/gen/apple/Assets.xcassets/AppIcon.appiconset");
-  if (existsSync(xcode)) cpSync(join(generated, "ios"), xcode, { recursive: true });
+  const androidRes = join(root, "src-tauri/gen/android/app/src/main/res");
+  if (existsSync(xcode) || existsSync(androidRes)) {
+    execFileSync(process.execPath, [join(root, "scripts/sync-mobile-icons.mjs")], {
+      cwd: root,
+      stdio: "inherit",
+    });
+  }
 } finally {
   rmSync(tmp, { recursive: true, force: true });
 }

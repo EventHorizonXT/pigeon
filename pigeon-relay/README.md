@@ -21,7 +21,7 @@ docker build -t pigeon-relay .
 docker run -p 7347:7347 -v pigeon-data:/data pigeon-relay
 ```
 
-客户端（密鸽 Pigeon）中点击左侧栏「未连接服务器」，输入 `ws://你的地址:7347` 即可。
+客户端（密鸽 Pigeon）中点击左侧栏底部「**经典中继**」，输入 `ws://你的地址:7347` 连接后，即可在「**新建房间**」→「**经典中继群聊**」创建多成员群组。
 
 生产环境建议在前面挂一层 Nginx/Caddy 做 TLS（客户端填 `wss://`）：
 

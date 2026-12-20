@@ -15,7 +15,7 @@
 | --- | --- | --- |
 | `ROOM_MODE` | `dm`（限 2 人自动锁房）或 `group`（群聊） | `dm` |
 | `ROOM_NAME` | 房间显示名称 | `Alice & Bob` |
-| `ROOM_SECRET` | 首次加入口令（粘贴密鸽 App 生成的 24 位随机字符串） | `pigeon-xxxx...` |
+| `ROOM_SECRET` | 首次加入口令（粘贴密鸽 App「新建房间」→「部署独立房间」生成的 24 位随机字符串） | `pigeon-xxxx...` |
 | `UPSTASH_REDIS_REST_URL` | Upstash Redis REST API 地址（也兼容 `KV_REST_API_URL`） | `https://xxx.upstash.io` |
 | `UPSTASH_REDIS_REST_TOKEN` | Upstash Redis REST Token（也兼容 `KV_REST_API_TOKEN`） | `AX...` |
 | `REDIS_KEY_PREFIX` | 隔离当前房间的 Redis 键前缀（自动纳入 `VERCEL_ENV` 区分 Production 与 Preview） | `room-alice` |

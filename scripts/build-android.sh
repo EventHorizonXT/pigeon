@@ -16,6 +16,9 @@ rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-and
 echo "==> 初始化 Android 工程（首次）"
 npm run tauri -- android init || true
 
+echo "==> 同步并校验 Android 图标资源"
+node scripts/sync-mobile-icons.mjs --android
+
 echo "==> 构建 APK (arm64)"
 npm run tauri -- android build --apk --target aarch64
 
