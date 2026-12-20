@@ -4,6 +4,8 @@ use std::path::Path;
 
 pub struct Store(pub Connection);
 
+pub type QueuedDeliveryRow = (i64, String, Option<String>, String, String);
+
 pub fn open(path: &Path) -> Result<Store, String> {
     let conn = Connection::open(path).map_err(|e| e.to_string())?;
     conn.execute_batch(
@@ -94,14 +96,26 @@ impl Store {
     }
 
     pub fn account_upsert(&self, fpr: &str, public_key: &str, bundle: Option<&str>) -> Result<(), String> {
-        self.0
-            .execute(
-                "INSERT INTO accounts (fingerprint, public_key, bundle, created_at) VALUES (?1, ?2, ?3, ?4)
-                 ON CONFLICT(fingerprint) DO UPDATE SET public_key = ?2, bundle = ?3",
-                params![fpr, public_key, bundle, now_ms()],
+        let tx = self.0.unchecked_transaction().map_err(|e| e.to_string())?;
+        let existing_key: Option<String> = tx
+            .query_row(
+                "SELECT public_key FROM accounts WHERE fingerprint = ?1",
+                params![fpr],
+                |r| r.get(0),
             )
+            .optional()
             .map_err(|e| e.to_string())?;
-        Ok(())
+        tx.execute(
+            "INSERT INTO accounts (fingerprint, public_key, bundle, created_at) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(fingerprint) DO UPDATE SET public_key = ?2, bundle = ?3",
+            params![fpr, public_key, bundle, now_ms()],
+        )
+        .map_err(|e| e.to_string())?;
+        if existing_key.as_deref().is_some_and(|prev| prev != public_key) {
+            tx.execute("DELETE FROM sessions WHERE fingerprint = ?1", params![fpr])
+                .map_err(|e| e.to_string())?;
+        }
+        tx.commit().map_err(|e| e.to_string())
     }
 
     // ---------- 群组 ----------
@@ -211,7 +225,7 @@ impl Store {
         fpr: &str,
         after_id: i64,
         limit: usize,
-    ) -> Result<Vec<(i64, String, Option<String>, String, String)>, String> {
+    ) -> Result<Vec<QueuedDeliveryRow>, String> {
         let cap = limit.clamp(1, 256) as i64;
         let mut stmt = self
             .0
@@ -245,7 +259,7 @@ impl Store {
         &self,
         fpr: &str,
         limit: usize,
-    ) -> Result<Vec<(i64, String, Option<String>, String, String)>, String> {
+    ) -> Result<Vec<QueuedDeliveryRow>, String> {
         self.queue_peek_after(fpr, 0, limit)
     }
 
@@ -290,6 +304,18 @@ impl Store {
             .optional()
             .map_err(|e| e.to_string())?
             .map_or(Ok(None), |fpr| Ok(Some(fpr)))
+    }
+
+    pub fn session_delete(&self, token_hash: &str) -> Result<usize, String> {
+        self.0
+            .execute("DELETE FROM sessions WHERE token_hash = ?1", params![token_hash])
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn session_delete_for_fpr(&self, fpr: &str) -> Result<usize, String> {
+        self.0
+            .execute("DELETE FROM sessions WHERE fingerprint = ?1", params![fpr])
+            .map_err(|e| e.to_string())
     }
 }
 
@@ -366,7 +392,14 @@ mod tests {
     fn sessions() {
         let s = mem_store();
         s.session_put("hash1", "aa").unwrap();
+        s.session_put("hash2", "aa").unwrap();
+        s.session_put("hash3", "bb").unwrap();
         assert_eq!(s.session_fpr("hash1").unwrap().unwrap(), "aa");
         assert!(s.session_fpr("nope").unwrap().is_none());
+        assert_eq!(s.session_delete("hash1").unwrap(), 1);
+        assert!(s.session_fpr("hash1").unwrap().is_none());
+        assert_eq!(s.session_delete_for_fpr("aa").unwrap(), 1);
+        assert!(s.session_fpr("hash2").unwrap().is_none());
+        assert_eq!(s.session_fpr("hash3").unwrap().unwrap(), "bb");
     }
 }

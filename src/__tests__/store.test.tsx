@@ -70,14 +70,15 @@ describe("密鸽端到端收发编排（模拟不可靠信道）", () => {
     expect(sent[0].blocks.length).toBeGreaterThanOrEqual(1);
     expect(sent[0].blocks[0]).toContain("BEGIN PIGEON MESSAGE");
 
-    // 4. Bob 回信 → 切成多块
-    pgp.lockIdentity();
-    await pgp.unlockIdentity(bob.privateKey, "");
-    const replyBinary = await pgp.encryptFor("来自 Bob 的可靠回复，请查收。".repeat(20), getStore().identity!.publicKey);
+    // 4. Bob 回信 → 切成多块（使用独立对端私钥加密，绝不污染 Alice 已解锁会话）
+    const replyBinary = await pgp.encryptAndSignWithKey(
+      "来自 Bob 的可靠回复，请查收。".repeat(20),
+      getStore().identity!.publicKey,
+      bob.privateKey,
+      "",
+    );
     const blocks = splitMessage(replyBinary, { chunkSize: 250 }).map((b) => b.text);
     expect(blocks.length).toBeGreaterThanOrEqual(3);
-    pgp.lockIdentity();
-    await pgp.unlockIdentity(getStore().identity!.privateKey, "");
 
     // 5. 第一次粘贴除第 1 块外的所有块（乱序）→ 传输中
     let report: ReceiveReport | null = null;
@@ -111,12 +112,14 @@ describe("密鸽端到端收发编排（模拟不可靠信道）", () => {
     expect(getStore().messages[String(contact.id)]).toHaveLength(2);
 
     // 8. Bob 再发一条；其中一块在信道中被篡改 → 报损坏且不入库
-    await pgp.unlockIdentity(bob.privateKey, "");
-    const ct2 = await pgp.encryptFor("第二条密文消息，内容稍长一些。".repeat(10), getStore().identity!.publicKey);
+    const ct2 = await pgp.encryptAndSignWithKey(
+      "第二条密文消息，内容稍长一些。".repeat(10),
+      getStore().identity!.publicKey,
+      bob.privateKey,
+      "",
+    );
     const blocks2 = splitMessage(ct2, { chunkSize: 250 }).map((b) => b.text);
     expect(blocks2.length).toBeGreaterThanOrEqual(2);
-    pgp.lockIdentity();
-    await pgp.unlockIdentity(getStore().identity!.privateKey, "");
     const corruptIdx = blocks2[1].indexOf("\n\n") + 2;
     const orig = blocks2[1].charAt(corruptIdx);
     blocks2[1] =
@@ -137,10 +140,12 @@ describe("密鸽端到端收发编排（模拟不可靠信道）", () => {
       await getStore().createIdentity({ name: "Alice", email: "a@x.com", passphrase: "", curve: "curve25519" });
     });
     const mallory = await pgp.generateIdentity({ name: "Mallory", email: "m@x.com" });
-    await pgp.unlockIdentity(mallory.privateKey, "");
-    const ct = await pgp.encryptFor("陌生人的消息", getStore().identity!.publicKey);
-    pgp.lockIdentity();
-    await pgp.unlockIdentity(getStore().identity!.privateKey, "");
+    const ct = await pgp.encryptAndSignWithKey(
+      "陌生人的消息",
+      getStore().identity!.publicKey,
+      mallory.privateKey,
+      "",
+    );
     const blocks = splitMessage(ct, { chunkSize: 1000 }).map((b) => b.text);
     let report: ReceiveReport | null = null;
     await act(async () => {

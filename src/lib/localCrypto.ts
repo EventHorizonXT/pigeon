@@ -328,6 +328,13 @@ export interface StreamDecryptOptions {
   expectedSha256?: string;
   /** 预期分片总数 */
   expectedTotalChunks?: number;
+  /** 可选异步单帧解密器（供原生 Tauri Rust 驻留 localDek 解密 PGA2/PGA1 帧，JS 侧零接触 DEK） */
+  decryptFrame?: (
+    storageId: string,
+    chunkIdx: number,
+    frameBytes: Uint8Array,
+    opts?: DecryptChunkOptions,
+  ) => Promise<DecryptedChunkMeta>;
 }
 
 /**
@@ -348,7 +355,7 @@ export async function streamDecryptLocalAttachment(
       ? { signal: optsOrSignal as AbortSignal }
       : ((optsOrSignal as StreamDecryptOptions | undefined) ?? {});
 
-  const { signal, expectedPlainSize, expectedSha256, expectedTotalChunks } = opts;
+  const { signal, expectedPlainSize, expectedSha256, expectedTotalChunks, decryptFrame } = opts;
   const requireEncrypted = opts.requireEncrypted === true || opts.format === "pga2" || opts.format === "pga1";
   const hasher = expectedSha256 ? sha256.create() : null;
 
@@ -417,7 +424,7 @@ export async function streamDecryptLocalAttachment(
     return offset;
   }
 
-  const key = requireValidDek(dek);
+  const key = decryptFrame ? null : requireValidDek(dek);
   let offset = 0;
   let idx = 0;
   let plainTotal = 0;
@@ -460,14 +467,25 @@ export async function streamDecryptLocalAttachment(
         body.set(part.bytes, filled);
         filled += part.bytes.byteLength;
       }
-      const nonce = body.subarray(0, 24);
-      const ct = body.subarray(24);
-      const aad = textEncoder.encode(`pigeon-local-att-v2:${storageId}:${frameIdx}:${frameTotal}:${flags}`);
       let plain: Uint8Array;
-      try {
-        plain = aeadDecrypt(key, nonce, ct, aad);
-      } catch {
-        throw new LocalAttachmentIntegrityError(`本地加密附件分片 #${idx} AEAD 认证失败`);
+      if (decryptFrame) {
+        const frameBytes = new Uint8Array(ATT_V2_HEADER_LEN + bodyLen);
+        frameBytes.set(hdr.bytes, 0);
+        frameBytes.set(body, ATT_V2_HEADER_LEN);
+        const detail = await decryptFrame(storageId, idx, frameBytes, {
+          requireEncrypted: true,
+          expectedTotalChunks: declaredTotalChunks > 0 ? declaredTotalChunks : expectedTotalChunks,
+        });
+        plain = detail.plain;
+      } else {
+        const nonce = body.subarray(0, 24);
+        const ct = body.subarray(24);
+        const aad = textEncoder.encode(`pigeon-local-att-v2:${storageId}:${frameIdx}:${frameTotal}:${flags}`);
+        try {
+          plain = aeadDecrypt(key!, nonce, ct, aad);
+        } catch {
+          throw new LocalAttachmentIntegrityError(`本地加密附件分片 #${idx} AEAD 认证失败`);
+        }
       }
       if (hasher) hasher.update(plain);
       await onPlainChunk(plain, idx);
@@ -498,14 +516,25 @@ export async function streamDecryptLocalAttachment(
         body.set(part.bytes, filled);
         filled += part.bytes.byteLength;
       }
-      const nonce = body.subarray(0, 24);
-      const ct = body.subarray(24);
-      const aad = textEncoder.encode(`pigeon-local-att-v1:${storageId}:${idx}`);
       let plain: Uint8Array;
-      try {
-        plain = aeadDecrypt(key, nonce, ct, aad);
-      } catch {
-        throw new LocalAttachmentIntegrityError(`本地加密附件分片 #${idx} AEAD 认证失败`);
+      if (decryptFrame) {
+        const frameBytes = new Uint8Array(8 + bodyLen);
+        frameBytes.set(hdr.bytes, 0);
+        frameBytes.set(body, 8);
+        const detail = await decryptFrame(storageId, idx, frameBytes, {
+          requireEncrypted: true,
+          expectedTotalChunks,
+        });
+        plain = detail.plain;
+      } else {
+        const nonce = body.subarray(0, 24);
+        const ct = body.subarray(24);
+        const aad = textEncoder.encode(`pigeon-local-att-v1:${storageId}:${idx}`);
+        try {
+          plain = aeadDecrypt(key!, nonce, ct, aad);
+        } catch {
+          throw new LocalAttachmentIntegrityError(`本地加密附件分片 #${idx} AEAD 认证失败`);
+        }
       }
       if (hasher) hasher.update(plain);
       await onPlainChunk(plain, idx);

@@ -10,6 +10,7 @@ import {
 import { tauri } from "../lib/db";
 import { revokeTrackedPreviewUrl, type AttachmentVerifyExpectation } from "../lib/platform";
 import { CopyButton, Icon, Modal } from "./common";
+import { BACK_PRIORITY } from "../lib/backNavigation";
 
 function CiphertextPanel({ blocks, quickCopy }: { blocks: string[]; quickCopy: boolean }) {
   const [open, setOpen] = useState(false);
@@ -251,7 +252,7 @@ function AttachmentCard({
       {att.caption && <p className="attachment-caption" dir="auto">{att.caption}</p>}
 
       {lightboxOpen && previewUrl && (
-        <Modal title={att.name} width={780} onClose={() => setLightboxOpen(false)}>
+        <Modal title={att.name} width={780} backPriority={BACK_PRIORITY.LIGHTBOX} onClose={() => setLightboxOpen(false)}>
           <div className="flex flex-col items-center gap-4">
             <img src={previewUrl} alt={att.name} className="attachment-lightbox-img" />
             <div className="flex w-full flex-wrap items-center justify-between gap-2 text-xs text-muted">

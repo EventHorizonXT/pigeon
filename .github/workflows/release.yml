@@ -197,6 +197,8 @@ jobs:
           node-version: 22
           cache: npm
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
       - name: 安装 Linux 桌面库依赖以运行 src-tauri 测试
         run: |
           sudo apt-get update
@@ -205,11 +207,11 @@ jobs:
         run: npm ci && npm run typecheck && npm test && npm run build
       - name: Serverless 房间同步校验、类型检查与全量测试
         run: cd pigeon-room && npm ci && npm run check:sync && npm run typecheck && npm test
-      - name: Rust 核心密码库、客户端与经典中继服务端测试
+      - name: Rust 核心密码库、客户端与经典中继服务端严格静态检查与测试
         run: |
-          (cd pigeon-core && cargo test --locked)
-          (cd src-tauri && cargo test --locked)
-          (cd pigeon-relay && cargo test --locked --features testing)
+          (cd pigeon-core && cargo clippy --locked --all-targets -- -D warnings && cargo test --locked --all-targets)
+          (cd src-tauri && cargo clippy --locked --all-targets -- -D warnings && cargo test --locked)
+          (cd pigeon-relay && cargo clippy --locked --all-targets -- -D warnings && cargo clippy --locked --all-targets --features testing -- -D warnings && cargo test --locked && cargo test --locked --features testing)
 
   windows:
     needs: [prepare-release, verify-gate]

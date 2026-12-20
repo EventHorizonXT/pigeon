@@ -4,6 +4,7 @@ import { mountPigeon } from "../icons/pigeon";
 import type { RoomTransport } from "../lib/types";
 import { copyText } from "../lib/platform";
 import { useStore } from "../lib/store";
+import { BACK_PRIORITY, useBackHandler, type BackPriority } from "../lib/backNavigation";
 
 // ---------- 图标（内联 SVG，线性风格） ----------
 
@@ -226,12 +227,19 @@ interface ModalProps {
   width?: number;
   drawer?: boolean;
   dismissible?: boolean;
+  backPriority?: BackPriority;
 }
 
-export function Modal({ title, onClose, children, width = 480, drawer = false, dismissible = true }: ModalProps) {
+export function Modal({ title, onClose, children, width = 480, drawer = false, dismissible = true, backPriority }: ModalProps) {
   const ref = useRef<HTMLDialogElement>(null);
   const backdropPress = useRef(false);
   const titleId = useId();
+  useBackHandler(true, () => {
+    if (dismissible) onClose();
+  }, {
+    priority: backPriority ?? (drawer ? BACK_PRIORITY.DRAWER : BACK_PRIORITY.MODAL),
+    dismissible,
+  });
   // 只在挂载时打开并定位焦点。输入和连接状态更新都可能重新创建 onClose。
   useLayoutEffect(() => {
     const dialog = ref.current;

@@ -16,6 +16,7 @@ pub mod kdf;
 pub mod local_crypto;
 pub mod pgp;
 pub mod pq;
+pub mod pq_session;
 pub mod seal;
 
 use thiserror::Error;

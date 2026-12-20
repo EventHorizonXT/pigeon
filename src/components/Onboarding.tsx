@@ -5,6 +5,7 @@ import { Field, Icon, PigeonIcon, inputCls, primaryBtnCls, secondaryBtnCls } fro
 import { DEFAULT_FAILED_WIPE_LIMIT } from "../lib/wipeProtection";
 import * as pgp from "../lib/pgp";
 import type { CurveId } from "../lib/pgp";
+import { BACK_PRIORITY, useBackHandler } from "../lib/backNavigation";
 
 const MAX_KEY_FILE_BYTES = 5 * 1024 * 1024;
 
@@ -13,6 +14,12 @@ export default function Onboarding() {
   const [mode, setMode] = useState<"create" | "import">("create");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  useBackHandler(mode === "import" || busy, () => {
+    if (!busy && mode === "import") {
+      setMode("create");
+      setError("");
+    }
+  }, { priority: BACK_PRIORITY.ONBOARDING, dismissible: !busy });
 
   // 创建
   const [name, setName] = useState("");

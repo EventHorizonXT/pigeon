@@ -3,6 +3,7 @@ import { useStore, type View } from "../lib/store";
 import { Avatar, Icon, PigeonIcon, roomStatusLabel } from "./common";
 import { shortTime, type RoomEndpoint } from "../lib/types";
 import { isImageMime, parseAttachmentMessage } from "../lib/fileTransfer";
+import { BACK_PRIORITY, useBackHandler } from "../lib/backNavigation";
 
 function formatPreviewBody(body: string): string {
   const att = parseAttachmentMessage(body);
@@ -37,6 +38,7 @@ export default function Sidebar({ onAddContact, onCreateRoom, onServerSettings, 
   } = useStore();
   const [query, setQuery] = useState("");
   const searchRef = useRef<HTMLInputElement>(null);
+  useBackHandler(query.length > 0, () => setQuery(""), { priority: BACK_PRIORITY.SEARCH });
   const search = query.trim().toLowerCase();
   const unknownCount = (messages.unknown ?? []).length;
   const showUnknown = unknownCount > 0 && "未识别的密文".includes(search);

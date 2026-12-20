@@ -551,6 +551,8 @@ let clientLockSeq = 0;
 let clientLockGen = 0;
 /** 与 Rust PgpSessionStore.session_rev 对齐的单调会话修订号（A09, A10） */
 let clientSessionRev = 0;
+/** 与 Rust PqSessionStore.session_rev 对齐的单调 PQ 会话修订号（Phase 4） */
+let clientPqSessionRev = 0;
 /** 后端锁定或定向撤销 IPC 失败时置位，fail-closed 拒绝所有新操作直至确认同步（A04） */
 let unsyncedLock = false;
 /** 串行化排队中的 core_pgp_lock 链（已吸收拒绝以免同步 lockIdentity 触发未捕获异常） */
@@ -563,6 +565,64 @@ let commitCounter = 0;
 let stageRequestCounter = 0;
 /** 本地已显式释放的暂存句柄集合，防止在途签名/加密在句柄释放后仍交付结果（R2-P1-05） */
 const discardedNativeHandles = new Set<string>();
+
+type SessionSyncEvent = "init" | "lock" | "reset";
+const sessionSyncListeners = new Set<(event: SessionSyncEvent) => void>();
+
+function notifySessionSyncListeners(event: SessionSyncEvent): void {
+  for (const fn of sessionSyncListeners) {
+    try {
+      fn(event);
+    } catch {
+      // 忽略单个监听异常，确保所有会话缓存同步清除
+    }
+  }
+}
+
+/** 供 pqSession.ts 订阅统一会话生命周期事件（init / lock / reset），确保双存储本地缓存严格同步清除 */
+export function registerSessionSyncListener(listener: (event: SessionSyncEvent) => void): () => void {
+  sessionSyncListeners.add(listener);
+  return () => {
+    sessionSyncListeners.delete(listener);
+  };
+}
+
+/** 供 pqSession.ts 读取权威共享的渲染会话标识、锁定代次与 PQ 修订号 */
+export function getNativeSessionSyncState(): {
+  rendererId: string | null;
+  lockGen: number;
+  lockSeq: number;
+  unsyncedLock: boolean;
+  pqSessionRev: number;
+} {
+  return {
+    rendererId: nativeRendererId,
+    lockGen: clientLockGen,
+    lockSeq: clientLockSeq,
+    unsyncedLock,
+    pqSessionRev: clientPqSessionRev,
+  };
+}
+
+export async function ensureNativeSessionReadyForPq(): Promise<string> {
+  return ensureNativeRendererReady();
+}
+
+export async function awaitNativePendingLock(): Promise<void> {
+  await pendingLockPromise;
+}
+
+export function updateClientPqSessionRev(nextRev: number): void {
+  if (isNonNegativeSafeInt(nextRev) && nextRev > clientPqSessionRev) {
+    clientPqSessionRev = nextRev;
+  }
+}
+
+export function markNativeSessionUnsyncedForRenderer(rid: string): void {
+  if (nativeRendererId === rid) {
+    unsyncedLock = true;
+  }
+}
 
 export interface ActiveSessionSnapshot {
   rendererId: string;
@@ -589,8 +649,10 @@ export async function initNativeSession(force = false): Promise<void> {
     nativeRendererId = null;
     initSessionPromise = null;
     unsyncedLock = false;
+    clientPqSessionRev = 0;
     clientLockSeq += 1;
     clearLocalUnlockedCache();
+    notifySessionSyncListeners("init");
     return;
   }
   if (!force && nativeRendererId && !unsyncedLock) {
@@ -606,11 +668,15 @@ export async function initNativeSession(force = false): Promise<void> {
       throw new Error("原生 OpenPGP 返回了无效的会话初始化结果");
     }
     const obj = raw as Record<string, unknown>;
+    const allowedKeys = new Set(["rendererId", "floor", "sessionRev", "pqSessionRev"]);
+    const keys = Object.keys(obj);
     if (
+      keys.some((k) => !allowedKeys.has(k)) ||
       typeof obj.rendererId !== "string" ||
       obj.rendererId.length === 0 ||
       !isNonNegativeSafeInt(obj.floor) ||
-      !isNonNegativeSafeInt(obj.sessionRev)
+      !isNonNegativeSafeInt(obj.sessionRev) ||
+      ("pqSessionRev" in obj && !isNonNegativeSafeInt(obj.pqSessionRev))
     ) {
       throw new Error("原生 OpenPGP 返回了损坏的会话初始化字段");
     }
@@ -620,7 +686,9 @@ export async function initNativeSession(force = false): Promise<void> {
     nativeRendererId = obj.rendererId;
     clientLockGen = Math.max(clientLockGen, obj.floor);
     clientSessionRev = obj.sessionRev;
+    clientPqSessionRev = typeof obj.pqSessionRev === "number" ? obj.pqSessionRev : 0;
     unsyncedLock = false;
+    notifySessionSyncListeners("init");
     return obj.rendererId;
   })();
   initSessionPromise = run;
@@ -646,8 +714,12 @@ async function ensureNativeRendererReady(): Promise<string> {
   return nativeRendererId;
 }
 
-/** 供存储层在 wipe_all / secure_shred_all 返回新权威锁定代次与修订号（或部分清理已撤销 PGP）后同步本地状态（A03, A08） */
-export function syncNativeFloorFromReset(authoritativeFloor?: number, authoritativeSessionRev?: number): void {
+/** 供存储层在 wipe_all / secure_shred_all 返回新权威锁定代次与修订号（或部分清理已撤销 PGP/PQ）后同步本地状态（A03, A08, Phase 4） */
+export function syncNativeFloorFromReset(
+  authoritativeFloor?: number,
+  authoritativeSessionRev?: number,
+  authoritativePqSessionRev?: number,
+): void {
   clientLockSeq += 1;
   clearLocalUnlockedCache();
   discardedNativeHandles.clear();
@@ -660,10 +732,18 @@ export function syncNativeFloorFromReset(authoritativeFloor?: number, authoritat
     ) {
       clientSessionRev = Math.max(clientSessionRev, authoritativeSessionRev);
     }
+    if (
+      typeof authoritativePqSessionRev === "number" &&
+      Number.isSafeInteger(authoritativePqSessionRev) &&
+      authoritativePqSessionRev >= 0
+    ) {
+      clientPqSessionRev = Math.max(clientPqSessionRev, authoritativePqSessionRev);
+    }
     unsyncedLock = false;
   } else {
     clientLockGen += 1;
   }
+  notifySessionSyncListeners("reset");
 }
 
 export function isUnlocked(): boolean {
@@ -689,8 +769,10 @@ export function lockIdentity(): void {
   const targetGen = clientLockGen;
   clearLocalUnlockedCache();
   discardedNativeHandles.clear();
+  notifySessionSyncListeners("lock");
 
   if (hasNativeCoreBridge()) {
+    const hadPqRev = clientPqSessionRev > 0;
     const task = pendingLockPromise.then(async () => {
       const rid = nativeRendererId;
       if (!rid) {
@@ -708,12 +790,24 @@ export function lockIdentity(): void {
           throw new Error("原生 OpenPGP 返回了无效的锁定响应格式");
         }
         const obj = res as Record<string, unknown>;
-        if (!isNonNegativeSafeInt(obj.floor) || obj.floor < targetGen || !isNonNegativeSafeInt(obj.sessionRev)) {
+        const allowedKeys = new Set(["floor", "sessionRev", "pqSessionRev"]);
+        const keys = Object.keys(obj);
+        if (
+          keys.some((k) => !allowedKeys.has(k)) ||
+          !isNonNegativeSafeInt(obj.floor) ||
+          obj.floor < targetGen ||
+          !isNonNegativeSafeInt(obj.sessionRev) ||
+          ("pqSessionRev" in obj && !isNonNegativeSafeInt(obj.pqSessionRev)) ||
+          (hadPqRev && !("pqSessionRev" in obj))
+        ) {
           throw new Error("原生 OpenPGP 返回了无效的锁定代次或修订号");
         }
         if (nativeRendererId === rid) {
           unsyncedLock = false;
           if (obj.sessionRev > clientSessionRev) clientSessionRev = obj.sessionRev;
+          if (typeof obj.pqSessionRev === "number" && obj.pqSessionRev > clientPqSessionRev) {
+            clientPqSessionRev = obj.pqSessionRev;
+          }
           if (!unlockedNative && obj.floor > clientLockGen) {
             clientLockGen = obj.floor;
           }
@@ -736,6 +830,7 @@ export function lockIdentity(): void {
     nativeRendererId = null;
     initSessionPromise = null;
     clientSessionRev = 0;
+    clientPqSessionRev = 0;
     unsyncedLock = false;
   }
 }

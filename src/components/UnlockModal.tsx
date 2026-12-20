@@ -2,6 +2,7 @@
 import React, { useState } from "react";
 import { useStore } from "../lib/store";
 import { Icon, PigeonIcon } from "./common";
+import { BACK_PRIORITY, useBackHandler } from "../lib/backNavigation";
 
 export default function UnlockModal() {
   const { gateHasPassphrase, unlock } = useStore();
@@ -9,6 +10,7 @@ export default function UnlockModal() {
   const [showPass, setShowPass] = useState(false);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
+  useBackHandler(busy, () => {}, { priority: BACK_PRIORITY.ONBOARDING, dismissible: false });
   const needsPassphrase = gateHasPassphrase !== false;
 
   async function submit() {

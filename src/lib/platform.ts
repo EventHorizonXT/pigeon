@@ -5,6 +5,8 @@ import {
   decryptLocalAttachmentChunkDetailed,
   LocalAttachmentIntegrityError,
   streamDecryptLocalAttachment,
+  type DecryptChunkOptions,
+  type DecryptedChunkMeta,
   type LocalAttachmentFormat,
 } from "./localCrypto";
 import { isSafeRasterImageBytes } from "./fileTransfer";
@@ -289,6 +291,21 @@ export interface AttachmentVerifyExpectation {
   expectedSha256?: string;
 }
 
+export interface LocalAttachmentDecryptor {
+  decryptChunk: (
+    storageId: string,
+    chunkIdx: number,
+    frameBytes: Uint8Array,
+    opts?: DecryptChunkOptions,
+  ) => Promise<DecryptedChunkMeta>;
+}
+
+export type LocalAttachmentKeyOrDecryptor = Uint8Array | null | LocalAttachmentDecryptor;
+
+function isAttachmentDecryptor(v: LocalAttachmentKeyOrDecryptor): v is LocalAttachmentDecryptor {
+  return v !== null && !(v instanceof Uint8Array) && typeof v === "object" && typeof v.decryptChunk === "function";
+}
+
 /**
  * 将已校验落盘的本地二进制附件流式解密并导出到用户指定位置：
  * - 按可信元数据确定格式（已加密/已迁移绝不回落明文）
@@ -298,9 +315,11 @@ export async function saveBinaryAttachment(
   storageId: string,
   defaultName: string,
   mime = "application/octet-stream",
-  localDek: Uint8Array | null = null,
+  localDekOrDecryptor: LocalAttachmentKeyOrDecryptor = null,
   expect?: AttachmentVerifyExpectation,
 ): Promise<{ path: string; deliveryKind: StreamingWriter["deliveryKind"] } | null> {
+  const decryptor = isAttachmentDecryptor(localDekOrDecryptor) ? localDekOrDecryptor : null;
+  const localDek: Uint8Array | null = isAttachmentDecryptor(localDekOrDecryptor) ? null : localDekOrDecryptor;
   const { tauri } = await import("./db");
   const info = await tauri.attachmentInfo(storageId);
   if (!info.exists || info.verified === false) {
@@ -327,10 +346,15 @@ export async function saveBinaryAttachment(
       const ok = await iterateWebAttachmentChunks(storageId, async (stored, idx, totalChunks, meta) => {
         const mustEnc =
           requireEncrypted || meta.format === "pga2" || meta.format === "pga1";
-        const detail = decryptLocalAttachmentChunkDetailed(localDek, storageId, idx, stored, {
-          requireEncrypted: mustEnc,
-          expectedTotalChunks: totalChunks,
-        });
+        const detail = decryptor
+          ? await decryptor.decryptChunk(storageId, idx, stored, {
+              requireEncrypted: mustEnc,
+              expectedTotalChunks: totalChunks,
+            })
+          : decryptLocalAttachmentChunkDetailed(localDek, storageId, idx, stored, {
+              requireEncrypted: mustEnc,
+              expectedTotalChunks: totalChunks,
+            });
         if (detail.format === "pga2") {
           seenPga2 = true;
           if (detail.isFinal) seenFinal = true;
@@ -380,6 +404,7 @@ export async function saveBinaryAttachment(
         expectedPlainSize: expectedSize,
         expectedSha256,
         expectedTotalChunks: info.totalChunks,
+        decryptFrame: decryptor ? decryptor.decryptChunk : undefined,
       },
     );
     const savedPath = await writer.finish(expectedSize ?? totalPlain);
@@ -504,9 +529,11 @@ export async function loadAttachmentBlobUrl(
   storageId: string,
   mime = "application/octet-stream",
   maxPreviewBytes = 12 * 1024 * 1024,
-  localDek: Uint8Array | null = null,
+  localDekOrDecryptor: LocalAttachmentKeyOrDecryptor = null,
   expect?: AttachmentVerifyExpectation,
 ): Promise<string | null> {
+  const decryptor = isAttachmentDecryptor(localDekOrDecryptor) ? localDekOrDecryptor : null;
+  const localDek: Uint8Array | null = isAttachmentDecryptor(localDekOrDecryptor) ? null : localDekOrDecryptor;
   const { tauri } = await import("./db");
   const info = await tauri.attachmentInfo(storageId);
   if (!info.exists || info.verified === false || info.size === 0 || info.size > maxPreviewBytes) return null;
@@ -564,10 +591,15 @@ export async function loadAttachmentBlobUrl(
       const ok = await iterateWebAttachmentChunks(storageId, async (stored, idx, totalChunks, meta) => {
         const mustEnc =
           requireEncrypted || meta.format === "pga2" || meta.format === "pga1";
-        const detail = decryptLocalAttachmentChunkDetailed(localDek, storageId, idx, stored, {
-          requireEncrypted: mustEnc,
-          expectedTotalChunks: totalChunks,
-        });
+        const detail = decryptor
+          ? await decryptor.decryptChunk(storageId, idx, stored, {
+              requireEncrypted: mustEnc,
+              expectedTotalChunks: totalChunks,
+            })
+          : decryptLocalAttachmentChunkDetailed(localDek, storageId, idx, stored, {
+              requireEncrypted: mustEnc,
+              expectedTotalChunks: totalChunks,
+            });
         if (detail.format === "pga2") {
           seenPga2 = true;
           if (detail.isFinal) seenFinal = true;
@@ -600,6 +632,7 @@ export async function loadAttachmentBlobUrl(
           expectedPlainSize: expectedSize,
           expectedSha256,
           expectedTotalChunks: info.totalChunks,
+          decryptFrame: decryptor ? decryptor.decryptChunk : undefined,
         },
       );
       if (totalPlain === 0) return null;

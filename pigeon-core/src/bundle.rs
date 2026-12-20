@@ -315,6 +315,17 @@ pub struct KemEpoch {
     pub until: Option<i64>,
 }
 
+impl Zeroize for KemEpoch {
+    fn zeroize(&mut self) {
+        self.pk.zeroize();
+        self.sk.zeroize();
+        self.x_pk.zeroize();
+        self.x_sk.zeroize();
+        self.created_at = 0;
+        self.until = None;
+    }
+}
+
 impl fmt::Debug for KemEpoch {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("KemEpoch")
@@ -350,6 +361,29 @@ pub struct PqKeyring {
     pub gen: Option<u32>,
     #[serde(default, with = "exact_i64_serde")]
     pub created_at: i64,
+}
+
+impl Zeroize for PqKeyring {
+    fn zeroize(&mut self) {
+        self.ed_pk.zeroize();
+        self.ed_sk.zeroize();
+        self.mldsa_pk.zeroize();
+        self.mldsa_sk.zeroize();
+        self.kem.zeroize();
+        if let Some(ref mut r) = self.kem_retiring {
+            r.zeroize();
+        }
+        self.kem_retiring = None;
+        if let Some(ref mut list) = self.kem_retiring_list {
+            for item in list.iter_mut() {
+                item.zeroize();
+            }
+            list.clear();
+        }
+        self.kem_retiring_list = None;
+        self.gen = None;
+        self.created_at = 0;
+    }
 }
 
 impl fmt::Debug for PqKeyring {
@@ -562,6 +596,12 @@ pub fn keyring_sign_keys(keyring: &PqKeyring) -> Result<SignKeys, CoreError> {
         ed_sk: ed_arr,
         pq_sk: pq_vec,
     })
+}
+
+/// Derive the 32-byte local at-rest DEK directly from a [`PqKeyring`]'s long-term signing seeds.
+pub fn derive_local_dek_from_keyring(keyring: &PqKeyring) -> Result<Zeroizing<[u8; 32]>, CoreError> {
+    let keys = keyring_sign_keys(keyring)?;
+    crate::local_crypto::derive_local_dek(keys.ed_sk.as_slice(), keys.pq_sk.as_slice())
 }
 
 /// Sign `message` with both Ed25519 and ML-DSA-65.
@@ -1789,6 +1829,22 @@ fn unprotect_keyring_internal(
         .map_err(|_| CoreError::KeyringCorrupted("PQ 密钥明文 JSON 损坏".into()))?;
     let kr = validate_pq_keyring_structure_value(&decoded)?;
     Ok((kr, decoded))
+}
+
+/// Check whether a stored keyring JSON string is encrypted with [`KEYRING_ENC_ALG`].
+pub fn is_keyring_encrypted(stored: &str) -> bool {
+    if stored.len() > MAX_KEYRING_STORED_BYTES {
+        return false;
+    }
+    serde_json::from_str::<serde_json::Value>(stored)
+        .ok()
+        .and_then(|v| {
+            v.as_object()
+                .and_then(|o| o.get("enc"))
+                .and_then(|e| e.as_str())
+                .map(|s| s == KEYRING_ENC_ALG)
+        })
+        .unwrap_or(false)
 }
 
 /// Unprotect a stored keyring JSON string, returning typed [`CoreError::KeyringCorrupted`] vs

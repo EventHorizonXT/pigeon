@@ -57,11 +57,6 @@ import {
 } from "./fileTransfer";
 import {
   LocalAttachmentIntegrityError,
-  decryptLocalAttachmentChunkDetailed,
-  decryptLocalString,
-  deriveLocalDek,
-  encryptLocalAttachmentChunk,
-  encryptLocalString,
   isLocalEncryptedString,
   streamDecryptLocalAttachment,
   zeroizeBytes,
@@ -102,32 +97,21 @@ import {
 import {
   KeyringPassphraseError,
   b64,
-  buildBundle,
   bundlePgpBindingPayload,
   canonicalJson,
-  createKeyring,
   findActiveRevocation,
-  issueCert,
-  issueRevocation,
-  keyringFingerprint,
-  keyringIdentityAnchor,
   normalizeFpr,
   pqIdentityAnchor,
-  protectKeyring,
-  rotateKeyring,
   toHex,
   unb64,
-  unprotectKeyring,
-  validatePqKeyringStructure,
   verifyBundleIntegrity,
   verifyChain,
   type BundleV2,
   type Cert,
-  type PqKeyring,
   type Revocation,
 } from "./bundle";
 import { aeadDecrypt, aeadEncrypt, randomSeed } from "./pq";
-import { openSealV2, sealV2 } from "./seal";
+import * as pqSession from "./pqSession";
 import {
   extractPgpPublicKey,
   identityRevoked,
@@ -543,8 +527,9 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
   >(new Map());
   const presenceTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const startupTimersRef = useRef<Array<ReturnType<typeof setTimeout>>>([]);
-  const pqRef = useRef<PqKeyring | null>(null);
-  const localDekRef = useRef<Uint8Array | null>(null);
+  // 抗量子公开元数据与已签名公开密钥束缓存（Phase 4: 私钥字段与 localDek 严格驻留 Rust/pqSession，绝不进入 React store）
+  const pqMetaRef = useRef<pqSession.PqPublicMeta | null>(null);
+  const myBundleRef = useRef<BundleV2 | null>(null);
   const bundlePgpSigRef = useRef<{ cacheKey: string; sig: string } | null>(null);
   const sessionPassRef = useRef<string>("");
   const sessionEpochRef = useRef<number>(0);
@@ -719,32 +704,78 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
     };
   }, []);
 
-  const decryptMessageRow = useCallback((m: Message, dek: Uint8Array | null = localDekRef.current): Message => {
-    try {
-      return { ...m, body: decryptLocalString(dek, m.body, "msg") };
-    } catch {
-      return m;
-    }
-  }, []);
+  const isLocalCryptoReady = useCallback(() => pqSession.isPqUnlocked() && pqMetaRef.current !== null, []);
 
-  const encryptMessageBody = useCallback((body: string, dek: Uint8Array | null = localDekRef.current): string => {
-    return encryptLocalString(dek, body, "msg");
-  }, []);
+  const decryptMessageRow = useCallback(
+    async (m: Message, pqHandle: pqSession.LocalPqHandle | null = null): Promise<Message> => {
+      try {
+        const body = await pqSession.decryptLocalStringWithSession(pqHandle, m.body, "msg", {
+          allowLegacyPlaintext: true,
+        });
+        return { ...m, body };
+      } catch {
+        return m;
+      }
+    },
+    [],
+  );
 
-  const persistSessionTokens = useCallback(async (dek: Uint8Array | null = localDekRef.current): Promise<boolean> => {
-    if (!dek) return false;
-    try {
-      const obj = Object.fromEntries(sessionTokensRef.current.entries());
-      const enc = encryptLocalString(dek, JSON.stringify(obj), "tokens");
-      await tauri.settingsSet(ENCRYPTED_TOKENS_KEY, enc);
-      return true;
-    } catch {
-      return false;
-    }
-  }, []);
+  const decryptMessageRows = useCallback(
+    async (rows: Message[], pqHandle: pqSession.LocalPqHandle | null = null): Promise<Message[]> => {
+      if (rows.length === 0) return [];
+      const encIndices: number[] = [];
+      const encItems: pqSession.LocalDecryptBatchItem[] = [];
+      for (let i = 0; i < rows.length; i++) {
+        if (isLocalEncryptedString(rows[i].body)) {
+          encIndices.push(i);
+          encItems.push({ stored: rows[i].body, aadScope: "msg", allowLegacyPlaintext: true });
+        }
+      }
+      if (encItems.length === 0) return rows;
+      try {
+        const decrypted = await pqSession.decryptLocalStringsBatchWithSession(pqHandle, encItems);
+        const out = [...rows];
+        for (let i = 0; i < encIndices.length; i++) {
+          const idx = encIndices[i];
+          out[idx] = { ...rows[idx], body: decrypted[i] };
+        }
+        return out;
+      } catch {
+        // 单行密文损坏时降级逐行解密，保持未损坏消息可读
+        const out: Message[] = [];
+        for (const r of rows) {
+          out.push(await decryptMessageRow(r, pqHandle));
+        }
+        return out;
+      }
+    },
+    [decryptMessageRow],
+  );
+
+  const encryptMessageBody = useCallback(
+    async (body: string, pqHandle: pqSession.LocalPqHandle | null = null): Promise<string> => {
+      return pqSession.encryptLocalStringWithSession(pqHandle, body, "msg");
+    },
+    [],
+  );
+
+  const persistSessionTokens = useCallback(
+    async (pqHandle: pqSession.LocalPqHandle | null = null): Promise<boolean> => {
+      if (!pqHandle && !pqSession.isPqUnlocked()) return false;
+      try {
+        const obj = Object.fromEntries(sessionTokensRef.current.entries());
+        const enc = await pqSession.encryptLocalStringWithSession(pqHandle, JSON.stringify(obj), "tokens");
+        await tauri.settingsSet(ENCRYPTED_TOKENS_KEY, enc);
+        return true;
+      } catch {
+        return false;
+      }
+    },
+    [],
+  );
 
   const hydrateSessionTokens = useCallback(
-    async (dek: Uint8Array | null, assertNotCancelled?: () => void) => {
+    async (pqHandle: pqSession.LocalPqHandle | null, assertNotCancelled?: () => void) => {
       assertNotCancelled?.();
       sessionTokensRef.current.clear();
       let migrated = false;
@@ -753,7 +784,10 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         const raw = await tauri.settingsGet(ENCRYPTED_TOKENS_KEY);
         assertNotCancelled?.();
         if (raw) {
-          const plain = decryptLocalString(dek, raw, "tokens");
+          const plain = await pqSession.decryptLocalStringWithSession(pqHandle, raw, "tokens", {
+            allowLegacyPlaintext: true,
+          });
+          assertNotCancelled?.();
           const obj = JSON.parse(plain) as Record<string, string>;
           for (const [k, v] of Object.entries(obj)) {
             if (typeof v === "string" && v) sessionTokensRef.current.set(k, v);
@@ -782,13 +816,14 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       } catch {
         // 忽略
       }
-      if (migrated && dek) {
+      const canEncrypt = Boolean(pqHandle) || pqSession.isPqUnlocked();
+      if (migrated && canEncrypt) {
         assertNotCancelled?.();
-        const saved = await persistSessionTokens(dek);
+        const saved = await persistSessionTokens(pqHandle);
         assertNotCancelled?.();
         if (!saved) return;
       }
-      if (legacyKeysToRemove.length > 0 && dek) {
+      if (legacyKeysToRemove.length > 0 && canEncrypt) {
         assertNotCancelled?.();
         try {
           if (typeof localStorage !== "undefined") {
@@ -967,14 +1002,18 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
   );
 
   const loadMessagesFor = useCallback(
-    async (cs: Contact[], gs: Group[], dek: Uint8Array | null = localDekRef.current): Promise<Record<string, Message[]>> => {
+    async (
+      cs: Contact[],
+      gs: Group[],
+      pqHandle: pqSession.LocalPqHandle | null = null,
+    ): Promise<Record<string, Message[]>> => {
       const out: Record<string, Message[]> = {};
-      for (const c of cs) out[String(c.id)] = (await tauri.messagesList(c.id)).map((m) => decryptMessageRow(m, dek));
-      for (const g of gs) out[g.id] = (await tauri.messagesListByGroup(g.id)).map((m) => decryptMessageRow(m, dek));
-      out[UNKNOWN_KEY] = (await tauri.messagesList(null)).map((m) => decryptMessageRow(m, dek));
+      for (const c of cs) out[String(c.id)] = await decryptMessageRows(await tauri.messagesList(c.id), pqHandle);
+      for (const g of gs) out[g.id] = await decryptMessageRows(await tauri.messagesListByGroup(g.id), pqHandle);
+      out[UNKNOWN_KEY] = await decryptMessageRows(await tauri.messagesList(null), pqHandle);
       return out;
     },
-    [decryptMessageRow],
+    [decryptMessageRows],
   );
 
   const refresh = useCallback(async () => {
@@ -999,22 +1038,22 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
   const ensureMyBundlePgpSig = useCallback(
     async (
       id: Identity,
-      kr: PqKeyring,
+      meta: pqSession.PqPublicMeta,
       localKey?: Awaited<ReturnType<typeof pgp.decryptPrivateKeyLocal>>,
     ): Promise<{ cacheKey: string; sig: string }> => {
       const normFpr = normalizeFpr(id.fingerprint);
-      const gen = kr.gen ?? 1;
-      const cacheKey = `${normFpr}:${kr.edPk}:${kr.mldsaPk}:${kr.kem.pk}:${kr.kem.xPk}:${gen}`;
+      const gen = meta.gen ?? 1;
+      const cacheKey = `${normFpr}:${meta.edPk}:${meta.mldsaPk}:${meta.kemPk}:${meta.kemXPk}:${gen}`;
       if (bundlePgpSigRef.current?.cacheKey === cacheKey) {
         return bundlePgpSigRef.current;
       }
       const payload = bundlePgpBindingPayload({
         v: 2,
         pgpFpr: normFpr,
-        edPk: kr.edPk,
-        mldsaPk: kr.mldsaPk,
-        kemPk: kr.kem.pk,
-        xPk: kr.kem.xPk,
+        edPk: meta.edPk,
+        mldsaPk: meta.mldsaPk,
+        kemPk: meta.kemPk,
+        xPk: meta.kemXPk,
         gen,
       });
       const sig = localKey
@@ -1029,36 +1068,59 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
     [],
   );
 
+  const refreshMyBundle = useCallback(
+    async (
+      pqHandle: pqSession.LocalPqHandle | null = null,
+      overrides?: {
+        id?: Identity;
+        meta?: pqSession.PqPublicMeta;
+        certs?: Cert[];
+        revocations?: Revocation[];
+        pgpSig?: { cacheKey: string; sig: string } | null;
+      },
+    ): Promise<BundleV2> => {
+      const id = overrides?.id ?? identityRef.current;
+      const meta = overrides?.meta ?? (pqHandle ? pqHandle.meta : pqMetaRef.current);
+      if (!id || !meta) throw new Error("PQ 密钥未就绪");
+      const normFpr = normalizeFpr(id.fingerprint);
+      const gen = meta.gen ?? 1;
+      const cacheKey = `${normFpr}:${meta.edPk}:${meta.mldsaPk}:${meta.kemPk}:${meta.kemXPk}:${gen}`;
+      const sigEntry = overrides?.pgpSig !== undefined ? overrides.pgpSig : bundlePgpSigRef.current;
+      const pgpSig = sigEntry?.cacheKey === cacheKey ? sigEntry.sig : undefined;
+      // P1-19: 去重压缩证书与吊销记录（保留同一主体+组织最新记录，避免密钥束无限膨胀超过 64 KiB）
+      const certMap = new Map<string, Cert>();
+      for (const c of overrides?.certs ?? myCertsRef.current) {
+        const key = `${normalizeFpr(c.subject)}:${c.org}:${c.role}`;
+        const prev = certMap.get(key);
+        if (!prev || c.notBefore >= prev.notBefore) certMap.set(key, c);
+      }
+      const revMap = new Map<string, Revocation>();
+      for (const r of overrides?.revocations ?? myRevocationsRef.current) {
+        const key = `${normalizeFpr(r.subject)}:${normalizeFpr(r.by)}`;
+        const prev = revMap.get(key);
+        if (!prev || r.at >= prev.at) revMap.set(key, r);
+      }
+      const bundle = await pqSession.buildBundleWithSession(pqHandle, {
+        pgpPublic: id.publicKey,
+        pgpFpr: normFpr,
+        pgpSig,
+        gen,
+        certs: [...certMap.values()],
+        revocations: [...revMap.values()],
+      });
+      if (!pqHandle) {
+        myBundleRef.current = bundle;
+      }
+      return bundle;
+    },
+    [],
+  );
+
   const buildMyBundle = useCallback((): BundleV2 => {
-    if (!pqRef.current || !identityRef.current) throw new Error("PQ 密钥未就绪");
-    const id = identityRef.current;
-    const kr = pqRef.current;
-    const normFpr = normalizeFpr(id.fingerprint);
-    const gen = kr.gen ?? 1;
-    const cacheKey = `${normFpr}:${kr.edPk}:${kr.mldsaPk}:${kr.kem.pk}:${kr.kem.xPk}:${gen}`;
-    const pgpSig = bundlePgpSigRef.current?.cacheKey === cacheKey ? bundlePgpSigRef.current.sig : undefined;
-    // P1-19: 去重压缩证书与吊销记录（保留同一主体+组织最新记录，避免密钥束无限膨胀超过 64 KiB）
-    const certMap = new Map<string, Cert>();
-    for (const c of myCertsRef.current) {
-      const key = `${normalizeFpr(c.subject)}:${c.org}:${c.role}`;
-      const prev = certMap.get(key);
-      if (!prev || c.notBefore >= prev.notBefore) certMap.set(key, c);
+    if (!myBundleRef.current || !pqMetaRef.current || !identityRef.current) {
+      throw new Error("PQ 密钥未就绪");
     }
-    const revMap = new Map<string, Revocation>();
-    for (const r of myRevocationsRef.current) {
-      const key = `${normalizeFpr(r.subject)}:${normalizeFpr(r.by)}`;
-      const prev = revMap.get(key);
-      if (!prev || r.at >= prev.at) revMap.set(key, r);
-    }
-    return buildBundle({
-      pgpPublic: id.publicKey,
-      pgpFpr: normFpr,
-      pgpSig,
-      gen,
-      keyring: kr,
-      certs: [...certMap.values()],
-      revocations: [...revMap.values()],
-    });
+    return myBundleRef.current;
   }, []);
 
   const buildKnownEntriesAndCerts = useCallback((): {
@@ -1070,13 +1132,8 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
     const certs: Cert[] = [...myCertsRef.current];
     const revocations: Revocation[] = [...myRevocationsRef.current];
 
-    if (identityRef.current && pqRef.current) {
-      try {
-        const myBundle = buildMyBundle();
-        entries.push({ fpr: normalizeFpr(identityRef.current.fingerprint), bundle: myBundle });
-      } catch {
-        // 忽略
-      }
+    if (identityRef.current && myBundleRef.current) {
+      entries.push({ fpr: normalizeFpr(identityRef.current.fingerprint), bundle: myBundleRef.current });
     }
     for (const c of contactsRef.current) {
       const b = parseContactBundle(c);
@@ -1087,7 +1144,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       }
     }
     return { entries, certs, revocations };
-  }, [buildMyBundle]);
+  }, []);
 
   const myOrgInfo = useCallback((): { ok: boolean; org?: string; role?: Cert["role"]; rootFpr?: string; reason?: string } => {
     if (!identityRef.current) return { ok: false, reason: "无身份" };
@@ -1127,15 +1184,6 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
     [buildKnownEntriesAndCerts],
   );
 
-  const persistPqKeys = useCallback(async (identityOverride?: Identity) => {
-    const id = identityOverride ?? identityRef.current;
-    if (!id || !pqRef.current) return;
-    const pqKeys = await protectKeyring(pqRef.current, sessionPassRef.current);
-    const saved = await tauri.identitySave({ ...id, pqKeys });
-    identityRef.current = saved;
-    setIdentity(saved);
-  }, []);
-
   /** 处理 PigeonSeal v2 消息：严格验双签、发送者一致性、上下文防跨房间重放、sbHash 与授权吊销/证书 */
   const openSealV2Message = useCallback(
     async (
@@ -1167,7 +1215,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       }
 
       const fromContact = contactsRef.current.find((c) => normalizeFpr(c.fingerprint) === normSealFrom);
-      const me = { fpr: normalizeFpr(identityRef.current!.fingerprint), keyring: pqRef.current! };
+      const myFpr = normalizeFpr(identityRef.current!.fingerprint);
 
       if (!fromContact) {
         throw new Error(`未找到发送者 ${normSealFrom.slice(0, 8)} 的可信联系人公钥`);
@@ -1182,9 +1230,9 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         toast("警告：该联系人的抗量子长期身份密钥与本地记录不符，已拒绝自动更新，请当面核验安全码！", "error");
       }
 
-      const r = openSealV2(
+      const r = await pqSession.openSealV2WithActive(
         seal,
-        me,
+        myFpr,
         { edPk: bundle.edPk, mldsaPk: bundle.mldsaPk },
         {
           expectedFrom: opts.senderFpr ? normalizeFpr(opts.senderFpr) : normSealFrom,
@@ -1449,14 +1497,13 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       },
       status: string,
       verified: boolean,
-      guard: { startEpoch: number; wsEpoch: string; dek: Uint8Array | null; writeToken?: number | null },
+      guard: { startEpoch: number; wsEpoch: string; writeToken?: number | null },
     ) => {
       // NEW-P0-02 & NEW8-P1-01: 锁定或会话切换后绝不明文回落，直接拒绝落盘并中止 ACK
       if (
         sessionEpochRef.current !== guard.startEpoch ||
         (guard.writeToken !== undefined && activeWriteTokenRef.current !== guard.writeToken) ||
-        !guard.dek ||
-        !localDekRef.current
+        !isLocalCryptoReady()
       ) {
         throw new Error("会话已锁定，已拒绝写入文件传输日志");
       }
@@ -1471,6 +1518,15 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         msgId: state.msgId,
         msgKey: state.msgKey,
       });
+      const encryptedPayload = await pqSession.encryptLocalStringWithSession(null, payloadJson, "file-transfer");
+      if (
+        sessionEpochRef.current !== guard.startEpoch ||
+        (guard.writeToken !== undefined && activeWriteTokenRef.current !== guard.writeToken) ||
+        !isLocalCryptoReady() ||
+        tombstonedStorageIdsRef.current.has(state.storageId)
+      ) {
+        throw new Error("会话在加密文件传输日志期间已锁定，中止写入与 ACK");
+      }
       const rec: PersistedFileTransfer = {
         storageId: state.storageId,
         fileId: state.manifest.fileId,
@@ -1480,7 +1536,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         groupId: state.groupId,
         status,
         verified,
-        payload: encryptLocalString(guard.dek, payloadJson, "file-transfer"),
+        payload: encryptedPayload,
         updatedAt: Date.now(),
       };
       // P0-10 & NEW8-P1-01: 不再吞掉日志写失败，且绑定工作区代次与活跃写会话令牌，确保持久化成功后再向服务端 ACK
@@ -1489,14 +1545,14 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       if (
         sessionEpochRef.current !== guard.startEpoch ||
         (guard.writeToken !== undefined && activeWriteTokenRef.current !== guard.writeToken) ||
-        !localDekRef.current ||
+        !isLocalCryptoReady() ||
         !unlockedRef.current ||
         tombstonedStorageIdsRef.current.has(state.storageId)
       ) {
         throw new Error("会话在写入文件传输日志期间已锁定，中止提交与 ACK");
       }
     },
-    [],
+    [isLocalCryptoReady],
   );
 
   const verifyAssembledFileIntegrity = useCallback(
@@ -1505,9 +1561,8 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       expectedSize: number,
       expectedSha: string,
       expectedTotalChunks?: number,
-      dekOverride?: Uint8Array | null,
+      pqHandle: pqSession.LocalPqHandle | null = null,
     ): Promise<boolean> => {
-      const dek = dekOverride !== undefined ? dekOverride : localDekRef.current;
       const info = await tauri.attachmentInfo(storageId);
       if (!info.exists) return false;
       const hasher = nobleSha256.create();
@@ -1521,7 +1576,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
           let seenFinal = false;
           let count = 0;
           const ok = await iterateWebAttachmentChunks(storageId, async (stored, idx, totalChunks) => {
-            const detail = decryptLocalAttachmentChunkDetailed(dek, storageId, idx, stored, {
+            const detail = await pqSession.decryptLocalAttachmentChunkWithSession(pqHandle, storageId, idx, stored, {
               requireEncrypted: true,
               expectedTotalChunks: expectedTotalChunks ?? totalChunks,
             });
@@ -1549,7 +1604,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       try {
         await streamDecryptLocalAttachment(
           storageId,
-          dek,
+          null,
           async (offset, length) => {
             const res = await tauri.attachmentReadChunk(storageId, offset, length);
             return {
@@ -1567,6 +1622,8 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
             expectedPlainSize: expectedSize,
             expectedSha256: expectedSha,
             expectedTotalChunks,
+            decryptFrame: (sid, idx, frameBytes, opts) =>
+              pqSession.decryptLocalAttachmentChunkWithSession(pqHandle, sid, idx, frameBytes, opts),
           },
         );
       } catch (err) {
@@ -1592,18 +1649,17 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       contactId: number | null;
       groupId: string | null;
       manifest: FileManifestPayload;
-      dekSnap: Uint8Array;
       wsEpoch: string;
       startEpoch?: number;
       writeToken?: number | null;
       consumedIds?: Set<string>;
     }) => {
-      const { manifest, dekSnap, wsEpoch } = params;
+      const { manifest, wsEpoch } = params;
       const isRetireSessionActive = () =>
         (params.startEpoch === undefined || sessionEpochRef.current === params.startEpoch) &&
         (params.writeToken === undefined || activeWriteTokenRef.current === params.writeToken) &&
         unlockedRef.current &&
-        !!localDekRef.current;
+        isLocalCryptoReady();
       if (!isRetireSessionActive()) return;
       const consumedIds = new Set<string>(params.consumedIds ?? []);
       const normSender = normalizeFpr(params.senderFpr);
@@ -1674,7 +1730,11 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                     groupId: entry.groupId,
                     status: "pending-ooo",
                     verified: false,
-                    payload: encryptLocalString(dekSnap, JSON.stringify({ oooKey: k, chunk: item.chunk }), "file-transfer"),
+                    payload: await pqSession.encryptLocalStringWithSession(
+                      null,
+                      JSON.stringify({ oooKey: k, chunk: item.chunk }),
+                      "file-transfer",
+                    ),
                     updatedAt: Date.now(),
                   },
                   wsEpoch || undefined,
@@ -1718,7 +1778,9 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
             continue;
           }
           try {
-            const plain = decryptLocalString(dekSnap, rec.payload, "file-transfer");
+            const plain = await pqSession.decryptLocalStringWithSession(null, rec.payload, "file-transfer", {
+              allowLegacyPlaintext: true,
+            });
             const oooData = JSON.parse(plain) as { oooKey?: string; chunk?: FileChunkPayload; chunks?: FileChunkPayload[] };
             const chunks: FileChunkPayload[] = [];
             if (oooData?.chunk) chunks.push(oooData.chunk);
@@ -1751,7 +1813,11 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                         groupId: rec.groupId,
                         status: "pending-ooo",
                         verified: false,
-                        payload: encryptLocalString(dekSnap, JSON.stringify({ oooKey: targetKey, chunk: uc }), "file-transfer"),
+                        payload: await pqSession.encryptLocalStringWithSession(
+                          null,
+                          JSON.stringify({ oooKey: targetKey, chunk: uc }),
+                          "file-transfer",
+                        ),
                         updatedAt: Date.now(),
                       },
                       wsEpoch || undefined,
@@ -1793,7 +1859,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         await tauri.fileTransferDelete(tid, wsEpoch || undefined, params.writeToken ?? undefined).catch(() => {});
       }
     },
-    [],
+    [isLocalCryptoReady],
   );
 
   const finalizeIncomingTransfer = useCallback(
@@ -1802,7 +1868,6 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       startEpoch: number,
       wsEpoch: string,
       writeToken: number | null,
-      dekSnap: Uint8Array,
     ) => {
       if (state.finalizing) return;
       state.finalizing = true;
@@ -1811,7 +1876,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         sessionEpochRef.current === startEpoch &&
         activeWriteTokenRef.current === writeToken &&
         unlockedRef.current &&
-        !!localDekRef.current &&
+        isLocalCryptoReady() &&
         !tombstonedStorageIdsRef.current.has(storageId) &&
         incomingFilesRef.current.get(storageId) === state;
       try {
@@ -1833,7 +1898,6 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
           manifest.size,
           manifest.sha256,
           manifest.totalChunks,
-          dekSnap,
         );
         if (!isStillOwner()) {
           throw new Error("会话已锁定或传输已替换，中止完整性提交");
@@ -1883,7 +1947,6 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
           contactId: state.contactId,
           groupId: state.groupId,
           manifest,
-          dekSnap,
           wsEpoch,
           startEpoch,
           writeToken,
@@ -1909,11 +1972,14 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
             if (oldest !== undefined) completedChunkKeysRef.current.delete(oldest);
             else break;
           }
-          const encCompleted = encryptLocalString(
-            dekSnap,
+          const encCompleted = await pqSession.encryptLocalStringWithSession(
+            null,
             JSON.stringify([...completedChunkKeysRef.current]),
             "completed-chunks",
           );
+          if (!isStillOwner()) {
+            throw new Error("会话已锁定或传输已替换，中止完成索引写入");
+          }
           await tauri
             .settingsSet(COMPLETED_CHUNK_KEYS_SETTING, encCompleted, wsEpoch || undefined, writeToken ?? undefined)
             .catch(() => {});
@@ -2008,60 +2074,37 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
           sessionEpochRef.current === startEpoch &&
           activeWriteTokenRef.current === writeToken &&
           unlockedRef.current &&
-          !!localDekRef.current &&
+          isLocalCryptoReady() &&
           !tombstonedStorageIdsRef.current.has(storageId);
-        const dekSnap = isSessionStillValid() && localDekRef.current ? new Uint8Array(localDekRef.current) : null;
-        try {
-          if (!dekSnap || !isSessionStillValid()) {
-            throw new Error("会话已锁定或已切换，拒绝写入过时文件分片");
+        if (!isSessionStillValid()) {
+          throw new Error("会话已锁定或已切换，拒绝写入过时文件分片");
+        }
+        if (
+          (state.sessionEpoch !== undefined && state.sessionEpoch !== startEpoch) ||
+          (state.writeToken !== undefined && state.writeToken !== writeToken)
+        ) {
+          throw new Error("该文件传输所属会话已过期，拒绝写入过时分片");
+        }
+        // P0-10 & NEW8-P1-01: 仅在确认仍属同一发起会话与实例后，才接受 state.completed 幂等返回，绝不让旧会话回调借新会话误发 ACK！
+        if (state.completed) {
+          if (opts.strictDuplicate) {
+            throw new Error(`加密文件包含重复的分片 #${chunk.idx}`);
           }
-          if (
-            (state.sessionEpoch !== undefined && state.sessionEpoch !== startEpoch) ||
-            (state.writeToken !== undefined && state.writeToken !== writeToken)
-          ) {
-            throw new Error("该文件传输所属会话已过期，拒绝写入过时分片");
+          return;
+        }
+        if (incomingFilesRef.current.get(storageId) !== state) {
+          throw new Error("该文件传输已结束或已被替换，拒绝写入过时分片");
+        }
+        if (chunk.totalChunks !== manifest.totalChunks || chunk.idx < 0 || chunk.idx >= manifest.totalChunks) {
+          throw new Error("文件分片索引与清单不匹配");
+        }
+        if (state.receivedIndices.has(chunk.idx)) {
+          if (opts.strictDuplicate) {
+            throw new Error(`加密文件包含重复的分片 #${chunk.idx}`);
           }
-          // P0-10 & NEW8-P1-01: 仅在确认仍属同一发起会话与实例后，才接受 state.completed 幂等返回，绝不让旧会话回调借新会话误发 ACK！
-          if (state.completed) {
-            if (opts.strictDuplicate) {
-              throw new Error(`加密文件包含重复的分片 #${chunk.idx}`);
-            }
-            return;
-          }
-          if (incomingFilesRef.current.get(storageId) !== state) {
-            throw new Error("该文件传输已结束或已被替换，拒绝写入过时分片");
-          }
-          if (chunk.totalChunks !== manifest.totalChunks || chunk.idx < 0 || chunk.idx >= manifest.totalChunks) {
-            throw new Error("文件分片索引与清单不匹配");
-          }
-          if (state.receivedIndices.has(chunk.idx)) {
-            if (opts.strictDuplicate) {
-              throw new Error(`加密文件包含重复的分片 #${chunk.idx}`);
-            }
-            // NEW6-P1-03: 无论来自 OOO 还是在线直投重试，均先经 AEAD 确认分片归属本清单；
-            // 若全部分片已收齐但此前终验/标记失败导致尚未 completed，必须重入 finalizeIncomingTransfer，绝不提前返回成功并发 ACK！
-            decryptFileChunk({
-              fileKey: unb64(manifest.fileKeyB64),
-              fileId: manifest.fileId,
-              idx: chunk.idx,
-              totalChunks: manifest.totalChunks,
-              fileSha256: manifest.sha256,
-              nonceB64: chunk.nonceB64,
-              ctB64: chunk.ctB64,
-            });
-            if (opts.sourceOooStorageId) {
-              state.consumedOooStorageIds.add(opts.sourceOooStorageId);
-            }
-            state.seenChunkKeys.add(makeOooChunkKey(chunk));
-            if (state.receivedIndices.size >= manifest.totalChunks && !state.finalizing && !state.completed) {
-              await finalizeIncomingTransfer(state, startEpoch, wsEpoch, writeToken, dekSnap);
-            }
-            if (!isSessionStillValid()) {
-              throw new Error("会话在重试终验期间已锁定，中止确认");
-            }
-            return;
-          }
-          const plain = decryptFileChunk({
+          // NEW6-P1-03: 无论来自 OOO 还是在线直投重试，均先经 AEAD 确认分片归属本清单；
+          // 若全部分片已收齐但此前终验/标记失败导致尚未 completed，必须重入 finalizeIncomingTransfer，绝不提前返回成功并发 ACK！
+          decryptFileChunk({
             fileKey: unb64(manifest.fileKeyB64),
             fileId: manifest.fileId,
             idx: chunk.idx,
@@ -2070,72 +2113,95 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
             nonceB64: chunk.nonceB64,
             ctB64: chunk.ctB64,
           });
-          // P1-05 & NEW-P0-02 & NEW-P1-05: PGA2 认证加密分片，绑定 totalChunks 与末帧标记，且校验代次
-          const storedBytes = encryptLocalAttachmentChunk(dekSnap, storageId, chunk.idx, plain, manifest.totalChunks);
-          if (!isSessionStillValid() || incomingFilesRef.current.get(storageId) !== state) {
-            throw new Error("会话已锁定或传输已取消，中止分片落盘");
-          }
-          await tauri.attachmentPutChunk(
-            storageId,
-            chunk.idx,
-            bytesToBase64(storedBytes),
-            wsEpoch || undefined,
-            writeToken ?? undefined,
-          );
-
-          // NEW-P0-02 & NEW8-P1-01: 异步写片返回后必须再次核对会话与 DEK 状态，防止锁定后把含 fileKeyB64 的日志明文落盘
-          if (!isSessionStillValid() || incomingFilesRef.current.get(storageId) !== state) {
-            throw new Error("会话在写入分片期间已锁定，中止日志持久化与 ACK");
-          }
-          const chunkKey = makeOooChunkKey(chunk);
-          state.receivedIndices.add(chunk.idx);
-          const hadConsumedOoo = opts.sourceOooStorageId ? state.consumedOooStorageIds.has(opts.sourceOooStorageId) : true;
-          const hadSeenKey = state.seenChunkKeys.has(chunkKey);
           if (opts.sourceOooStorageId) {
             state.consumedOooStorageIds.add(opts.sourceOooStorageId);
           }
-          state.seenChunkKeys.add(chunkKey);
-          const doneCount = state.receivedIndices.size;
-
-          // P0-10: 持久化接收进度（失败必须上抛，阻止服务端 ACK）
-          try {
-            await persistIncomingTransfer(state, "receiving", false, {
-              startEpoch,
-              wsEpoch,
-              writeToken,
-              dek: dekSnap,
-            });
-          } catch (journalErr) {
-            state.receivedIndices.delete(chunk.idx);
-            if (opts.sourceOooStorageId && !hadConsumedOoo) {
-              state.consumedOooStorageIds.delete(opts.sourceOooStorageId);
-            }
-            if (!hadSeenKey) {
-              state.seenChunkKeys.delete(chunkKey);
-            }
-            throw journalErr;
+          state.seenChunkKeys.add(makeOooChunkKey(chunk));
+          if (state.receivedIndices.size >= manifest.totalChunks && !state.finalizing && !state.completed) {
+            await finalizeIncomingTransfer(state, startEpoch, wsEpoch, writeToken);
           }
-
-          if (!isSessionStillValid() || state.completed || incomingFilesRef.current.get(storageId) !== state) {
-            throw new Error("会话在持久化进度后已锁定，中止状态提交");
+          if (!isSessionStillValid()) {
+            throw new Error("会话在重试终验期间已锁定，中止确认");
           }
+          return;
+        }
+        const plain = decryptFileChunk({
+          fileKey: unb64(manifest.fileKeyB64),
+          fileId: manifest.fileId,
+          idx: chunk.idx,
+          totalChunks: manifest.totalChunks,
+          fileSha256: manifest.sha256,
+          nonceB64: chunk.nonceB64,
+          ctB64: chunk.ctB64,
+        });
+        // P1-05 & NEW-P0-02 & NEW-P1-05: PGA2 认证加密分片，绑定 totalChunks 与末帧标记，且校验代次
+        const storedBytes = await pqSession.encryptLocalAttachmentChunkWithSession(
+          null,
+          storageId,
+          chunk.idx,
+          plain,
+          manifest.totalChunks,
+        );
+        if (!isSessionStillValid() || incomingFilesRef.current.get(storageId) !== state) {
+          throw new Error("会话已锁定或传输已取消，中止分片落盘");
+        }
+        await tauri.attachmentPutChunk(
+          storageId,
+          chunk.idx,
+          bytesToBase64(storedBytes),
+          wsEpoch || undefined,
+          writeToken ?? undefined,
+        );
 
-          updateFileTransfer(storageId, {
-            storageId,
-            completedChunks: doneCount,
-            stage: doneCount >= manifest.totalChunks ? "verifying" : "transferring",
-            status: "receiving",
+        // NEW-P0-02 & NEW8-P1-01: 异步写片返回后必须再次核对会话与 DEK 状态，防止锁定后把含 fileKeyB64 的日志明文落盘
+        if (!isSessionStillValid() || incomingFilesRef.current.get(storageId) !== state) {
+          throw new Error("会话在写入分片期间已锁定，中止日志持久化与 ACK");
+        }
+        const chunkKey = makeOooChunkKey(chunk);
+        state.receivedIndices.add(chunk.idx);
+        const hadConsumedOoo = opts.sourceOooStorageId ? state.consumedOooStorageIds.has(opts.sourceOooStorageId) : true;
+        const hadSeenKey = state.seenChunkKeys.has(chunkKey);
+        if (opts.sourceOooStorageId) {
+          state.consumedOooStorageIds.add(opts.sourceOooStorageId);
+        }
+        state.seenChunkKeys.add(chunkKey);
+        const doneCount = state.receivedIndices.size;
+
+        // P0-10: 持久化接收进度（失败必须上抛，阻止服务端 ACK）
+        try {
+          await persistIncomingTransfer(state, "receiving", false, {
+            startEpoch,
+            wsEpoch,
+            writeToken,
           });
-
-          if (doneCount >= manifest.totalChunks && !state.finalizing) {
-            await finalizeIncomingTransfer(state, startEpoch, wsEpoch, writeToken, dekSnap);
+        } catch (journalErr) {
+          state.receivedIndices.delete(chunk.idx);
+          if (opts.sourceOooStorageId && !hadConsumedOoo) {
+            state.consumedOooStorageIds.delete(opts.sourceOooStorageId);
           }
-        } finally {
-          zeroizeBytes(dekSnap);
+          if (!hadSeenKey) {
+            state.seenChunkKeys.delete(chunkKey);
+          }
+          throw journalErr;
+        }
+
+        if (!isSessionStillValid() || state.completed || incomingFilesRef.current.get(storageId) !== state) {
+          throw new Error("会话在持久化进度后已锁定，中止状态提交");
+        }
+
+        updateFileTransfer(storageId, {
+          storageId,
+          completedChunks: doneCount,
+          stage: doneCount >= manifest.totalChunks ? "verifying" : "transferring",
+          status: "receiving",
+        });
+
+        if (doneCount >= manifest.totalChunks && !state.finalizing) {
+          await finalizeIncomingTransfer(state, startEpoch, wsEpoch, writeToken);
         }
       });
     },
-    [finalizeIncomingTransfer, persistIncomingTransfer, updateFileTransfer, withFileSlotLock],
+    [finalizeIncomingTransfer, isLocalCryptoReady, persistIncomingTransfer, updateFileTransfer, withFileSlotLock],
   );
 
   const drainBufferedOooForKey = useCallback(
@@ -2156,7 +2222,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         sessionEpochRef.current === startEpoch &&
         activeWriteTokenRef.current === writeToken &&
         unlockedRef.current &&
-        !!localDekRef.current;
+        isLocalCryptoReady();
       // P0-10 & NEW5-P0-01: 逐片先做 AEAD 归属校验再消费——跳过同 fileId 其他在途文件的缓冲分片并保留原样，
       // 对属于当前清单的分片则逐片成功后再从内存与持久 OOO 日志中移除，遇 I/O 或终验失败原样上抛！
       const unmatchedKeys = new Set<string>();
@@ -2210,42 +2276,39 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
             const survivingSiblings = [...curEntry.chunks.entries()].filter(([, x]) => x.storageId === removed.storageId);
             if (survivingSiblings.length === 0) {
               await tauri.fileTransferDelete(removed.storageId, wsEpoch || undefined, writeToken ?? undefined).catch(() => {});
-            } else if (localDekRef.current) {
+            } else if (isLocalCryptoReady()) {
               // NEW6-P0-01: 若仍有未消费兄弟分片共享历史合并行，先将兄弟分片逐条落盘为独立行，再删除旧合并行
-              const dekCopy = new Uint8Array(localDekRef.current);
               let allRewritten = true;
-              try {
-                for (const [sck, sitem] of survivingSiblings) {
+              for (const [sck, sitem] of survivingSiblings) {
+                if (!isDrainSessionActive()) return;
+                const newSid = `ooo_${oooKey}:${sck}`;
+                try {
+                  const encSib = await pqSession.encryptLocalStringWithSession(
+                    null,
+                    JSON.stringify({ oooKey, chunk: sitem.chunk }),
+                    "file-transfer",
+                  );
                   if (!isDrainSessionActive()) return;
-                  const newSid = `ooo_${oooKey}:${sck}`;
-                  try {
-                    await tauri.fileTransferUpsert(
-                      {
-                        storageId: newSid,
-                        fileId: sitem.chunk.fileId,
-                        senderFpr: curEntry.senderFpr,
-                        direction: "in",
-                        contactId: curEntry.contactId,
-                        groupId: curEntry.groupId,
-                        status: "pending-ooo",
-                        verified: false,
-                        payload: encryptLocalString(
-                          dekCopy,
-                          JSON.stringify({ oooKey, chunk: sitem.chunk }),
-                          "file-transfer",
-                        ),
-                        updatedAt: Date.now(),
-                      },
-                      wsEpoch || undefined,
-                      writeToken ?? undefined,
-                    );
-                    sitem.storageId = newSid;
-                  } catch {
-                    allRewritten = false;
-                  }
+                  await tauri.fileTransferUpsert(
+                    {
+                      storageId: newSid,
+                      fileId: sitem.chunk.fileId,
+                      senderFpr: curEntry.senderFpr,
+                      direction: "in",
+                      contactId: curEntry.contactId,
+                      groupId: curEntry.groupId,
+                      status: "pending-ooo",
+                      verified: false,
+                      payload: encSib,
+                      updatedAt: Date.now(),
+                    },
+                    wsEpoch || undefined,
+                    writeToken ?? undefined,
+                  );
+                  sitem.storageId = newSid;
+                } catch {
+                  allRewritten = false;
                 }
-              } finally {
-                zeroizeBytes(dekCopy);
               }
               if (allRewritten && isDrainSessionActive()) {
                 await tauri.fileTransferDelete(removed.storageId, wsEpoch || undefined, writeToken ?? undefined).catch(() => {});
@@ -2292,7 +2355,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         sessionEpochRef.current === callEpoch &&
         activeWriteTokenRef.current === callWriteToken &&
         unlockedRef.current &&
-        !!localDekRef.current;
+        isLocalCryptoReady();
       const { blocks } = parseBlocks(text);
       if (blocks.length === 0) {
         report.noBlocks = true;
@@ -2387,7 +2450,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
               signedMsgId: string | null;
             } | null = null;
 
-            if (isSealV2(asm.binary) && pqRef.current && identityRef.current) {
+            if (isSealV2(asm.binary) && pqMetaRef.current && identityRef.current) {
               resolved = await openSealV2Message(asm.binary, {
                 senderFpr,
                 groupId,
@@ -2628,115 +2691,114 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                   const startEpoch = callEpoch;
                   const wsEpoch = callWsEpoch;
                   const startDelGen = convDeleteGenRef.current;
-                  const dekSnap = localDekRef.current ? new Uint8Array(localDekRef.current) : null;
                   const chunkStorageId = `ooo_${oooKey}:${chunkKey}`;
                   const oooContactId = !groupId ? (resolved.contact?.id ?? null) : null;
-                  try {
-                    if (!dekSnap || !isCallSessionActive() || tombstonedStorageIdsRef.current.has(oooKey)) {
-                      throw new Error("会话已锁定或传输已取消，暂不确认乱序分片");
+                  if (!isCallSessionActive() || tombstonedStorageIdsRef.current.has(oooKey)) {
+                    throw new Error("会话已锁定或传输已取消，暂不确认乱序分片");
+                  }
+                  const estBytes = fileCtrl.ctB64.length + fileCtrl.nonceB64.length + 128;
+                  const existingEntry = incomingOutOfOrderRef.current.get(oooKey);
+                  if (!existingEntry?.chunks.has(chunkKey)) {
+                    if (incomingOutOfOrderBytesRef.current + estBytes > MAX_OOO_TOTAL_BYTES) {
+                      throw new Error("乱序文件分片缓存已达上限，暂不确认该分片，待清单到达后自动重试");
                     }
-                    const estBytes = fileCtrl.ctB64.length + fileCtrl.nonceB64.length + 128;
-                    const existingEntry = incomingOutOfOrderRef.current.get(oooKey);
-                    if (!existingEntry?.chunks.has(chunkKey)) {
-                      if (incomingOutOfOrderBytesRef.current + estBytes > MAX_OOO_TOTAL_BYTES) {
-                        throw new Error("乱序文件分片缓存已达上限，暂不确认该分片，待清单到达后自动重试");
+                    const encOooPayload = await pqSession.encryptLocalStringWithSession(
+                      null,
+                      JSON.stringify({ oooKey, chunk: fileCtrl }),
+                      "file-transfer",
+                    );
+                    if (!isCallSessionActive() || tombstonedStorageIdsRef.current.has(oooKey)) {
+                      throw new Error("会话在加密乱序分片期间已锁定或取消，暂不确认");
+                    }
+                    const oooRec: PersistedFileTransfer = {
+                      storageId: chunkStorageId,
+                      fileId: fileCtrl.fileId,
+                      senderFpr: senderNorm,
+                      direction: "in",
+                      contactId: oooContactId,
+                      groupId,
+                      status: "pending-ooo",
+                      verified: false,
+                      payload: encOooPayload,
+                      updatedAt: Date.now(),
+                    };
+                    // 落盘成功前绝不更新内存计数或确认服务端队列（P0-10, P0-11）
+                    await tauri.fileTransferUpsert(oooRec, wsEpoch || undefined, callWriteToken ?? undefined);
+                    const convDeleted = wasConvDeletedSince(startDelGen, {
+                      contactId: oooContactId,
+                      senderFpr: senderNorm,
+                      groupId,
+                    });
+                    if (
+                      convDeleted ||
+                      !isCallSessionActive() ||
+                      sessionEpochRef.current !== startEpoch ||
+                      tombstonedStorageIdsRef.current.has(oooKey)
+                    ) {
+                      if (convDeleted || tombstonedStorageIdsRef.current.has(oooKey)) {
+                        await tauri.fileTransferDelete(chunkStorageId, wsEpoch || undefined, callWriteToken ?? undefined).catch(() => {});
                       }
-                      const oooRec: PersistedFileTransfer = {
-                        storageId: chunkStorageId,
-                        fileId: fileCtrl.fileId,
-                        senderFpr: senderNorm,
-                        direction: "in",
-                        contactId: oooContactId,
-                        groupId,
-                        status: "pending-ooo",
-                        verified: false,
-                        payload: encryptLocalString(
-                          dekSnap,
-                          JSON.stringify({ oooKey, chunk: fileCtrl }),
-                          "file-transfer",
-                        ),
-                        updatedAt: Date.now(),
-                      };
-                      // 落盘成功前绝不更新内存计数或确认服务端队列（P0-10, P0-11）
-                      await tauri.fileTransferUpsert(oooRec, wsEpoch || undefined, callWriteToken ?? undefined);
-                      const convDeleted = wasConvDeletedSince(startDelGen, {
-                        contactId: oooContactId,
-                        senderFpr: senderNorm,
-                        groupId,
-                      });
+                      throw new Error(
+                        convDeleted
+                          ? "所属会话已删除，乱序分片写入已回滚"
+                          : "会话已锁定或传输已取消，乱序分片写入已中止",
+                      );
+                    }
+                    // 并发竞态保护：若写入期间确属该分片的清单已经到达（经 AEAD 确认），直接移交并清理临时 OOO 行
+                    let arrivedManifest: IncomingFileEntry | undefined;
+                    for (const st of incomingFilesRef.current.values()) {
                       if (
-                        convDeleted ||
-                        !isCallSessionActive() ||
-                        sessionEpochRef.current !== startEpoch ||
-                        tombstonedStorageIdsRef.current.has(oooKey)
+                        st.senderFpr !== senderNorm ||
+                        st.manifest.fileId !== fileCtrl.fileId ||
+                        (groupId ? st.groupId !== groupId : st.groupId !== null) ||
+                        st.manifest.totalChunks !== fileCtrl.totalChunks ||
+                        fileCtrl.idx < 0 ||
+                        fileCtrl.idx >= st.manifest.totalChunks
                       ) {
-                        if (convDeleted || tombstonedStorageIdsRef.current.has(oooKey)) {
-                          await tauri.fileTransferDelete(chunkStorageId, wsEpoch || undefined, callWriteToken ?? undefined).catch(() => {});
-                        }
-                        throw new Error(
-                          convDeleted
-                            ? "所属会话已删除，乱序分片写入已回滚"
-                            : "会话已锁定或传输已取消，乱序分片写入已中止",
-                        );
+                        continue;
                       }
-                      // 并发竞态保护：若写入期间确属该分片的清单已经到达（经 AEAD 确认），直接移交并清理临时 OOO 行
-                      let arrivedManifest: IncomingFileEntry | undefined;
-                      for (const st of incomingFilesRef.current.values()) {
-                        if (
-                          st.senderFpr !== senderNorm ||
-                          st.manifest.fileId !== fileCtrl.fileId ||
-                          (groupId ? st.groupId !== groupId : st.groupId !== null) ||
-                          st.manifest.totalChunks !== fileCtrl.totalChunks ||
-                          fileCtrl.idx < 0 ||
-                          fileCtrl.idx >= st.manifest.totalChunks
-                        ) {
-                          continue;
-                        }
-                        try {
-                          decryptFileChunk({
-                            fileKey: unb64(st.manifest.fileKeyB64),
-                            fileId: st.manifest.fileId,
-                            idx: fileCtrl.idx,
-                            totalChunks: st.manifest.totalChunks,
-                            fileSha256: st.manifest.sha256,
-                            nonceB64: fileCtrl.nonceB64,
-                            ctB64: fileCtrl.ctB64,
-                          });
-                          arrivedManifest = st;
-                          break;
-                        } catch {
-                          // 不属于该清单
-                        }
-                      }
-                      if (arrivedManifest) {
-                        await processIncomingFileChunk(arrivedManifest, fileCtrl, {
-                          sourceOooStorageId: chunkStorageId,
-                          startEpoch: callEpoch,
-                          wsEpoch: callWsEpoch,
-                          writeToken: callWriteToken,
+                      try {
+                        decryptFileChunk({
+                          fileKey: unb64(st.manifest.fileKeyB64),
+                          fileId: st.manifest.fileId,
+                          idx: fileCtrl.idx,
+                          totalChunks: st.manifest.totalChunks,
+                          fileSha256: st.manifest.sha256,
+                          nonceB64: fileCtrl.nonceB64,
+                          ctB64: fileCtrl.ctB64,
                         });
-                        if (isCallSessionActive()) {
-                          await tauri.fileTransferDelete(chunkStorageId, wsEpoch || undefined, callWriteToken ?? undefined).catch(() => {});
-                        }
-                      } else {
-                        let entry = incomingOutOfOrderRef.current.get(oooKey);
-                        if (!entry) {
-                          entry = {
-                            contactId: oooContactId,
-                            groupId,
-                            senderFpr: senderNorm,
-                            chunks: new Map(),
-                          };
-                          incomingOutOfOrderRef.current.set(oooKey, entry);
-                        }
-                        if (!entry.chunks.has(chunkKey)) {
-                          entry.chunks.set(chunkKey, { storageId: chunkStorageId, chunk: fileCtrl });
-                          incomingOutOfOrderBytesRef.current += estBytes;
-                        }
+                        arrivedManifest = st;
+                        break;
+                      } catch {
+                        // 不属于该清单
                       }
                     }
-                  } finally {
-                    zeroizeBytes(dekSnap);
+                    if (arrivedManifest) {
+                      await processIncomingFileChunk(arrivedManifest, fileCtrl, {
+                        sourceOooStorageId: chunkStorageId,
+                        startEpoch: callEpoch,
+                        wsEpoch: callWsEpoch,
+                        writeToken: callWriteToken,
+                      });
+                      if (isCallSessionActive()) {
+                        await tauri.fileTransferDelete(chunkStorageId, wsEpoch || undefined, callWriteToken ?? undefined).catch(() => {});
+                      }
+                    } else {
+                      let entry = incomingOutOfOrderRef.current.get(oooKey);
+                      if (!entry) {
+                        entry = {
+                          contactId: oooContactId,
+                          groupId,
+                          senderFpr: senderNorm,
+                          chunks: new Map(),
+                        };
+                        incomingOutOfOrderRef.current.set(oooKey, entry);
+                      }
+                      if (!entry.chunks.has(chunkKey)) {
+                        entry.chunks.set(chunkKey, { storageId: chunkStorageId, chunk: fileCtrl });
+                        incomingOutOfOrderBytesRef.current += estBytes;
+                      }
+                    }
                   }
                 }
                 if (!isCallSessionActive()) {
@@ -2823,22 +2885,16 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                     throw new Error("会话已锁定或已切换，中止已完成清单处理");
                   }
                   // NEW6-P2-01: 重复收到已完成文件的清单时，借机按 AEAD 校验精准清理可能残留的同文件晚到 OOO 行并归还配额，绝不触碰同 fileId 其他文件 B
-                  if (localDekRef.current && isCallSessionActive()) {
-                    const dekCopy = new Uint8Array(localDekRef.current);
-                    try {
-                      await retireOwnedOooChunksForManifest({
-                        senderFpr: senderNorm,
-                        contactId: targetContactId,
-                        groupId: targetGroupId,
-                        manifest: fileCtrl,
-                        dekSnap: dekCopy,
-                        wsEpoch: callWsEpoch,
-                        startEpoch: callEpoch,
-                        writeToken: callWriteToken,
-                      });
-                    } finally {
-                      zeroizeBytes(dekCopy);
-                    }
+                  if (isCallSessionActive()) {
+                    await retireOwnedOooChunksForManifest({
+                      senderFpr: senderNorm,
+                      contactId: targetContactId,
+                      groupId: targetGroupId,
+                      manifest: fileCtrl,
+                      wsEpoch: callWsEpoch,
+                      startEpoch: callEpoch,
+                      writeToken: callWriteToken,
+                    });
                   }
                   if (!isCallSessionActive()) {
                     throw new Error("会话已锁定或已切换，中止已完成清单确认");
@@ -2876,107 +2932,107 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                       let recoveredDbMsg: Message | null = null;
                       const startEpoch = callEpoch;
                       const wsEpoch = callWsEpoch;
-                      const dekSnap = localDekRef.current ? new Uint8Array(localDekRef.current) : null;
-                      try {
-                        // NEW6-P1-02: 若内存尚未包含该消息描述符，必须可靠读回数据库消息并同步发布到 UI；
-                        // 读库失败或找不到匹配记录时严禁吞错写入 msgId=0 或误发 ACK，保持可重试！
-                        if (!existingMsgRow) {
-                          if (!dekSnap || !isCallSessionActive()) {
-                            throw new Error("会话已锁定，无法恢复文件消息记录");
-                          }
-                          const dbMsgs = targetGroupId
-                            ? await tauri.messagesListByGroup(targetGroupId)
-                            : await tauri.messagesList(targetContactId);
-                          const found = dbMsgs.find((m) => m.msgId === effectiveMsgId || m.msgId === msgId);
-                          if (!found) {
-                            throw new Error("未能从本地消息表读回已落盘的文件消息，已暂缓确认待重试");
-                          }
-                          recoveredDbMsg = decryptMessageRow(found, dekSnap);
-                          existingMsgRow = recoveredDbMsg;
+                      // NEW6-P1-02: 若内存尚未包含该消息描述符，必须可靠读回数据库消息并同步发布到 UI；
+                      // 读库失败或找不到匹配记录时严禁吞错写入 msgId=0 或误发 ACK，保持可重试！
+                      if (!existingMsgRow) {
+                        if (!isCallSessionActive()) {
+                          throw new Error("会话已锁定，无法恢复文件消息记录");
                         }
-                        // 尝试恢复此前已落盘的 receivedIndices / consumedOooStorageIds / seenChunkKeys，避免续传时覆盖归零
-                        const restoredIndices = new Set<number>();
-                        const restoredConsumedOoo = new Set<string>();
-                        const restoredSeenChunkKeys = new Set<string>();
-                        if (dekSnap) {
-                          try {
-                            const persisted = await tauri.fileTransferList();
-                            const prevRec = persisted.find((r) => r.storageId === resumeStorageId && r.direction === "in" && !r.verified);
-                            if (prevRec) {
-                              const prevData = JSON.parse(decryptLocalString(dekSnap, prevRec.payload, "file-transfer")) as {
-                                receivedIndices?: number[];
-                                consumedOooStorageIds?: string[];
-                                seenChunkKeys?: string[];
-                              };
-                              if (Array.isArray(prevData?.receivedIndices)) {
-                                for (const idx of prevData.receivedIndices) restoredIndices.add(idx);
-                              }
-                              if (Array.isArray(prevData?.consumedOooStorageIds)) {
-                                for (const cid of prevData.consumedOooStorageIds) {
-                                  if (typeof cid === "string" && cid) restoredConsumedOoo.add(cid);
-                                }
-                              }
-                              if (Array.isArray(prevData?.seenChunkKeys)) {
-                                for (const ck of prevData.seenChunkKeys) {
-                                  if (typeof ck === "string" && ck) restoredSeenChunkKeys.add(ck);
-                                }
+                        const dbMsgs = targetGroupId
+                          ? await tauri.messagesListByGroup(targetGroupId)
+                          : await tauri.messagesList(targetContactId);
+                        const found = dbMsgs.find((m) => m.msgId === effectiveMsgId || m.msgId === msgId);
+                        if (!found) {
+                          throw new Error("未能从本地消息表读回已落盘的文件消息，已暂缓确认待重试");
+                        }
+                        recoveredDbMsg = await decryptMessageRow(found);
+                        existingMsgRow = recoveredDbMsg;
+                      }
+                      // 尝试恢复此前已落盘的 receivedIndices / consumedOooStorageIds / seenChunkKeys，避免续传时覆盖归零
+                      const restoredIndices = new Set<number>();
+                      const restoredConsumedOoo = new Set<string>();
+                      const restoredSeenChunkKeys = new Set<string>();
+                      if (isCallSessionActive()) {
+                        try {
+                          const persisted = await tauri.fileTransferList();
+                          const prevRec = persisted.find((r) => r.storageId === resumeStorageId && r.direction === "in" && !r.verified);
+                          if (prevRec) {
+                            const prevPlain = await pqSession.decryptLocalStringWithSession(
+                              null,
+                              prevRec.payload,
+                              "file-transfer",
+                              { allowLegacyPlaintext: true },
+                            );
+                            const prevData = JSON.parse(prevPlain) as {
+                              receivedIndices?: number[];
+                              consumedOooStorageIds?: string[];
+                              seenChunkKeys?: string[];
+                            };
+                            if (Array.isArray(prevData?.receivedIndices)) {
+                              for (const idx of prevData.receivedIndices) restoredIndices.add(idx);
+                            }
+                            if (Array.isArray(prevData?.consumedOooStorageIds)) {
+                              for (const cid of prevData.consumedOooStorageIds) {
+                                if (typeof cid === "string" && cid) restoredConsumedOoo.add(cid);
                               }
                             }
-                          } catch {
-                            // 忽略不可读或精简替身
+                            if (Array.isArray(prevData?.seenChunkKeys)) {
+                              for (const ck of prevData.seenChunkKeys) {
+                                if (typeof ck === "string" && ck) restoredSeenChunkKeys.add(ck);
+                              }
+                            }
                           }
+                        } catch {
+                          // 忽略不可读或精简替身
                         }
-                        const resumedState: IncomingFileEntry = {
-                          storageId: resumeStorageId,
-                          manifest: fileCtrl,
-                          senderFpr: senderNorm,
-                          receivedIndices: restoredIndices,
-                          consumedOooStorageIds: restoredConsumedOoo,
-                          seenChunkKeys: restoredSeenChunkKeys,
-                          msgId: existingMsgRow.id,
-                          msgKey: key,
-                          contactId: targetContactId,
-                          groupId: targetGroupId,
-                          sessionEpoch: startEpoch,
-                          writeToken: callWriteToken,
-                        };
-                        await persistIncomingTransfer(resumedState, "receiving", false, {
-                          startEpoch,
-                          wsEpoch,
-                          writeToken: callWriteToken,
-                          dek: dekSnap,
-                        });
-                        if (!isCallSessionActive()) {
-                          throw new Error("会话已锁定，中止恢复文件接收态");
-                        }
-                        if (recoveredDbMsg) {
-                          const msgToAdd = recoveredDbMsg;
-                          setMessages((m) => {
-                            const list = m[key] ?? [];
-                            if (list.some((x) => x.id === msgToAdd.id || x.msgId === msgToAdd.msgId)) return m;
-                            return { ...m, [key]: [...list, msgToAdd] };
-                          });
-                        }
-                        incomingFilesRef.current.set(resumeStorageId, resumedState);
-                        activeState = resumedState;
-                        updateFileTransfer(resumeStorageId, {
-                          initial: {
-                            fileId: fileCtrl.fileId,
-                            storageId: resumeStorageId,
-                            name: fileCtrl.name,
-                            mime: fileCtrl.mime,
-                            size: fileCtrl.size,
-                            direction: "in",
-                            completedChunks: restoredIndices.size,
-                            totalChunks: fileCtrl.totalChunks,
-                            stage: restoredIndices.size >= fileCtrl.totalChunks ? "verifying" : "transferring",
-                            status: "receiving",
-                            error: null,
-                          },
-                        });
-                      } finally {
-                        zeroizeBytes(dekSnap);
                       }
+                      const resumedState: IncomingFileEntry = {
+                        storageId: resumeStorageId,
+                        manifest: fileCtrl,
+                        senderFpr: senderNorm,
+                        receivedIndices: restoredIndices,
+                        consumedOooStorageIds: restoredConsumedOoo,
+                        seenChunkKeys: restoredSeenChunkKeys,
+                        msgId: existingMsgRow.id,
+                        msgKey: key,
+                        contactId: targetContactId,
+                        groupId: targetGroupId,
+                        sessionEpoch: startEpoch,
+                        writeToken: callWriteToken,
+                      };
+                      await persistIncomingTransfer(resumedState, "receiving", false, {
+                        startEpoch,
+                        wsEpoch,
+                        writeToken: callWriteToken,
+                      });
+                      if (!isCallSessionActive()) {
+                        throw new Error("会话已锁定，中止恢复文件接收态");
+                      }
+                      if (recoveredDbMsg) {
+                        const msgToAdd = recoveredDbMsg;
+                        setMessages((m) => {
+                          const list = m[key] ?? [];
+                          if (list.some((x) => x.id === msgToAdd.id || x.msgId === msgToAdd.msgId)) return m;
+                          return { ...m, [key]: [...list, msgToAdd] };
+                        });
+                      }
+                      incomingFilesRef.current.set(resumeStorageId, resumedState);
+                      activeState = resumedState;
+                      updateFileTransfer(resumeStorageId, {
+                        initial: {
+                          fileId: fileCtrl.fileId,
+                          storageId: resumeStorageId,
+                          name: fileCtrl.name,
+                          mime: fileCtrl.mime,
+                          size: fileCtrl.size,
+                          direction: "in",
+                          completedChunks: restoredIndices.size,
+                          totalChunks: fileCtrl.totalChunks,
+                          stage: restoredIndices.size >= fileCtrl.totalChunks ? "verifying" : "transferring",
+                          status: "receiving",
+                          error: null,
+                        },
+                      });
                     }
                     if (activeState) {
                       await drainBufferedOoo(activeState);
@@ -3012,129 +3068,126 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                 const startEpoch = callEpoch;
                 const wsEpoch = callWsEpoch;
                 const startDelGen = convDeleteGenRef.current;
-                const dekSnap = localDekRef.current ? new Uint8Array(localDekRef.current) : null;
-                if (!dekSnap || !isCallSessionActive()) {
+                if (!isCallSessionActive()) {
                   throw new Error("会话已锁定，拒绝保存文件清单");
                 }
+                // P0-10: 若此前在写 messageAdd 前中断并留存了同槽接收进度，保留已有 receivedIndices / consumedOooStorageIds / seenChunkKeys
+                const prevInMem = incomingFilesRef.current.get(storageId);
+                const initialIndices = new Set<number>(prevInMem ? prevInMem.receivedIndices : []);
+                const initialConsumedOoo = new Set<string>(prevInMem ? prevInMem.consumedOooStorageIds : []);
+                const initialSeenChunkKeys = new Set<string>(prevInMem ? prevInMem.seenChunkKeys : []);
+                const incomingState: IncomingFileEntry = {
+                  storageId,
+                  manifest: fileCtrl,
+                  senderFpr: senderNorm,
+                  receivedIndices: initialIndices,
+                  consumedOooStorageIds: initialConsumedOoo,
+                  seenChunkKeys: initialSeenChunkKeys,
+                  msgId: 0,
+                  msgKey: key,
+                  contactId: targetContactId,
+                  groupId: targetGroupId,
+                  sessionEpoch: startEpoch,
+                  writeToken: callWriteToken,
+                };
+                await persistIncomingTransfer(incomingState, "receiving", false, {
+                  startEpoch,
+                  wsEpoch,
+                  writeToken: callWriteToken,
+                });
+
+                const descBody = encodeAttachmentMessage({
+                  fileId: fileCtrl.fileId,
+                  storageId,
+                  name: fileCtrl.name,
+                  mime: fileCtrl.mime,
+                  size: fileCtrl.size,
+                  sha256: fileCtrl.sha256,
+                  totalChunks: fileCtrl.totalChunks,
+                  caption: fileCtrl.caption,
+                });
+                const encryptedDescBody = await encryptMessageBody(descBody);
+                if (!isCallSessionActive()) {
+                  throw new Error("会话在加密文件消息期间已锁定，中止入库");
+                }
+                let savedMsg: Message;
                 try {
-                  // P0-10: 若此前在写 messageAdd 前中断并留存了同槽接收进度，保留已有 receivedIndices / consumedOooStorageIds / seenChunkKeys
-                  const prevInMem = incomingFilesRef.current.get(storageId);
-                  const initialIndices = new Set<number>(prevInMem ? prevInMem.receivedIndices : []);
-                  const initialConsumedOoo = new Set<string>(prevInMem ? prevInMem.consumedOooStorageIds : []);
-                  const initialSeenChunkKeys = new Set<string>(prevInMem ? prevInMem.seenChunkKeys : []);
-                  const incomingState: IncomingFileEntry = {
-                    storageId,
-                    manifest: fileCtrl,
-                    senderFpr: senderNorm,
-                    receivedIndices: initialIndices,
-                    consumedOooStorageIds: initialConsumedOoo,
-                    seenChunkKeys: initialSeenChunkKeys,
-                    msgId: 0,
-                    msgKey: key,
+                  savedMsg = await tauri.messageAdd({
                     contactId: targetContactId,
                     groupId: targetGroupId,
-                    sessionEpoch: startEpoch,
-                    writeToken: callWriteToken,
-                  };
-                  await persistIncomingTransfer(incomingState, "receiving", false, {
-                    startEpoch,
-                    wsEpoch,
-                    writeToken: callWriteToken,
-                    dek: dekSnap,
+                    direction: "in",
+                    body: encryptedDescBody,
+                    msgId: effectiveMsgId,
+                    blocks: [],
+                    signatureOk: true,
+                    status: "local",
+                    senderFpr: senderNorm,
+                    createdAt: Date.now(),
                   });
+                } catch (addErr) {
+                  if (isCallSessionActive()) {
+                    await tauri.fileTransferDelete(storageId, wsEpoch || undefined, callWriteToken ?? undefined).catch(() => {});
+                  }
+                  throw addErr;
+                }
+                if (
+                  !isCallSessionActive() ||
+                  tombstonedStorageIdsRef.current.has(storageId) ||
+                  wasConvDeletedSince(startDelGen, {
+                    contactId: targetContactId,
+                    senderFpr: senderNorm,
+                    groupId: targetGroupId,
+                  })
+                ) {
+                  throw new Error("会话在写入文件消息期间已锁定或已删除，中止提交与 ACK");
+                }
+                const msg = { ...savedMsg, body: descBody };
+                incomingState.msgId = msg.id;
+                // NEW3-P0-03: 绝不吞掉第二次 persistIncomingTransfer 的任何拒绝异常（含后端工作区代次/版本冲突、锁屏或存储失败），
+                // 确保拒绝写入时不会更新 UI 为 receiving、不会计入 addedCount，也不会向服务端发送 ACK！
+                await persistIncomingTransfer(incomingState, "receiving", false, {
+                  startEpoch,
+                  wsEpoch,
+                  writeToken: callWriteToken,
+                });
+                if (!isCallSessionActive() || tombstonedStorageIdsRef.current.has(storageId)) {
+                  throw new Error("会话在同步文件消息元信息期间已锁定，中止状态更新与 ACK");
+                }
+                await tauri.partialDelete(msgId);
+                if (!isCallSessionActive() || tombstonedStorageIdsRef.current.has(storageId)) {
+                  throw new Error("会话在提交文件清单前已锁定，中止状态更新与 ACK");
+                }
+                setPartials((ps) => ps.filter((p) => p.msgId !== msgId));
+                setMessages((m) => ({ ...m, [key]: [...(m[key] ?? []), msg] }));
 
-                  const descBody = encodeAttachmentMessage({
+                incomingFilesRef.current.set(storageId, incomingState);
+                updateFileTransfer(storageId, {
+                  initial: {
                     fileId: fileCtrl.fileId,
                     storageId,
                     name: fileCtrl.name,
                     mime: fileCtrl.mime,
                     size: fileCtrl.size,
-                    sha256: fileCtrl.sha256,
+                    direction: "in",
+                    completedChunks: initialIndices.size,
                     totalChunks: fileCtrl.totalChunks,
-                    caption: fileCtrl.caption,
-                  });
-                  let savedMsg: Message;
-                  try {
-                    savedMsg = await tauri.messageAdd({
-                      contactId: targetContactId,
-                      groupId: targetGroupId,
-                      direction: "in",
-                      body: encryptMessageBody(descBody, dekSnap),
-                      msgId: effectiveMsgId,
-                      blocks: [],
-                      signatureOk: true,
-                      status: "local",
-                      senderFpr: senderNorm,
-                      createdAt: Date.now(),
-                    });
-                  } catch (addErr) {
-                    if (isCallSessionActive()) {
-                      await tauri.fileTransferDelete(storageId, wsEpoch || undefined, callWriteToken ?? undefined).catch(() => {});
-                    }
-                    throw addErr;
-                  }
-                  if (
-                    !isCallSessionActive() ||
-                    tombstonedStorageIdsRef.current.has(storageId) ||
-                    wasConvDeletedSince(startDelGen, {
-                      contactId: targetContactId,
-                      senderFpr: senderNorm,
-                      groupId: targetGroupId,
-                    })
-                  ) {
-                    throw new Error("会话在写入文件消息期间已锁定或已删除，中止提交与 ACK");
-                  }
-                  const msg = { ...savedMsg, body: descBody };
-                  incomingState.msgId = msg.id;
-                  // NEW3-P0-03: 绝不吞掉第二次 persistIncomingTransfer 的任何拒绝异常（含后端工作区代次/版本冲突、锁屏或存储失败），
-                  // 确保拒绝写入时不会更新 UI 为 receiving、不会计入 addedCount，也不会向服务端发送 ACK！
-                  await persistIncomingTransfer(incomingState, "receiving", false, {
-                    startEpoch,
-                    wsEpoch,
-                    writeToken: callWriteToken,
-                    dek: dekSnap,
-                  });
-                  if (!isCallSessionActive() || tombstonedStorageIdsRef.current.has(storageId)) {
-                    throw new Error("会话在同步文件消息元信息期间已锁定，中止状态更新与 ACK");
-                  }
-                  await tauri.partialDelete(msgId);
-                  if (!isCallSessionActive() || tombstonedStorageIdsRef.current.has(storageId)) {
-                    throw new Error("会话在提交文件清单前已锁定，中止状态更新与 ACK");
-                  }
-                  setPartials((ps) => ps.filter((p) => p.msgId !== msgId));
-                  setMessages((m) => ({ ...m, [key]: [...(m[key] ?? []), msg] }));
+                    stage: initialIndices.size >= fileCtrl.totalChunks ? "verifying" : "transferring",
+                    status: "receiving",
+                    error: null,
+                  },
+                });
+                report.manifestAdded = {
+                  fileId: fileCtrl.fileId,
+                  storageId,
+                  senderFpr: senderNorm,
+                  name: fileCtrl.name,
+                  totalChunks: fileCtrl.totalChunks,
+                };
 
-                  incomingFilesRef.current.set(storageId, incomingState);
-                  updateFileTransfer(storageId, {
-                    initial: {
-                      fileId: fileCtrl.fileId,
-                      storageId,
-                      name: fileCtrl.name,
-                      mime: fileCtrl.mime,
-                      size: fileCtrl.size,
-                      direction: "in",
-                      completedChunks: initialIndices.size,
-                      totalChunks: fileCtrl.totalChunks,
-                      stage: initialIndices.size >= fileCtrl.totalChunks ? "verifying" : "transferring",
-                      status: "receiving",
-                      error: null,
-                    },
-                  });
-                  report.manifestAdded = {
-                    fileId: fileCtrl.fileId,
-                    storageId,
-                    senderFpr: senderNorm,
-                    name: fileCtrl.name,
-                    totalChunks: fileCtrl.totalChunks,
-                  };
-
-                  // 刷新先于清单到达的持久化乱序分片并逐片成功后清理 pending-ooo 记录
-                  await drainBufferedOoo(incomingState);
-                  if (!isCallSessionActive()) {
-                    throw new Error("会话在排空乱序分片期间已锁定，中止 ACK");
-                  }
-                } finally {
-                  zeroizeBytes(dekSnap);
+                // 刷新先于清单到达的持久化乱序分片并逐片成功后清理 pending-ooo 记录
+                await drainBufferedOoo(incomingState);
+                if (!isCallSessionActive()) {
+                  throw new Error("会话在排空乱序分片期间已锁定，中止 ACK");
                 }
 
                 report.addedCount++;
@@ -3173,11 +3226,15 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
             // 未验签消息绝不进入正常私聊/群聊，强制隔离到 UNKNOWN_KEY
             const targetGroupId = resolved.signatureOk ? groupId : null;
             const targetContactId = resolved.signatureOk && !targetGroupId ? (resolved.contact?.id ?? null) : null;
+            const encryptedTextBody = await encryptMessageBody(resolved.text);
+            if (!isCallSessionActive()) {
+              throw new Error("会话已锁定或已切换，中止消息入库");
+            }
             const savedMsg = await tauri.messageAdd({
               contactId: targetContactId,
               groupId: targetGroupId,
               direction: "in",
-              body: encryptMessageBody(resolved.text),
+              body: encryptedTextBody,
               msgId: effectiveMsgId,
               blocks: [],
               signatureOk: resolved.signatureOk,
@@ -3274,14 +3331,14 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         sessionEpochRef.current === startEpoch &&
         activeWriteTokenRef.current === writeToken &&
         unlockedRef.current &&
-        !!localDekRef.current &&
+        isLocalCryptoReady() &&
         !!boundClient &&
         relayClientRef.current === boundClient;
       if (
         sessionEpochRef.current !== startEpoch ||
         activeWriteTokenRef.current !== writeToken ||
         !unlockedRef.current ||
-        !localDekRef.current
+        !isLocalCryptoReady()
       ) {
         return;
       }
@@ -3339,11 +3396,13 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
               if (!isSameSessionAndClient()) return;
               if (!exists) {
                 const bodyText = `[已隔离中继消息] 发送声明 ${normFrom.slice(0, 12) || "未知"} · ${reason}`;
+                const encQBody = await encryptMessageBody(bodyText);
+                if (!isSameSessionAndClient()) return;
                 const savedQ = await tauri.messageAdd({
                   contactId: null,
                   groupId: null,
                   direction: "in",
-                  body: encryptMessageBody(bodyText),
+                  body: encQBody,
                   msgId: quarantineId,
                   // NEW-P1-02: 保留原始密文块供后续手动解密/取证恢复，避免隔离后原密文不可追溯
                   blocks: blocks.slice(0, 512),
@@ -3397,9 +3456,8 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         presenceTimerRef.current = null;
       }
       pgp.lockIdentity();
-      zeroizeBytes(localDekRef.current);
-      localDekRef.current = null;
-      pqRef.current = null;
+      pqMetaRef.current = null;
+      myBundleRef.current = null;
       bundlePgpSigRef.current = null;
       sessionPassRef.current = "";
       sessionTokensRef.current.clear();
@@ -3445,20 +3503,29 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
     return withIdentityLock(async () => {
       const startEpoch = sessionEpochRef.current;
       const curId = identityRef.current;
-      const curPq = pqRef.current;
+      const curMeta = pqMetaRef.current;
       const snapWsEpoch = workspaceEpochRef.current;
-      if (!curPq || !curId || !unlockedRef.current) throw new Error("PQ 密钥未就绪");
+      if (!curMeta || !curId || !unlockedRef.current || !pqSession.isPqUnlocked()) throw new Error("PQ 密钥未就绪");
       const prevSig = bundlePgpSigRef.current;
-      const rotated = rotateKeyring(curPq);
+      const stagedRot = await pqSession.stageRotateKem(sessionPassRef.current);
+      let pqCommitted = false;
       try {
-        const nextSig = await ensureMyBundlePgpSig(curId, rotated);
-        const pqKeys = await protectKeyring(rotated, sessionPassRef.current);
+        const nextSig = await ensureMyBundlePgpSig(curId, stagedRot.meta);
         if (sessionEpochRef.current !== startEpoch || !unlockedRef.current) {
           bundlePgpSigRef.current = prevSig;
           throw new Error("会话已锁定，封装钥轮换已中止");
         }
-        // P0-02 & NEW-P0-03: 先原子持久化成功，再在最终同步门禁通过后才提交内存引用
-        const updated = { ...curId, pqKeys };
+        const nextBundle = await refreshMyBundle(stagedRot.stagedHandle, {
+          id: curId,
+          meta: stagedRot.meta,
+          pgpSig: nextSig,
+        });
+        if (sessionEpochRef.current !== startEpoch || !unlockedRef.current) {
+          bundlePgpSigRef.current = prevSig;
+          throw new Error("会话已锁定，封装钥轮换已中止");
+        }
+        // P0-02 & NEW-P0-03: 先原子持久化成功，再在最终同步门禁通过后才提交内存与 Rust 活动会话引用
+        const updated = { ...curId, pqKeys: stagedRot.pqKeysRef };
         let committedId: Identity;
         let committedEpoch = snapWsEpoch;
         try {
@@ -3509,18 +3576,30 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
           broadcastWorkspaceEvent("identity-changed", latestGate.workspaceEpoch);
           return;
         }
+        const committedMeta = await pqSession.commitUnlockedPqKeyring(stagedRot.stagedHandle);
+        pqCommitted = true;
+        if (sessionEpochRef.current !== startEpoch || !unlockedRef.current) {
+          pgp.lockIdentity();
+          return;
+        }
         bundlePgpSigRef.current = nextSig;
         workspaceEpochRef.current = committedEpoch;
         identityRef.current = committedId;
         setIdentity(committedId);
         setGateStatus(latestGate);
-        pqRef.current = rotated;
+        pqMetaRef.current = committedMeta;
+        myBundleRef.current = nextBundle;
         broadcastWorkspaceEvent("identity-changed", committedEpoch);
       } catch (err) {
         if (sessionEpochRef.current === startEpoch) {
           bundlePgpSigRef.current = prevSig;
         }
         throw err;
+      } finally {
+        if (!pqCommitted) {
+          await pqSession.discardLocalPqHandle(stagedRot.stagedHandle).catch(() => {});
+        }
+        await pqSession.discardPendingPqKey(stagedRot.pqKeysRef).catch(() => {});
       }
       if (sessionEpochRef.current !== startEpoch || !unlockedRef.current) return;
       const res = await endpointManagerRef.current?.pushBundleToAll();
@@ -3529,18 +3608,15 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         res && res.total > 0
           ? `；已向 ${res.pushed}/${res.total} 个在线房间同步新密钥束`
           : "；将在下次连接房间或发消息时自动同步";
-      toast(`封装钥已滚动（代次 #${rotated.gen ?? 1}），旧钥保留 14 天宽限期${syncNote}`, "success");
+      toast(`封装钥已滚动（代次 #${stagedRot.meta.gen ?? 1}），旧钥保留 14 天宽限期${syncNote}`, "success");
     });
-  }, [broadcastWorkspaceEvent, ensureMyBundlePgpSig, fetchGateStatus, lockInternal, toast, withIdentityLock]);
+  }, [broadcastWorkspaceEvent, ensureMyBundlePgpSig, fetchGateStatus, lockInternal, refreshMyBundle, toast, withIdentityLock]);
 
   const selfRevoke = useCallback(
     async (reason: string) => {
-      if (!identityRef.current || !pqRef.current) throw new Error("PQ 密钥未就绪");
+      if (!identityRef.current || !pqMetaRef.current || !pqSession.isPqUnlocked()) throw new Error("PQ 密钥未就绪");
       const myFpr = normalizeFpr(identityRef.current.fingerprint);
-      const rev = issueRevocation(
-        { keys: { edSk: unb64(pqRef.current.edSk), pqSk: unb64(pqRef.current.mldsaSk) }, issuerFpr: myFpr },
-        { subject: myFpr, reason },
-      );
+      const rev = await pqSession.signRevocationWithActive(myFpr, myFpr, reason);
       const revs = [...myRevocationsRef.current, rev];
       myRevocationsRef.current = revs;
       setMyRevocations(revs);
@@ -3548,6 +3624,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       const saved = await tauri.identitySave({ ...identityRef.current, revokedAt: Date.now() });
       identityRef.current = saved;
       setIdentity(saved);
+      await refreshMyBundle(null, { id: saved, revocations: revs });
 
       // 断连前先把含自吊销声明的最新 bundle 主动推送到全部在线房间节点（P1-14）
       const pub = await endpointManagerRef.current?.pushBundleToAll();
@@ -3558,7 +3635,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         toast("身份已在本地标记自吊销并锁定（当前无在线房间可实时广播，请通过其他可信渠道通知联系人）", "info");
       }
     },
-    [lock, toast],
+    [lock, refreshMyBundle, toast],
   );
 
   const revokeContact = useCallback(
@@ -3576,45 +3653,43 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       if (org.role === "admin" && targetSec.chain.role !== "member") {
         throw new Error("admin 仅能吊销 member 成员，不能吊销同级或上级");
       }
-      if (!pqRef.current || !identityRef.current) throw new Error("PQ 密钥未就绪");
-      const rev = issueRevocation(
-        {
-          keys: { edSk: unb64(pqRef.current.edSk), pqSk: unb64(pqRef.current.mldsaSk) },
-          issuerFpr: normalizeFpr(identityRef.current.fingerprint),
-        },
-        { subject: normalizeFpr(contact.fingerprint), reason },
+      if (!pqMetaRef.current || !identityRef.current || !pqSession.isPqUnlocked()) throw new Error("PQ 密钥未就绪");
+      const rev = await pqSession.signRevocationWithActive(
+        normalizeFpr(identityRef.current.fingerprint),
+        normalizeFpr(contact.fingerprint),
+        reason,
       );
       const revs = [...myRevocationsRef.current, rev];
       myRevocationsRef.current = revs;
       setMyRevocations(revs);
       await tauri.settingsSet("myRevocations", JSON.stringify(revs));
+      await refreshMyBundle(null, { revocations: revs });
       await endpointManagerRef.current?.pushBundleToAll();
       toast(`已吊销「${contact.name}」并写入吊销声明`, "success");
     },
-    [contactSecurity, myOrgInfo, toast],
+    [contactSecurity, myOrgInfo, refreshMyBundle, toast],
   );
 
   const createOrg = useCallback(
     async (name: string) => {
-      if (!identityRef.current || !pqRef.current) throw new Error("PQ 密钥未就绪");
+      if (!identityRef.current || !pqMetaRef.current || !pqSession.isPqUnlocked()) throw new Error("PQ 密钥未就绪");
       const myFpr = normalizeFpr(identityRef.current.fingerprint);
-      const cert = issueCert(
-        { keys: { edSk: unb64(pqRef.current.edSk), pqSk: unb64(pqRef.current.mldsaSk) }, issuerFpr: myFpr },
-        {
-          org: name.trim(),
-          subject: myFpr,
-          subjectPq: keyringIdentityAnchor(pqRef.current),
-          role: "root",
-          days: 3650,
-        },
-      );
+      const cert = await pqSession.signCertWithActive({
+        issuerFpr: myFpr,
+        org: name.trim(),
+        subject: myFpr,
+        subjectPq: pqMetaRef.current.pqAnchor,
+        role: "root",
+        days: 3650,
+      });
       const certs = [...myCertsRef.current, cert];
       myCertsRef.current = certs;
       setMyCerts(certs);
       await tauri.settingsSet("myCerts", JSON.stringify(certs));
+      await refreshMyBundle(null, { certs });
       toast(`组织「${name.trim()}」已建立，你是 root`, "success");
     },
-    [toast],
+    [refreshMyBundle, toast],
   );
 
   const issueCertTo = useCallback(
@@ -3630,44 +3705,41 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       if (org.role === "admin" && role !== "member") {
         throw new Error("admin 只能签发 member 角色证书");
       }
-      if (!pqRef.current || !identityRef.current) throw new Error("PQ 密钥未就绪");
-      const cert = issueCert(
-        {
-          keys: { edSk: unb64(pqRef.current.edSk), pqSk: unb64(pqRef.current.mldsaSk) },
-          issuerFpr: normalizeFpr(identityRef.current.fingerprint),
-        },
-        {
-          org: org.org!,
-          subject: normalizeFpr(contact.fingerprint),
-          subjectPq: pqIdentityAnchor(bundle),
-          role,
-          days: 365,
-        },
-      );
+      if (!pqMetaRef.current || !identityRef.current || !pqSession.isPqUnlocked()) throw new Error("PQ 密钥未就绪");
+      const cert = await pqSession.signCertWithActive({
+        issuerFpr: normalizeFpr(identityRef.current.fingerprint),
+        org: org.org!,
+        subject: normalizeFpr(contact.fingerprint),
+        subjectPq: pqIdentityAnchor(bundle),
+        role,
+        days: 365,
+      });
       const certs = [...myCertsRef.current, cert];
       myCertsRef.current = certs;
       setMyCerts(certs);
       await tauri.settingsSet("myCerts", JSON.stringify(certs));
+      await refreshMyBundle(null, { certs });
       toast(`已为「${contact.name}」签发 ${role} 证书（随下一条消息送达）`, "success");
     },
-    [myOrgInfo, toast],
+    [myOrgInfo, refreshMyBundle, toast],
   );
 
   // ---------- 完整加密身份备份导入/导出（P1-12） ----------
 
   const exportFullBackup = useCallback(async (backupPassphrase: string): Promise<string> => {
     const curId = identityRef.current;
-    const curPq = pqRef.current;
-    if (!curId || !curPq) throw new Error("请先解锁身份后再导出完整备份");
+    if (!curId || !pqMetaRef.current || !pqSession.isPqUnlocked()) throw new Error("请先解锁身份后再导出完整备份");
     if (!backupPassphrase || backupPassphrase.length < 6) {
       throw new Error("请为完整身份备份设置至少 6 位加密口令");
     }
-    // P0-05 & A02: 导出时以备份口令 B 重新加密内层 PGP 私钥并回读校验，原生端严格禁止空口令且仅返回已加密密文 Armor
+    // P0-05 & A02 & Phase 4: 导出时分别在 Rust 原生层以备份口令 B 重新加密内层 PGP 私钥与 PQ 密钥环，
+    // 绝不将明文 PGP 私钥或明文 PQ 私钥字段（edSk/mldsaSk/xSk）回传至 WebView JS
     const reEncryptedPrivateKey = await pgp.exportProtectedPrivateKey(
       curId.privateKey,
       curId.hasPassphrase ? sessionPassRef.current : "",
       backupPassphrase,
     );
+    const reEncryptedPqKeyring = await pqSession.exportProtectedKeyring(backupPassphrase);
 
     const payload = {
       v: 2,
@@ -3684,7 +3756,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         revokedAt: curId.revokedAt ?? null,
         createdAt: curId.createdAt,
       },
-      keyring: curPq,
+      keyringEnc: reEncryptedPqKeyring,
       certs: myCertsRef.current,
       revocations: myRevocationsRef.current,
       exportedAt: Date.now(),
@@ -3851,7 +3923,8 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
     roomEndpointsRef.current = next;
     setRoomEndpoints(next);
     // P1-05: 房间端点配置（含 secret 口令）落盘前使用本地数据密钥静态加密
-    await tauri.settingsSet("roomEndpoints", encryptLocalString(localDekRef.current, JSON.stringify(next), "endpoints"));
+    const enc = await pqSession.encryptLocalStringWithSession(null, JSON.stringify(next), "endpoints");
+    await tauri.settingsSet("roomEndpoints", enc);
   }, []);
 
   const handleRoomStateRef = useRef<(ep: RoomEndpoint, state: RoomStateEvent) => Promise<void>>(async () => {});
@@ -4065,7 +4138,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         if (sessionEpochRef.current !== startEpoch) throw new Error("会话已锁定，加入房间操作已中止");
         groupsRef.current = [...groupsRef.current.filter((x) => x.id !== savedGroup.id), savedGroup];
         setGroups(groupsRef.current);
-        const prevMsgs = (await tauri.messagesListByGroup(groupId)).map((m) => decryptMessageRow(m));
+        const prevMsgs = await decryptMessageRows(await tauri.messagesListByGroup(groupId));
         if (sessionEpochRef.current !== startEpoch) throw new Error("会话已锁定，加入房间操作已中止");
         setMessages((m) => ({ ...m, [groupId]: prevMsgs }));
       }
@@ -4084,7 +4157,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       toast(`正在连接${health.mode === "dm" ? "私聊" : "群聊"}房间「${displayName}」`, "success");
       return endpoint;
     },
-    [decryptMessageRow, demoMode, roomFetch, persistRoomEndpoints, getEndpointManager, toast],
+    [decryptMessageRows, demoMode, roomFetch, persistRoomEndpoints, getEndpointManager, toast],
   );
 
   const removeRoomEndpoint = useCallback(
@@ -4338,7 +4411,12 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
    * - 仅在 file_transfer_list 可信返回后才执行孤儿清理，读取失败或单条日志解密失败一律保留磁盘分片
    */
   const prepareUnlockedWorkspace = useCallback(
-    async (dek: Uint8Array, wsEpoch: string, startEpoch: number, assertNotCancelled?: () => void) => {
+    async (
+      pqHandle: pqSession.LocalPqHandle | null,
+      wsEpoch: string,
+      startEpoch: number,
+      assertNotCancelled?: () => void,
+    ) => {
       const ensureStillActive = () => {
         if (assertNotCancelled) {
           assertNotCancelled();
@@ -4374,18 +4452,22 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       const nextCompletedChunkKeys = new Set<string>();
       if (completedChunkKeysRaw) {
         try {
-          const plain = decryptLocalString(dek, completedChunkKeysRaw, "completed-chunks");
+          const plain = await pqSession.decryptLocalStringWithSession(pqHandle, completedChunkKeysRaw, "completed-chunks", {
+            allowLegacyPlaintext: true,
+          });
+          ensureStillActive();
           const arr = JSON.parse(plain);
           if (Array.isArray(arr)) {
             for (const x of arr) {
               if (typeof x === "string" && x) nextCompletedChunkKeys.add(x);
             }
           }
-        } catch {
+        } catch (err) {
+          if (err instanceof UnlockCancelledError) throw err;
           // 忽略损坏的已终验分片摘要索引
         }
       }
-      await hydrateSessionTokens(dek, ensureStillActive);
+      await hydrateSessionTokens(pqHandle, ensureStillActive);
       ensureStillActive();
 
       const nextSettings: AppSettings = {
@@ -4412,11 +4494,14 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       let migrationWarnings = 0;
 
       const loadRows = async (rows: Message[], convKey: string, listKey: string): Promise<Message[]> => {
+        const decryptedRows = await decryptMessageRows(rows, pqHandle);
+        ensureStillActive();
         const out: Message[] = [];
-        for (const rawRow of rows) {
+        for (let rowIdx = 0; rowIdx < rows.length; rowIdx++) {
           ensureStillActive();
+          const rawRow = rows[rowIdx];
           const wasPlain = !isLocalEncryptedString(rawRow.body);
-          const plainBody = wasPlain ? rawRow.body : decryptMessageRow(rawRow, dek).body;
+          const plainBody = wasPlain ? rawRow.body : decryptedRows[rowIdx].body;
           const att = parseAttachmentMessage(plainBody);
           const idxInList = out.length;
           let rowStatus = rawRow.status;
@@ -4441,7 +4526,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
           if (wasPlain) {
             ensureStillActive();
             try {
-              const encBody = encryptLocalString(dek, plainBody, "msg");
+              const encBody = await pqSession.encryptLocalStringWithSession(pqHandle, plainBody, "msg");
               ensureStillActive();
               await tauri.messageUpdateBody(rawRow.id, encBody, wsEpoch || undefined);
             } catch (err) {
@@ -4524,7 +4609,13 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
             ensureStillActive();
             migTotal = webChunkCount === 0 && info.size === 0 ? 1 : webChunkCount;
             if (webChunkCount === 0 && info.size === 0) {
-              const encEmpty = encryptLocalAttachmentChunk(dek, targetSid, 0, new Uint8Array(0), 1);
+              const encEmpty = await pqSession.encryptLocalAttachmentChunkWithSession(
+                pqHandle,
+                targetSid,
+                0,
+                new Uint8Array(0),
+                1,
+              );
               ensureStillActive();
               await tauri.attachmentPutChunk(targetSid, 0, bytesToBase64(encEmpty), wsEpoch || undefined);
             } else {
@@ -4533,7 +4624,13 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                 ensureStillActive();
                 hasher.update(stored);
                 plainTotal += stored.byteLength;
-                const encChunk = encryptLocalAttachmentChunk(dek, targetSid, idx, stored, migTotal);
+                const encChunk = await pqSession.encryptLocalAttachmentChunkWithSession(
+                  pqHandle,
+                  targetSid,
+                  idx,
+                  stored,
+                  migTotal,
+                );
                 ensureStillActive();
                 await tauri.attachmentPutChunk(targetSid, idx, bytesToBase64(encChunk), wsEpoch || undefined);
                 idx += 1;
@@ -4544,7 +4641,13 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
             const expectedMigTotal = info.size === 0 ? 1 : Math.ceil(info.size / FILE_CHUNK_SIZE);
             migTotal = expectedMigTotal;
             if (info.size === 0) {
-              const encEmpty = encryptLocalAttachmentChunk(dek, targetSid, 0, new Uint8Array(0), 1);
+              const encEmpty = await pqSession.encryptLocalAttachmentChunkWithSession(
+                pqHandle,
+                targetSid,
+                0,
+                new Uint8Array(0),
+                1,
+              );
               ensureStillActive();
               await tauri.attachmentPutChunk(targetSid, 0, bytesToBase64(encEmpty), wsEpoch || undefined);
             } else {
@@ -4581,7 +4684,13 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                 if (acc.byteLength === 0) break;
                 hasher.update(acc);
                 plainTotal += acc.byteLength;
-                const encChunk = encryptLocalAttachmentChunk(dek, targetSid, chunkIdx, acc, expectedMigTotal);
+                const encChunk = await pqSession.encryptLocalAttachmentChunkWithSession(
+                  pqHandle,
+                  targetSid,
+                  chunkIdx,
+                  acc,
+                  expectedMigTotal,
+                );
                 zeroizeBytes(acc);
                 ensureStillActive();
                 await tauri.attachmentPutChunk(targetSid, chunkIdx, bytesToBase64(encChunk), wsEpoch || undefined);
@@ -4610,7 +4719,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
           ensureStillActive();
           await tauri.attachmentAssemble(targetSid, migTotal, wsEpoch || undefined);
           ensureStillActive();
-          const readbackOk = await verifyAssembledFileIntegrity(targetSid, primaryAtt.size, digestHex, migTotal, dek);
+          const readbackOk = await verifyAssembledFileIntegrity(targetSid, primaryAtt.size, digestHex, migTotal, pqHandle);
           ensureStillActive();
           if (!readbackOk) {
             await tauri.attachmentDelete(targetSid, wsEpoch || undefined).catch(() => {});
@@ -4636,7 +4745,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
           for (const ref of refs) {
             ensureStillActive();
             const updatedBody = encodeAttachmentMessage({ ...ref.att, storageId: targetSid, sha256: digestHex });
-            const encUpdated = encryptLocalString(dek, updatedBody, "msg");
+            const encUpdated = await pqSession.encryptLocalStringWithSession(pqHandle, updatedBody, "msg");
             try {
               ensureStillActive();
               await tauri.messageUpdateBody(ref.row.id, encUpdated, wsEpoch || undefined);
@@ -4688,7 +4797,10 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       if (savedEndpointsRaw) {
         try {
           const epWasPlain = !isLocalEncryptedString(savedEndpointsRaw);
-          const plainEp = decryptLocalString(dek, savedEndpointsRaw, "endpoints");
+          const plainEp = await pqSession.decryptLocalStringWithSession(pqHandle, savedEndpointsRaw, "endpoints", {
+            allowLegacyPlaintext: true,
+          });
+          ensureStillActive();
           const parsed = JSON.parse(plainEp);
           if (Array.isArray(parsed)) {
             loadedEndpoints = parsed as RoomEndpoint[];
@@ -4762,7 +4874,13 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
             if (epWasPlain || endpointsMigrated) {
               ensureStillActive();
               try {
-                await tauri.settingsSet("roomEndpoints", encryptLocalString(dek, JSON.stringify(loadedEndpoints), "endpoints"));
+                const encEp = await pqSession.encryptLocalStringWithSession(
+                  pqHandle,
+                  JSON.stringify(loadedEndpoints),
+                  "endpoints",
+                );
+                ensureStillActive();
+                await tauri.settingsSet("roomEndpoints", encEp);
               } catch (err) {
                 if (err instanceof UnlockCancelledError) throw err;
                 migrationWarnings += 1;
@@ -4809,7 +4927,10 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
           // 无论能否解密，先加入保留清单防止误删暂存分片（NEW-P0-04）
           keepStorageIds.add(rec.storageId);
           try {
-            const plain = decryptLocalString(dek, rec.payload, "file-transfer");
+            const plain = await pqSession.decryptLocalStringWithSession(pqHandle, rec.payload, "file-transfer", {
+              allowLegacyPlaintext: true,
+            });
+            ensureStillActive();
             if (rec.status === "pending-ooo" && rec.storageId.startsWith("ooo_")) {
               const oooData = JSON.parse(plain) as {
                 oooKey?: string;
@@ -4856,6 +4977,12 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                     const ck = makeOooChunkKey(c);
                     const splitSid = `ooo_${oooData.oooKey}:${ck}`;
                     try {
+                      const encSplitPayload = await pqSession.encryptLocalStringWithSession(
+                        pqHandle,
+                        JSON.stringify({ oooKey: oooData.oooKey, chunk: c }),
+                        "file-transfer",
+                      );
+                      ensureStillActive();
                       await tauri.fileTransferUpsert(
                         {
                           storageId: splitSid,
@@ -4866,11 +4993,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                           groupId: rec.groupId,
                           status: "pending-ooo",
                           verified: false,
-                          payload: encryptLocalString(
-                            dek,
-                            JSON.stringify({ oooKey: oooData.oooKey, chunk: c }),
-                            "file-transfer",
-                          ),
+                          payload: encSplitPayload,
                           updatedAt: rec.updatedAt || Date.now(),
                         },
                         wsEpoch || undefined,
@@ -4989,14 +5112,13 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         migrationWarnings,
       };
     },
-    [decryptMessageRow, hydrateSessionTokens, verifyAssembledFileIntegrity],
+    [decryptMessageRows, hydrateSessionTokens, verifyAssembledFileIntegrity],
   );
 
   const commitPreparedWorkspace = useCallback(
     (
       prep: Awaited<ReturnType<typeof prepareUnlockedWorkspace>>,
       startEpoch: number,
-      dek: Uint8Array,
       writeToken: number | null,
     ) => {
       const wsEpoch = workspaceEpochRef.current;
@@ -5035,7 +5157,6 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       for (const sid of prep.readyToFinalize) {
         const st = prep.nextIncomingFiles.get(sid);
         if (st) {
-          const dekCopy = new Uint8Array(dek);
           void withFileSlotLock(sid, async () => {
             if (
               sessionEpochRef.current !== startEpoch ||
@@ -5046,10 +5167,8 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
             ) {
               return;
             }
-            await finalizeIncomingTransfer(st, startEpoch, wsEpoch, writeToken, dekCopy);
-          })
-            .catch(() => {})
-            .finally(() => zeroizeBytes(dekCopy));
+            await finalizeIncomingTransfer(st, startEpoch, wsEpoch, writeToken);
+          }).catch(() => {});
         }
       }
       if (prep.nextOooMap.size > 0) {
@@ -5078,13 +5197,12 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
   );
 
   const hydrateUnlockedWorkspace = useCallback(
-    async (dekOverride?: Uint8Array | null) => {
+    async (pqHandle: pqSession.LocalPqHandle | null = null) => {
       const startEpoch = sessionEpochRef.current;
       const writeToken = activeWriteTokenRef.current;
-      const dek = dekOverride ?? localDekRef.current;
-      if (!dek) throw new Error("本地数据密钥未就绪");
-      const prep = await prepareUnlockedWorkspace(dek, workspaceEpochRef.current, startEpoch);
-      commitPreparedWorkspace(prep, startEpoch, dek, writeToken);
+      if (!pqHandle && !pqSession.isPqUnlocked()) throw new Error("本地数据密钥未就绪");
+      const prep = await prepareUnlockedWorkspace(pqHandle, workspaceEpochRef.current, startEpoch);
+      commitPreparedWorkspace(prep, startEpoch, writeToken);
       return { savedRelayUrl: prep.savedRelayUrl, loadedEndpoints: prep.loadedEndpoints };
     },
     [commitPreparedWorkspace, prepareUnlockedWorkspace],
@@ -5217,10 +5335,11 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
 
         // 仅当旧身份未设口令时自动解锁并加载工作区；有口令时保持全屏门禁且零 PII / 零业务数据预加载
         if (gate.exists && !gate.hasPassphrase) {
-          let unlockedKr: PqKeyring;
-          let dek: Uint8Array | null = null;
           let decryptedPgp: pgp.LocalPgpKeyHandle | null = null;
+          let stagedPq: pqSession.LocalPqHandle | null = null;
+          let pendingPqToDiscard: string | null = null;
           let pgpCommitted = false;
+          let pqCommitted = false;
           try {
             const id = await tauri.identityGet();
             if (!alive || !id || id.hasPassphrase) {
@@ -5231,17 +5350,24 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
             let activeWsEpoch = gate.workspaceEpoch;
             decryptedPgp = await pgp.decryptPrivateKeyLocal(id.privateKey, "");
             if (id.pqKeys) {
-              unlockedKr = await unprotectKeyring(id.pqKeys, "");
+              stagedPq = await pqSession.stageUnprotectPqKeyring(id.pqKeys, "");
             } else {
-              unlockedKr = createKeyring();
-              const pqKeys = await protectKeyring(unlockedKr, "");
-              activeId = await tauri.identitySave({ ...id, pqKeys }, activeWsEpoch || undefined);
+              const createdPq = await pqSession.createProtectedKeyring("");
+              pendingPqToDiscard = createdPq.pqKeysRef;
+              activeId = await tauri.identitySave({ ...id, pqKeys: createdPq.pqKeysRef }, activeWsEpoch || undefined);
               const refreshedGate = await fetchGateStatus();
               activeWsEpoch = refreshedGate.workspaceEpoch;
+              stagedPq = await pqSession.stageUnprotectPqKeyring(createdPq.pqKeysRef, "");
             }
-            const sigRes = await ensureMyBundlePgpSig(activeId, unlockedKr, decryptedPgp);
-            dek = deriveLocalDek(unlockedKr);
-            const prep = await prepareUnlockedWorkspace(dek, activeWsEpoch, bootEpoch);
+            const sigRes = await ensureMyBundlePgpSig(activeId, stagedPq.meta, decryptedPgp);
+            const prep = await prepareUnlockedWorkspace(stagedPq, activeWsEpoch, bootEpoch);
+            const preBundle = await refreshMyBundle(stagedPq, {
+              id: activeId,
+              meta: stagedPq.meta,
+              certs: prep.loadedCerts,
+              revocations: prep.loadedRevs,
+              pgpSig: sigRes,
+            });
             const latestGate = await fetchGateStatus();
             // 最终同步门禁检查：所有 await 结束后一次性提交状态（NEW-P0-03）
             if (
@@ -5251,28 +5377,28 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
               latestGate.hasPassphrase ||
               (activeWsEpoch && latestGate.workspaceEpoch !== activeWsEpoch)
             ) {
-              zeroizeBytes(dek);
               return;
             }
             await pgp.commitUnlockedPrivateKey(decryptedPgp);
             pgpCommitted = true;
+            const committedMeta = await pqSession.commitUnlockedPqKeyring(stagedPq);
+            pqCommitted = true;
             if (!alive || sessionEpochRef.current !== bootEpoch) {
               pgp.lockIdentity();
-              zeroizeBytes(dek);
               return;
             }
             bundlePgpSigRef.current = sigRes;
             workspaceEpochRef.current = latestGate.workspaceEpoch;
             setGateStatus(latestGate);
-            pqRef.current = unlockedKr;
-            localDekRef.current = dek;
+            pqMetaRef.current = committedMeta;
+            myBundleRef.current = preBundle;
             sessionPassRef.current = "";
             identityRef.current = activeId;
             setIdentity(activeId);
             const writeToken = activateWriteSession();
             unlockedRef.current = true;
             setUnlocked(true);
-            commitPreparedWorkspace(prep, bootEpoch, dek, writeToken);
+            commitPreparedWorkspace(prep, bootEpoch, writeToken);
             if (!demoMode && prep.savedRelayUrl) {
               const t = setTimeout(() => {
                 if (alive && sessionEpochRef.current === bootEpoch) connectRelay(prep.savedRelayUrl);
@@ -5287,9 +5413,8 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
             }
           } catch (unlockErr) {
             pgp.lockIdentity();
-            zeroizeBytes(dek);
-            localDekRef.current = null;
-            pqRef.current = null;
+            pqMetaRef.current = null;
+            myBundleRef.current = null;
             bundlePgpSigRef.current = null;
             sessionPassRef.current = "";
             identityRef.current = null;
@@ -5298,6 +5423,12 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
           } finally {
             if (!pgpCommitted && decryptedPgp) {
               await pgp.discardLocalPrivateKey(decryptedPgp).catch(() => {});
+            }
+            if (!pqCommitted && stagedPq) {
+              await pqSession.discardLocalPqHandle(stagedPq).catch(() => {});
+            }
+            if (pendingPqToDiscard) {
+              await pqSession.discardPendingPqKey(pendingPqToDiscard).catch(() => {});
             }
           }
         }
@@ -5401,12 +5532,24 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
           hasPassphrase: !!opts.passphrase,
           createdAt: Date.now(),
         };
-        const keyring = createKeyring();
-        const pqKeys = await protectKeyring(keyring, opts.passphrase);
-        const decrypted = await pgp.decryptPrivateKeyLocal(id.privateKey, opts.passphrase);
+        let decrypted: pgp.LocalPgpKeyHandle | null = null;
+        let stagedPq: pqSession.LocalPqHandle | null = null;
+        let pendingPqRef: string | null = null;
         let pgpCommitted = false;
+        let pqCommitted = false;
         try {
-          const sigRes = await ensureMyBundlePgpSig(id, keyring, decrypted);
+          const createdPq = await pqSession.createProtectedKeyring(opts.passphrase);
+          pendingPqRef = createdPq.pqKeysRef;
+          decrypted = await pgp.decryptPrivateKeyLocal(id.privateKey, opts.passphrase);
+          stagedPq = await pqSession.stageUnprotectPqKeyring(createdPq.pqKeysRef, opts.passphrase);
+          const sigRes = await ensureMyBundlePgpSig(id, createdPq.meta, decrypted);
+          const preBundle = await refreshMyBundle(stagedPq, {
+            id,
+            meta: createdPq.meta,
+            certs: [],
+            revocations: [],
+            pgpSig: sigRes,
+          });
           // P0-01: 预生成独立主口令校验证明（与 OpenPGP 私钥包解耦）
           const primaryVerifier = opts.passphrase ? await createPrimaryPassphraseVerifier(opts.passphrase) : "";
           const wipeVerifier =
@@ -5418,7 +5561,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
           let saved: Identity;
           let nextEpoch = "";
           try {
-            const res = await tauri.identityCreateIfEmpty({ ...id, pqKeys });
+            const res = await tauri.identityCreateIfEmpty({ ...id, pqKeys: createdPq.pqKeysRef });
             saved = res.identity;
             nextEpoch = res.workspaceEpoch;
           } catch (err) {
@@ -5426,7 +5569,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
             if (/unknown|unsupported|未实现|未知/i.test(msg)) {
               const existing = await tauri.identityGet();
               if (existing) throw new Error("本机已存在身份，已阻止覆盖");
-              saved = await tauri.identitySave({ ...id, pqKeys });
+              saved = await tauri.identitySave({ ...id, pqKeys: createdPq.pqKeysRef });
             } else {
               throw err;
             }
@@ -5477,6 +5620,8 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
 
           await pgp.commitUnlockedPrivateKey(decrypted);
           pgpCommitted = true;
+          const committedMeta = await pqSession.commitUnlockedPqKeyring(stagedPq);
+          pqCommitted = true;
           if (sessionEpochRef.current !== startEpoch) {
             pgp.lockIdentity();
             throw new Error("创建身份期间会话已锁定，操作已中止");
@@ -5494,9 +5639,8 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
           bundlePgpSigRef.current = sigRes;
           sessionEpochRef.current += 1;
           workspaceEpochRef.current = latestGate.workspaceEpoch || nextEpoch;
-          zeroizeBytes(localDekRef.current);
-          localDekRef.current = deriveLocalDek(keyring);
-          pqRef.current = keyring;
+          pqMetaRef.current = committedMeta;
+          myBundleRef.current = preBundle;
           sessionPassRef.current = opts.passphrase;
           identityRef.current = saved;
           setIdentity(saved);
@@ -5509,14 +5653,20 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
           if (!demoMode && roomEndpointsRef.current.length > 0) connectSavedRoomEndpoints();
           toast("身份已创建（含双向绑定抗量子密钥）", "success");
         } finally {
-          if (!pgpCommitted) {
+          if (!pgpCommitted && decrypted) {
             await pgp.discardLocalPrivateKey(decrypted).catch(() => {});
+          }
+          if (!pqCommitted && stagedPq) {
+            await pqSession.discardLocalPqHandle(stagedPq).catch(() => {});
+          }
+          if (pendingPqRef) {
+            await pqSession.discardPendingPqKey(pendingPqRef).catch(() => {});
           }
           await pgp.discardPendingPrivateKey(gen.privateKey).catch(() => {});
         }
       });
     },
-    [activateWriteSession, broadcastWorkspaceEvent, connectRelay, connectSavedRoomEndpoints, demoMode, ensureMyBundlePgpSig, fetchGateStatus, toast, withIdentityLock],
+    [activateWriteSession, broadcastWorkspaceEvent, connectRelay, connectSavedRoomEndpoints, demoMode, ensureMyBundlePgpSig, fetchGateStatus, refreshMyBundle, toast, withIdentityLock],
   );
 
   const importFullBackup = useCallback(
@@ -5579,7 +5729,8 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
           v?: number;
           kind?: string;
           identity?: Omit<Identity, "pqKeys">;
-          keyring?: PqKeyring;
+          keyring?: unknown;
+          keyringEnc?: string;
           certs?: Cert[];
           revocations?: Revocation[];
         };
@@ -5608,7 +5759,17 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         if (!payload?.identity?.privateKey) {
           throw new Error("备份内容不完整（缺少 PGP 私钥）");
         }
-        const validKeyring = validatePqKeyringStructure(payload.keyring);
+        let pqSourceRef: string;
+        let pqOldPass: string;
+        if (typeof payload.keyringEnc === "string" && payload.keyringEnc.length > 0) {
+          pqSourceRef = payload.keyringEnc;
+          pqOldPass = backupPassphrase;
+        } else if (payload.keyring && typeof payload.keyring === "object" && !Array.isArray(payload.keyring)) {
+          pqSourceRef = JSON.stringify(payload.keyring);
+          pqOldPass = "";
+        } else {
+          throw new Error("备份内容不完整（缺少抗量子密钥环）");
+        }
 
         // P0-05: 优先用备份口令解锁内层 PGP 私钥；若为旧版 v1 独立口令备份且提供了原私钥口令，则无缝兼容恢复
         let rawKey: pgp.ImportedIdentity;
@@ -5629,38 +5790,53 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
           payload.identity.fingerprint &&
           normalizeFpr(payload.identity.fingerprint) !== normalizeFpr(rawKey.fingerprint)
         ) {
+          await pgp.discardPendingPrivateKey(rawKey.privateKey).catch(() => {});
           throw new Error("备份内 PGP 私钥指纹与记录不一致，已拒绝恢复");
         }
 
-        const finalPrivate = await pgp.changePassphrase(
-          rawKey.privateKey,
-          rawKey.hasPassphrase ? innerDecryptPass : "",
-          backupPassphrase,
-        );
-        const pqKeys = await protectKeyring(validKeyring, backupPassphrase);
-        const restored: Identity = {
-          name: payload.identity.name || rawKey.name || "我的身份",
-          email: payload.identity.email || rawKey.email,
-          publicKey: rawKey.publicKey,
-          privateKey: finalPrivate,
-          fingerprint: normalizeFpr(rawKey.fingerprint),
-          curve: payload.identity.curve || "curve25519",
-          hasPassphrase: true,
-          pqKeys,
-          revokedAt: payload.identity.revokedAt ?? null,
-          createdAt: payload.identity.createdAt ?? Date.now(),
-        };
-        // P0-05 & P1-02: 全程使用局部私钥完成解密与交叉签名，绝不提前解锁全局 PGP；随后强制单事务原子落库（移除非原子分写回退）
-        const decrypted = await pgp.decryptPrivateKeyLocal(restored.privateKey, backupPassphrase);
+        let finalPrivate: string | null = null;
+        let pendingPqRef: string | null = null;
+        let decrypted: pgp.LocalPgpKeyHandle | null = null;
+        let stagedPq: pqSession.LocalPqHandle | null = null;
         let pgpCommitted = false;
+        let pqCommitted = false;
         try {
-          const sigRes = await ensureMyBundlePgpSig(restored, validKeyring, decrypted);
+          finalPrivate = await pgp.changePassphrase(
+            rawKey.privateKey,
+            rawKey.hasPassphrase ? innerDecryptPass : "",
+            backupPassphrase,
+          );
+          const pqReprot = await pqSession.reprotectPqKeyring(pqSourceRef, pqOldPass, backupPassphrase);
+          pendingPqRef = pqReprot.pqKeysRef;
+          const restored: Identity = {
+            name: payload.identity.name || rawKey.name || "我的身份",
+            email: payload.identity.email || rawKey.email,
+            publicKey: rawKey.publicKey,
+            privateKey: finalPrivate,
+            fingerprint: normalizeFpr(rawKey.fingerprint),
+            curve: payload.identity.curve || "curve25519",
+            hasPassphrase: true,
+            pqKeys: pqReprot.pqKeysRef,
+            revokedAt: payload.identity.revokedAt ?? null,
+            createdAt: payload.identity.createdAt ?? Date.now(),
+          };
+          // P0-05 & P1-02: 全程使用局部句柄完成解密与交叉签名，绝不提前解锁全局 PGP/PQ；随后强制单事务原子落库
+          decrypted = await pgp.decryptPrivateKeyLocal(restored.privateKey, backupPassphrase);
+          stagedPq = await pqSession.stageUnprotectPqKeyring(pqReprot.pqKeysRef, backupPassphrase);
+          const sigRes = await ensureMyBundlePgpSig(restored, pqReprot.meta, decrypted);
+          const certs = Array.isArray(payload.certs) ? payload.certs : [];
+          const revs = Array.isArray(payload.revocations) ? payload.revocations : [];
+          const preBundle = await refreshMyBundle(stagedPq, {
+            id: restored,
+            meta: pqReprot.meta,
+            certs,
+            revocations: revs,
+            pgpSig: sigRes,
+          });
           const primaryVerifier = await createPrimaryPassphraseVerifier(backupPassphrase);
           if (sessionEpochRef.current !== startEpoch) {
             throw new Error("恢复备份期间会话已被锁定，操作已中止");
           }
-          const certs = Array.isArray(payload.certs) ? payload.certs : [];
-          const revs = Array.isArray(payload.revocations) ? payload.revocations : [];
           const settingsEntries = [
             { key: "myCerts", value: JSON.stringify(certs) },
             { key: "myRevocations", value: JSON.stringify(revs) },
@@ -5682,9 +5858,11 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
             setGateStatus(latestGate);
             throw new Error("恢复备份期间会话已锁定或身份状态已变更，操作已中止");
           }
-          // 原子持久化全部完成后一次性提交全局解锁态（绝无半提交或未清理 PGP 泄漏）
+          // 原子持久化全部完成后一次性提交全局解锁态（绝无半提交或未清理 PGP/PQ 泄漏）
           await pgp.commitUnlockedPrivateKey(decrypted);
           pgpCommitted = true;
+          const committedMeta = await pqSession.commitUnlockedPqKeyring(stagedPq);
+          pqCommitted = true;
           if (sessionEpochRef.current !== startEpoch) {
             pgp.lockIdentity();
             throw new Error("恢复备份期间会话已锁定，操作已中止");
@@ -5696,9 +5874,8 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
           setMyRevocations(revs);
           sessionEpochRef.current += 1;
           workspaceEpochRef.current = latestGate.workspaceEpoch || nextEpoch;
-          zeroizeBytes(localDekRef.current);
-          localDekRef.current = deriveLocalDek(validKeyring);
-          pqRef.current = validKeyring;
+          pqMetaRef.current = committedMeta;
+          myBundleRef.current = preBundle;
           sessionPassRef.current = backupPassphrase;
           identityRef.current = saved;
           setIdentity(saved);
@@ -5711,11 +5888,19 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
           if (!demoMode && roomEndpointsRef.current.length > 0) connectSavedRoomEndpoints();
           toast("完整身份备份已恢复（PGP + 抗量子身份锚 + 证书链）", "success");
         } finally {
-          if (!pgpCommitted) {
+          if (!pgpCommitted && decrypted) {
             await pgp.discardLocalPrivateKey(decrypted).catch(() => {});
           }
+          if (!pqCommitted && stagedPq) {
+            await pqSession.discardLocalPqHandle(stagedPq).catch(() => {});
+          }
+          if (pendingPqRef) {
+            await pqSession.discardPendingPqKey(pendingPqRef).catch(() => {});
+          }
           await pgp.discardPendingPrivateKey(rawKey.privateKey).catch(() => {});
-          await pgp.discardPendingPrivateKey(finalPrivate).catch(() => {});
+          if (finalPrivate) {
+            await pgp.discardPendingPrivateKey(finalPrivate).catch(() => {});
+          }
         }
       });
     },
@@ -5727,6 +5912,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       demoMode,
       ensureMyBundlePgpSig,
       fetchGateStatus,
+      refreshMyBundle,
       toast,
       withIdentityLock,
     ],
@@ -5773,13 +5959,25 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
           hasPassphrase: finalHasPassphrase,
           createdAt: Date.now(),
         };
-        const keyring = createKeyring();
         const effectivePass = finalHasPassphrase ? targetLocalPass : "";
-        const pqKeys = await protectKeyring(keyring, effectivePass);
-        const decrypted = await pgp.decryptPrivateKeyLocal(id.privateKey, effectivePass);
+        let decrypted: pgp.LocalPgpKeyHandle | null = null;
+        let stagedPq: pqSession.LocalPqHandle | null = null;
+        let pendingPqRef: string | null = null;
         let pgpCommitted = false;
+        let pqCommitted = false;
         try {
-          const sigRes = await ensureMyBundlePgpSig(id, keyring, decrypted);
+          const createdPq = await pqSession.createProtectedKeyring(effectivePass);
+          pendingPqRef = createdPq.pqKeysRef;
+          decrypted = await pgp.decryptPrivateKeyLocal(id.privateKey, effectivePass);
+          stagedPq = await pqSession.stageUnprotectPqKeyring(createdPq.pqKeysRef, effectivePass);
+          const sigRes = await ensureMyBundlePgpSig(id, createdPq.meta, decrypted);
+          const preBundle = await refreshMyBundle(stagedPq, {
+            id,
+            meta: createdPq.meta,
+            certs: [],
+            revocations: [],
+            pgpSig: sigRes,
+          });
           const primaryVerifier = effectivePass ? await createPrimaryPassphraseVerifier(effectivePass) : "";
           if (sessionEpochRef.current !== startEpoch) {
             throw new Error("导入身份期间会话已被锁定，操作已中止");
@@ -5787,13 +5985,13 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
           let saved: Identity;
           let nextEpoch = "";
           try {
-            const res = await tauri.identityCreateIfEmpty({ ...id, pqKeys });
+            const res = await tauri.identityCreateIfEmpty({ ...id, pqKeys: createdPq.pqKeysRef });
             saved = res.identity;
             nextEpoch = res.workspaceEpoch;
           } catch (err) {
             const msg = err instanceof Error ? err.message : String(err);
             if (/unknown|unsupported|未实现|未知/i.test(msg)) {
-              saved = await tauri.identitySave({ ...id, pqKeys });
+              saved = await tauri.identitySave({ ...id, pqKeys: createdPq.pqKeysRef });
             } else {
               throw err;
             }
@@ -5836,6 +6034,8 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
 
           await pgp.commitUnlockedPrivateKey(decrypted);
           pgpCommitted = true;
+          const committedMeta = await pqSession.commitUnlockedPqKeyring(stagedPq);
+          pqCommitted = true;
           if (sessionEpochRef.current !== startEpoch) {
             pgp.lockIdentity();
             throw new Error("导入身份期间会话已锁定，操作已中止");
@@ -5843,9 +6043,8 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
           bundlePgpSigRef.current = sigRes;
           sessionEpochRef.current += 1;
           workspaceEpochRef.current = latestGate.workspaceEpoch || nextEpoch;
-          zeroizeBytes(localDekRef.current);
-          localDekRef.current = deriveLocalDek(keyring);
-          pqRef.current = keyring;
+          pqMetaRef.current = committedMeta;
+          myBundleRef.current = preBundle;
           sessionPassRef.current = effectivePass;
           identityRef.current = saved;
           setIdentity(saved);
@@ -5858,8 +6057,14 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
           if (!demoMode && roomEndpointsRef.current.length > 0) connectSavedRoomEndpoints();
           toast("身份已导入（已生成双向绑定抗量子密钥）", "success");
         } finally {
-          if (!pgpCommitted) {
+          if (!pgpCommitted && decrypted) {
             await pgp.discardLocalPrivateKey(decrypted).catch(() => {});
+          }
+          if (!pqCommitted && stagedPq) {
+            await pqSession.discardLocalPqHandle(stagedPq).catch(() => {});
+          }
+          if (pendingPqRef) {
+            await pqSession.discardPendingPqKey(pendingPqRef).catch(() => {});
           }
           await pgp.discardPendingPrivateKey(imp.privateKey).catch(() => {});
           if (finalPrivateKey !== imp.privateKey) {
@@ -5877,6 +6082,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       ensureMyBundlePgpSig,
       fetchGateStatus,
       importFullBackup,
+      refreshMyBundle,
       toast,
       withIdentityLock,
     ],
@@ -5967,14 +6173,16 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         curve: "curve25519",
       });
       let decryptedOwner: pgp.LocalPgpKeyHandle | null = null;
+      let stagedPq: pqSession.LocalPqHandle | null = null;
+      let pendingPqRef: string | null = null;
       let ownerCommitted = false;
-      let dek: Uint8Array | null = null;
+      let pqCommitted = false;
       const peerHandlesToCleanup: string[] = [];
       try {
         assertResetNotCancelled();
         const now = Date.now();
-        const keyring = createKeyring();
-        const pqKeys = await protectKeyring(keyring, effectivePass);
+        const createdPq = await pqSession.createProtectedKeyring(effectivePass);
+        pendingPqRef = createdPq.pqKeysRef;
         assertResetNotCancelled();
         const resetIdentity: Identity = {
           name: seed.ownerName,
@@ -5984,16 +6192,17 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
           fingerprint: normalizeFpr(gen.fingerprint),
           curve: "curve25519",
           hasPassphrase: true,
-          pqKeys,
+          pqKeys: createdPq.pqKeysRef,
           createdAt: now - 14 * 24 * 3600_000,
         };
         decryptedOwner = await pgp.decryptPrivateKeyLocal(resetIdentity.privateKey, effectivePass);
         assertResetNotCancelled();
-        const sigRes = await ensureMyBundlePgpSig(resetIdentity, keyring, decryptedOwner);
+        stagedPq = await pqSession.stageUnprotectPqKeyring(createdPq.pqKeysRef, effectivePass);
+        assertResetNotCancelled();
+        const sigRes = await ensureMyBundlePgpSig(resetIdentity, createdPq.meta, decryptedOwner);
         assertResetNotCancelled();
         const primaryVerifier = await createPrimaryPassphraseVerifier(effectivePass);
         assertResetNotCancelled();
-        dek = deriveLocalDek(keyring);
 
         // R2-P1-01 & A02 & A12: 先在内存中完成全部模板联系人密钥生成与消息加密（零提前落盘），
         // 每次 await 后复核取消代次，全部就绪后再通过单事务 commitReplacementWorkspaceAtomic 一次性原子落盘！
@@ -6039,9 +6248,11 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                     );
               assertResetNotCancelled();
               const blocks = splitMessage(ct, { chunkSize: DEFAULT_SETTINGS.blockSize, msgId }).map((b) => b.text);
+              const encBody = await encryptMessageBody(m.body, stagedPq);
+              assertResetNotCancelled();
               preparedMessages.push({
                 direction: m.direction,
-                body: encryptMessageBody(m.body, dek),
+                body: encBody,
                 msgId,
                 blocks,
                 signatureOk: true,
@@ -6076,7 +6287,15 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         assertResetNotCancelled();
         const gate = await fetchGateStatus();
         assertResetNotCancelled();
-        const prep = await prepareUnlockedWorkspace(dek, gate.workspaceEpoch, postLockEpoch, assertResetNotCancelled);
+        const prep = await prepareUnlockedWorkspace(stagedPq, gate.workspaceEpoch, postLockEpoch, assertResetNotCancelled);
+        assertResetNotCancelled();
+        const preBundle = await refreshMyBundle(stagedPq, {
+          id: savedIdentity,
+          meta: createdPq.meta,
+          certs: prep.loadedCerts,
+          revocations: prep.loadedRevs,
+          pgpSig: sigRes,
+        });
         assertResetNotCancelled();
         const latestGate = await fetchGateStatus();
         // NEW-P0-03: 末次异步持久化完成后统一复核会话代次与持久门禁
@@ -6092,17 +6311,16 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         }
         await pgp.commitUnlockedPrivateKey(decryptedOwner);
         ownerCommitted = true;
+        const committedMeta = await pqSession.commitUnlockedPqKeyring(stagedPq);
+        pqCommitted = true;
         if (sessionEpochRef.current !== postLockEpoch) {
           pgp.lockIdentity();
           return;
         }
         bundlePgpSigRef.current = sigRes;
-        zeroizeBytes(localDekRef.current);
-        localDekRef.current = dek;
-        const activeDek = dek;
-        dek = null;
         workspaceEpochRef.current = latestGate.workspaceEpoch;
-        pqRef.current = keyring;
+        pqMetaRef.current = committedMeta;
+        myBundleRef.current = preBundle;
         sessionPassRef.current = effectivePass;
         identityRef.current = savedIdentity;
         setIdentity(savedIdentity);
@@ -6110,14 +6328,17 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         const writeToken = activateWriteSession();
         unlockedRef.current = true;
         setUnlocked(true);
-        commitPreparedWorkspace(prep, postLockEpoch, activeDek, writeToken);
+        commitPreparedWorkspace(prep, postLockEpoch, writeToken);
         broadcastWorkspaceEvent("identity-changed", latestGate.workspaceEpoch);
       } finally {
-        if (dek) {
-          zeroizeBytes(dek);
-        }
         if (!ownerCommitted && decryptedOwner) {
           await pgp.discardLocalPrivateKey(decryptedOwner).catch(() => {});
+        }
+        if (!pqCommitted && stagedPq) {
+          await pqSession.discardLocalPqHandle(stagedPq).catch(() => {});
+        }
+        if (pendingPqRef) {
+          await pqSession.discardPendingPqKey(pendingPqRef).catch(() => {});
         }
         await pgp.discardPendingPrivateKey(gen.privateKey).catch(() => {});
         for (const h of peerHandlesToCleanup) {
@@ -6134,6 +6355,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       fetchGateStatus,
       lockInternal,
       prepareUnlockedWorkspace,
+      refreshMyBundle,
     ],
   );
 
@@ -6202,7 +6424,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                   primaryUncertainOrCorrupted = true;
                 } else if (current.pqKeys) {
                   try {
-                    await unprotectKeyring(current.pqKeys, passphrase);
+                    await pqSession.verifyPqPassphraseLocal(current.pqKeys, passphrase);
                     assertUnlockNotCancelled();
                     alsoValidPrimary = true;
                     primaryUncertainOrCorrupted = false;
@@ -6255,7 +6477,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
             let pqCorrupted = false;
             if (!provedByPrimary && current.pqKeys) {
               try {
-                await unprotectKeyring(current.pqKeys, passphrase);
+                await pqSession.verifyPqPassphraseLocal(current.pqKeys, passphrase);
                 assertUnlockNotCancelled();
                 provedByPq = true;
               } catch (pqErr) {
@@ -6330,27 +6552,37 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         }
 
         // 3. 第二阶段：PGP 主口令已通过。全部准备工作在局部对象完成，每次 await 后与任何持久化写入前均复核会话代次（NEW-P0-03, P0-01, P0-08, P1-02, NEW-P2-01, R3-P2-01）
-        let nextKeyring: PqKeyring;
         let activeId = current;
         let expectedWsEpoch = gate.workspaceEpoch;
-        let dek: Uint8Array | null = null;
+        let stagedPq: pqSession.LocalPqHandle | null = null;
+        let pendingPqRef: string | null = null;
         let pgpCommitted = false;
+        let pqCommitted = false;
         try {
           assertUnlockNotCancelled();
           if (current.pqKeys) {
-            nextKeyring = await unprotectKeyring(current.pqKeys, passphrase);
+            stagedPq = await pqSession.stageUnprotectPqKeyring(current.pqKeys, passphrase);
           } else {
-            nextKeyring = createKeyring();
-            const pqKeys = await protectKeyring(nextKeyring, passphrase);
+            const createdPq = await pqSession.createProtectedKeyring(passphrase);
+            pendingPqRef = createdPq.pqKeysRef;
             assertUnlockNotCancelled();
-            activeId = await tauri.identitySave({ ...current, pqKeys }, expectedWsEpoch || undefined);
+            activeId = await tauri.identitySave({ ...current, pqKeys: createdPq.pqKeysRef }, expectedWsEpoch || undefined);
             expectedWsEpoch = (await fetchGateStatus()).workspaceEpoch;
+            assertUnlockNotCancelled();
+            stagedPq = await pqSession.stageUnprotectPqKeyring(createdPq.pqKeysRef, passphrase);
           }
           assertUnlockNotCancelled();
-          dek = deriveLocalDek(nextKeyring);
-          const sigRes = await ensureMyBundlePgpSig(activeId, nextKeyring, decryptedPgp);
+          const sigRes = await ensureMyBundlePgpSig(activeId, stagedPq.meta, decryptedPgp);
           assertUnlockNotCancelled();
-          const prep = await prepareUnlockedWorkspace(dek, expectedWsEpoch, startEpoch, assertUnlockNotCancelled);
+          const prep = await prepareUnlockedWorkspace(stagedPq, expectedWsEpoch, startEpoch, assertUnlockNotCancelled);
+          assertUnlockNotCancelled();
+          const preBundle = await refreshMyBundle(stagedPq, {
+            id: activeId,
+            meta: stagedPq.meta,
+            certs: prep.loadedCerts,
+            revocations: prep.loadedRevs,
+            pgpSig: sigRes,
+          });
           assertUnlockNotCancelled();
 
           // P0-08: 原子重置失败计数并同步推进工作区代次（使同代次挂起的旧抹除决定立即失效，跨窗口变更直接中止解锁）
@@ -6421,9 +6653,11 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
             throw new Error("解锁过程中会话已被锁定或身份代次已变更，操作已中止");
           }
 
-          // 提交 Rust/内存解锁私钥句柄并在 await 返回后再次复核会话代次
+          // 提交 Rust/内存解锁私钥句柄与 PQ 会话并在 await 返回后再次复核会话代次
           await pgp.commitUnlockedPrivateKey(decryptedPgp);
           pgpCommitted = true;
+          const committedMeta = await pqSession.commitUnlockedPqKeyring(stagedPq);
+          pqCommitted = true;
           if (sessionEpochRef.current !== startEpoch) {
             pgp.lockIdentity();
             throw new UnlockCancelledError("解锁过程中会话已被锁定，操作已中止");
@@ -6439,16 +6673,15 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
           wipeProtectionRef.current = resetProt;
           setWipeProtection(resetProt);
 
-          zeroizeBytes(localDekRef.current);
-          localDekRef.current = dek;
-          pqRef.current = nextKeyring;
+          pqMetaRef.current = committedMeta;
+          myBundleRef.current = preBundle;
           sessionPassRef.current = passphrase;
           identityRef.current = activeId;
           setIdentity(activeId);
           const writeToken = activateWriteSession();
           unlockedRef.current = true;
           setUnlocked(true);
-          commitPreparedWorkspace(prep, startEpoch, dek, writeToken);
+          commitPreparedWorkspace(prep, startEpoch, writeToken);
 
           if (clearCollidingWipeVerifier) {
             toast("检测到历史备用抹除口令与主口令冲突，已安全清除冲突配置并正常解锁", "info");
@@ -6458,13 +6691,12 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
           if (!demoMode && prep.savedRelayUrl) connectRelay(prep.savedRelayUrl);
           if (!demoMode && prep.loadedEndpoints.length > 0) connectSavedRoomEndpoints(prep.loadedEndpoints);
         } catch (postErr) {
-          zeroizeBytes(dek);
           if (sessionEpochRef.current === startEpoch) {
             endActiveWriteSession(activeWriteTokenRef.current);
             activeWriteTokenRef.current = null;
             pgp.lockIdentity();
-            localDekRef.current = null;
-            pqRef.current = null;
+            pqMetaRef.current = null;
+            myBundleRef.current = null;
             bundlePgpSigRef.current = null;
             sessionPassRef.current = "";
             identityRef.current = null;
@@ -6478,6 +6710,12 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         } finally {
           if (!pgpCommitted) {
             await pgp.discardLocalPrivateKey(decryptedPgp).catch(() => {});
+          }
+          if (!pqCommitted && stagedPq) {
+            await pqSession.discardLocalPqHandle(stagedPq).catch(() => {});
+          }
+          if (pendingPqRef) {
+            await pqSession.discardPendingPqKey(pendingPqRef).catch(() => {});
           }
         }
       });
@@ -6493,6 +6731,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       fetchGateStatus,
       lockInternal,
       prepareUnlockedWorkspace,
+      refreshMyBundle,
       toast,
       withIdentityLock,
     ],
@@ -6502,7 +6741,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
     async (oldPass: string, newPass: string) => {
       return withIdentityLock(async () => {
         const startEpoch = sessionEpochRef.current;
-        const snapPq = pqRef.current;
+        const snapMeta = pqMetaRef.current;
         const snapWorkspaceEpoch = workspaceEpochRef.current;
         if (newPass && newPass.length < 6) {
           throw new Error("新访问口令至少需要 6 位字符");
@@ -6513,7 +6752,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
           tauri.settingsGet(WIPE_VERIFIER_KEY),
         ]);
         if (!current) throw new Error("身份不存在或已被清理");
-        if (current.pqKeys && !snapPq) {
+        if (current.pqKeys && !snapMeta) {
           throw new Error("会话已锁定或抗量子密钥未就绪，已拒绝修改口令以防丢失身份锚");
         }
         if (newPass && freshWipeRaw && (await verifyWipePassphrase(newPass, freshWipeRaw))) {
@@ -6524,8 +6763,14 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         const armored = await pgp.changePassphrase(current.privateKey, oldPass, newPass);
         const newDecrypted = await pgp.decryptPrivateKeyLocal(armored, newPass);
         let newCommitted = false;
+        let pendingPqRef: string | null = null;
         try {
-          const pqKeys = snapPq ? await protectKeyring(snapPq, newPass) : current.pqKeys ?? null;
+          let pqKeys: string | null = current.pqKeys ?? null;
+          if (current.pqKeys) {
+            const reprot = await pqSession.reprotectPqKeyring(current.pqKeys, oldPass, newPass);
+            pqKeys = reprot.pqKeysRef;
+            pendingPqRef = reprot.pqKeysRef;
+          }
           const nextPrimaryVerifier = newPass ? await createPrimaryPassphraseVerifier(newPass) : "";
 
           // 写库前最后复查会话代次与数据库备用口令（P0-02, P0-03）
@@ -6654,6 +6899,9 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         } finally {
           if (!newCommitted) {
             await pgp.discardLocalPrivateKey(newDecrypted).catch(() => {});
+          }
+          if (pendingPqRef) {
+            await pqSession.discardPendingPqKey(pendingPqRef).catch(() => {});
           }
           await pgp.discardPendingPrivateKey(armored).catch(() => {});
         }
@@ -7128,7 +7376,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       sessionEpochRef.current === startEpoch &&
       activeWriteTokenRef.current === writeToken &&
       unlockedRef.current &&
-      !!localDekRef.current &&
+      isLocalCryptoReady() &&
       endpointManagerRef.current === boundMgr;
     if (!isSameRoomSession()) return;
 
@@ -7201,11 +7449,12 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       }
       const blockTexts = drafts.map((b) => b.text);
       // P1-05: 落盘消息正文使用本机数据密钥加密，内存中展示明文
+      const encOutBody = await encryptMessageBody(params.text);
       const savedMsg = await tauri.messageAdd({
         contactId: params.contactId,
         groupId: params.groupId,
         direction: "out",
-        body: encryptMessageBody(params.text),
+        body: encOutBody,
         msgId: params.msgId,
         blocks: blockTexts,
         signatureOk: true,
@@ -7270,13 +7519,14 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
 
       let binary: Uint8Array;
       let sealV2Used = false;
-      if (pqRef.current && inspection.kind === "bundle-v2") {
-        const seal = sealV2(
+      if (pqMetaRef.current && pqSession.isPqUnlocked() && inspection.kind === "bundle-v2") {
+        const myBundle = myBundleRef.current ?? (await refreshMyBundle());
+        const seal = await pqSession.sealV2WithActive(
           text,
-          { fpr: myFpr, keyring: pqRef.current },
+          myFpr,
           [{ fpr: peerFpr, bundle: inspection.bundle }],
           {
-            bundle: buildMyBundle(),
+            bundle: myBundle,
             ctx: { roomId, msgId, recipients: [peerFpr] },
           },
         );
@@ -7376,9 +7626,10 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       const roomId = boundEp ? roomContextId(boundEp) : `relay-group:${group.id}`;
 
       let binary: Uint8Array;
-      if (pqRef.current && pqRecipients.length === activeRecipientFprs.length) {
-        const seal = sealV2(text, { fpr: myFpr, keyring: pqRef.current }, pqRecipients, {
-          bundle: buildMyBundle(),
+      if (pqMetaRef.current && pqSession.isPqUnlocked() && pqRecipients.length === activeRecipientFprs.length) {
+        const myBundle = myBundleRef.current ?? (await refreshMyBundle());
+        const seal = await pqSession.sealV2WithActive(text, myFpr, pqRecipients, {
+          bundle: myBundle,
           ctx: { roomId, msgId, recipients: activeRecipientFprs },
         });
         binary = sealToBytes(seal);
@@ -7426,8 +7677,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         const contact = msg.contactId !== null ? contactsRef.current.find((c) => c.id === msg.contactId) : undefined;
         const group = msg.groupId ? groupsRef.current.find((g) => g.id === msg.groupId) : undefined;
         if (!contact && !group) throw new Error("原会话已不存在，无法重试发送附件");
-        const dekSnap = localDekRef.current ? new Uint8Array(localDekRef.current) : null;
-        if (!dekSnap) throw new Error("私钥未解锁，无法读取本地加密附件");
+        if (!isLocalCryptoReady()) throw new Error("私钥未解锁，无法读取本地加密附件");
 
         // NEW2-P1-03: 有界单块背压拉取流（恒定 ~192–256 KiB 内存，绝不将整件明文累积进内存 Blob）
         const retryAbort = new AbortController();
@@ -7452,7 +7702,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
           try {
             await streamDecryptLocalAttachment(
               sid,
-              dekSnap,
+              null,
               async (offset, length) => {
                 const res = await tauri.attachmentReadChunk(sid, offset, length);
                 return {
@@ -7478,6 +7728,8 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                 expectedPlainSize: att.size,
                 expectedSha256: att.sha256,
                 signal: retryAbort.signal,
+                decryptFrame: (s, idx, frameBytes, opts) =>
+                  pqSession.decryptLocalAttachmentChunkWithSession(null, s, idx, frameBytes, opts),
               },
             );
           } catch (e) {
@@ -7569,7 +7821,6 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
           queuedChunk = null;
           notifyProducer();
           await producerPromise.catch(() => {});
-          zeroizeBytes(dekSnap);
         }
 
         // NEW2-P1-01 & NEW3-P1-01: 离线选择器取消或旧消息删除失败时，绝不回收旧附件槽位，避免残存消息指向已删附件！
@@ -7815,7 +8066,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       cancelled?: boolean;
       deliveryKind?: "native" | "fsa" | "blob-download";
     }> => {
-      if (!unlocked || !identityRef.current || !localDekRef.current) throw new Error("私钥未解锁");
+      if (!unlocked || !identityRef.current || !isLocalCryptoReady()) throw new Error("私钥未解锁");
       if (identityRevoked(identityRef.current)) throw new Error("本身份已被吊销，无法发送文件");
       const { contact, group, preferredEndpointId } = target;
       if (!contact && !group) throw new Error("未指定文件接收对象");
@@ -7823,7 +8074,6 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       const startEpoch = sessionEpochRef.current;
       const wsEpoch = workspaceEpochRef.current;
       const writeToken = activeWriteTokenRef.current;
-      const dekSnap = new Uint8Array(localDekRef.current);
       const isStreamInput = "streamReadChunk" in file;
       const source: Blob | Uint8Array | null = isStreamInput ? null : "data" in file ? file.data : file;
       const safeName = sanitizeFileName(file.name);
@@ -7849,17 +8099,14 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
 
       if (contact) {
         if (!contact.publicKey) {
-          zeroizeBytes(dekSnap);
           throw new Error("该联系人还没有公钥，无法加密文件");
         }
         const sec = contactSecurity(contact.id);
         if (sec.revoked) {
-          zeroizeBytes(dekSnap);
           throw new Error(`该联系人身份已被吊销（${sec.revoked.reason || "安全吊销"}），禁止发送`);
         }
         const inspection = inspectKeyMaterial(contact.publicKey);
         if (inspection.kind === "invalid" || inspection.kind === "empty") {
-          zeroizeBytes(dekSnap);
           throw new Error("该联系人的公钥数据无效，无法加密");
         }
         const peerFpr = normalizeFpr(contact.fingerprint);
@@ -7885,28 +8132,23 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         boundOnline = boundEp ? roomRuntimesRef.current[boundEp.id]?.status === "online" : false;
         if (boundEp) {
           if (!boundOnline) {
-            zeroizeBytes(dekSnap);
             throw new Error("该群聊房间未连接，请先重连房间节点");
           }
         } else if (relayStatus !== "online") {
-          zeroizeBytes(dekSnap);
           throw new Error("群聊发送文件需要连接服务器");
         }
         const otherFprs = group.members.map((f) => normalizeFpr(f)).filter((fpr) => fpr && fpr !== myFpr);
         if (otherFprs.length === 0) {
-          zeroizeBytes(dekSnap);
           throw new Error("群房间里目前只有你，先邀请其他成员加入");
         }
         for (const fpr of otherFprs) {
           const c = contactsRef.current.find((x) => normalizeFpr(x.fingerprint) === fpr);
           if (!c || !c.publicKey) {
-            zeroizeBytes(dekSnap);
             throw new Error(`成员 ${fpr.slice(0, 8)} 尚无公钥，等待其同步后重试`);
           }
           if (contactSecurity(c.id).revoked) continue;
           const inspection = inspectKeyMaterial(c.publicKey);
           if (inspection.kind === "invalid" || inspection.kind === "empty") {
-            zeroizeBytes(dekSnap);
             throw new Error(`成员「${c.name}」密钥束异常，已拒绝发送`);
           }
           activeRecipientFprs.push(fpr);
@@ -7918,7 +8160,6 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
           }
         }
         if (activeRecipientFprs.length === 0) {
-          zeroizeBytes(dekSnap);
           throw new Error("群内无有效可加密成员");
         }
         legacyOnline = !boundEp;
@@ -7933,22 +8174,15 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       // P0-09 & P1-13: 离线文件发送前先打开流式保存通道（含浏览器内存回退预检）；若用户取消保存对话框，直接返回且不伪造成功消息
       let exportWriter: Awaited<ReturnType<typeof openStreamingExport>> = null;
       if (!viaNetwork && opts.autoDownloadOffline !== false) {
-        try {
-          exportWriter = await openStreamingExport(
-            offlineFileName,
-            "application/x-ndjson;charset=utf-8",
-            estimatedOfflineBytes,
-          );
-        } catch (err) {
-          zeroizeBytes(dekSnap);
-          throw err;
-        }
+        exportWriter = await openStreamingExport(
+          offlineFileName,
+          "application/x-ndjson;charset=utf-8",
+          estimatedOfflineBytes,
+        );
         if (!exportWriter) {
-          zeroizeBytes(dekSnap);
           return { fileId, storageId, offlineFileName, exportedPath: null, cancelled: true };
         }
       } else if (!viaNetwork && opts.autoDownloadOffline === false && estimatedOfflineBytes > MAX_MEMORY_FALLBACK_EXPORT_BYTES) {
-        zeroizeBytes(dekSnap);
         throw new Error(
           `离线内存导出超出安全上限（${Math.round(MAX_MEMORY_FALLBACK_EXPORT_BYTES / 1024 / 1024)} MiB），请使用流式落盘导出`,
         );
@@ -7960,9 +8194,10 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
           : { maxBlocks: 120, maxBlockBytes: 7800, maxBodyBytes: 900_000, syncMaxBytes: 900_000 };
 
       const sealPayloadText = async (payloadText: string, packetMsgId: string): Promise<Uint8Array> => {
-        if (pqRef.current && pqRecipients.length === activeRecipientFprs.length) {
-          const seal = sealV2(payloadText, { fpr: myFpr, keyring: pqRef.current }, pqRecipients, {
-            bundle: buildMyBundle(),
+        if (pqMetaRef.current && pqSession.isPqUnlocked() && pqRecipients.length === activeRecipientFprs.length) {
+          const myBundle = myBundleRef.current ?? (await refreshMyBundle());
+          const seal = await pqSession.sealV2WithActive(payloadText, myFpr, pqRecipients, {
+            bundle: myBundle,
             ctx: { roomId, msgId: packetMsgId, recipients: activeRecipientFprs },
           });
           return sealToBytes(seal);
@@ -7987,7 +8222,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
           abortCtrl.signal.aborted ||
           sessionEpochRef.current !== startEpoch ||
           activeWriteTokenRef.current !== writeToken ||
-          !localDekRef.current ||
+          !isLocalCryptoReady() ||
           tombstonedStorageIdsRef.current.has(storageId)
         ) {
           throw new Error("已取消上传");
@@ -8031,7 +8266,14 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
             const slice = await readSliceBytes(source!, idx * FILE_CHUNK_SIZE, FILE_CHUNK_SIZE);
             checkAborted();
             hasher.update(slice);
-            const localEncSlice = encryptLocalAttachmentChunk(dekSnap, storageId, idx, slice, totalChunks);
+            const localEncSlice = await pqSession.encryptLocalAttachmentChunkWithSession(
+              null,
+              storageId,
+              idx,
+              slice,
+              totalChunks,
+            );
+            checkAborted();
             await tauri.attachmentPutChunk(
               storageId,
               idx,
@@ -8044,7 +8286,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
           checkAborted();
           await tauri.attachmentAssemble(storageId, totalChunks, wsEpoch || undefined, writeToken ?? undefined);
           checkAborted();
-          const preVerified = await verifyAssembledFileIntegrity(storageId, size, fileSha256, totalChunks, dekSnap);
+          const preVerified = await verifyAssembledFileIntegrity(storageId, size, fileSha256, totalChunks);
           checkAborted();
           if (!preVerified) {
             throw new Error("本地附件副本写入后完整性复核失败");
@@ -8103,11 +8345,13 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
           ...(opts.caption?.trim() ? { caption: opts.caption.trim() } : {}),
           ...(exportWriter?.deliveryKind ? { deliveryKind: exportWriter.deliveryKind } : {}),
         });
+        const encSendDescBody = await encryptMessageBody(descBody);
+        checkAborted();
         const savedMsg = await tauri.messageAdd({
           contactId: contact ? contact.id : null,
           groupId: group ? group.id : null,
           direction: "out",
-          body: encryptMessageBody(descBody, dekSnap),
+          body: encSendDescBody,
           msgId: manifestMsgId,
           blocks: viaNetwork ? [] : manifestBlocks,
           signatureOk: true,
@@ -8211,7 +8455,14 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
           checkAborted();
           if (streamHasher) streamHasher.update(slice);
           if (!verifiedLocalReady) {
-            const localEncSlice = encryptLocalAttachmentChunk(dekSnap, storageId, idx, slice, totalChunks);
+            const localEncSlice = await pqSession.encryptLocalAttachmentChunkWithSession(
+              null,
+              storageId,
+              idx,
+              slice,
+              totalChunks,
+            );
+            checkAborted();
             // NEW9-P1-01: 离线与流式外发分片暂存同样强制绑定持久代次与活跃写会话令牌，锁屏瞬间立即可阻断在途晚写！
             await tauri.attachmentPutChunk(
               storageId,
@@ -8275,7 +8526,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
           updateFileTransfer(storageId, { stage: "verifying", status: "sending" });
           await tauri.attachmentAssemble(storageId, totalChunks, wsEpoch || undefined, writeToken ?? undefined);
           checkAborted();
-          const verifiedLocal = await verifyAssembledFileIntegrity(storageId, size, fileSha256, totalChunks, dekSnap);
+          const verifiedLocal = await verifyAssembledFileIntegrity(storageId, size, fileSha256, totalChunks);
           checkAborted();
           if (!verifiedLocal) {
             throw new Error("本地附件副本写入后完整性复核失败");
@@ -8354,14 +8605,14 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       } finally {
         fileAbortersRef.current.delete(storageId);
         fileAbortersRef.current.delete(fileId);
-        zeroizeBytes(dekSnap);
       }
     },
     [
-      buildMyBundle,
       contactSecurity,
       encryptMessageBody,
       endpointForContact,
+      isLocalCryptoReady,
+      refreshMyBundle,
       relayStatus,
       setMessageStatusLocal,
       settlePendingAck,
@@ -8375,7 +8626,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
 
   const importOfflineEncryptedFile = useCallback(
     async (rawOrFile: File | string, contextContactId: number | null) => {
-      if (!unlocked || !localDekRef.current) throw new Error("请先解锁私钥再解密文件");
+      if (!unlocked || !isLocalCryptoReady()) throw new Error("请先解锁私钥再解密文件");
       const startEpoch = sessionEpochRef.current;
       const wsEpoch = workspaceEpochRef.current;
       const writeToken = activeWriteTokenRef.current;
@@ -8553,7 +8804,16 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
 
   const saveAttachmentFile = useCallback(
     async (storageId: string, name: string, mime: string, expect?: AttachmentVerifyExpectation) => {
-      const res = await saveBinaryAttachment(storageId, name, mime, localDekRef.current, expect);
+      const res = await saveBinaryAttachment(
+        storageId,
+        name,
+        mime,
+        {
+          decryptChunk: (sid, idx, frameBytes, opts) =>
+            pqSession.decryptLocalAttachmentChunkWithSession(null, sid, idx, frameBytes, opts),
+        },
+        expect,
+      );
       if (!res) return null;
       return res.path;
     },
@@ -8562,7 +8822,16 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
 
   const loadAttachmentPreviewUrl = useCallback(
     async (storageId: string, mime: string, expect?: AttachmentVerifyExpectation) => {
-      return loadAttachmentBlobUrl(storageId, mime, undefined, localDekRef.current, expect);
+      return loadAttachmentBlobUrl(
+        storageId,
+        mime,
+        undefined,
+        {
+          decryptChunk: (sid, idx, frameBytes, opts) =>
+            pqSession.decryptLocalAttachmentChunkWithSession(null, sid, idx, frameBytes, opts),
+        },
+        expect,
+      );
     },
     [],
   );
@@ -8650,8 +8919,8 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
     endpointsForContact,
     endpointForGroup,
 
-    pqFpr: pqRef.current ? keyringFingerprint(pqRef.current) : null,
-    pqAnchor: pqRef.current ? keyringIdentityAnchor(pqRef.current) : null,
+    pqFpr: pqMetaRef.current ? pqMetaRef.current.pqFpr : null,
+    pqAnchor: pqMetaRef.current ? pqMetaRef.current.pqAnchor : null,
     myOrg: (() => {
       const o = myOrgInfo();
       return o.ok ? { org: o.org!, role: o.role! } : null;

@@ -1648,11 +1648,56 @@ fn latest_verified_primary_self_sig(pub_key: &SignedPublicKey) -> Option<&Signat
     best
 }
 
-fn is_primary_key_valid_for_signature(pub_key: &SignedPublicKey, sig: &Signature) -> bool {
+fn is_past_expiration<T>(exp_at: &T, sig_created: &T, at_unix_secs: Option<u64>) -> bool
+where
+    T: Ord + From<std::time::SystemTime>,
+{
+    if sig_created > exp_at {
+        return true;
+    }
+    if let Some(now_secs) = at_unix_secs {
+        let Some(now_st) =
+            std::time::SystemTime::UNIX_EPOCH.checked_add(std::time::Duration::from_secs(now_secs))
+        else {
+            return true;
+        };
+        let now_dt = T::from(now_st);
+        if &now_dt > exp_at {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_signature_expired(sig: &Signature, at_unix_secs: Option<u64>) -> bool {
+    let Some(now_secs) = at_unix_secs else {
+        return false;
+    };
+    let Some(dur) = sig.signature_expiration_time() else {
+        return false;
+    };
+    if dur.num_seconds() <= 0 {
+        return false;
+    }
+    let Some(sig_created) = sig.created() else {
+        return true;
+    };
+    let sig_exp = *sig_created + *dur;
+    is_past_expiration(&sig_exp, sig_created, Some(now_secs))
+}
+
+fn is_primary_key_valid_for_signature(
+    pub_key: &SignedPublicKey,
+    sig: &Signature,
+    at_unix_secs: Option<u64>,
+) -> bool {
     if !is_signing_algorithm(pub_key.primary_key.algorithm()) {
         return false;
     }
     if primary_key_is_revoked(pub_key) {
+        return false;
+    }
+    if is_signature_expired(sig, at_unix_secs) {
         return false;
     }
     let self_sig = latest_verified_primary_self_sig(pub_key);
@@ -1665,7 +1710,7 @@ fn is_primary_key_valid_for_signature(pub_key: &SignedPublicKey, sig: &Signature
         let Some(sig_created) = sig.created() else {
             return false;
         };
-        if *sig_created > exp_at {
+        if is_past_expiration(&exp_at, sig_created, at_unix_secs) {
             return false;
         }
     }
@@ -1682,11 +1727,15 @@ fn is_signing_subkey_valid_for_signature(
     pub_key: &SignedPublicKey,
     sub: &SignedPublicSubKey,
     sig: &Signature,
+    at_unix_secs: Option<u64>,
 ) -> bool {
     if !is_signing_algorithm(sub.algorithm()) {
         return false;
     }
     if primary_key_is_revoked(pub_key) {
+        return false;
+    }
+    if is_signature_expired(sig, at_unix_secs) {
         return false;
     }
     let primary_exp = latest_verified_primary_self_sig(pub_key)
@@ -1698,7 +1747,7 @@ fn is_signing_subkey_valid_for_signature(
         let Some(sig_created) = sig.created() else {
             return false;
         };
-        if *sig_created > exp_at {
+        if is_past_expiration(&exp_at, sig_created, at_unix_secs) {
             return false;
         }
     }
@@ -1730,7 +1779,7 @@ fn is_signing_subkey_valid_for_signature(
             let Some(sig_created) = sig.created() else {
                 return false;
             };
-            if *sig_created > sub_exp {
+            if is_past_expiration(&sub_exp, sig_created, at_unix_secs) {
                 return false;
             }
         }
@@ -1821,13 +1870,14 @@ fn verify_signature_with_key_and_legacy_text_compat(
     false
 }
 
-fn verify_signature_against_public_key(
+fn verify_signature_against_public_key_at(
     sig: &Signature,
     data: &[u8],
     pub_key: &SignedPublicKey,
     allow_legacy_openpgp_js_text_cr: bool,
+    at_unix_secs: Option<u64>,
 ) -> bool {
-    if is_primary_key_valid_for_signature(pub_key, sig)
+    if is_primary_key_valid_for_signature(pub_key, sig, at_unix_secs)
         && verify_signature_with_key_and_legacy_text_compat(
             sig,
             &pub_key.primary_key,
@@ -1838,7 +1888,7 @@ fn verify_signature_against_public_key(
         return true;
     }
     for sub in &pub_key.public_subkeys {
-        if is_signing_subkey_valid_for_signature(pub_key, sub, sig)
+        if is_signing_subkey_valid_for_signature(pub_key, sub, sig, at_unix_secs)
             && verify_signature_with_key_and_legacy_text_compat(
                 sig,
                 sub,
@@ -1850,6 +1900,21 @@ fn verify_signature_against_public_key(
         }
     }
     false
+}
+
+fn verify_signature_against_public_key(
+    sig: &Signature,
+    data: &[u8],
+    pub_key: &SignedPublicKey,
+    allow_legacy_openpgp_js_text_cr: bool,
+) -> bool {
+    verify_signature_against_public_key_at(
+        sig,
+        data,
+        pub_key,
+        allow_legacy_openpgp_js_text_cr,
+        None,
+    )
 }
 
 fn unwrap_decrypted_message(
@@ -2088,6 +2153,119 @@ pub fn inspect_public_key(armored: &str) -> Result<KeyInfo, CoreError> {
         email,
         key_id,
     })
+}
+
+fn is_expired_at_system_time<T>(exp_at: &T, now_st: std::time::SystemTime) -> bool
+where
+    T: Ord + From<std::time::SystemTime>,
+{
+    T::from(now_st) > *exp_at
+}
+
+/// Strictly validate an ASCII-armored OpenPGP public key (v4 or v6) at `now_unix_secs`,
+/// rejecting malformed/private/concatenated keys, revoked primary certificates, expired primary
+/// certificates, and certificates with no active non-revoked/non-expired signing key.
+pub fn validate_public_key_active_at(
+    armored_public_key: &str,
+    now_unix_secs: i64,
+) -> Result<KeyInfo, CoreError> {
+    if now_unix_secs < 0 {
+        return Err(CoreError::InvalidInput("无效的证书校验时间戳".into()));
+    }
+    let key = parse_public_key_armored_strict(armored_public_key)?;
+    if primary_key_is_revoked(&key) {
+        return Err(CoreError::Integrity("PGP 公钥已吊销".into()));
+    }
+    let now_st = std::time::SystemTime::UNIX_EPOCH
+        .checked_add(std::time::Duration::from_secs(now_unix_secs as u64))
+        .ok_or_else(|| CoreError::InvalidInput("证书校验时间戳溢出".into()))?;
+    let self_sig = latest_verified_primary_self_sig(&key);
+    let primary_exp = self_sig
+        .and_then(|s| s.key_expiration_time())
+        .filter(|d| d.num_seconds() > 0)
+        .map(|d| *key.primary_key.created_at() + *d)
+        .or_else(|| key.expires_at());
+    if let Some(exp_at) = primary_exp {
+        if is_expired_at_system_time(&exp_at, now_st) {
+            return Err(CoreError::Integrity("PGP 公钥已过期".into()));
+        }
+    }
+    let primary_can_sign = is_signing_algorithm(key.primary_key.algorithm())
+        && self_sig.is_none_or(|s| {
+            let flags = s.key_flags();
+            flags == KeyFlags::default() || flags.sign()
+        });
+    let subkey_can_sign = key.public_subkeys.iter().any(|sub| {
+        if !is_signing_algorithm(sub.algorithm()) {
+            return false;
+        }
+        if sub.signatures.iter().any(|s| {
+            s.typ() == SignatureType::SubkeyRevocation
+                && s.verify_key_binding(&key.primary_key, &sub.key).is_ok()
+        }) {
+            return false;
+        }
+        let mut best_binding: Option<&Signature> = None;
+        for b in &sub.signatures {
+            if b.typ() == SignatureType::SubkeyBinding
+                && b.verify_key_binding(&key.primary_key, &sub.key).is_ok()
+                && best_binding.is_none_or(|prev| b.created() >= prev.created())
+            {
+                best_binding = Some(b);
+            }
+        }
+        let Some(binding) = best_binding else {
+            return false;
+        };
+        let flags = binding.key_flags();
+        if flags != KeyFlags::default() && !flags.sign() {
+            return false;
+        }
+        if let Some(dur) = binding.key_expiration_time() {
+            if dur.num_seconds() > 0 {
+                let sub_exp = *sub.key.created_at() + *dur;
+                if is_expired_at_system_time(&sub_exp, now_st) {
+                    return false;
+                }
+            }
+        }
+        true
+    });
+    if !primary_can_sign && !subkey_can_sign {
+        return Err(CoreError::Integrity(
+            "PGP 公钥不存在有效的签名能力或签名子钥已吊销/过期".into(),
+        ));
+    }
+    let fingerprint = format_fingerprint(&key.fingerprint())?;
+    let (name, email) = extract_first_user_id(&key.details.users);
+    let key_id = format_key_id(&key.primary_key.key_id());
+    Ok(KeyInfo {
+        fingerprint,
+        name,
+        email,
+        key_id,
+    })
+}
+
+/// Strictly validate an ASCII-armored OpenPGP public key against current system time (non-wasm32).
+pub fn validate_public_key_active(armored_public_key: &str) -> Result<KeyInfo, CoreError> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let now_unix_secs = std::time::SystemTime::now()
+            .duration_since(std::time::SystemTime::UNIX_EPOCH)
+            .map_err(|_| CoreError::Integrity("系统时钟早于 UNIX 纪元，无法校验证书有效期".into()))?
+            .as_secs();
+        let now_i64 = i64::try_from(now_unix_secs)
+            .map_err(|_| CoreError::InvalidInput("系统时间戳超出范围".into()))?;
+        validate_public_key_active_at(armored_public_key, now_i64)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = armored_public_key;
+        Err(CoreError::InvalidInput(
+            "wasm32 环境请调用 validate_public_key_active_at 并传入当前时间戳".into(),
+        ))
+    }
 }
 
 /// Convert a binary OpenPGP public key (`.pgp` / `.gpg`) to ASCII Armor, rejecting binary private keys.
@@ -2493,25 +2671,29 @@ pub fn sign_detached_with_private_key_b64(
     sign_detached_b64_with_key(data, &unlocked)
 }
 
-/// Verify a strict Base64-encoded binary OpenPGP detached signature against an armored public key.
-/// Rejects private keys, revoked/expired/non-signing keys, non-canonical Base64, oversized inputs,
-/// trailing packets, wrong keys, and tampered data.
-pub fn verify_detached_b64(data: &[u8], sig_b64: &str, armored_public_key: &str) -> bool {
-    if data.len() > MAX_PGP_MESSAGE_BYTES || sig_b64.is_empty() {
+/// Verify raw binary OpenPGP detached signature bytes against an armored public key with optional
+/// wall-clock Unix timestamp (`now_unix_secs`) for live challenge expiration checks.
+///
+/// Enforces size bounds, strict single-block armor + CRC-24, raw-frame single-key invariants
+/// (`tag 6 == 1`, `tag 5/7 == 0`, `tag 0 == 0`), full parser consumption, private-key rejection,
+/// primary/subkey revocation rejection, key/signature expiration rejection, and `KeyFlags::sign()`.
+pub fn verify_detached_bytes_at(
+    data: &[u8],
+    sig_bytes: &[u8],
+    armored_public_key: &str,
+    now_unix_secs: Option<u64>,
+) -> bool {
+    if data.len() > MAX_PGP_MESSAGE_BYTES
+        || sig_bytes.is_empty()
+        || sig_bytes.len() > MAX_PGP_SIGNATURE_BYTES
+        || armored_public_key.len() > MAX_PGP_ARMOR_BYTES
+    {
         return false;
     }
     let Ok(pub_key) = parse_public_key_armored_strict(armored_public_key) else {
         return false;
     };
-    let Ok(sig_bytes) =
-        decode_strict_b64_bounded(sig_b64, "pgp detached signature", MAX_PGP_SIGNATURE_BYTES)
-    else {
-        return false;
-    };
-    if sig_bytes.is_empty() {
-        return false;
-    }
-    let Ok(packets) = parse_packets_strict(&sig_bytes) else {
+    let Ok(packets) = parse_packets_strict(sig_bytes) else {
         return false;
     };
     if packets.len() != 1 {
@@ -2520,7 +2702,28 @@ pub fn verify_detached_b64(data: &[u8], sig_b64: &str, armored_public_key: &str)
     let Some(Packet::Signature(sig)) = packets.into_iter().next() else {
         return false;
     };
-    verify_signature_against_public_key(&sig, data, &pub_key, false)
+    verify_signature_against_public_key_at(&sig, data, &pub_key, false, now_unix_secs)
+}
+
+/// Verify raw binary OpenPGP detached signature bytes against an armored public key.
+/// Shares the exact hardened pipeline of [`verify_detached_b64`].
+pub fn verify_detached_bytes(data: &[u8], sig_bytes: &[u8], armored_public_key: &str) -> bool {
+    verify_detached_bytes_at(data, sig_bytes, armored_public_key, None)
+}
+
+/// Verify a strict Base64-encoded binary OpenPGP detached signature against an armored public key.
+/// Rejects private keys, revoked/expired/non-signing keys, non-canonical Base64, oversized inputs,
+/// trailing packets, wrong keys, and tampered data.
+pub fn verify_detached_b64(data: &[u8], sig_b64: &str, armored_public_key: &str) -> bool {
+    if data.len() > MAX_PGP_MESSAGE_BYTES || sig_b64.is_empty() {
+        return false;
+    }
+    let Ok(sig_bytes) =
+        decode_strict_b64_bounded(sig_b64, "pgp detached signature", MAX_PGP_SIGNATURE_BYTES)
+    else {
+        return false;
+    };
+    verify_detached_bytes(data, &sig_bytes, armored_public_key)
 }
 
 /// Encode classic PGP anti-replay context payload (`PIGEON_CTX_V1`) matching `encodePgpContext`.

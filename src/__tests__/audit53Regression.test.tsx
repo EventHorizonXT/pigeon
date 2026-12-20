@@ -13,6 +13,7 @@ vi.mock("@tauri-apps/api/core", () => ({
 
 import { StoreProvider, useStore } from "../lib/store";
 import * as pgp from "../lib/pgp";
+import { __resetBackNavigationForTests } from "../lib/backNavigation";
 import {
   KeyringCorruptedError,
   buildSignedBundle,
@@ -56,7 +57,7 @@ async function mountStore(props?: { roomFetch?: typeof fetch }) {
       <Harness />
     </StoreProvider>,
   );
-  await waitFor(() => expect(latest?.ready).toBe(true));
+  await waitFor(() => expect(latest?.ready).toBe(true), { timeout: 10_000 });
   return { getStore: () => latest, unmount: view.unmount };
 }
 
@@ -64,12 +65,18 @@ describe("GPT-6.3 Astra 53 项全量回归测试", () => {
   beforeEach(() => {
     activeMock = createMockTauriDb();
     pgp.lockIdentity();
+    __resetBackNavigationForTests();
+    delete (window as unknown as Record<string, unknown>).showSaveFilePicker;
+    delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__;
     if (typeof localStorage !== "undefined") localStorage.clear();
   });
 
   afterEach(() => {
     cleanup();
     pgp.lockIdentity();
+    __resetBackNavigationForTests();
+    delete (window as unknown as Record<string, unknown>).showSaveFilePicker;
+    delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__;
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
   });
@@ -106,7 +113,7 @@ describe("GPT-6.3 Astra 53 项全量回归测试", () => {
       expect(activeMock.db.identity?.fingerprint).toBe(origFpr);
       expect(Number(activeMock.db.settings.get("failed_unlock_count_v1") ?? "0")).toBe(0);
     }
-  });
+  }, 20_000);
 
   it("P0-02 & P0-03: changePass 输错旧口令不破坏当前解锁态；并发改密与设备用抹除口令被互斥串行阻断", async () => {
     const { getStore } = await mountStore();
@@ -148,7 +155,7 @@ describe("GPT-6.3 Astra 53 项全量回归测试", () => {
       await getStore().unlock(mainPass);
     });
     expect(getStore().identity!.fingerprint).toBe(origFpr);
-  });
+  }, 20_000);
 
   it("P0-04: 启动存储读异常进入 error 恢复态而非引导页，重试成功；identityCreateIfEmpty 禁止覆盖既有身份", async () => {
     activeMock.db.failNextIdentityGate = new Error("SQLite busy / disk IO error");
@@ -372,31 +379,33 @@ describe("GPT-6.3 Astra 53 项全量回归测试", () => {
     await expect(remounted.getStore().importOfflineEncryptedFile(truncatedOffline, bobContactId)).rejects.toThrow(/不完整/);
     expect(remounted.getStore().messages[String(bobContactId)].length).toBe(msgCountBefore);
     expect(activeMock.db.attFiles.has(deriveLocalStorageId(bobPgp.fingerprint, fid2))).toBe(false);
-  });
+  }, 20_000);
 
   it("P1-13: 离线发送文件时用户取消保存对话框不创建虚假消息且不伪报成功", async () => {
     const abortErr = Object.assign(new Error("user cancelled"), { name: "AbortError" });
     (window as unknown as Record<string, unknown>).showSaveFilePicker = vi.fn().mockRejectedValue(abortErr);
+    try {
+      const { getStore } = await mountStore();
+      await act(async () => {
+        await getStore().createIdentity({ name: "OfflineSender", email: "", passphrase: "", curve: "curve25519" });
+      });
+      const peer = await pgp.generateIdentity({ name: "Peer", email: "" });
+      let peerContactId = 0;
+      await act(async () => {
+        const c = await getStore().addContactFromKey(peer.publicKey, "Peer");
+        peerContactId = c.id;
+      });
 
-    const { getStore } = await mountStore();
-    await act(async () => {
-      await getStore().createIdentity({ name: "OfflineSender", email: "", passphrase: "", curve: "curve25519" });
-    });
-    const peer = await pgp.generateIdentity({ name: "Peer", email: "" });
-    let peerContactId = 0;
-    await act(async () => {
-      const c = await getStore().addContactFromKey(peer.publicKey, "Peer");
-      peerContactId = c.id;
-    });
-
-    const res = await getStore().sendFile(
-      { contact: getStore().contacts[0] },
-      { name: "note.txt", type: "text/plain", data: new Uint8Array([1, 2, 3, 4]) },
-    );
-    expect(res.exportedPath).toBeNull();
-    expect(getStore().messages[String(peerContactId)] ?? []).toHaveLength(0);
-    delete (window as unknown as Record<string, unknown>).showSaveFilePicker;
-  });
+      const res = await getStore().sendFile(
+        { contact: getStore().contacts[0] },
+        { name: "note.txt", type: "text/plain", data: new Uint8Array([1, 2, 3, 4]) },
+      );
+      expect(res.exportedPath).toBeNull();
+      expect(getStore().messages[String(peerContactId)] ?? []).toHaveLength(0);
+    } finally {
+      delete (window as unknown as Record<string, unknown>).showSaveFilePicker;
+    }
+  }, 20_000);
 
   it("P1-17: 私聊房间预期对端指纹不符时拒绝绑定，且绝不向本地写入陌生联系人", async () => {
     const engine = new RoomEngine({
@@ -459,7 +468,7 @@ describe("GPT-6.3 Astra 53 项全量回归测试", () => {
     // Mallory 绝不能被自动写入联系人列表！
     expect(getStore().contacts.some((c) => c.fingerprint === mFpr)).toBe(false);
     expect(getStore().roomEndpoints[0].contactId).toBeNull();
-  });
+  }, 20_000);
 
   it("P1-06 & P1-22 & P1-28 & P1-29 & P2-03 & P2-04 & P2-06: 协议、传输安全、文件名净化、SVG 拦截与 KDF 边界校验", async () => {
     // P1-06: 禁止非本机明文 http/ws

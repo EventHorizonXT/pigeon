@@ -1,5 +1,4 @@
 // 密钥束 v2（PQ Bundle）、证书链（上下级）、吊销、安全码 v2、身份锚
-import { invoke } from "@tauri-apps/api/core";
 import * as ed from "@noble/curves/ed25519.js";
 import {
   aeadDecrypt,
@@ -723,7 +722,7 @@ const MIN_KEYRING_PBKDF2_ITERS = 10_000;
 const MAX_KEYRING_PBKDF2_ITERS = 1_000_000;
 export const MAX_KEYRING_PLAINTEXT_BYTES = 2 * 1024 * 1024;
 export const MAX_KEYRING_STORED_BYTES = 3 * 1024 * 1024;
-const KEYRING_ENC_ALG = "PBKDF2-SHA256/XChaCha20-Poly1305";
+export const KEYRING_ENC_ALG = "PBKDF2-SHA256/XChaCha20-Poly1305";
 
 /** 结构化密钥环解封结果（与 `pigeon-core::bundle::UnprotectKeyringOutcome` 严格同构） */
 export type UnprotectKeyringOutcome =
@@ -873,76 +872,6 @@ export function validatePqKeyringStructure(kr: unknown): PqKeyring {
     throw new KeyringCorruptedError("PQ 密钥环创建时间无效");
   }
   return obj as PqKeyring;
-}
-
-function validateProtectedEnvelopeString(raw: unknown, expectedIters: number): string {
-  if (typeof raw !== "string" || utf8(raw).byteLength > MAX_KEYRING_STORED_BYTES) {
-    throw new Error("原生核心返回了无效的受保护密钥环记录");
-  }
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(raw);
-  } catch {
-    throw new Error("原生核心返回了非 JSON 受保护密钥环记录");
-  }
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-    throw new Error("原生核心返回了非对象受保护密钥环记录");
-  }
-  const rec = parsed as Record<string, unknown>;
-  if (
-    rec.enc !== KEYRING_ENC_ALG ||
-    rec.iters !== expectedIters ||
-    typeof rec.salt !== "string" ||
-    typeof rec.nonce !== "string" ||
-    typeof rec.ct !== "string"
-  ) {
-    throw new Error("原生核心返回了参数不匹配的受保护密钥环记录");
-  }
-  let salt: Uint8Array;
-  let nonce: Uint8Array;
-  let ct: Uint8Array;
-  try {
-    salt = decodeStrictB64(rec.salt);
-    nonce = decodeStrictB64(rec.nonce);
-    ct = decodeStrictB64(rec.ct);
-  } catch {
-    throw new Error("原生核心返回了无效 Base64 的受保护密钥环记录");
-  }
-  if (
-    salt.byteLength !== 16 ||
-    nonce.byteLength !== 24 ||
-    ct.byteLength < 16 ||
-    ct.byteLength - 16 > MAX_KEYRING_PLAINTEXT_BYTES
-  ) {
-    throw new Error("原生核心返回了长度异常的受保护密钥环记录");
-  }
-  return raw;
-}
-
-function parseNativeUnprotectOutcome(raw: unknown): UnprotectKeyringOutcome {
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
-    throw new Error("原生核心返回了无效的密钥环解封结果格式");
-  }
-  const obj = raw as Record<string, unknown>;
-  if (obj.status === "ok") {
-    let keyring: PqKeyring;
-    try {
-      keyring = validatePqKeyringStructure(obj.keyring);
-      if (utf8(JSON.stringify(keyring)).byteLength > MAX_KEYRING_PLAINTEXT_BYTES) {
-        throw new Error("oversized");
-      }
-    } catch {
-      throw new Error("原生核心返回了结构无效的密钥环载荷");
-    }
-    return { status: "ok", keyring };
-  }
-  if (obj.status === "passphrase_mismatch" && typeof obj.reason === "string" && obj.reason.length > 0) {
-    return { status: "passphrase_mismatch", reason: obj.reason };
-  }
-  if (obj.status === "corrupted" && typeof obj.reason === "string" && obj.reason.length > 0) {
-    return { status: "corrupted", reason: obj.reason };
-  }
-  throw new Error("原生核心返回了未知或损坏的密钥环解封状态");
 }
 
 /** 纯 WebCrypto 密钥环加密实现（供 Web/PWA、跨语言一致性校验与测试替身复用） */
@@ -1095,35 +1024,18 @@ export async function unprotectKeyringDetailedWebCrypto(
   }
 }
 
-/** 口令加密 PQ 私钥环；在 Tauri 优先走纯 Rust `pigeon-core` 原生后台线程执行，无口令时返回明文 JSON（调用方需提示风险） */
+/** 口令加密 PQ 私钥环（仅限 Web/PWA；Tauri 原生构建必须通过 Rust 驻留的 pqSession，禁止在 WebView 直接接触裸 PQ 私钥或旁路 IPC） */
 export async function protectKeyring(keyring: PqKeyring, passphrase: string): Promise<string> {
-  validatePqKeyringStructure(keyring);
-  const json = JSON.stringify(keyring);
-  if (utf8(json).byteLength > MAX_KEYRING_PLAINTEXT_BYTES) {
-    throw new KeyringCorruptedError("PQ 密钥数据异常过大");
-  }
-  if (!passphrase) return json;
   if (hasNativeCoreBridge()) {
-    const raw = await invoke<unknown>("core_protect_keyring", { keyringJson: json, passphrase });
-    return validateProtectedEnvelopeString(raw, PBKDF2_ITERS);
+    throw new Error("Tauri 原生环境禁止在 WebView 直接调用 protectKeyring，请使用 Rust 驻留的 pqSession");
   }
   return protectKeyringWebCrypto(keyring, passphrase, PBKDF2_ITERS);
 }
 
-/** 解封本地存储的 PQ 密钥环；在 Tauri 优先走纯 Rust `pigeon-core` 原生结构化结果通道，绝不将损坏或 IPC 异常静默归并为口令错误 */
+/** 解封本地存储的 PQ 密钥环（仅限 Web/PWA；Tauri 原生构建必须通过 Rust 驻留的 pqSession，禁止将裸 PQ 私钥返回 WebView） */
 export async function unprotectKeyring(stored: string, passphrase: string): Promise<PqKeyring> {
-  if (typeof stored !== "string") {
-    throw new KeyringCorruptedError("PQ 密钥数据损坏");
-  }
   if (hasNativeCoreBridge()) {
-    const safePass = typeof passphrase === "string" ? passphrase : "";
-    const raw = await invoke<unknown>("core_unprotect_keyring", { stored, passphrase: safePass });
-    const outcome = parseNativeUnprotectOutcome(raw);
-    if (outcome.status === "ok") return outcome.keyring;
-    if (outcome.status === "passphrase_mismatch") {
-      throw new KeyringPassphraseError(outcome.reason);
-    }
-    throw new KeyringCorruptedError(outcome.reason);
+    throw new Error("Tauri 原生环境禁止在 WebView 直接调用 unprotectKeyring，请使用 Rust 驻留的 pqSession");
   }
   return unprotectKeyringWebCrypto(stored, passphrase);
 }

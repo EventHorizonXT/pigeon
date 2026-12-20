@@ -83,7 +83,11 @@ async function runResetCommand(cmd: "wipe_all" | "secure_shred_all", expectedEpo
         Number.isSafeInteger(obj.sessionRev) &&
         obj.sessionRev >= 0
       ) {
-        syncNativeFloorFromReset(obj.floor, obj.sessionRev);
+        const pqRev =
+          typeof obj.pqSessionRev === "number" && Number.isSafeInteger(obj.pqSessionRev) && obj.pqSessionRev >= 0
+            ? obj.pqSessionRev
+            : undefined;
+        syncNativeFloorFromReset(obj.floor, obj.sessionRev, pqRev);
         return;
       }
     }
@@ -94,9 +98,13 @@ async function runResetCommand(cmd: "wipe_all" | "secure_shred_all", expectedEpo
     }
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
-    const partialMatch = /PARTIAL_CLEANUP_AFTER_PGP_LOCK\(floor=(\d+),rev=(\d+)\)/.exec(msg);
+    const partialMatch = /PARTIAL_CLEANUP_AFTER_PGP_LOCK\(floor=(\d+),rev=(\d+)(?:,pq_rev=(\d+))?\)/.exec(msg);
     if (partialMatch) {
-      syncNativeFloorFromReset(Number(partialMatch[1]), Number(partialMatch[2]));
+      syncNativeFloorFromReset(
+        Number(partialMatch[1]),
+        Number(partialMatch[2]),
+        partialMatch[3] !== undefined ? Number(partialMatch[3]) : undefined,
+      );
     } else if (!/会话中发生变更|epoch/i.test(msg)) {
       await lockPgpSessionAsync().catch(() => {});
     }

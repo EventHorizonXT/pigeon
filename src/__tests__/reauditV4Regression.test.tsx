@@ -1184,6 +1184,7 @@ describe("Pigeon Round-4 专项对抗回归：5 项 NEW3 + 全部剩余阻断/�
     await expect(activeMock.invoke("secure_shred_all", { expectedEpoch: "__EMPTY__" })).resolves.toEqual({
       floor: expect.any(Number),
       sessionRev: expect.any(Number),
+      pqSessionRev: expect.any(Number),
     });
     ui.unmount();
   }, 30000);

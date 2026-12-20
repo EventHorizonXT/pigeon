@@ -5,6 +5,7 @@
 mod auth;
 pub mod store;
 
+use base64::Engine;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -197,6 +198,55 @@ pub enum FrameOutcome {
 
 const RATE_LIMIT: u32 = 30;
 const ACK_RATE_LIMIT: u32 = 300;
+const MAX_RELAY_PUBLIC_KEY_BYTES: usize = pigeon_core::pgp::MAX_PGP_ARMOR_BYTES;
+const MAX_RELAY_BUNDLE_BYTES: usize = pigeon_core::pgp::MAX_PGP_ARMOR_BYTES;
+const MAX_RELAY_SIG_BYTES: usize = pigeon_core::pgp::MAX_PGP_SIGNATURE_BYTES;
+
+fn validate_register_bundle(raw_bundle: &str, expected_fpr: &str) -> Result<(), String> {
+    if raw_bundle.len() > MAX_RELAY_BUNDLE_BYTES {
+        return Err("密钥束数据超过长度上限".to_string());
+    }
+    if raw_bundle
+        .to_ascii_lowercase()
+        .contains("begin pgp private key block")
+    {
+        return Err("密钥束禁止包含私钥块".to_string());
+    }
+    let parsed_bundle = match pigeon_core::bundle::inspect_key_material_structural(Some(raw_bundle))
+    {
+        pigeon_core::bundle::KeyMaterialInspection::BundleV2(b) => b,
+        pigeon_core::bundle::KeyMaterialInspection::Invalid { reason } => return Err(reason),
+        _ => return Err("注册密钥束必须为有效的自签名 BundleV2 JSON".to_string()),
+    };
+    if let Some(ref b_fpr) = parsed_bundle.pgp_fpr {
+        if pigeon_core::bundle::normalize_fpr(b_fpr) != expected_fpr {
+            return Err("密钥束 pgpFpr 与注册指纹不匹配".to_string());
+        }
+    }
+    let embedded_info = pigeon_core::pgp::inspect_public_key(&parsed_bundle.pgp)
+        .map_err(|e| format!("密钥束内嵌公钥无效: {e}"))?;
+    if embedded_info.fingerprint != expected_fpr {
+        return Err("密钥束内嵌公钥指纹与注册指纹不匹配".to_string());
+    }
+    if let Some(ref pgp_sig_b64) = parsed_bundle.pgp_sig {
+        if !pgp_sig_b64.is_empty() {
+            let binding_payload = pigeon_core::bundle::bundle_pgp_binding_payload(
+                parsed_bundle.v,
+                expected_fpr,
+                &parsed_bundle.ed_pk,
+                &parsed_bundle.mldsa_pk,
+                &parsed_bundle.kem_pk,
+                &parsed_bundle.x_pk,
+                parsed_bundle.gen.unwrap_or(1),
+            )
+            .map_err(|e| format!("构造密钥束绑定载荷失败: {e}"))?;
+            let sig_bytes = decode_b64(pgp_sig_b64)?;
+            auth::verify_detached(&parsed_bundle.pgp, &sig_bytes, &binding_payload)
+                .map_err(|e| format!("密钥束 PGP 交叉签名无效: {e}"))?;
+        }
+    }
+    Ok(())
+}
 
 /// 处理一个客户端帧（同步、无 IO 阻塞；路由通过 state 完成）
 pub fn handle_frame(state: &AppState, ctx: &mut ConnCtx, raw: &str, sink: &Sink) -> FrameOutcome {
@@ -233,6 +283,14 @@ pub fn handle_frame(state: &AppState, ctx: &mut ConnCtx, raw: &str, sink: &Sink)
 
     match frame {
         ClientFrame::Register { fingerprint, public_key, bundle, sig_b64 } => {
+            if public_key.len() > MAX_RELAY_PUBLIC_KEY_BYTES {
+                return FrameOutcome::Reply(err("bad_key", "公钥数据超过长度上限"));
+            }
+            if let Some(ref raw_bundle) = bundle {
+                if raw_bundle.len() > MAX_RELAY_BUNDLE_BYTES {
+                    return FrameOutcome::Reply(err("bad_bundle", "密钥束数据超过长度上限"));
+                }
+            }
             // Pgp 模式：从公钥派生指纹（永不信任自报）；testing 旁路：直接使用自报指纹
             let (fpr, normalized_key) = if state.0.verifier == Verifier::Pgp {
                 match auth::parse_public_key(&public_key) {
@@ -245,6 +303,13 @@ pub fn handle_frame(state: &AppState, ctx: &mut ConnCtx, raw: &str, sink: &Sink)
             if fpr != store::normalize_fpr(&fingerprint) {
                 return FrameOutcome::Reply(err("fpr_mismatch", "指纹与公钥不符"));
             }
+            if state.0.verifier == Verifier::Pgp {
+                if let Some(ref raw_bundle) = bundle {
+                    if let Err(e) = validate_register_bundle(raw_bundle, &fpr) {
+                        return FrameOutcome::Reply(err("bad_bundle", e));
+                    }
+                }
+            }
             let sig = match decode_b64(&sig_b64) {
                 Ok(s) => s,
                 Err(e) => return FrameOutcome::Reply(err("bad_sig", e)),
@@ -255,16 +320,16 @@ pub fn handle_frame(state: &AppState, ctx: &mut ConnCtx, raw: &str, sink: &Sink)
                     return FrameOutcome::Reply(err("bad_sig", e));
                 }
             }
-            let token = match issue_token(state, &fpr) {
-                Ok(t) => t,
-                Err(e) => return FrameOutcome::Reply(err("internal", e)),
-            };
             {
                 let db = state.0.db.lock().unwrap();
                 if let Err(e) = db.account_upsert(&fpr, &normalized_key, bundle.as_deref()) {
                     return FrameOutcome::Reply(err("internal", e));
                 }
             }
+            let token = match issue_token(state, &fpr) {
+                Ok(t) => t,
+                Err(e) => return FrameOutcome::Reply(err("internal", e)),
+            };
             mark_authed(state, ctx, &fpr, sink);
             FrameOutcome::Reply(ServerFrame::RegisterOk { token })
         }
@@ -297,16 +362,52 @@ pub fn handle_frame(state: &AppState, ctx: &mut ConnCtx, raw: &str, sink: &Sink)
             FrameOutcome::ReplyWithFlush(ServerFrame::AuthOk { token, queued })
         }
         ClientFrame::Resume { token } => {
-            let fpr = {
+            let token_hash = sha256_hex(token.as_bytes());
+            let lookup = {
                 let db = state.0.db.lock().unwrap();
-                db.session_fpr(&sha256_hex(token.as_bytes()))
+                match db.session_fpr(&token_hash) {
+                    Ok(Some(fpr)) => match db.account_get(&fpr) {
+                        Ok(Some(stored_key)) => Ok(Some((fpr, Some(stored_key)))),
+                        Ok(None) => Ok(Some((fpr, None))),
+                        Err(e) => Err(e),
+                    },
+                    Ok(None) => Ok(None),
+                    Err(e) => Err(e),
+                }
             };
-            match fpr {
-                Ok(Some(fpr)) => {
+            match lookup {
+                Ok(Some((fpr, Some(stored_key)))) => {
+                    if state.0.verifier == Verifier::Pgp {
+                        match auth::validate_public_key_active(&stored_key) {
+                            Ok(key_fpr) if key_fpr == fpr => {}
+                            Ok(_) => {
+                                let db = state.0.db.lock().unwrap();
+                                let _ = db.session_delete(&token_hash);
+                                let _ = db.session_delete_for_fpr(&fpr);
+                                return FrameOutcome::Reply(err(
+                                    "bad_token",
+                                    "存储公钥与会话指纹不匹配，请重新认证",
+                                ));
+                            }
+                            Err(reason) => {
+                                let db = state.0.db.lock().unwrap();
+                                let _ = db.session_delete(&token_hash);
+                                let _ = db.session_delete_for_fpr(&fpr);
+                                return FrameOutcome::Reply(err("bad_token", reason));
+                            }
+                        }
+                    }
                     let queued = mark_authed(state, ctx, &fpr, sink);
                     FrameOutcome::ReplyWithFlush(ServerFrame::AuthOk { token, queued })
                 }
-                _ => FrameOutcome::Reply(err("bad_token", "会话已失效，请重新认证")),
+                Ok(Some((fpr, None))) => {
+                    let db = state.0.db.lock().unwrap();
+                    let _ = db.session_delete(&token_hash);
+                    let _ = db.session_delete_for_fpr(&fpr);
+                    FrameOutcome::Reply(err("bad_token", "会话关联账号不存在，请重新认证"))
+                }
+                Ok(None) => FrameOutcome::Reply(err("bad_token", "会话已失效，请重新认证")),
+                Err(e) => FrameOutcome::Reply(err("internal", e)),
             }
         }
         ClientFrame::Send { to, msg_id, blocks } => {
@@ -571,11 +672,32 @@ pub fn handle_frame(state: &AppState, ctx: &mut ConnCtx, raw: &str, sink: &Sink)
     }
 }
 
+const MAX_RELAY_SIG_B64_LEN: usize = MAX_RELAY_SIG_BYTES.div_ceil(3) * 4;
+
 fn decode_b64(s: &str) -> Result<Vec<u8>, String> {
-    use base64::Engine;
-    base64::engine::general_purpose::STANDARD
-        .decode(s.trim())
-        .map_err(|e| format!("签名 base64 无效: {e}"))
+    if s.is_empty() {
+        return Err("签名 base64 不能为空".to_string());
+    }
+    if s != s.trim() {
+        return Err("签名 base64 不允许包含首尾空白字符".to_string());
+    }
+    if s.len() > MAX_RELAY_SIG_B64_LEN {
+        return Err("签名 base64 长度超过上限".to_string());
+    }
+    if (s.len() & 3) != 0
+        || !s
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/' || b == b'=')
+    {
+        return Err("签名 base64 格式无效或包含非法空白/字符".to_string());
+    }
+    let bytes =
+        pigeon_core::pgp::decode_strict_b64_bounded(s, "签名 base64", MAX_RELAY_SIG_BYTES)
+            .map_err(|e| format!("签名 base64 无效: {e}"))?;
+    if base64::engine::general_purpose::STANDARD.encode(&bytes) != s {
+        return Err("签名 base64 必须为严格规范编码".to_string());
+    }
+    Ok(bytes)
 }
 
 fn sha256_hex(data: &[u8]) -> String {

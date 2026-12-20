@@ -14,6 +14,7 @@ import JoinRoomModal from "./components/JoinRoomModal";
 import RoomWaitingView from "./components/RoomWaitingView";
 import { BackButton, Icon, PigeonIcon, Toasts } from "./components/common";
 import type { ParsedRoomInvite } from "./lib/roomInvite";
+import { BACK_PRIORITY, useBackHandler, useBackNavigationBridge } from "./lib/backNavigation";
 
 function MainArea({ onJoin, onAddContact }: { onJoin: () => void; onAddContact: () => void }) {
   const { view, contacts, groups, roomEndpoints } = useStore();
@@ -75,12 +76,20 @@ function MainArea({ onJoin, onAddContact }: { onJoin: () => void; onAddContact: 
 type Panel = "add" | "create" | "server" | { join: Partial<ParsedRoomInvite> } | null;
 
 function AppInner() {
-  const { ready, initState, initError, retryInit, pendingWipeUnbound, dismissStalePendingWipe, hasIdentity, unlocked, view, setView } = useStore();
+  const { ready, initState, initError, retryInit, pendingWipeUnbound, dismissStalePendingWipe, hasIdentity, unlocked, view, setView, toast } = useStore();
   const [panel, setPanel] = useState<Panel>(null);
   const close = () => setPanel(null);
   const join = () => setPanel({ join: {} });
   const add = () => setPanel("add");
   const server = () => setPanel("server");
+
+  useBackNavigationBridge({
+    onRootBackPrompt: () => toast("再按一次返回桌面", "info"),
+  });
+
+  useBackHandler(ready && initState !== "error" && hasIdentity && unlocked && !!view, () => setView(null), {
+    priority: BACK_PRIORITY.VIEW,
+  });
 
   // P1-02: 锁定或身份清空时立即清除包含邀请链接/口令的弹窗面板状态
   useEffect(() => {
@@ -89,11 +98,15 @@ function AppInner() {
     }
   }, [unlocked, hasIdentity]);
 
+  let content: React.ReactNode;
   if (!ready || initState === "loading") {
-    return <div className="landing items-center justify-center text-muted" role="status">正在打开密鸽…</div>;
-  }
-  if (initState === "error") {
-    return (
+    content = (
+      <div className="landing items-center justify-center text-muted" role="status">
+        正在打开密鸽…
+      </div>
+    );
+  } else if (initState === "error") {
+    content = (
       <main className="landing items-center justify-center" aria-label="本机存储读取异常">
         <div className="mx-auto my-auto max-w-md text-center" role="alert">
           <PigeonIcon />
@@ -115,29 +128,37 @@ function AppInner() {
         </div>
       </main>
     );
+  } else if (!hasIdentity) {
+    content = <Onboarding />;
+  } else if (!unlocked) {
+    content = <UnlockModal />;
+  } else {
+    content = (
+      <div className="workspace" data-selected={!!view}>
+        <Sidebar
+          onAddContact={add}
+          onCreateRoom={() => setPanel("create")}
+          onServerSettings={server}
+          onJoin={join}
+        />
+        <main className="main-pane">
+          <MainArea onJoin={join} onAddContact={add} />
+        </main>
+        {panel === "add" && (
+          <AddContactModal onClose={close} onAdded={(contact) => { close(); setView({ type: "chat", contactId: contact.id }); }} />
+        )}
+        {panel === "create" && <CreateRoomModal onClose={close} onJoin={(invite) => setPanel({ join: invite })} />}
+        {panel === "server" && <ServerModal onClose={close} />}
+        {panel && typeof panel === "object" && <JoinRoomModal initial={panel.join} onClose={close} />}
+      </div>
+    );
   }
-  if (!hasIdentity) return <Onboarding />;
-  if (!unlocked) return <UnlockModal />;
 
   return (
-    <div className="workspace" data-selected={!!view}>
-      <Sidebar
-        onAddContact={add}
-        onCreateRoom={() => setPanel("create")}
-        onServerSettings={server}
-        onJoin={join}
-      />
-      <main className="main-pane">
-        <MainArea onJoin={join} onAddContact={add} />
-      </main>
-      {panel === "add" && (
-        <AddContactModal onClose={close} onAdded={(contact) => { close(); setView({ type: "chat", contactId: contact.id }); }} />
-      )}
-      {panel === "create" && <CreateRoomModal onClose={close} onJoin={(invite) => setPanel({ join: invite })} />}
-      {panel === "server" && <ServerModal onClose={close} />}
-      {panel && typeof panel === "object" && <JoinRoomModal initial={panel.join} onClose={close} />}
+    <>
+      {content}
       <Toasts />
-    </div>
+    </>
   );
 }
 

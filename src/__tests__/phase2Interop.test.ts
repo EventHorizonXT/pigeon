@@ -994,90 +994,46 @@ describe("pigeon-core Phase 2 bidirectional TS <-> Rust interop & Tauri IPC", ()
     expect(() => rotateKeyring(maxGenKr, 14, 1_734_400_000_100)).toThrow(/overflow/);
   });
 
-  it("enforces fail-closed native Tauri IPC outcomes for core_protect_keyring and core_unprotect_keyring", async () => {
+  it("F-01: fails closed on native bridge for protectKeyring/unprotectKeyring, rejects removed legacy IPC, and preserves Web round-trip caps", async () => {
     const kr = createKeyring();
-    const krOther = createKeyring();
-    const validProtected = await protectKeyringWebCrypto(kr, "NativePass#2026", 310_000);
+    const validProtected = await protectKeyringWebCrypto(kr, "NativePass#2026", 12_000);
     const calls: Array<{ cmd: string; args: unknown }> = [];
 
-    let handler: (cmd: string, args: unknown) => Promise<unknown> = async () => {
-      throw new Error("unconfigured");
-    };
     g.window = {
       __TAURI_INTERNALS__: {
         invoke: async (cmd: string, args?: unknown) => {
           calls.push({ cmd, args });
-          return handler(cmd, args);
+          throw new Error(`unexpected invoke: ${cmd}`);
         },
       },
     };
 
-    // 1) core_protect_keyring happy path + fail-closed checks
-    handler = async (cmd) => {
-      expect(cmd).toBe("core_protect_keyring");
-      return validProtected;
-    };
-    expect(await protectKeyring(kr, "NativePass#2026")).toBe(validProtected);
-    expect(calls[calls.length - 1]?.cmd).toBe("core_protect_keyring");
-
-    // Empty passphrase skips IPC and returns plaintext JSON
-    const prevCount = calls.length;
-    const plain = await protectKeyring(kr, "");
-    expect(calls.length).toBe(prevCount);
-    expect(JSON.parse(plain).edPk).toBe(kr.edPk);
-
-    // Wrong iters / bad shape / IPC rejection fail closed (never silently fallback to WebCrypto)
-    handler = async () => validProtected.replace("310000", "12000");
-    await expect(protectKeyring(kr, "NativePass#2026")).rejects.toThrow(/参数不匹配/);
-
-    handler = async () => ({ notAString: true });
-    await expect(protectKeyring(kr, "NativePass#2026")).rejects.toThrow(/无效/);
-
-    handler = async () => {
-      throw new Error("IPC_TRANSPORT_DOWN");
-    };
-    await expect(protectKeyring(kr, "NativePass#2026")).rejects.toThrow("IPC_TRANSPORT_DOWN");
-
-    // 2) core_unprotect_keyring structured outcomes & fail-closed guarantees
-    handler = async (cmd) => {
-      expect(cmd).toBe("core_unprotect_keyring");
-      return { status: "ok", keyring: kr };
-    };
-    expect((await unprotectKeyring(validProtected, "NativePass#2026")).edPk).toBe(kr.edPk);
-
-    handler = async () => ({ status: "passphrase_mismatch", reason: "口令错误，无法解锁 PQ 私钥" });
-    await expect(unprotectKeyring(validProtected, "Wrong")).rejects.toBeInstanceOf(KeyringPassphraseError);
-
-    handler = async () => ({ status: "corrupted", reason: "PQ 密钥数据损坏" });
-    await expect(unprotectKeyring("{bad", "Any")).rejects.toBeInstanceOf(KeyringCorruptedError);
-
-    // Tampered keyring returned in "ok" must fail-closed with generic Error (NOT KeyringPassphraseError)
-    handler = async () => ({ status: "ok", keyring: { ...kr, edPk: krOther.edPk } });
-    const badOkErr = await unprotectKeyring(validProtected, "NativePass#2026").catch((e: unknown) => e);
-    expect(badOkErr).toBeInstanceOf(Error);
-    expect(badOkErr).not.toBeInstanceOf(KeyringPassphraseError);
-
-    // Unexpected IPC shapes fail-closed and NEVER map to KeyringPassphraseError
-    for (const badShape of [null, true, "ok", [], {}, { status: "unknown" }, { status: "corrupted", reason: "" }]) {
-      handler = async () => badShape;
-      const err = await unprotectKeyring(validProtected, "NativePass#2026").catch((e: unknown) => e);
+    // 1) Under Tauri native bridge, protectKeyring & unprotectKeyring MUST fail closed immediately
+    //    without issuing any legacy raw-keyring IPC and without falling back to WebCrypto.
+    for (const op of [
+      () => protectKeyring(kr, "NativePass#2026"),
+      () => protectKeyring(kr, ""),
+      () => unprotectKeyring(validProtected, "NativePass#2026"),
+      () => unprotectKeyring("{bad", "Any"),
+    ]) {
+      const err = await op().catch((e: unknown) => e);
       expect(err).toBeInstanceOf(Error);
+      expect((err as Error).message).toMatch(/pqSession/);
       expect(err).not.toBeInstanceOf(KeyringPassphraseError);
     }
+    expect(calls).toHaveLength(0);
 
-    // IPC transport error propagates directly (no silent WebCrypto fallback, never KeyringPassphraseError)
-    handler = async () => {
-      throw new Error("NATIVE_POOL_CRASHED");
-    };
-    const ipcErr = await unprotectKeyring(validProtected, "NativePass#2026").catch((e: unknown) => e);
-    expect(ipcErr).toBeInstanceOf(Error);
-    expect((ipcErr as Error).message).toBe("NATIVE_POOL_CRASHED");
-    expect(ipcErr).not.toBeInstanceOf(KeyringPassphraseError);
-
-    // 3) P1-01: Native-mode DB mock round-trips an exact 2,097,152-byte multibyte UTF-8 keyring
-    //    both clear and encrypted (envelope ~2.80 MiB <= 3 MiB), and rejects 2,097,153-byte plaintext.
+    // 2) Mock Tauri backend also rejects removed legacy commands as unknown commands.
     const mockDb = createMockTauriDb();
-    handler = async (cmd, args) => mockDb.invoke(cmd, (args ?? {}) as Record<string, unknown>);
+    await expect(
+      mockDb.invoke("core_protect_keyring", { keyringJson: JSON.stringify(kr), passphrase: "NativePass#2026" }),
+    ).rejects.toThrow(/Unexpected invoke: core_protect_keyring/);
+    await expect(
+      mockDb.invoke("core_unprotect_keyring", { stored: validProtected, passphrase: "NativePass#2026" }),
+    ).rejects.toThrow(/Unexpected invoke: core_unprotect_keyring/);
+
+    // 3) Web/PWA mode (no native bridge) retains full protectKeyring / unprotectKeyring round-trip and exact 2 MiB / 3 MiB caps.
+    delete g.window;
     const utf8Len = (s: string) => new TextEncoder().encode(s).byteLength;
     const makePadded = (target: number): PqKeyring & { pad: string } => {
       const needed = target - utf8Len(JSON.stringify({ ...kr, pad: "" }));
@@ -1086,15 +1042,14 @@ describe("pigeon-core Phase 2 bidirectional TS <-> Rust interop & Tauri IPC", ()
       return out;
     };
     const exact2m = makePadded(MAX_KEYRING_PLAINTEXT_BYTES);
-    const nativeClear = await protectKeyring(exact2m, "");
-    expect(((await unprotectKeyring(nativeClear, "")) as PqKeyring & { pad?: string }).pad).toBe(exact2m.pad);
-    const nativeEnc = await protectKeyring(exact2m, "NativeCap#2026");
-    expect(utf8Len(nativeEnc)).toBeGreaterThan(MAX_KEYRING_PLAINTEXT_BYTES);
-    expect(utf8Len(nativeEnc)).toBeLessThanOrEqual(MAX_KEYRING_STORED_BYTES);
-    expect(((await unprotectKeyring(nativeEnc, "NativeCap#2026")) as PqKeyring & { pad?: string }).pad).toBe(
-      exact2m.pad,
-    );
-    await expect(protectKeyring(makePadded(MAX_KEYRING_PLAINTEXT_BYTES + 1), "NativeCap#2026")).rejects.toBeInstanceOf(
+    const webClear = await protectKeyring(exact2m, "");
+    expect(((await unprotectKeyring(webClear, "")) as PqKeyring & { pad?: string }).pad).toBe(exact2m.pad);
+    const webEnc = await protectKeyring(exact2m, "WebCap#2026");
+    expect(utf8Len(webEnc)).toBeGreaterThan(MAX_KEYRING_PLAINTEXT_BYTES);
+    expect(utf8Len(webEnc)).toBeLessThanOrEqual(MAX_KEYRING_STORED_BYTES);
+    expect(((await unprotectKeyring(webEnc, "WebCap#2026")) as PqKeyring & { pad?: string }).pad).toBe(exact2m.pad);
+    await expect(unprotectKeyring(webEnc, "WrongPass")).rejects.toBeInstanceOf(KeyringPassphraseError);
+    await expect(protectKeyring(makePadded(MAX_KEYRING_PLAINTEXT_BYTES + 1), "WebCap#2026")).rejects.toBeInstanceOf(
       KeyringCorruptedError,
     );
   });

@@ -2,10 +2,36 @@
 import * as openpgp from "openpgp";
 import { assertActiveWriteSession } from "../lib/sessionFence";
 import {
+  buildBundle,
+  createKeyring,
+  issueCert,
+  issueRevocation,
+  KEYRING_ENC_ALG,
   protectKeyringWebCrypto,
+  rotateKeyring,
+  unb64,
   unprotectKeyringDetailedWebCrypto,
   validatePqKeyringStructure,
+  type BundleV2,
+  type Cert,
+  type PqKeyring,
+  type Revocation,
 } from "../lib/bundle";
+import {
+  decryptLocalAttachmentChunkDetailed,
+  decryptLocalString,
+  deriveLocalDek,
+  encryptLocalAttachmentChunk,
+  encryptLocalString,
+  zeroizeBytes,
+} from "../lib/localCrypto";
+import {
+  PENDING_PQ_HANDLE_PREFIX,
+  pqPublicMetaFromKeyring,
+  STORED_PQ_SENTINEL,
+  type PqPublicMeta,
+} from "../lib/pqSession";
+import { openSealV2, sealV2, type SealContext, type SealV2 } from "../lib/seal";
 import {
   FAILED_UNLOCK_COUNT_KEY,
   FAILED_WIPE_LIMIT_KEY,
@@ -55,6 +81,16 @@ export interface MockTauriDb {
     fingerprint: string | null;
     minValidGen: number;
     sessionRev: number;
+    stagedCount: number;
+    pendingKeyCount: number;
+    activeRendererId: string | null;
+  };
+  /** Rust 驻留 PQ 会话存储的可观测非敏感诊断快照（与 PqSessionStore 同构） */
+  pqSessionStatus: () => {
+    unlocked: boolean;
+    meta: PqPublicMeta | null;
+    minValidGen: number;
+    pqSessionRev: number;
     stagedCount: number;
     pendingKeyCount: number;
     activeRendererId: string | null;
@@ -195,6 +231,158 @@ export function createMockTauriDb(): {
   const pgpInFlightStageRequests = new Set<string>();
   let pgpInFlightPending = 0;
 
+  // Phase 4: Synchronized Rust-resident PqSessionStore mirror
+  let pqSessionRev = 0;
+  let pqStageSeq = 0;
+  let pqHandleSeq = 0;
+  let pqPendingSeq = 0;
+  let pqInFlightPending = 0;
+  let pqActive: {
+    keyring: PqKeyring;
+    localDek: Uint8Array;
+    meta: PqPublicMeta;
+    rendererId: string;
+    lockGen: number;
+    sessionRev: number;
+    stageSeq: number;
+    commitToken: string;
+  } | null = null;
+  const pqStaged = new Map<
+    string,
+    {
+      keyring: PqKeyring;
+      localDek: Uint8Array;
+      meta: PqPublicMeta;
+      rendererId: string;
+      lockGen: number;
+      stageSeq: number;
+      requestId: string;
+    }
+  >();
+  const pqPendingKeys = new Map<string, { storedJson: string; rendererId: string; lockGen: number }>();
+  const pqCancelledStageRequests = new Set<string>();
+  const pqInFlightStageRequests = new Set<string>();
+
+  const clearAllPqState = () => {
+    if (pqActive) {
+      zeroizeBytes(pqActive.localDek);
+      pqActive = null;
+    }
+    for (const s of pqStaged.values()) zeroizeBytes(s.localDek);
+    pqStaged.clear();
+    pqPendingKeys.clear();
+    pqCancelledStageRequests.clear();
+  };
+
+  const beginPqPendingIssuance = (rid: string, lockGen: number): { rid: string; lockGen: number } => {
+    ensureRendererAndGen(rid, lockGen);
+    if (pqPendingKeys.size + pqInFlightPending >= 64) {
+      throw new Error("待提交 PQ 密钥环句柄数量已达上限");
+    }
+    pqInFlightPending += 1;
+    return { rid, lockGen };
+  };
+
+  const finishPqPendingIssuance = (resv: { rid: string; lockGen: number }, storedJson: string | null): string | null => {
+    pqInFlightPending = Math.max(0, pqInFlightPending - 1);
+    if (storedJson === null) return null;
+    if (pgpActiveRendererId !== resv.rid || resv.lockGen < pgpMinValidGen) {
+      throw new Error("会话锁定代次已过期，已丢弃待提交 PQ 密钥环句柄");
+    }
+    if (pqPendingKeys.size >= 64) {
+      throw new Error("待提交 PQ 密钥环句柄数量已达上限");
+    }
+    const token = `${PENDING_PQ_HANDLE_PREFIX}mock_${++pqPendingSeq}`;
+    pqPendingKeys.set(token, { storedJson, rendererId: resv.rid, lockGen: resv.lockGen });
+    return token;
+  };
+
+  const resolvePqRefForAuth = (rid: string, lockGen: number, pqRef: string): string => {
+    ensureRendererAndGen(rid, lockGen);
+    if (pqRef === STORED_PQ_SENTINEL) {
+      if (!db.identity) throw new Error("本机身份不存在或已被清理");
+      if (!db.identity.pqKeys) throw new Error("本机身份不存在已存储的 PQ 密钥环");
+      return db.identity.pqKeys;
+    }
+    if (pqRef.startsWith(PENDING_PQ_HANDLE_PREFIX)) {
+      const entry = pqPendingKeys.get(pqRef);
+      if (!entry || entry.rendererId !== rid || entry.lockGen < pgpMinValidGen) {
+        throw new Error("待提交 PQ 句柄不存在或已释放");
+      }
+      return entry.storedJson;
+    }
+    return pqRef;
+  };
+
+  const resolvePqTarget = (
+    rid: string,
+    lockGen: number,
+    rawPqSessionRev: unknown,
+    rawHandleId: unknown,
+  ): { keyring: PqKeyring; localDek: Uint8Array; checkStillValid: () => void } => {
+    ensureRendererAndGen(rid, lockGen);
+    const hasRev = rawPqSessionRev !== undefined && rawPqSessionRev !== null;
+    const hasHid = typeof rawHandleId === "string" && rawHandleId.length > 0;
+    if (hasRev === hasHid) {
+      throw new Error("必须且仅能指定活动 PQ 会话修订号或暂存句柄之一");
+    }
+    if (hasRev) {
+      const rev = Number(rawPqSessionRev);
+      if (
+        !Number.isSafeInteger(rev) ||
+        !pqActive ||
+        pqActive.rendererId !== rid ||
+        pqActive.lockGen !== lockGen ||
+        pqActive.sessionRev !== rev
+      ) {
+        throw new Error("PQ 会话未解锁或代次/修订号不匹配");
+      }
+      const kr = pqActive.keyring;
+      const dek = new Uint8Array(pqActive.localDek);
+      return {
+        keyring: kr,
+        localDek: dek,
+        checkStillValid: () => {
+          if (
+            pgpActiveRendererId !== rid ||
+            lockGen < pgpMinValidGen ||
+            !pqActive ||
+            pqActive.rendererId !== rid ||
+            pqActive.lockGen !== lockGen ||
+            pqActive.sessionRev !== rev
+          ) {
+            throw new Error("操作期间 PQ 会话已锁定或变更，结果已丢弃");
+          }
+        },
+      };
+    }
+    const hid = String(rawHandleId);
+    const entry = pqStaged.get(hid);
+    if (!entry || entry.rendererId !== rid || entry.lockGen !== lockGen) {
+      throw new Error("PQ 暂存句柄不存在或已释放");
+    }
+    const stageSeq = entry.stageSeq;
+    const kr = entry.keyring;
+    const dek = new Uint8Array(entry.localDek);
+    return {
+      keyring: kr,
+      localDek: dek,
+      checkStillValid: () => {
+        const after = pqStaged.get(hid);
+        if (
+          pgpActiveRendererId !== rid ||
+          lockGen < pgpMinValidGen ||
+          !after ||
+          after.rendererId !== rid ||
+          after.lockGen !== lockGen ||
+          after.stageSeq !== stageSeq
+        ) {
+          throw new Error("操作期间 PQ 暂存句柄已释放或会话已锁定，结果已丢弃");
+        }
+      },
+    };
+  };
+
   const ensureRenderer = (rid: unknown): string => {
     if (typeof rid !== "string" || !rid || rid !== pgpActiveRendererId) {
       throw new Error("渲染进程会话标识无效或已过期，请重新初始化会话");
@@ -298,11 +486,11 @@ export function createMockTauriDb(): {
     expectedLockGen?: number,
   ): Identity => {
     if (!hasNativeCoreBridge()) return { ...incoming };
+    let resolvedPrivateKey = incoming.privateKey;
     if (incoming.privateKey === STORED_KEY_SENTINEL) {
       if (!db.identity) throw new Error("本地不存在已保存的身份私钥，无法保留占位引用");
-      return { ...incoming, privateKey: db.identity.privateKey };
-    }
-    if (incoming.privateKey.startsWith(PENDING_KEY_HANDLE_PREFIX)) {
+      resolvedPrivateKey = db.identity.privateKey;
+    } else if (incoming.privateKey.startsWith(PENDING_KEY_HANDLE_PREFIX)) {
       const targetRid = expectedRid ?? pgpActiveRendererId;
       if (!targetRid || targetRid !== pgpActiveRendererId) {
         throw new Error("待提交私钥句柄不属于当前活动会话");
@@ -314,15 +502,41 @@ export function createMockTauriDb(): {
       if (!entry || entry.rendererId !== targetRid || entry.lockGen < pgpMinValidGen) {
         throw new Error("待提交私钥句柄不存在或已释放");
       }
-      return { ...incoming, privateKey: entry.armor };
+      resolvedPrivateKey = entry.armor;
     }
-    return { ...incoming };
+
+    let resolvedPqKeys = incoming.pqKeys ?? null;
+    if (resolvedPqKeys === STORED_PQ_SENTINEL) {
+      if (!db.identity?.pqKeys) throw new Error("本地不存在已保存的 PQ 密钥环，无法保留占位引用");
+      resolvedPqKeys = db.identity.pqKeys;
+    } else if (typeof resolvedPqKeys === "string" && resolvedPqKeys.startsWith(PENDING_PQ_HANDLE_PREFIX)) {
+      const targetRid = expectedRid ?? pgpActiveRendererId;
+      if (!targetRid || targetRid !== pgpActiveRendererId) {
+        throw new Error("待提交 PQ 句柄不属于当前活动会话");
+      }
+      if (expectedLockGen !== undefined && expectedLockGen < pgpMinValidGen) {
+        throw new Error("会话锁定代次已过期，拒绝解析待提交 PQ 句柄");
+      }
+      const entry = pqPendingKeys.get(resolvedPqKeys);
+      if (!entry || entry.rendererId !== targetRid || entry.lockGen < pgpMinValidGen) {
+        throw new Error("待提交 PQ 句柄不存在或已释放");
+      }
+      resolvedPqKeys = entry.storedJson;
+    }
+
+    return { ...incoming, privateKey: resolvedPrivateKey, pqKeys: resolvedPqKeys };
   };
 
-  const redactIdentityIfNative = (id: Identity): Identity =>
-    hasNativeCoreBridge() ? { ...id, privateKey: STORED_KEY_SENTINEL } : { ...id };
+  const redactIdentityIfNative = (id: Identity): Identity => {
+    if (!hasNativeCoreBridge()) return { ...id };
+    return {
+      ...id,
+      privateKey: STORED_KEY_SENTINEL,
+      pqKeys: id.pqKeys ? STORED_PQ_SENTINEL : id.pqKeys,
+    };
+  };
 
-  const lockAllPgpNow = (): { floor: number; sessionRev: number } => {
+  const lockAllPgpNow = (): { floor: number; sessionRev: number; pqSessionRev: number } => {
     const nextFloor = Math.max(pgpMinValidGen, pgpMaxSeenGen) + 1;
     pgpMinValidGen = nextFloor;
     pgpMaxSeenGen = nextFloor;
@@ -331,7 +545,9 @@ export function createMockTauriDb(): {
     pgpStaged.clear();
     pgpPendingKeys.clear();
     pgpCancelledStageRequests.clear();
-    return { floor: nextFloor, sessionRev: pgpSessionRev };
+    pqSessionRev += 1;
+    clearAllPqState();
+    return { floor: nextFloor, sessionRev: pgpSessionRev, pqSessionRev };
   };
 
   const db: MockTauriDb = {
@@ -359,6 +575,15 @@ export function createMockTauriDb(): {
       sessionRev: pgpSessionRev,
       stagedCount: pgpStaged.size,
       pendingKeyCount: pgpPendingKeys.size,
+      activeRendererId: pgpActiveRendererId,
+    }),
+    pqSessionStatus: () => ({
+      unlocked: pqActive !== null,
+      meta: pqActive?.meta ?? null,
+      minValidGen: pgpMinValidGen,
+      pqSessionRev,
+      stagedCount: pqStaged.size,
+      pendingKeyCount: pqPendingKeys.size,
       activeRendererId: pgpActiveRendererId,
     }),
   };
@@ -897,17 +1122,6 @@ export function createMockTauriDb(): {
         );
         return mockConstTimeEq(actual, inspected.expectedHash) ? { status: "match" } : { status: "mismatch" };
       }
-      case "core_protect_keyring": {
-        const keyringJson = String(args.keyringJson ?? "");
-        const passphrase = String(args.passphrase ?? "");
-        const parsed = validatePqKeyringStructure(JSON.parse(keyringJson));
-        return protectKeyringWebCrypto(parsed, passphrase);
-      }
-      case "core_unprotect_keyring": {
-        const stored = String(args.stored ?? "");
-        const passphrase = String(args.passphrase ?? "");
-        return unprotectKeyringDetailedWebCrypto(stored, passphrase);
-      }
       case "core_pgp_init_session": {
         const nextFloor = Math.max(pgpMinValidGen, pgpMaxSeenGen) + 1;
         pgpMinValidGen = nextFloor;
@@ -917,8 +1131,15 @@ export function createMockTauriDb(): {
         pgpStaged.clear();
         pgpPendingKeys.clear();
         pgpCancelledStageRequests.clear();
+        pqSessionRev += 1;
+        clearAllPqState();
         pgpActiveRendererId = `pgp_mock_r_${++pgpRendererSeq}`;
-        return { rendererId: pgpActiveRendererId, floor: pgpMinValidGen, sessionRev: pgpSessionRev };
+        return {
+          rendererId: pgpActiveRendererId,
+          floor: pgpMinValidGen,
+          sessionRev: pgpSessionRev,
+          pqSessionRev,
+        };
       }
       case "core_pgp_generate_identity": {
         const { rid, lockGen } = ensureRendererAndGen(args.rendererId, args.lockGen);
@@ -1338,7 +1559,9 @@ export function createMockTauriDb(): {
         for (const [k, v] of pgpStaged.entries()) {
           if (v.lockGen < pgpMinValidGen) pgpStaged.delete(k);
         }
-        return { floor: pgpMinValidGen, sessionRev: pgpSessionRev };
+        pqSessionRev += 1;
+        clearAllPqState();
+        return { floor: pgpMinValidGen, sessionRev: pgpSessionRev, pqSessionRev };
       }
       case "core_pgp_encrypt_for": {
         const rid = ensureRenderer(args.rendererId);
@@ -1658,6 +1881,518 @@ export function createMockTauriDb(): {
       }
       case "core_pgp_safety_number_v1": {
         return mockSafetyNumberV1(String(args.fprA ?? ""), String(args.fprB ?? ""));
+      }
+      case "core_pq_create_keyring": {
+        const { rid, lockGen } = ensureRendererAndGen(args.rendererId, args.lockGen);
+        const resv = beginPqPendingIssuance(rid, lockGen);
+        try {
+          const passphrase = String(args.passphrase ?? "");
+          const kr = createKeyring();
+          if (typeof args.nowMs === "number" && Number.isSafeInteger(args.nowMs)) {
+            kr.createdAt = args.nowMs;
+          }
+          const protectedJson = await protectKeyringWebCrypto(kr, passphrase);
+          const pendingPqHandle = finishPqPendingIssuance(resv, protectedJson)!;
+          return { pendingPqHandle, meta: pqPublicMetaFromKeyring(kr) };
+        } catch (err) {
+          finishPqPendingIssuance(resv, null);
+          throw err;
+        }
+      }
+      case "core_pq_discard_pending": {
+        const rid = ensureRenderer(args.rendererId);
+        const token = String(args.handle ?? "");
+        const existing = pqPendingKeys.get(token);
+        if (existing && existing.rendererId === rid) {
+          pqPendingKeys.delete(token);
+        }
+        return null;
+      }
+      case "core_pq_stage_unprotect": {
+        const { rid, lockGen } = ensureRendererAndGen(args.rendererId, args.lockGen);
+        const requestId = String(args.requestId ?? "");
+        if (!requestId || requestId.length > 128) throw new Error("PQ 解封请求标识无效");
+        const reqKey = `${rid}:${requestId}`;
+        if (pqStaged.size + pqInFlightStageRequests.size >= 16) {
+          throw new Error("待提交 PQ 暂存句柄数量已达上限");
+        }
+        if (
+          pqInFlightStageRequests.has(reqKey) ||
+          [...pqStaged.values()].some((e) => e.rendererId === rid && e.requestId === requestId)
+        ) {
+          throw new Error("重复的 PQ 暂存解封请求标识");
+        }
+        pqCancelledStageRequests.delete(reqKey);
+        pqInFlightStageRequests.add(reqKey);
+        try {
+          const storedJson = resolvePqRefForAuth(rid, lockGen, String(args.pqRef ?? ""));
+          const passphrase = String(args.passphrase ?? "");
+          let wasLegacyPlaintext = true;
+          try {
+            const p = JSON.parse(storedJson) as Record<string, unknown>;
+            if (p && typeof p === "object" && p.enc === KEYRING_ENC_ALG) {
+              wasLegacyPlaintext = false;
+            }
+          } catch {
+            // let unprotect classify as corrupted
+          }
+          const outcome = await unprotectKeyringDetailedWebCrypto(storedJson, passphrase);
+          pqInFlightStageRequests.delete(reqKey);
+          if (pqCancelledStageRequests.has(reqKey)) {
+            pqCancelledStageRequests.delete(reqKey);
+            throw new Error("PQ 密钥环解封请求已被取消，暂存句柄已释放");
+          }
+          if (outcome.status === "passphrase_mismatch") {
+            ensureRendererAndGen(rid, lockGen);
+            return { status: "passphrase_mismatch", reason: outcome.reason };
+          }
+          if (outcome.status === "corrupted") {
+            ensureRendererAndGen(rid, lockGen);
+            return { status: "corrupted", reason: outcome.reason };
+          }
+          ensureRendererAndGen(rid, lockGen);
+          const dek = deriveLocalDek(outcome.keyring);
+          const meta = pqPublicMetaFromKeyring(outcome.keyring);
+          const handleId = `pq_s_mock_${++pqHandleSeq}`;
+          const stageSeq = ++pqStageSeq;
+          pqStaged.set(handleId, {
+            keyring: outcome.keyring,
+            localDek: dek,
+            meta,
+            rendererId: rid,
+            lockGen,
+            stageSeq,
+            requestId,
+          });
+          return {
+            status: "ok",
+            value: { handleId, meta, lockGen, stageSeq, wasLegacyPlaintext },
+          };
+        } catch (err) {
+          pqInFlightStageRequests.delete(reqKey);
+          pqCancelledStageRequests.delete(reqKey);
+          throw err;
+        }
+      }
+      case "core_pq_cancel_stage_request": {
+        const rid = ensureRenderer(args.rendererId);
+        const requestId = String(args.requestId ?? "");
+        const lockGen = Number(args.lockGen);
+        let removed = 0;
+        for (const [k, v] of pqStaged.entries()) {
+          if (v.rendererId === rid && v.requestId === requestId && v.lockGen === lockGen) {
+            zeroizeBytes(v.localDek);
+            pqStaged.delete(k);
+            removed += 1;
+          }
+        }
+        const reqKey = `${rid}:${requestId}`;
+        if (pqInFlightStageRequests.has(reqKey)) {
+          pqCancelledStageRequests.add(reqKey);
+        }
+        return removed;
+      }
+      case "core_pq_discard_staged": {
+        const rid = ensureRenderer(args.rendererId);
+        const handleId = String(args.handleId ?? "");
+        const entry = pqStaged.get(handleId);
+        if (entry && entry.rendererId === rid) {
+          zeroizeBytes(entry.localDek);
+          pqStaged.delete(handleId);
+        }
+        return null;
+      }
+      case "core_pq_commit_staged": {
+        const { rid, lockGen } = ensureRendererAndGen(args.rendererId, args.lockGen);
+        const handleId = String(args.handleId ?? "");
+        const expectedRev = Number(args.expectedPqSessionRev);
+        const commitToken = String(args.commitToken ?? "");
+        if (!commitToken || commitToken.length > 128) throw new Error("PQ 提交令牌无效");
+        const entry = pqStaged.get(handleId);
+        if (!entry || entry.rendererId !== rid || entry.lockGen !== lockGen) {
+          throw new Error("待提交 PQ 暂存句柄不存在或已失效");
+        }
+        if (expectedRev !== pqSessionRev) {
+          throw new Error("PQ 会话修订号不匹配，已拒绝提交");
+        }
+        if (pqActive && pqActive.lockGen === lockGen && entry.stageSeq <= pqActive.stageSeq) {
+          throw new Error("检测到过期的 PQ 暂存提交顺序，已拒绝提交");
+        }
+        pqStaged.delete(handleId);
+        if (pqActive) zeroizeBytes(pqActive.localDek);
+        pqSessionRev += 1;
+        pqActive = {
+          keyring: entry.keyring,
+          localDek: entry.localDek,
+          meta: entry.meta,
+          rendererId: rid,
+          lockGen,
+          sessionRev: pqSessionRev,
+          stageSeq: entry.stageSeq,
+          commitToken,
+        };
+        return { meta: entry.meta, pqSessionRev };
+      }
+      case "core_pq_revoke_commit_or_staged": {
+        const rid = ensureRenderer(args.rendererId);
+        const handleId = typeof args.handleId === "string" ? args.handleId : null;
+        const commitToken = String(args.commitToken ?? "");
+        const lockGen = Number(args.lockGen);
+        if (handleId) {
+          const entry = pqStaged.get(handleId);
+          if (entry && entry.rendererId === rid) {
+            zeroizeBytes(entry.localDek);
+            pqStaged.delete(handleId);
+          }
+        }
+        if (
+          pqActive &&
+          pqActive.rendererId === rid &&
+          pqActive.lockGen === lockGen &&
+          pqActive.commitToken === commitToken
+        ) {
+          zeroizeBytes(pqActive.localDek);
+          pqActive = null;
+          pqSessionRev += 1;
+        }
+        return pqSessionRev;
+      }
+      case "core_pq_verify_passphrase": {
+        const { rid, lockGen } = ensureRendererAndGen(args.rendererId, args.lockGen);
+        const storedJson = resolvePqRefForAuth(rid, lockGen, String(args.pqRef ?? ""));
+        const passphrase = String(args.passphrase ?? "");
+        const outcome = await unprotectKeyringDetailedWebCrypto(storedJson, passphrase);
+        ensureRendererAndGen(rid, lockGen);
+        if (outcome.status === "ok") return { status: "ok", value: null };
+        if (outcome.status === "passphrase_mismatch") {
+          return { status: "passphrase_mismatch", reason: outcome.reason };
+        }
+        return { status: "corrupted", reason: outcome.reason };
+      }
+      case "core_pq_reprotect": {
+        const { rid, lockGen } = ensureRendererAndGen(args.rendererId, args.lockGen);
+        const resv = beginPqPendingIssuance(rid, lockGen);
+        try {
+          const storedJson = resolvePqRefForAuth(rid, lockGen, String(args.pqRef ?? ""));
+          const oldPass = String(args.oldPass ?? "");
+          const newPass = String(args.newPass ?? "");
+          const outcome = await unprotectKeyringDetailedWebCrypto(storedJson, oldPass);
+          if (outcome.status === "passphrase_mismatch") {
+            finishPqPendingIssuance(resv, null);
+            ensureRendererAndGen(rid, lockGen);
+            return { status: "passphrase_mismatch", reason: outcome.reason };
+          }
+          if (outcome.status === "corrupted") {
+            finishPqPendingIssuance(resv, null);
+            ensureRendererAndGen(rid, lockGen);
+            return { status: "corrupted", reason: outcome.reason };
+          }
+          const protectedJson = await protectKeyringWebCrypto(outcome.keyring, newPass);
+          const pendingPqHandle = finishPqPendingIssuance(resv, protectedJson)!;
+          return {
+            status: "ok",
+            value: { pendingPqHandle, meta: pqPublicMetaFromKeyring(outcome.keyring) },
+          };
+        } catch (err) {
+          finishPqPendingIssuance(resv, null);
+          throw err;
+        }
+      }
+      case "core_pq_stage_rotate_kem": {
+        const { rid, lockGen } = ensureRendererAndGen(args.rendererId, args.lockGen);
+        const rev = Number(args.pqSessionRev);
+        const requestId = String(args.requestId ?? "");
+        const target = resolvePqTarget(rid, lockGen, rev, null);
+        const resv = beginPqPendingIssuance(rid, lockGen);
+        const reqKey = `${rid}:${requestId}`;
+        pqInFlightStageRequests.add(reqKey);
+        try {
+          const graceDays = typeof args.graceDays === "number" ? args.graceDays : 14;
+          const nowMs = typeof args.nowMs === "number" ? args.nowMs : Date.now();
+          const rotated = rotateKeyring(target.keyring, graceDays, nowMs);
+          const protectedJson = await protectKeyringWebCrypto(rotated, String(args.passphrase ?? ""));
+          target.checkStillValid();
+          pqInFlightStageRequests.delete(reqKey);
+          if (pqCancelledStageRequests.has(reqKey)) {
+            pqCancelledStageRequests.delete(reqKey);
+            throw new Error("PQ 轮换请求已被取消");
+          }
+          const pendingPqHandle = finishPqPendingIssuance(resv, protectedJson)!;
+          const meta = pqPublicMetaFromKeyring(rotated);
+          const handleId = `pq_s_mock_${++pqHandleSeq}`;
+          const stageSeq = ++pqStageSeq;
+          pqStaged.set(handleId, {
+            keyring: rotated,
+            localDek: new Uint8Array(target.localDek),
+            meta,
+            rendererId: rid,
+            lockGen,
+            stageSeq,
+            requestId,
+          });
+          return { pendingPqHandle, handleId, meta, lockGen, stageSeq };
+        } catch (err) {
+          pqInFlightStageRequests.delete(reqKey);
+          pqCancelledStageRequests.delete(reqKey);
+          finishPqPendingIssuance(resv, null);
+          throw err;
+        } finally {
+          zeroizeBytes(target.localDek);
+        }
+      }
+      case "core_pq_export_protected_keyring": {
+        const { rid, lockGen } = ensureRendererAndGen(args.rendererId, args.lockGen);
+        const backupPass = String(args.backupPassphrase ?? "");
+        if ([...backupPass].length < 6) {
+          throw new Error("请为完整身份备份设置至少 6 位加密口令");
+        }
+        const target = resolvePqTarget(rid, lockGen, args.pqSessionRev, null);
+        try {
+          const protectedJson = await protectKeyringWebCrypto(target.keyring, backupPass);
+          target.checkStillValid();
+          return protectedJson;
+        } finally {
+          zeroizeBytes(target.localDek);
+        }
+      }
+      case "core_pq_build_bundle": {
+        const { rid, lockGen } = ensureRendererAndGen(args.rendererId, args.lockGen);
+        const target = resolvePqTarget(rid, lockGen, args.pqSessionRev, args.handleId);
+        try {
+          const req = (args.req ?? {}) as {
+            pgpPublic: string;
+            pgpFpr?: string | null;
+            pgpSig?: string | null;
+            gen?: number | null;
+            certs?: Cert[];
+            revocations?: Revocation[];
+          };
+          const bundle = buildBundle({
+            pgpPublic: req.pgpPublic,
+            pgpFpr: req.pgpFpr ?? undefined,
+            pgpSig: req.pgpSig ?? undefined,
+            gen: req.gen ?? undefined,
+            keyring: target.keyring,
+            certs: req.certs ?? [],
+            revocations: req.revocations ?? [],
+          });
+          target.checkStillValid();
+          return bundle;
+        } finally {
+          zeroizeBytes(target.localDek);
+        }
+      }
+      case "core_pq_sign_cert": {
+        const { rid, lockGen } = ensureRendererAndGen(args.rendererId, args.lockGen);
+        const target = resolvePqTarget(rid, lockGen, args.pqSessionRev, null);
+        try {
+          const req = (args.req ?? {}) as {
+            issuerFpr: string;
+            org: string;
+            subject: string;
+            subjectPq: string;
+            role: "root" | "admin" | "member";
+            days?: number | null;
+          };
+          const cert = issueCert(
+            {
+              keys: { edSk: unb64(target.keyring.edSk), pqSk: unb64(target.keyring.mldsaSk) },
+              issuerFpr: req.issuerFpr,
+            },
+            {
+              org: req.org,
+              subject: req.subject,
+              subjectPq: req.subjectPq,
+              role: req.role,
+              days: req.days ?? undefined,
+            },
+          );
+          target.checkStillValid();
+          return cert;
+        } finally {
+          zeroizeBytes(target.localDek);
+        }
+      }
+      case "core_pq_sign_revocation": {
+        const { rid, lockGen } = ensureRendererAndGen(args.rendererId, args.lockGen);
+        const target = resolvePqTarget(rid, lockGen, args.pqSessionRev, null);
+        try {
+          const rev = issueRevocation(
+            {
+              keys: { edSk: unb64(target.keyring.edSk), pqSk: unb64(target.keyring.mldsaSk) },
+              issuerFpr: String(args.issuerFpr ?? ""),
+            },
+            {
+              subject: String(args.subject ?? ""),
+              reason: String(args.reason ?? ""),
+            },
+          );
+          target.checkStillValid();
+          return rev;
+        } finally {
+          zeroizeBytes(target.localDek);
+        }
+      }
+      case "core_pq_seal_v2": {
+        const { rid, lockGen } = ensureRendererAndGen(args.rendererId, args.lockGen);
+        const target = resolvePqTarget(rid, lockGen, args.pqSessionRev, null);
+        try {
+          const recipients = (args.recipients ?? []) as Array<{ fpr: string; bundle: BundleV2 }>;
+          const seal = sealV2(
+            String(args.text ?? ""),
+            { fpr: String(args.senderFpr ?? ""), keyring: target.keyring },
+            recipients,
+            {
+              bundle: (args.bundle ?? undefined) as BundleV2 | undefined,
+              ctx: (args.ctx ?? undefined) as SealContext | undefined,
+            },
+          );
+          target.checkStillValid();
+          return seal;
+        } finally {
+          zeroizeBytes(target.localDek);
+        }
+      }
+      case "core_pq_open_seal_v2": {
+        const { rid, lockGen } = ensureRendererAndGen(args.rendererId, args.lockGen);
+        const target = resolvePqTarget(rid, lockGen, args.pqSessionRev, null);
+        try {
+          const wireOpts = (args.opts ?? {}) as {
+            nowMs?: number;
+            expectedFrom?: string | null;
+            expectedRoomId?: string | null;
+            expectedMsgId?: string | null;
+            currentSenderBundleGen?: number | null;
+            requireRecipients?: boolean;
+          };
+          const opened = openSealV2(
+            args.seal as SealV2,
+            { fpr: String(args.myFpr ?? ""), keyring: target.keyring },
+            { edPk: String(args.senderEdPk ?? ""), mldsaPk: String(args.senderMldsaPk ?? "") },
+            {
+              now: wireOpts.nowMs ?? Date.now(),
+              expectedFrom: wireOpts.expectedFrom ?? undefined,
+              expectedRoomId: wireOpts.expectedRoomId ?? undefined,
+              expectedMsgId: wireOpts.expectedMsgId ?? undefined,
+              currentSenderBundleGen: wireOpts.currentSenderBundleGen ?? undefined,
+              requireRecipients: Boolean(wireOpts.requireRecipients),
+            },
+          );
+          target.checkStillValid();
+          return {
+            text: opened.text,
+            ts: opened.ts,
+            sigOk: opened.sigOk,
+            viaRetiringKey: opened.viaRetiringKey,
+            bundleUpdated: opened.bundleUpdated,
+            sbAuthentic: opened.sbAuthentic,
+            contextOk: opened.contextOk,
+            ctx: opened.ctx ?? null,
+          };
+        } finally {
+          zeroizeBytes(target.localDek);
+        }
+      }
+      case "core_local_encrypt_string": {
+        const { rid, lockGen } = ensureRendererAndGen(args.rendererId, args.lockGen);
+        const target = resolvePqTarget(rid, lockGen, args.pqSessionRev, args.handleId);
+        try {
+          const enc = encryptLocalString(target.localDek, String(args.plain ?? ""), String(args.aadScope ?? "text"));
+          target.checkStillValid();
+          return enc;
+        } finally {
+          zeroizeBytes(target.localDek);
+        }
+      }
+      case "core_local_decrypt_string": {
+        const { rid, lockGen } = ensureRendererAndGen(args.rendererId, args.lockGen);
+        const target = resolvePqTarget(rid, lockGen, args.pqSessionRev, args.handleId);
+        try {
+          const plain = decryptLocalString(target.localDek, String(args.stored ?? ""), String(args.aadScope ?? "text"), {
+            allowLegacyPlaintext: Boolean(args.allowLegacyPlaintext),
+          });
+          target.checkStillValid();
+          return plain;
+        } finally {
+          zeroizeBytes(target.localDek);
+        }
+      }
+      case "core_local_encrypt_strings_batch": {
+        const { rid, lockGen } = ensureRendererAndGen(args.rendererId, args.lockGen);
+        const target = resolvePqTarget(rid, lockGen, args.pqSessionRev, args.handleId);
+        try {
+          const items = (args.items ?? []) as Array<{ plain: string; aadScope: string }>;
+          const out = items.map((it) => encryptLocalString(target.localDek, it.plain, it.aadScope));
+          target.checkStillValid();
+          return out;
+        } finally {
+          zeroizeBytes(target.localDek);
+        }
+      }
+      case "core_local_decrypt_strings_batch": {
+        const { rid, lockGen } = ensureRendererAndGen(args.rendererId, args.lockGen);
+        const target = resolvePqTarget(rid, lockGen, args.pqSessionRev, args.handleId);
+        try {
+          const items = (args.items ?? []) as Array<{
+            stored: string;
+            aadScope: string;
+            allowLegacyPlaintext?: boolean;
+          }>;
+          const out = items.map((it) =>
+            decryptLocalString(target.localDek, it.stored, it.aadScope, {
+              allowLegacyPlaintext: Boolean(it.allowLegacyPlaintext),
+            }),
+          );
+          target.checkStillValid();
+          return out;
+        } finally {
+          zeroizeBytes(target.localDek);
+        }
+      }
+      case "core_local_encrypt_attachment_chunk": {
+        const { rid, lockGen } = ensureRendererAndGen(args.rendererId, args.lockGen);
+        const target = resolvePqTarget(rid, lockGen, args.pqSessionRev, args.handleId);
+        try {
+          const plain = strictB64ToU8(String(args.plainB64 ?? ""));
+          const frame = encryptLocalAttachmentChunk(
+            target.localDek,
+            String(args.storageId ?? ""),
+            Number(args.chunkIdx ?? 0),
+            plain,
+            Number(args.totalChunks ?? 0),
+          );
+          target.checkStillValid();
+          return u8ToB64(frame);
+        } finally {
+          zeroizeBytes(target.localDek);
+        }
+      }
+      case "core_local_decrypt_attachment_chunk": {
+        const { rid, lockGen } = ensureRendererAndGen(args.rendererId, args.lockGen);
+        const target = resolvePqTarget(rid, lockGen, args.pqSessionRev, args.handleId);
+        try {
+          const stored = strictB64ToU8(String(args.storedB64 ?? ""));
+          const detail = decryptLocalAttachmentChunkDetailed(
+            target.localDek,
+            String(args.storageId ?? ""),
+            Number(args.chunkIdx ?? 0),
+            stored,
+            {
+              requireEncrypted: Boolean(args.requireEncrypted),
+              expectedTotalChunks:
+                typeof args.expectedTotalChunks === "number" ? args.expectedTotalChunks : undefined,
+            },
+          );
+          target.checkStillValid();
+          return {
+            plainB64: u8ToB64(detail.plain),
+            format: detail.format,
+            isFinal: detail.isFinal,
+            totalChunks: detail.totalChunks,
+          };
+        } finally {
+          zeroizeBytes(target.localDek);
+        }
       }
       default:
         throw new Error(`Unexpected invoke: ${cmd}`);

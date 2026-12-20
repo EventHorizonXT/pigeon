@@ -1,8 +1,10 @@
-// 协议级集成测试：启动真实服务端（testing 旁路验证器），用 WS 客户端走完整流程
+// 协议级集成测试：覆盖真实 Verifier::Pgp（v4 Curve25519/P-256、RFC 9580 v6、吊销/过期/畸形拒绝与 BundleV2 校验）及 testing 模式全流程
 use futures_util::{SinkExt, StreamExt};
-use pigeon_relay::{serve, AppState, Config, Verifier};
+use pigeon_relay::{handle_frame, serve, AppState, Config, ConnCtx, FrameOutcome, ServerFrame, Verifier};
+use serde::Deserialize;
 use serde_json::{json, Value};
-use std::time::Duration;
+use std::collections::HashSet;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::Message;
@@ -10,6 +12,7 @@ use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
 
 struct TestClient {
     ws: WebSocketStream<MaybeTlsStream<TcpStream>>,
+    nonce: String,
 }
 
 impl TestClient {
@@ -17,9 +20,12 @@ impl TestClient {
         let (ws, _) = connect_async(format!("ws://127.0.0.1:{port}/ws"))
             .await
             .expect("connect");
-        let mut c = TestClient { ws };
+        let mut c = TestClient {
+            ws,
+            nonce: String::new(),
+        };
         let hello = c.expect_type("hello").await;
-        assert!(hello["nonce"].as_str().is_some());
+        c.nonce = hello["nonce"].as_str().expect("hello nonce").to_string();
         c
     }
 
@@ -50,6 +56,7 @@ impl TestClient {
         f
     }
 
+    #[cfg(feature = "testing")]
     async fn register(&mut self, fpr: &str) -> String {
         self.send_json(json!({
             "type": "register", "fingerprint": fpr,
@@ -61,11 +68,55 @@ impl TestClient {
     }
 
     /// AcceptAll 模式下的登录（无真实签名）
+    #[cfg(feature = "testing")]
     async fn auth(&mut self, fpr: &str) -> usize {
         self.send_json(json!({ "type": "auth", "fingerprint": fpr, "sig_b64": "dGVzdA==" }))
             .await;
         let f = self.expect_type("auth_ok").await;
         f["queued"].as_u64().unwrap() as usize
+    }
+
+    async fn register_pgp(
+        &mut self,
+        fpr: &str,
+        public_key: &str,
+        private_key: &str,
+        bundle: Option<&str>,
+    ) -> String {
+        let payload = format!("pigeon-register:{fpr}:{}", self.nonce);
+        let sig_b64 =
+            pigeon_core::pgp::sign_detached_with_private_key_b64(payload.as_bytes(), private_key, "")
+                .unwrap();
+        let mut msg = json!({
+            "type": "register",
+            "fingerprint": fpr,
+            "public_key": public_key,
+            "sig_b64": sig_b64,
+        });
+        if let Some(b) = bundle {
+            msg["bundle"] = json!(b);
+        }
+        self.send_json(msg).await;
+        let f = self.expect_type("register_ok").await;
+        f["token"].as_str().unwrap().to_string()
+    }
+
+    async fn auth_pgp(&mut self, fpr: &str, private_key: &str) -> (String, usize) {
+        let payload = format!("pigeon-auth:{fpr}:{}", self.nonce);
+        let sig_b64 =
+            pigeon_core::pgp::sign_detached_with_private_key_b64(payload.as_bytes(), private_key, "")
+                .unwrap();
+        self.send_json(json!({
+            "type": "auth",
+            "fingerprint": fpr,
+            "sig_b64": sig_b64,
+        }))
+        .await;
+        let f = self.expect_type("auth_ok").await;
+        (
+            f["token"].as_str().unwrap().to_string(),
+            f["queued"].as_u64().unwrap() as usize,
+        )
     }
 
     async fn close(mut self) {
@@ -74,6 +125,7 @@ impl TestClient {
     }
 }
 
+#[cfg(feature = "testing")]
 fn fpr(tag: &str) -> String {
     // 64 位十六进制指纹，不同 tag 不同
     let mut s = String::new();
@@ -84,14 +136,29 @@ fn fpr(tag: &str) -> String {
     (s + &pad)[..64].to_string()
 }
 
+#[cfg(feature = "testing")]
 async fn spawn_server() -> (u16, tempfile::TempDir, pigeon_relay::ServerHandle) {
     let dir = tempfile::tempdir().unwrap();
-    let mut config = Config::default();
-    config.data_dir = dir.path().to_path_buf();
-    config.server_name = "测试中继".into();
+    let config = Config {
+        data_dir: dir.path().to_path_buf(),
+        server_name: "测试中继".into(),
+        ..Config::default()
+    };
     let state = AppState::new(config, Verifier::AcceptAll).unwrap();
     let handle = serve(state, 0).await.unwrap();
     (handle.port, dir, handle)
+}
+
+async fn spawn_pgp_server() -> (u16, tempfile::TempDir, pigeon_relay::ServerHandle, AppState) {
+    let dir = tempfile::tempdir().unwrap();
+    let config = Config {
+        data_dir: dir.path().to_path_buf(),
+        server_name: "PGP 真实认证中继".into(),
+        ..Config::default()
+    };
+    let state = AppState::new(config, Verifier::Pgp).unwrap();
+    let handle = serve(state.clone(), 0).await.unwrap();
+    (handle.port, dir, handle, state)
 }
 
 async fn http_get_json(port: u16, path: &str) -> Value {
@@ -105,6 +172,817 @@ async fn http_get_json(port: u16, path: &str) -> Value {
     serde_json::from_str(body).unwrap()
 }
 
+#[derive(Deserialize)]
+struct LifecycleFixtures {
+    nonce: String,
+    v6: V6Fix,
+    revoked_primary: RevokedPrimaryFix,
+    expired_primary: ExpiredPrimaryFix,
+    revoked_signing_subkey: SubkeyFix,
+    non_signing_subkey: NonSignSubkeyFix,
+}
+
+#[derive(Deserialize)]
+struct V6Fix {
+    fingerprint: String,
+    public_key: String,
+    private_key: String,
+}
+
+#[derive(Deserialize)]
+struct RevokedPrimaryFix {
+    fingerprint: String,
+    public_key: String,
+    unrevoked_public_key: String,
+    private_key: String,
+}
+
+#[derive(Deserialize)]
+struct ExpiredPrimaryFix {
+    fingerprint: String,
+    public_key: String,
+    private_key: String,
+    backdated_auth_sig_b64: String,
+}
+
+#[derive(Deserialize)]
+struct SubkeyFix {
+    fingerprint: String,
+    unrevoked_public_key: String,
+    public_key: String,
+    auth_sig_b64: String,
+}
+
+#[derive(Deserialize)]
+struct NonSignSubkeyFix {
+    fingerprint: String,
+    valid_signing_public_key: String,
+    public_key: String,
+    auth_sig_b64: String,
+}
+
+fn lifecycle_fixtures() -> LifecycleFixtures {
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures");
+    let raw = std::fs::read_to_string(format!("{dir}/pgp_lifecycle_vectors.json"))
+        .expect("pgp_lifecycle_vectors.json missing");
+    serde_json::from_str(&raw).expect("bad pgp_lifecycle_vectors.json")
+}
+
+fn dearmor_raw(armored: &str) -> Vec<u8> {
+    let mut in_body = false;
+    let mut b64 = String::new();
+    for raw_line in armored.lines() {
+        let line = raw_line.trim();
+        if line.starts_with("-----BEGIN ") {
+            continue;
+        }
+        if line.starts_with("-----END ") {
+            break;
+        }
+        if !in_body {
+            if line.is_empty() {
+                in_body = true;
+            }
+            continue;
+        }
+        if line.starts_with('=') {
+            break;
+        }
+        b64.push_str(line);
+    }
+    pigeon_core::pgp::decode_strict_b64(&b64, "test armor").unwrap()
+}
+
+fn armor_public_with_crc(bytes: &[u8], corrupt_crc: bool) -> String {
+    let mut crc: u32 = 0x00b7_04ce;
+    for &b in bytes {
+        crc ^= u32::from(b) << 16;
+        for _ in 0..8 {
+            crc <<= 1;
+            if (crc & 0x0100_0000) != 0 {
+                crc ^= 0x0186_4cfb;
+            }
+        }
+    }
+    crc &= 0x00ff_ffff;
+    let mut crc_b64 = pigeon_core::pgp::encode_b64(&[
+        ((crc >> 16) & 0xff) as u8,
+        ((crc >> 8) & 0xff) as u8,
+        (crc & 0xff) as u8,
+    ]);
+    if corrupt_crc {
+        let first = if crc_b64.starts_with('A') { 'B' } else { 'A' };
+        crc_b64.replace_range(0..1, &first.to_string());
+    }
+    let body = pigeon_core::pgp::encode_b64(bytes);
+    format!(
+        "-----BEGIN PGP PUBLIC KEY BLOCK-----\n\n{body}\n={crc_b64}\n-----END PGP PUBLIC KEY BLOCK-----\n"
+    )
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pgp_real_v4_curve25519_p256_and_v6_register_auth_resume_and_route() {
+    let (port, _dir, _handle, _state) = spawn_pgp_server().await;
+    let lf = lifecycle_fixtures();
+
+    let alice = pigeon_core::pgp::generate_identity(
+        "AliceC25519",
+        "alice@relay.test",
+        None,
+        pigeon_core::pgp::CurveId::Curve25519,
+    )
+    .unwrap();
+    let bob = pigeon_core::pgp::generate_identity(
+        "BobP256",
+        "bob@relay.test",
+        None,
+        pigeon_core::pgp::CurveId::P256,
+    )
+    .unwrap();
+
+    // Build a valid self-signed + PGP-cross-signed BundleV2 for Bob
+    let bob_kr = pigeon_core::bundle::create_keyring(1_700_000_000_000).unwrap();
+    let bind_payload = pigeon_core::bundle::bundle_pgp_binding_payload(
+        pigeon_core::bundle::BUNDLE_VERSION,
+        &bob.fingerprint,
+        &bob_kr.ed_pk,
+        &bob_kr.mldsa_pk,
+        &bob_kr.kem.pk,
+        &bob_kr.kem.x_pk,
+        1,
+    )
+    .unwrap();
+    let bob_bind_sig = pigeon_core::pgp::sign_detached_with_private_key_b64(
+        &bind_payload,
+        &bob.private_key,
+        "",
+    )
+    .unwrap();
+    let bob_bundle = pigeon_core::bundle::build_bundle(&pigeon_core::bundle::BundleSource {
+        pgp_public: &bob.public_key,
+        pgp_fpr: Some(&bob.fingerprint),
+        pgp_sig: Some(&bob_bind_sig),
+        gen: Some(1),
+        keyring: &bob_kr,
+        certs: vec![],
+        revocations: vec![],
+    })
+    .unwrap();
+    let bob_bundle_json = serde_json::to_string(&bob_bundle).unwrap();
+
+    // 1) Register Alice (v4 Curve25519), Bob (v4 P-256 + BundleV2), and Carol (RFC 9580 v6 64-hex)
+    let mut c_alice = TestClient::connect(port).await;
+    let alice_tok = c_alice
+        .register_pgp(&alice.fingerprint, &alice.public_key, &alice.private_key, None)
+        .await;
+    assert!(!alice_tok.is_empty());
+
+    let mut c_bob = TestClient::connect(port).await;
+    let bob_tok = c_bob
+        .register_pgp(
+            &bob.fingerprint,
+            &bob.public_key,
+            &bob.private_key,
+            Some(&bob_bundle_json),
+        )
+        .await;
+    assert!(!bob_tok.is_empty());
+
+    let mut c_v6 = TestClient::connect(port).await;
+    let v6_tok = c_v6
+        .register_pgp(
+            &lf.v6.fingerprint,
+            &lf.v6.public_key,
+            &lf.v6.private_key,
+            None,
+        )
+        .await;
+    assert!(!v6_tok.is_empty());
+
+    // KeyLookup returns Bob's validated BundleV2
+    let lookup_http = http_get_json(port, &format!("/keys/{}", bob.fingerprint)).await;
+    assert_eq!(lookup_http["bundle"].as_str(), Some(bob_bundle_json.as_str()));
+
+    // 2) Disconnect Alice, send message from v6 Carol -> Alice, then Alice reconnects via Auth & Resume
+    c_alice.close().await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    c_v6.send_json(json!({
+        "type": "send",
+        "to": alice.fingerprint,
+        "msg_id": "V6MSG1",
+        "blocks": ["v6-encrypted-block"],
+    }))
+    .await;
+    assert_eq!(c_v6.expect_type("sent_ack").await["queued"], json!(true));
+
+    let mut c_alice_auth = TestClient::connect(port).await;
+    let (auth_tok, queued) = c_alice_auth.auth_pgp(&alice.fingerprint, &alice.private_key).await;
+    assert_eq!(queued, 1);
+    let m = c_alice_auth.expect_type("message").await;
+    assert_eq!(m["from"], json!(lf.v6.fingerprint));
+    assert_eq!(m["msg_id"], json!("V6MSG1"));
+    let qid = m["queue_id"].as_i64().unwrap();
+    c_alice_auth.send_json(json!({ "type": "ack", "ids": [qid] })).await;
+    assert_eq!(c_alice_auth.expect_type("ack_ok").await["deleted"], json!(1));
+    c_alice_auth.close().await;
+
+    // 3) Resume with issued token works cleanly and routes live message Bob -> Alice
+    let mut c_alice_resume = TestClient::connect(port).await;
+    c_alice_resume.send_json(json!({ "type": "resume", "token": auth_tok })).await;
+    assert_eq!(c_alice_resume.expect_type("auth_ok").await["queued"], json!(0));
+
+    c_bob.send_json(json!({
+        "type": "send",
+        "to": alice.fingerprint,
+        "msg_id": "LIVEP256",
+        "blocks": ["live-block"],
+    }))
+    .await;
+    assert_eq!(c_bob.expect_type("sent_ack").await["queued"], json!(false));
+    let live = c_alice_resume.expect_type("message").await;
+    assert_eq!(live["from"], json!(bob.fingerprint));
+    assert_eq!(live["msg_id"], json!("LIVEP256"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pgp_lifecycle_revoked_expired_and_malformed_rejections() {
+    let (port, dir, _handle, state) = spawn_pgp_server().await;
+    let lf = lifecycle_fixtures();
+    let good = pigeon_core::pgp::generate_identity(
+        "GoodPeer",
+        "good@relay.test",
+        None,
+        pigeon_core::pgp::CurveId::Curve25519,
+    )
+    .unwrap();
+    let other = pigeon_core::pgp::generate_identity(
+        "OtherPeer",
+        "other@relay.test",
+        None,
+        pigeon_core::pgp::CurveId::P256,
+    )
+    .unwrap();
+
+    // 1) Revoked primary key MUST be rejected on Register
+    {
+        let mut c = TestClient::connect(port).await;
+        let payload = format!("pigeon-register:{}:{}", lf.revoked_primary.fingerprint, c.nonce);
+        let sig_b64 = pigeon_core::pgp::sign_detached_with_private_key_b64(
+            payload.as_bytes(),
+            &lf.revoked_primary.private_key,
+            "",
+        )
+        .unwrap();
+        c.send_json(json!({
+            "type": "register",
+            "fingerprint": lf.revoked_primary.fingerprint,
+            "public_key": lf.revoked_primary.public_key,
+            "sig_b64": sig_b64,
+        }))
+        .await;
+        assert_eq!(c.expect_type("error").await["code"], json!("bad_sig"));
+    }
+
+    // 2) Pre-registered account whose stored public_key in SQLite is revoked MUST be rejected on Auth!
+    {
+        let mut c = TestClient::connect(port).await;
+        // First register unrevoked version validly
+        c.register_pgp(
+            &lf.revoked_primary.fingerprint,
+            &lf.revoked_primary.unrevoked_public_key,
+            &lf.revoked_primary.private_key,
+            None,
+        )
+        .await;
+        c.close().await;
+
+        // Replace stored key in relay SQLite with the revoked certificate
+        let db = pigeon_relay::store::open(&dir.path().join("relay.db")).unwrap();
+        db.account_upsert(
+            &lf.revoked_primary.fingerprint,
+            &lf.revoked_primary.public_key,
+            None,
+        )
+        .unwrap();
+
+        let mut c2 = TestClient::connect(port).await;
+        let payload = format!("pigeon-auth:{}:{}", lf.revoked_primary.fingerprint, c2.nonce);
+        let sig_b64 = pigeon_core::pgp::sign_detached_with_private_key_b64(
+            payload.as_bytes(),
+            &lf.revoked_primary.private_key,
+            "",
+        )
+        .unwrap();
+        c2.send_json(json!({
+            "type": "auth",
+            "fingerprint": lf.revoked_primary.fingerprint,
+            "sig_b64": sig_b64,
+        }))
+        .await;
+        assert_eq!(c2.expect_type("error").await["code"], json!("bad_sig"));
+    }
+
+    // 3) Expired primary key rejected on Register AND on pre-registered SQLite Auth (live + backdated)
+    {
+        let mut c = TestClient::connect(port).await;
+        let payload = format!("pigeon-register:{}:{}", lf.expired_primary.fingerprint, c.nonce);
+        let sig_b64 = pigeon_core::pgp::sign_detached_with_private_key_b64(
+            payload.as_bytes(),
+            &lf.expired_primary.private_key,
+            "",
+        )
+        .unwrap();
+        c.send_json(json!({
+            "type": "register",
+            "fingerprint": lf.expired_primary.fingerprint,
+            "public_key": lf.expired_primary.public_key,
+            "sig_b64": sig_b64,
+        }))
+        .await;
+        assert_eq!(c.expect_type("error").await["code"], json!("bad_sig"));
+
+        let db = pigeon_relay::store::open(&dir.path().join("relay.db")).unwrap();
+        db.account_upsert(
+            &lf.expired_primary.fingerprint,
+            &lf.expired_primary.public_key,
+            None,
+        )
+        .unwrap();
+        // Direct handle_frame with fixed fixture nonce testing backdated signature
+        let (tx, _rx) = tokio::sync::mpsc::channel(8);
+        let mut ctx = ConnCtx {
+            nonce: lf.nonce.clone(),
+            authed_fpr: None,
+            frames_this_sec: 0,
+            acks_this_sec: 0,
+            frames_window_started: Instant::now(),
+            in_flight: HashSet::new(),
+            last_flushed_id: 0,
+        };
+        let raw = json!({
+            "type": "auth",
+            "fingerprint": lf.expired_primary.fingerprint,
+            "sig_b64": lf.expired_primary.backdated_auth_sig_b64,
+        })
+        .to_string();
+        assert!(matches!(
+            handle_frame(&state, &mut ctx, &raw, &tx),
+            FrameOutcome::Reply(ServerFrame::Error { ref code, .. }) if code == "bad_sig"
+        ));
+    }
+
+    // 4) Revoked signing subkey & non-signing subkey rejected on Auth (with positive unrevoked/valid controls!)
+    {
+        let db = pigeon_relay::store::open(&dir.path().join("relay.db")).unwrap();
+        let (tx, _rx) = tokio::sync::mpsc::channel(8);
+        for (fpr, good_pub, bad_pub, sig_b64) in [
+            (
+                &lf.revoked_signing_subkey.fingerprint,
+                &lf.revoked_signing_subkey.unrevoked_public_key,
+                &lf.revoked_signing_subkey.public_key,
+                &lf.revoked_signing_subkey.auth_sig_b64,
+            ),
+            (
+                &lf.non_signing_subkey.fingerprint,
+                &lf.non_signing_subkey.valid_signing_public_key,
+                &lf.non_signing_subkey.public_key,
+                &lf.non_signing_subkey.auth_sig_b64,
+            ),
+        ] {
+            let auth_frame = json!({
+                "type": "auth",
+                "fingerprint": fpr,
+                "sig_b64": sig_b64,
+            })
+            .to_string();
+            db.account_upsert(fpr, good_pub, None).unwrap();
+            let mut ctx_ok = ConnCtx {
+                nonce: lf.nonce.clone(),
+                authed_fpr: None,
+                frames_this_sec: 0,
+                acks_this_sec: 0,
+                frames_window_started: Instant::now(),
+                in_flight: HashSet::new(),
+                last_flushed_id: 0,
+            };
+            assert!(matches!(
+                handle_frame(&state, &mut ctx_ok, &auth_frame, &tx),
+                FrameOutcome::ReplyWithFlush(ServerFrame::AuthOk { .. })
+            ));
+
+            db.account_upsert(fpr, bad_pub, None).unwrap();
+            let mut ctx_bad = ConnCtx {
+                nonce: lf.nonce.clone(),
+                authed_fpr: None,
+                frames_this_sec: 0,
+                acks_this_sec: 0,
+                frames_window_started: Instant::now(),
+                in_flight: HashSet::new(),
+                last_flushed_id: 0,
+            };
+            assert!(matches!(
+                handle_frame(&state, &mut ctx_bad, &auth_frame, &tx),
+                FrameOutcome::Reply(ServerFrame::Error { ref code, .. }) if code == "bad_sig"
+            ));
+        }
+    }
+
+    // 5) Private key, mixed public||private, doubled public||public, bad CRC-24, reserved Tag-0, tampered nonce,
+    //    oversized sig_b64/public_key/bundle, private key inside bundle, and mismatched bundle fingerprint ALL rejected!
+    let pub_raw = dearmor_raw(&good.public_key);
+    let priv_raw = dearmor_raw(&good.private_key);
+    let mixed_pub_priv = armor_public_with_crc(&[pub_raw.as_slice(), priv_raw.as_slice()].concat(), false);
+    let doubled_pub = armor_public_with_crc(&[pub_raw.as_slice(), pub_raw.as_slice()].concat(), false);
+    let bad_crc = armor_public_with_crc(&pub_raw, true);
+    let with_tag0 = armor_public_with_crc(&[pub_raw.as_slice(), &[0xC0u8, 0x00][..]].concat(), false);
+
+    let mut c = TestClient::connect(port).await;
+    let valid_payload = format!("pigeon-register:{}:{}", good.fingerprint, c.nonce);
+    let valid_sig = pigeon_core::pgp::sign_detached_with_private_key_b64(
+        valid_payload.as_bytes(),
+        &good.private_key,
+        "",
+    )
+    .unwrap();
+
+    for bad_key in [
+        good.private_key.as_str(),
+        mixed_pub_priv.as_str(),
+        doubled_pub.as_str(),
+        bad_crc.as_str(),
+        with_tag0.as_str(),
+    ] {
+        c.send_json(json!({
+            "type": "register",
+            "fingerprint": good.fingerprint,
+            "public_key": bad_key,
+            "sig_b64": valid_sig,
+        }))
+        .await;
+        assert_eq!(c.expect_type("error").await["code"], json!("bad_key"));
+    }
+
+    // Tampered nonce signature -> bad_sig
+    let wrong_nonce_sig = pigeon_core::pgp::sign_detached_with_private_key_b64(
+        format!("pigeon-register:{}:wrong-nonce", good.fingerprint).as_bytes(),
+        &good.private_key,
+        "",
+    )
+    .unwrap();
+    c.send_json(json!({
+        "type": "register",
+        "fingerprint": good.fingerprint,
+        "public_key": good.public_key,
+        "sig_b64": wrong_nonce_sig,
+    }))
+    .await;
+    assert_eq!(c.expect_type("error").await["code"], json!("bad_sig"));
+
+    // Oversized sig_b64 (> 256 KiB decoded), oversized public_key (> 2 MiB), oversized bundle (> 2 MiB)
+    let (tx, _rx) = tokio::sync::mpsc::channel(8);
+    let mut big_ctx = ConnCtx {
+        nonce: "n1".into(),
+        authed_fpr: None,
+        frames_this_sec: 0,
+        acks_this_sec: 0,
+        frames_window_started: Instant::now(),
+        in_flight: HashSet::new(),
+        last_flushed_id: 0,
+    };
+    let big_sig_raw = json!({
+        "type": "register",
+        "fingerprint": good.fingerprint,
+        "public_key": good.public_key,
+        "sig_b64": "A".repeat(400_000),
+    })
+    .to_string();
+    assert!(matches!(
+        handle_frame(&state, &mut big_ctx, &big_sig_raw, &tx),
+        FrameOutcome::Reply(ServerFrame::Error { ref code, .. }) if code == "bad_sig"
+    ));
+    let big_pub_raw = json!({
+        "type": "register",
+        "fingerprint": good.fingerprint,
+        "public_key": "A".repeat(2 * 1024 * 1024 + 16),
+        "sig_b64": valid_sig,
+    })
+    .to_string();
+    assert!(matches!(
+        handle_frame(&state, &mut big_ctx, &big_pub_raw, &tx),
+        FrameOutcome::Reply(ServerFrame::Error { ref code, .. }) if code == "bad_key"
+    ));
+    let big_bundle_raw = json!({
+        "type": "register",
+        "fingerprint": good.fingerprint,
+        "public_key": good.public_key,
+        "bundle": "A".repeat(2 * 1024 * 1024 + 16),
+        "sig_b64": valid_sig,
+    })
+    .to_string();
+    assert!(matches!(
+        handle_frame(&state, &mut big_ctx, &big_bundle_raw, &tx),
+        FrameOutcome::Reply(ServerFrame::Error { ref code, .. }) if code == "bad_bundle"
+    ));
+
+    // Bundle containing private key block -> bad_bundle
+    c.send_json(json!({
+        "type": "register",
+        "fingerprint": good.fingerprint,
+        "public_key": good.public_key,
+        "bundle": good.private_key,
+        "sig_b64": valid_sig,
+    }))
+    .await;
+    assert_eq!(c.expect_type("error").await["code"], json!("bad_bundle"));
+
+    // Valid self-signed BundleV2 belonging to OTHER fingerprint -> bad_bundle
+    let other_kr = pigeon_core::bundle::create_keyring(1_700_000_000_000).unwrap();
+    let other_bundle = pigeon_core::bundle::build_bundle(&pigeon_core::bundle::BundleSource {
+        pgp_public: &other.public_key,
+        pgp_fpr: Some(&other.fingerprint),
+        pgp_sig: None,
+        gen: Some(1),
+        keyring: &other_kr,
+        certs: vec![],
+        revocations: vec![],
+    })
+    .unwrap();
+    c.send_json(json!({
+        "type": "register",
+        "fingerprint": good.fingerprint,
+        "public_key": good.public_key,
+        "bundle": serde_json::to_string(&other_bundle).unwrap(),
+        "sig_b64": valid_sig,
+    }))
+    .await;
+    assert_eq!(c.expect_type("error").await["code"], json!("bad_bundle"));
+
+    // Verify `good` was never registered after all rejected attempts
+    let lookup = http_get_json(port, &format!("/keys/{}", good.fingerprint)).await;
+    assert!(lookup["publicKey"].is_null());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn f02_resume_revalidates_key_lifecycle_and_f03_strict_canonical_b64() {
+    let lf = lifecycle_fixtures();
+    let (port, dir, _handle, _state) = spawn_pgp_server().await;
+    let db_path = dir.path().join("relay.db");
+
+    // F-03: Register & Auth MUST reject whitespace-corrupted and non-canonical Base64 sig_b64
+    let good = pigeon_core::pgp::generate_identity(
+        "StrictB64User",
+        "b64@relay.test",
+        None,
+        pigeon_core::pgp::CurveId::Curve25519,
+    )
+    .unwrap();
+    let mut c = TestClient::connect(port).await;
+    let reg_payload = format!("pigeon-register:{}:{}", good.fingerprint, c.nonce);
+    let valid_reg_sig = pigeon_core::pgp::sign_detached_with_private_key_b64(
+        reg_payload.as_bytes(),
+        &good.private_key,
+        "",
+    )
+    .unwrap();
+    let mut non_canonical_variants = vec![
+        format!(" {valid_reg_sig} "),
+        format!(" {valid_reg_sig}"),
+        format!("{valid_reg_sig}\n"),
+        format!("{}\n{}", &valid_reg_sig[..8], &valid_reg_sig[8..]),
+        format!("{}\t{}", &valid_reg_sig[..8], &valid_reg_sig[8..]),
+    ];
+    if valid_reg_sig.ends_with('=') {
+        non_canonical_variants.push(valid_reg_sig.trim_end_matches('=').to_string());
+    } else {
+        non_canonical_variants.push(format!("{valid_reg_sig}=="));
+    }
+    for bad_sig in &non_canonical_variants {
+        c.send_json(json!({
+            "type": "register",
+            "fingerprint": good.fingerprint,
+            "public_key": good.public_key,
+            "sig_b64": bad_sig,
+        }))
+        .await;
+        assert_eq!(
+            c.expect_type("error").await["code"],
+            json!("bad_sig"),
+            "register must reject non-canonical sig_b64"
+        );
+    }
+
+    // Valid canonical sig_b64 registers cleanly
+    c.send_json(json!({
+        "type": "register",
+        "fingerprint": good.fingerprint,
+        "public_key": good.public_key,
+        "sig_b64": valid_reg_sig,
+    }))
+    .await;
+    let good_token = c.expect_type("register_ok").await["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    c.close().await;
+
+    // F-03 on Auth: leading/trailing spaces, embedded newline, stripped padding MUST be rejected
+    let mut c_auth = TestClient::connect(port).await;
+    let auth_payload = format!("pigeon-auth:{}:{}", good.fingerprint, c_auth.nonce);
+    let valid_auth_sig = pigeon_core::pgp::sign_detached_with_private_key_b64(
+        auth_payload.as_bytes(),
+        &good.private_key,
+        "",
+    )
+    .unwrap();
+    let bad_auth_pad = if valid_auth_sig.ends_with('=') {
+        valid_auth_sig.trim_end_matches('=').to_string()
+    } else {
+        format!("{valid_auth_sig}==")
+    };
+    for bad_sig in [
+        format!(" {valid_auth_sig} "),
+        format!("{valid_auth_sig}\r\n"),
+        format!("{}\n{}", &valid_auth_sig[..4], &valid_auth_sig[4..]),
+        bad_auth_pad,
+    ] {
+        c_auth
+            .send_json(json!({
+                "type": "auth",
+                "fingerprint": good.fingerprint,
+                "sig_b64": bad_sig,
+            }))
+            .await;
+        assert_eq!(
+            c_auth.expect_type("error").await["code"],
+            json!("bad_sig"),
+            "auth must reject non-canonical sig_b64"
+        );
+    }
+    // Control: valid Resume with active stored key still succeeds
+    c_auth
+        .send_json(json!({ "type": "resume", "token": good_token }))
+        .await;
+    let resumed_ok = c_auth.expect_type("auth_ok").await;
+    assert_eq!(resumed_ok["token"], json!(good_token));
+    c_auth.close().await;
+
+    // F-02 (22-resume): Register unrevoked primary key -> get token -> overwrite stored SQLite row directly
+    // (simulating out-of-band key revocation/expiration update) -> Resume MUST fail with bad_token & invalidate session!
+    let mut c_rev = TestClient::connect(port).await;
+    let rev_reg_payload = format!(
+        "pigeon-register:{}:{}",
+        lf.revoked_primary.fingerprint, c_rev.nonce
+    );
+    let rev_reg_sig = pigeon_core::pgp::sign_detached_with_private_key_b64(
+        rev_reg_payload.as_bytes(),
+        &lf.revoked_primary.private_key,
+        "",
+    )
+    .unwrap();
+    c_rev
+        .send_json(json!({
+            "type": "register",
+            "fingerprint": lf.revoked_primary.fingerprint,
+            "public_key": lf.revoked_primary.unrevoked_public_key,
+            "sig_b64": rev_reg_sig,
+        }))
+        .await;
+    let rev_token = c_rev.expect_type("register_ok").await["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    c_rev.close().await;
+
+    // Directly mutate SQLite row to revoked certificate (bypassing account_upsert)
+    {
+        let raw_conn = pigeon_relay::store::open(&db_path).unwrap();
+        raw_conn
+            .0
+            .execute(
+                "UPDATE accounts SET public_key = ?1 WHERE fingerprint = ?2",
+                (&lf.revoked_primary.public_key, &lf.revoked_primary.fingerprint),
+            )
+            .unwrap();
+    }
+    let mut c_rev_resume = TestClient::connect(port).await;
+    c_rev_resume
+        .send_json(json!({ "type": "resume", "token": rev_token }))
+        .await;
+    assert_eq!(c_rev_resume.expect_type("error").await["code"], json!("bad_token"));
+    c_rev_resume.close().await;
+
+    // Restore unrevoked key -> the previously invalidated token MUST STILL fail!
+    {
+        let raw_conn = pigeon_relay::store::open(&db_path).unwrap();
+        raw_conn
+            .0
+            .execute(
+                "UPDATE accounts SET public_key = ?1 WHERE fingerprint = ?2",
+                (
+                    &lf.revoked_primary.unrevoked_public_key,
+                    &lf.revoked_primary.fingerprint,
+                ),
+            )
+            .unwrap();
+    }
+    let mut c_rev_after = TestClient::connect(port).await;
+    c_rev_after
+        .send_json(json!({ "type": "resume", "token": rev_token }))
+        .await;
+    assert_eq!(c_rev_after.expect_type("error").await["code"], json!("bad_token"));
+    c_rev_after.close().await;
+
+    // F-02 (expired cert on Resume with matching fingerprint!): seed expired account + valid token hash -> Resume rejected!
+    let exp_token = "expired-session-token-f02";
+    {
+        use sha2::{Digest, Sha256};
+        let mut h = Sha256::new();
+        h.update(exp_token.as_bytes());
+        let exp_token_hash = hex::encode(h.finalize());
+        let raw_conn = pigeon_relay::store::open(&db_path).unwrap();
+        raw_conn
+            .account_upsert(
+                &lf.expired_primary.fingerprint,
+                &lf.expired_primary.public_key,
+                None,
+            )
+            .unwrap();
+        raw_conn
+            .session_put(&exp_token_hash, &lf.expired_primary.fingerprint)
+            .unwrap();
+    }
+    let mut c_exp_resume = TestClient::connect(port).await;
+    c_exp_resume
+        .send_json(json!({ "type": "resume", "token": exp_token }))
+        .await;
+    assert_eq!(c_exp_resume.expect_type("error").await["code"], json!("bad_token"));
+    c_exp_resume.close().await;
+
+    // F-02 (mismatched active key stored under good's fingerprint): Resume rejected!
+    {
+        let raw_conn = pigeon_relay::store::open(&db_path).unwrap();
+        raw_conn
+            .0
+            .execute(
+                "UPDATE accounts SET public_key = ?1 WHERE fingerprint = ?2",
+                (&lf.v6.public_key, &good.fingerprint),
+            )
+            .unwrap();
+    }
+    let mut c_mismatch_resume = TestClient::connect(port).await;
+    c_mismatch_resume
+        .send_json(json!({ "type": "resume", "token": good_token }))
+        .await;
+    assert_eq!(
+        c_mismatch_resume.expect_type("error").await["code"],
+        json!("bad_token")
+    );
+    c_mismatch_resume.close().await;
+
+    // F-02 (deleted account on Resume): register fresh key, delete account row, Resume MUST fail!
+    let mut c_del = TestClient::connect(port).await;
+    let del_id = pigeon_core::pgp::generate_identity(
+        "DelUser",
+        "del@relay.test",
+        None,
+        pigeon_core::pgp::CurveId::P256,
+    )
+    .unwrap();
+    let del_sig = pigeon_core::pgp::sign_detached_with_private_key_b64(
+        format!("pigeon-register:{}:{}", del_id.fingerprint, c_del.nonce).as_bytes(),
+        &del_id.private_key,
+        "",
+    )
+    .unwrap();
+    c_del
+        .send_json(json!({
+            "type": "register",
+            "fingerprint": del_id.fingerprint,
+            "public_key": del_id.public_key,
+            "sig_b64": del_sig,
+        }))
+        .await;
+    let del_token = c_del.expect_type("register_ok").await["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    c_del.close().await;
+    {
+        let raw_conn = pigeon_relay::store::open(&db_path).unwrap();
+        raw_conn
+            .0
+            .execute("DELETE FROM accounts WHERE fingerprint = ?1", [&del_id.fingerprint])
+            .unwrap();
+    }
+    let mut c_del_resume = TestClient::connect(port).await;
+    c_del_resume
+        .send_json(json!({ "type": "resume", "token": del_token }))
+        .await;
+    assert_eq!(c_del_resume.expect_type("error").await["code"], json!("bad_token"));
+    c_del_resume.close().await;
+}
+
+#[cfg(feature = "testing")]
 #[tokio::test(flavor = "multi_thread")]
 async fn full_protocol_flow() {
     let (port, _dir, _handle) = spawn_server().await;
@@ -235,6 +1113,7 @@ async fn full_protocol_flow() {
     assert_eq!(err["code"], json!("not_member"));
 }
 
+#[cfg(feature = "testing")]
 #[tokio::test(flavor = "multi_thread")]
 async fn auth_guards_and_bad_frames() {
     let (port, _dir, _handle) = spawn_server().await;
@@ -266,6 +1145,7 @@ async fn auth_guards_and_bad_frames() {
     a.expect_type("sent_ack").await;
 }
 
+#[cfg(feature = "testing")]
 #[tokio::test(flavor = "multi_thread")]
 async fn online_disconnect_redelivery_and_in_flight_window_no_storm() {
     let (port, _dir, _handle) = spawn_server().await;
