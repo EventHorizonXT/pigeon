@@ -11,8 +11,8 @@ import {
   isUnlocked,
 } from "../lib/pgp";
 import { ALLOWED_FAILED_WIPE_LIMITS } from "../lib/wipeProtection";
-
-const APP_VERSION = typeof __APP_VERSION__ !== "undefined" ? __APP_VERSION__ : "26.12.15";
+import { APP_VERSION } from "../lib/updater";
+import UpdatePanel from "./UpdatePanel";
 
 function Section({ title, children }: { title: string; children: React.ReactNode }) {
   return (
@@ -646,6 +646,10 @@ export default function SettingsView() {
                 {savingBlockSize ? "保存中…" : "保存"}
               </button>
             </div>
+          </Section>
+
+          <Section title="版本与更新">
+            <UpdatePanel />
           </Section>
 
           {/* 密钥与信任 v2（抗量子） */}

@@ -17,9 +17,12 @@ self.addEventListener("install", (event) => {
   event.waitUntil(
     caches
       .open(CACHE)
-      .then((c) => c.addAll(ALL_PRECACHE))
-      .then(() => self.skipWaiting()),
+      .then((c) => c.addAll(ALL_PRECACHE)),
   );
+});
+
+self.addEventListener("message", (event) => {
+  if (event.data?.type === "SKIP_WAITING") event.waitUntil(self.skipWaiting());
 });
 
 self.addEventListener("activate", (event) => {

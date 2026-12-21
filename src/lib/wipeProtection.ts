@@ -65,6 +65,9 @@ function parseNativeVerifyOutcome(raw: unknown): PassphraseVerifyOutcome {
     throw new Error("原生 KDF 返回了无效的校验结果格式");
   }
   const obj = raw as Record<string, unknown>;
+  if (Object.keys(obj).length !== (obj.status === "corrupted" ? 2 : 1)) {
+    throw new Error("原生 KDF 返回了包含未知字段的校验状态");
+  }
   if (obj.status === "match") return { status: "match" };
   if (obj.status === "mismatch") return { status: "mismatch" };
   if (obj.status === "absent") return { status: "absent" };

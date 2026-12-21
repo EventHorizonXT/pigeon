@@ -761,3 +761,22 @@
     scroll-behavior: auto !important;
   }
 }
+
+@layer components {
+  .update-dot {
+    position: absolute;
+    top: 5px;
+    right: 4px;
+    width: 10px;
+    height: 10px;
+    border: 1.5px solid var(--paper);
+    border-radius: 50%;
+    background: var(--color-accent);
+  }
+  .update-panel { display: grid; grid-template-columns: minmax(0, 1fr); gap: 14px; overflow-wrap: anywhere; font-size: 14px; }
+  .update-panel summary { cursor: pointer; color: var(--color-clay); padding-block: 6px; }
+  .update-panel input { accent-color: var(--color-clay); }
+  .update-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+  .update-installer { background: var(--color-linen); border: 1px solid var(--color-line); border-radius: 12px; padding: 14px; }
+  .update-installer + .update-installer { margin-top: 10px; }
+}

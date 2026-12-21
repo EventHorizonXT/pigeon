@@ -705,8 +705,8 @@ describe("pigeon-core Phase 3 bidirectional openpgp.js v6 <-> rPGP interop & nat
 
     // 1) IPC error must propagate fail-closed (never silently fall back to openpgp.js)
     setNativeBridge(async (cmd) => {
-      if (cmd === "core_pgp_init_session") return { rendererId: "r_fault", floor: 1, sessionRev: 1 };
-      if (cmd === "core_pgp_lock") return { floor: 999999, sessionRev: 2 };
+      if (cmd === "core_pgp_init_session") return { rendererId: "r_fault", floor: 1, sessionRev: 1, pqSessionRev: 1 };
+      if (cmd === "core_pgp_lock") return { floor: 999999, sessionRev: 2, pqSessionRev: 2 };
       throw new Error(`simulated native fault on ${cmd}`);
     });
     await pgp.initNativeSession(true);
@@ -726,8 +726,8 @@ describe("pigeon-core Phase 3 bidirectional openpgp.js v6 <-> rPGP interop & nat
 
     // 2) Malformed IPC return shapes must reject fail-closed
     setNativeBridge(async (cmd) => {
-      if (cmd === "core_pgp_init_session") return { rendererId: "r_malformed", floor: 1, sessionRev: 1 };
-      if (cmd === "core_pgp_lock") return { floor: 999999, sessionRev: 2 };
+      if (cmd === "core_pgp_init_session") return { rendererId: "r_malformed", floor: 1, sessionRev: 1, pqSessionRev: 1 };
+      if (cmd === "core_pgp_lock") return { floor: 999999, sessionRev: 2, pqSessionRev: 2 };
       if (cmd === "core_pgp_verify_detached") return "true"; // non-boolean
       if (cmd === "core_pgp_safety_number_v1") return "not-60-digits";
       if (cmd === "core_pgp_verify_passphrase") return { status: "unknown_variant" };
@@ -875,7 +875,7 @@ describe("pigeon-core Phase 3 bidirectional openpgp.js v6 <-> rPGP interop & nat
     const atobSpy = vi.spyOn(globalThis, "atob");
     try {
       setNativeBridge(async (cmd, args) => {
-        if (cmd === "core_pgp_init_session") return { rendererId: "r_b64_bound", floor: 1, sessionRev: 1 };
+        if (cmd === "core_pgp_init_session") return { rendererId: "r_b64_bound", floor: 1, sessionRev: 1, pqSessionRev: 1 };
         if (cmd === "core_pgp_stage_decrypt") {
           return {
             status: "ok",
@@ -886,7 +886,7 @@ describe("pigeon-core Phase 3 bidirectional openpgp.js v6 <-> rPGP interop & nat
           return { fingerprint: alice.fingerprint, sessionRev: Number(args?.expectedSessionRev ?? 1) + 1 };
         }
         if (cmd === "core_pgp_encrypt_for") return oversizedB64;
-        if (cmd === "core_pgp_lock") return { floor: 999999, sessionRev: 99 };
+        if (cmd === "core_pgp_lock") return { floor: 999999, sessionRev: 99, pqSessionRev: 2 };
         return null;
       });
       await pgp.initNativeSession(true);

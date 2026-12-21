@@ -67,12 +67,16 @@ export interface AppSettings {
   autoLockMins: number;
   /** 切换后台 / 页面隐藏时立即锁定 */
   lockOnBlur: boolean;
+  autoCheckUpdates: boolean;
+  ignoredUpdateVersion: string;
 }
 
 export const DEFAULT_SETTINGS: AppSettings = {
   blockSize: 1200,
   autoLockMins: 0,
   lockOnBlur: false,
+  autoCheckUpdates: false,
+  ignoredUpdateVersion: "",
 };
 
 export interface WipeProtectionStatus {
@@ -111,7 +115,7 @@ export interface IdentityGuardResult {
 export interface FailedUnlockResult {
   count: number;
   reachedLimit: boolean;
-  workspaceEpoch?: string;
+  workspaceEpoch: string;
 }
 
 export interface SettingEntry {
@@ -155,10 +159,10 @@ export interface AttachmentInfo {
   size: number;
   verified: boolean;
   legacy?: boolean;
-  format?: "pga2" | "pga1" | "plain";
-  plainSize?: number;
-  sha256?: string;
-  totalChunks?: number;
+  format?: "pga2" | "pga1" | "plain" | null;
+  plainSize?: number | null;
+  sha256?: string | null;
+  totalChunks?: number | null;
 }
 
 export interface PersistedFileTransfer {

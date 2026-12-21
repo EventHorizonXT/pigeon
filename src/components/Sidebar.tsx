@@ -33,7 +33,7 @@ interface Conversation {
 
 export default function Sidebar({ onAddContact, onCreateRoom, onServerSettings, onJoin }: SidebarProps) {
   const {
-    demoMode, identity, contacts, groups, messages, view, setView, lock, partials, relayStatus, relayServerName,
+    updates, unlocked, demoMode, identity, contacts, groups, messages, view, setView, lock, partials, relayStatus, relayServerName,
     roomEndpoints, roomRuntimes, endpointForContact, endpointsForContact, endpointForGroup, onlineFprs,
   } = useStore();
   const [query, setQuery] = useState("");
@@ -115,8 +115,9 @@ export default function Sidebar({ onAddContact, onCreateRoom, onServerSettings, 
         <button className="icon-button" title="锁定私钥" aria-label="锁定私钥" onClick={lock}>
           <Icon name="lock" />
         </button>
-        <button className="icon-button" title="设置" aria-label="设置" aria-pressed={view?.type === "settings"} onClick={() => setView(view?.type === "settings" ? null : { type: "settings" })}>
+        <button className="icon-button relative" title="设置" aria-label="设置" aria-pressed={view?.type === "settings"} onClick={() => setView(view?.type === "settings" ? null : { type: "settings" })}>
           <Icon name="settings" size={20} />
+          {unlocked && updates?.badge && <span className="update-dot" role="img" aria-label="有新版本" />}
         </button>
       </header>
 

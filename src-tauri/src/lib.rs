@@ -1,4 +1,6 @@
 mod db;
+#[cfg(test)]
+mod ipc_wire_contract;
 
 use db::{
     AttachmentChunkResult, AttachmentInfo, AttachmentVerifiedMeta, Db, FailedUnlockResult,
@@ -2911,9 +2913,25 @@ async fn core_local_decrypt_attachment_chunk(
     .map_err(|e| format!("本地附件分片解密任务异常中止: {e}"))?
 }
 
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PlatformInfo {
+    os: &'static str,
+    arch: &'static str,
+}
+
+#[tauri::command]
+fn core_get_platform_info() -> PlatformInfo {
+    PlatformInfo {
+        os: std::env::consts::OS,
+        arch: std::env::consts::ARCH,
+    }
+}
+
 macro_rules! pigeon_invoke_handler {
     ($($extra:path),* $(,)?) => {
         tauri::generate_handler![
+            core_get_platform_info,
             identity_gate_status,
             identity_get,
             identity_save,

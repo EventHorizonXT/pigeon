@@ -326,8 +326,8 @@ export async function saveBinaryAttachment(
     throw new Error("本地附件尚未校验完成或已被清理");
   }
 
-  const expectedSize = expect?.expectedSize ?? info.plainSize;
-  const expectedSha256 = expect?.expectedSha256 ?? info.sha256;
+  const expectedSize = expect?.expectedSize ?? info.plainSize ?? undefined;
+  const expectedSha256 = expect?.expectedSha256 ?? info.sha256 ?? undefined;
   const trustedFormat: LocalAttachmentFormat | undefined =
     info.format ?? (info.legacy ? "plain" : undefined);
   const requireEncrypted = trustedFormat === "pga2" || trustedFormat === "pga1";
@@ -368,7 +368,7 @@ export async function saveBinaryAttachment(
       if (seenPga2 && !seenFinal && (info.totalChunks ?? 0) > 0) {
         throw new LocalAttachmentIntegrityError("本地加密附件缺少末帧标记，可能已被截断");
       }
-      if (info.totalChunks !== undefined && chunkCount !== info.totalChunks) {
+      if (info.totalChunks != null && chunkCount !== info.totalChunks) {
         throw new LocalAttachmentIntegrityError(`本地附件分片数不完整：预期 ${info.totalChunks}，实际 ${chunkCount}`);
       }
       if (expectedSize !== undefined && totalPlain !== expectedSize) {
@@ -403,7 +403,7 @@ export async function saveBinaryAttachment(
         requireEncrypted,
         expectedPlainSize: expectedSize,
         expectedSha256,
-        expectedTotalChunks: info.totalChunks,
+        expectedTotalChunks: info.totalChunks ?? undefined,
         decryptFrame: decryptor ? decryptor.decryptChunk : undefined,
       },
     );
@@ -546,8 +546,8 @@ export async function loadAttachmentBlobUrl(
   }
   reservedPreviewBytes += estimatedBytes;
 
-  const expectedSize = expect?.expectedSize ?? info.plainSize;
-  const expectedSha256 = expect?.expectedSha256 ?? info.sha256;
+  const expectedSize = expect?.expectedSize ?? info.plainSize ?? undefined;
+  const expectedSha256 = expect?.expectedSha256 ?? info.sha256 ?? undefined;
   const trustedFormat: LocalAttachmentFormat | undefined =
     info.format ?? (info.legacy ? "plain" : undefined);
   const requireEncrypted = trustedFormat === "pga2" || trustedFormat === "pga1";
@@ -631,7 +631,7 @@ export async function loadAttachmentBlobUrl(
           requireEncrypted,
           expectedPlainSize: expectedSize,
           expectedSha256,
-          expectedTotalChunks: info.totalChunks,
+          expectedTotalChunks: info.totalChunks ?? undefined,
           decryptFrame: decryptor ? decryptor.decryptChunk : undefined,
         },
       );

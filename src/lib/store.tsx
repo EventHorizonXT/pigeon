@@ -1,6 +1,7 @@
 // 全局状态与核心业务编排：身份生命周期、联系人、群组、加密发送、粘贴/网络接收
 import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from "react";
 import { inTauri, isDemoMode, tauri } from "./db";
+import { useUpdater } from "./useUpdater";
 import { beginActiveWriteSession, endActiveWriteSession } from "./sessionFence";
 import { onWebDbVersionChange } from "./webDb";
 import {
@@ -264,6 +265,7 @@ interface StoreValue {
   messages: Record<string, Message[]>;
   partials: PartialMessage[];
   settings: AppSettings;
+  updates: ReturnType<typeof useUpdater>;
   view: View;
   toasts: Toast[];
 
@@ -493,6 +495,8 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
   const [messages, setMessages] = useState<Record<string, Message[]>>({});
   const [partials, setPartials] = useState<PartialMessage[]>([]);
   const [settings, setSettingsState] = useState<AppSettings>(DEFAULT_SETTINGS);
+  const updates = useUpdater(ready && initState === "ready" && unlocked && gateStatus.exists && !!identity, demoMode, settings);
+  const resetUpdates = updates.reset;
   const [view, setView] = useState<View>(null);
   const [toasts, setToasts] = useState<Toast[]>([]);
 
@@ -1043,7 +1047,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
     ): Promise<{ cacheKey: string; sig: string }> => {
       const normFpr = normalizeFpr(id.fingerprint);
       const gen = meta.gen ?? 1;
-      const cacheKey = `${normFpr}:${meta.edPk}:${meta.mldsaPk}:${meta.kemPk}:${meta.kemXPk}:${gen}`;
+      const cacheKey = `${normFpr}:${meta.edPk}:${meta.mldsaPk}:${meta.kemPk}:${meta.xPk}:${gen}`;
       if (bundlePgpSigRef.current?.cacheKey === cacheKey) {
         return bundlePgpSigRef.current;
       }
@@ -1053,7 +1057,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         edPk: meta.edPk,
         mldsaPk: meta.mldsaPk,
         kemPk: meta.kemPk,
-        xPk: meta.kemXPk,
+        xPk: meta.xPk,
         gen,
       });
       const sig = localKey
@@ -1084,7 +1088,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       if (!id || !meta) throw new Error("PQ 密钥未就绪");
       const normFpr = normalizeFpr(id.fingerprint);
       const gen = meta.gen ?? 1;
-      const cacheKey = `${normFpr}:${meta.edPk}:${meta.mldsaPk}:${meta.kemPk}:${meta.kemXPk}:${gen}`;
+      const cacheKey = `${normFpr}:${meta.edPk}:${meta.mldsaPk}:${meta.kemPk}:${meta.xPk}:${gen}`;
       const sigEntry = overrides?.pgpSig !== undefined ? overrides.pgpSig : bundlePgpSigRef.current;
       const pgpSig = sigEntry?.cacheKey === cacheKey ? sigEntry.sig : undefined;
       // P1-19: 去重压缩证书与吊销记录（保留同一主体+组织最新记录，避免密钥束无限膨胀超过 64 KiB）
@@ -3434,6 +3438,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       activeWriteTokenRef.current = null;
       sessionEpochRef.current += 1;
       unlockedRef.current = false;
+      resetUpdates();
       for (const ctrl of inFlightAbortersRef.current) ctrl.abort();
       inFlightAbortersRef.current.clear();
       clearStartupTimers();
@@ -3490,7 +3495,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         broadcastWorkspaceEvent("lock", workspaceEpochRef.current);
       }
     },
-    [broadcastWorkspaceEvent, clearPendingAcks, clearStartupTimers, clearToasts],
+    [broadcastWorkspaceEvent, clearPendingAcks, clearStartupTimers, clearToasts, resetUpdates],
   );
 
   const lock = useCallback(() => {
@@ -4429,6 +4434,8 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         blockSize,
         autoLockRaw,
         lockOnBlurRaw,
+        autoCheckUpdatesRaw,
+        ignoredUpdateVersion,
         savedRelayUrl,
         cs,
         gs,
@@ -4440,6 +4447,8 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         tauri.settingsGet("blockSize"),
         tauri.settingsGet("autoLockMins"),
         tauri.settingsGet("lockOnBlur"),
+        tauri.settingsGet("autoCheckUpdates"),
+        tauri.settingsGet("ignoredUpdateVersion"),
         tauri.settingsGet("relayUrl"),
         tauri.contactsList(),
         tauri.groupsList(),
@@ -4473,6 +4482,8 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       const nextSettings: AppSettings = {
         blockSize: blockSize ? Number(blockSize) || DEFAULT_SETTINGS.blockSize : DEFAULT_SETTINGS.blockSize,
         autoLockMins: autoLockRaw ? Math.max(0, Number(autoLockRaw) || 0) : 0,
+        autoCheckUpdates: autoCheckUpdatesRaw === "true",
+        ignoredUpdateVersion: ignoredUpdateVersion ?? "",
         lockOnBlur: lockOnBlurRaw === "true" || lockOnBlurRaw === "1",
       };
       const nextRelay = savedRelayUrl ?? "";
@@ -8839,7 +8850,14 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
   // ---------- 设置与彻底清空（P0-06/P0-07/P0-08） ----------
 
   const setSetting = useCallback(async (key: keyof AppSettings, value: number | string | boolean) => {
-    await tauri.settingsSet(key, String(value));
+    const epoch = sessionEpochRef.current;
+    if (key === "autoCheckUpdates" || key === "ignoredUpdateVersion") {
+      if (!unlockedRef.current) return;
+      await tauri.settingsSet(key, String(value), workspaceEpochRef.current, activeWriteTokenRef.current ?? undefined);
+      if (!unlockedRef.current || sessionEpochRef.current !== epoch) return;
+    } else {
+      await tauri.settingsSet(key, String(value));
+    }
     setSettingsState((s) => ({ ...s, [key]: value }) as AppSettings);
   }, []);
 
@@ -8885,6 +8903,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
   }, [broadcastWorkspaceEvent, lock, toast, withIdentityLock]);
 
   const value: StoreValue = {
+    updates,
     ready,
     initState,
     initError,

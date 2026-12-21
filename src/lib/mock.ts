@@ -231,11 +231,14 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
       const next = Number(s.settings.get("failed_unlock_count") ?? "0") + 1;
       s.settings.set("failed_unlock_count", String(next));
       const limit = Number(args.limit ?? 0);
-      return delay({ count: next, reachedLimit: limit > 0 && next >= limit } as unknown as T);
+      return delay({
+        count: next, reachedLimit: limit > 0 && next >= limit,
+        workspaceEpoch: s.settings.get("workspace_epoch_v1") ?? "demo-1",
+      } as unknown as T);
     }
     case "failed_unlock_reset":
       s.settings.set("failed_unlock_count", "0");
-      return delay(null as unknown as T);
+      return delay({ workspaceEpoch: s.settings.get("workspace_epoch_v1") ?? "demo-1" } as unknown as T);
     case "file_transfer_list":
       return delay([] as unknown as T);
     case "contacts_list":

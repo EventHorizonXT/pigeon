@@ -77,7 +77,7 @@ export interface PqPublicMeta {
   edPk: string;
   mldsaPk: string;
   kemPk: string;
-  kemXPk: string;
+  xPk: string;
   gen: number;
   createdAt: number;
   pqAnchor: string;
@@ -196,13 +196,13 @@ function validatePqPublicMeta(raw: unknown, label: string): PqPublicMeta {
   const obj = raw as Record<string, unknown>;
   assertExactKeys(
     obj,
-    ["edPk", "mldsaPk", "kemPk", "kemXPk", "gen", "createdAt", "pqAnchor", "pqFpr"],
+    ["edPk", "mldsaPk", "kemPk", "xPk", "gen", "createdAt", "pqAnchor", "pqFpr"],
     label,
   );
   const edPk = assertFixedB64(obj.edPk, 32, `${label}.edPk`);
   const mldsaPk = assertFixedB64(obj.mldsaPk, 1952, `${label}.mldsaPk`);
   const kemPk = assertFixedB64(obj.kemPk, 1184, `${label}.kemPk`);
-  const kemXPk = assertFixedB64(obj.kemXPk, 32, `${label}.kemXPk`);
+  const xPk = assertFixedB64(obj.xPk, 32, `${label}.xPk`);
   if (
     typeof obj.gen !== "number" ||
     !Number.isSafeInteger(obj.gen) ||
@@ -224,7 +224,7 @@ function validatePqPublicMeta(raw: unknown, label: string): PqPublicMeta {
     edPk,
     mldsaPk,
     kemPk,
-    kemXPk,
+    xPk,
     gen: obj.gen,
     createdAt: obj.createdAt,
     pqAnchor: obj.pqAnchor,
@@ -445,7 +445,7 @@ export function pqPublicMetaFromKeyring(kr: PqKeyring): PqPublicMeta {
     edPk: kr.edPk,
     mldsaPk: kr.mldsaPk,
     kemPk: kr.kem.pk,
-    kemXPk: kr.kem.xPk,
+    xPk: kr.kem.xPk,
     gen: kr.gen ?? 1,
     createdAt: kr.createdAt ?? 0,
     pqAnchor: keyringIdentityAnchor(kr),
@@ -938,9 +938,8 @@ export async function commitUnlockedPqKeyring(handle: LocalPqHandle): Promise<Pq
           commitToken,
           lockGen: handle.lockGen,
         });
-        if (isNonNegativeSafeInt(revAfter)) {
-          updateClientPqSessionRev(revAfter);
-        }
+        if (!isNonNegativeSafeInt(revAfter)) throw new Error("定向撤销返回了无效的 PQ 会话修订号");
+        updateClientPqSessionRev(revAfter);
       } catch {
         markNativeSessionUnsyncedForRenderer(handle.rendererId);
       }
@@ -961,9 +960,8 @@ export async function commitUnlockedPqKeyring(handle: LocalPqHandle): Promise<Pq
           commitToken,
           lockGen: handle.lockGen,
         });
-        if (isNonNegativeSafeInt(revAfter)) {
-          updateClientPqSessionRev(revAfter);
-        }
+        if (!isNonNegativeSafeInt(revAfter)) throw new Error("定向撤销返回了无效的 PQ 会话修订号");
+        updateClientPqSessionRev(revAfter);
       } catch {
         markNativeSessionUnsyncedForRenderer(handle.rendererId);
       }
@@ -1220,6 +1218,16 @@ export async function sealV2WithActive(
   );
 }
 
+function isSealContext(value: unknown): value is SealContext | null {
+  if (value === null) return true;
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  return Object.entries(value).every(([key, field]) =>
+    key === "recipients"
+      ? Array.isArray(field) && field.every((item) => typeof item === "string")
+      : (key === "roomId" || key === "msgId") && typeof field === "string",
+  );
+}
+
 export async function openSealV2WithActive(
   seal: SealV2,
   myFpr: string,
@@ -1256,7 +1264,8 @@ export async function openSealV2WithActive(
     );
     if (
       typeof obj.text !== "string" ||
-      typeof obj.ts !== "number" ||
+      typeof obj.ts !== "number" || !Number.isSafeInteger(obj.ts) ||
+      !isSealContext(obj.ctx) ||
       typeof obj.sigOk !== "boolean" ||
       typeof obj.viaRetiringKey !== "boolean" ||
       typeof obj.bundleUpdated !== "boolean" ||
@@ -1275,7 +1284,7 @@ export async function openSealV2WithActive(
       bundleUpdated: obj.bundleUpdated,
       sbAuthentic: obj.sbAuthentic,
       contextOk: obj.contextOk,
-      ctx: (obj.ctx ?? null) as SealContext | null,
+      ctx: obj.ctx,
     };
   }
   const { keyring } = requireWebTarget(null);

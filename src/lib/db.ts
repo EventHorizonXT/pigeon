@@ -5,6 +5,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import {
   getNativeSessionBinding,
+  hasNativeCoreBridge,
   lockIdentity as lockPgpSession,
   lockIdentityAsync as lockPgpSessionAsync,
   syncNativeFloorFromReset,
@@ -84,13 +85,17 @@ async function runResetCommand(cmd: "wipe_all" | "secure_shred_all", expectedEpo
         obj.sessionRev >= 0
       ) {
         const pqRev =
-          typeof obj.pqSessionRev === "number" && Number.isSafeInteger(obj.pqSessionRev) && obj.pqSessionRev >= 0
+          typeof obj.pqSessionRev === "number" && Number.isSafeInteger(obj.pqSessionRev) && obj.pqSessionRev > 0
             ? obj.pqSessionRev
             : undefined;
+        if (hasNativeCoreBridge() && (pqRev === undefined || Object.keys(obj).length !== 3)) {
+          throw new Error("原生重置响应的会话修订号或字段无效");
+        }
         syncNativeFloorFromReset(obj.floor, obj.sessionRev, pqRev);
         return;
       }
     }
+    if (hasNativeCoreBridge()) throw new Error("原生重置响应缺少会话信息");
     if (typeof res === "number" && Number.isSafeInteger(res) && res > 0) {
       syncNativeFloorFromReset(res);
     } else {

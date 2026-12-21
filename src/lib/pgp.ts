@@ -477,6 +477,12 @@ function walkRawOpenPgpKeyPackets(bytes: Uint8Array): number[] {
   return tags;
 }
 
+function assertNativeKeys(obj: Record<string, unknown>, keys: readonly string[]): void {
+  if (Object.keys(obj).length !== keys.length || keys.some((key) => !Object.prototype.hasOwnProperty.call(obj, key))) {
+    throw new Error("原生 OpenPGP 响应缺少字段或包含未知字段");
+  }
+}
+
 function assertLowerFingerprint(raw: unknown, label: string): string {
   if (typeof raw !== "string" || !FPR_HEX_RE.test(raw)) {
     throw new Error(`原生 OpenPGP 返回了无效的 ${label}`);
@@ -668,15 +674,13 @@ export async function initNativeSession(force = false): Promise<void> {
       throw new Error("原生 OpenPGP 返回了无效的会话初始化结果");
     }
     const obj = raw as Record<string, unknown>;
-    const allowedKeys = new Set(["rendererId", "floor", "sessionRev", "pqSessionRev"]);
-    const keys = Object.keys(obj);
+    assertNativeKeys(obj, ["rendererId", "floor", "sessionRev", "pqSessionRev"]);
     if (
-      keys.some((k) => !allowedKeys.has(k)) ||
       typeof obj.rendererId !== "string" ||
       obj.rendererId.length === 0 ||
       !isNonNegativeSafeInt(obj.floor) ||
       !isNonNegativeSafeInt(obj.sessionRev) ||
-      ("pqSessionRev" in obj && !isNonNegativeSafeInt(obj.pqSessionRev))
+      !isNonNegativeSafeInt(obj.pqSessionRev) || obj.pqSessionRev < 1
     ) {
       throw new Error("原生 OpenPGP 返回了损坏的会话初始化字段");
     }
@@ -686,7 +690,7 @@ export async function initNativeSession(force = false): Promise<void> {
     nativeRendererId = obj.rendererId;
     clientLockGen = Math.max(clientLockGen, obj.floor);
     clientSessionRev = obj.sessionRev;
-    clientPqSessionRev = typeof obj.pqSessionRev === "number" ? obj.pqSessionRev : 0;
+    clientPqSessionRev = obj.pqSessionRev;
     unsyncedLock = false;
     notifySessionSyncListeners("init");
     return obj.rendererId;
@@ -772,7 +776,6 @@ export function lockIdentity(): void {
   notifySessionSyncListeners("lock");
 
   if (hasNativeCoreBridge()) {
-    const hadPqRev = clientPqSessionRev > 0;
     const task = pendingLockPromise.then(async () => {
       const rid = nativeRendererId;
       if (!rid) {
@@ -790,22 +793,19 @@ export function lockIdentity(): void {
           throw new Error("原生 OpenPGP 返回了无效的锁定响应格式");
         }
         const obj = res as Record<string, unknown>;
-        const allowedKeys = new Set(["floor", "sessionRev", "pqSessionRev"]);
-        const keys = Object.keys(obj);
+        assertNativeKeys(obj, ["floor", "sessionRev", "pqSessionRev"]);
         if (
-          keys.some((k) => !allowedKeys.has(k)) ||
           !isNonNegativeSafeInt(obj.floor) ||
           obj.floor < targetGen ||
           !isNonNegativeSafeInt(obj.sessionRev) ||
-          ("pqSessionRev" in obj && !isNonNegativeSafeInt(obj.pqSessionRev)) ||
-          (hadPqRev && !("pqSessionRev" in obj))
+          !isNonNegativeSafeInt(obj.pqSessionRev) || obj.pqSessionRev < 1
         ) {
           throw new Error("原生 OpenPGP 返回了无效的锁定代次或修订号");
         }
         if (nativeRendererId === rid) {
           unsyncedLock = false;
           if (obj.sessionRev > clientSessionRev) clientSessionRev = obj.sessionRev;
-          if (typeof obj.pqSessionRev === "number" && obj.pqSessionRev > clientPqSessionRev) {
+          if (obj.pqSessionRev > clientPqSessionRev) {
             clientPqSessionRev = obj.pqSessionRev;
           }
           if (!unlockedNative && obj.floor > clientLockGen) {
@@ -1011,6 +1011,7 @@ export async function generateIdentity(opts: {
       throw new Error("原生 OpenPGP 返回了无效的密钥生成结果");
     }
     const obj = raw as Record<string, unknown>;
+    assertNativeKeys(obj, ["publicKey", "privateKey", "fingerprint"]);
     if (typeof obj.publicKey !== "string" || !obj.publicKey.includes("BEGIN PGP PUBLIC KEY BLOCK")) {
       throw new Error("原生 OpenPGP 返回了损坏的公钥文本");
     }
@@ -1056,6 +1057,7 @@ export async function inspectPublicKey(armored: string): Promise<KeyInfo> {
       throw new Error("原生 OpenPGP 返回了无效的公钥信息");
     }
     const obj = raw as Record<string, unknown>;
+    assertNativeKeys(obj, ["fingerprint", "name", "email", "keyId"]);
     if (typeof obj.name !== "string" || typeof obj.email !== "string") {
       throw new Error("原生 OpenPGP 返回了无效的用户标识字段");
     }
@@ -1227,6 +1229,7 @@ export async function importIdentity(
           throw new Error("原生 OpenPGP 返回了无效的导入身份数据");
         }
         const obj = val as Record<string, unknown>;
+        assertNativeKeys(obj, ["publicKey", "privateKey", "fingerprint", "name", "email", "hasPassphrase"]);
         if (
           typeof obj.publicKey !== "string" ||
           !obj.publicKey.includes("BEGIN PGP PUBLIC KEY BLOCK") ||
@@ -1348,6 +1351,7 @@ export async function decryptPrivateKeyLocal(
             throw new Error("原生 OpenPGP 返回了无效的暂存私钥句柄");
           }
           const obj = val as Record<string, unknown>;
+          assertNativeKeys(obj, ["handleId", "fingerprint", "lockGen", "stageSeq"]);
           if (typeof obj.handleId !== "string" || obj.handleId.length === 0) {
             throw new Error("原生 OpenPGP 返回了空的暂存句柄标识");
           }
@@ -1896,11 +1900,12 @@ export async function decryptFrom(
       throw new Error("原生 OpenPGP 返回了无效的解密结果格式");
     }
     const obj = raw as Record<string, unknown>;
+    assertNativeKeys(obj, ["text", "signatureOk", "signerKeyId"]);
     if (typeof obj.text !== "string" || typeof obj.signatureOk !== "boolean") {
       throw new Error("原生 OpenPGP 返回了损坏的解密结果字段");
     }
     let signerKeyId: string | null = null;
-    if (obj.signerKeyId !== null && obj.signerKeyId !== undefined) {
+    if (obj.signerKeyId !== null) {
       signerKeyId = assertUpperKeyId(obj.signerKeyId, "签名者 KeyID");
     }
     return { text: obj.text, signatureOk: obj.signatureOk, signerKeyId };

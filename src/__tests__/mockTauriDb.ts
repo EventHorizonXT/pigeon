@@ -93,7 +93,6 @@ export interface MockTauriDb {
     pqSessionRev: number;
     stagedCount: number;
     pendingKeyCount: number;
-    activeRendererId: string | null;
   };
   /** 记录通过原生 export_identity_private_key_to_path 直接落盘的私钥文件内容（仅用于测试断言） */
   exportedPrivateKeyFiles: Map<string, string>;
@@ -531,8 +530,9 @@ export function createMockTauriDb(): {
     if (!hasNativeCoreBridge()) return { ...id };
     return {
       ...id,
+      revokedAt: id.revokedAt ?? null,
       privateKey: STORED_KEY_SENTINEL,
-      pqKeys: id.pqKeys ? STORED_PQ_SENTINEL : id.pqKeys,
+      pqKeys: id.pqKeys ? STORED_PQ_SENTINEL : null,
     };
   };
 
@@ -584,7 +584,6 @@ export function createMockTauriDb(): {
       pqSessionRev,
       stagedCount: pqStaged.size,
       pendingKeyCount: pqPendingKeys.size,
-      activeRendererId: pgpActiveRendererId,
     }),
   };
 
@@ -626,8 +625,43 @@ export function createMockTauriDb(): {
     db.failNextIdentityGate = null;
   };
 
+  const streams = new Map<number, number>();
+  let nextStream = 1;
   const invoke = async (cmd: string, args: Record<string, unknown> = {}): Promise<unknown> => {
     switch (cmd) {
+      case "core_get_platform_info":
+        return { os: "android", arch: "aarch64" };
+      case "write_text_file":
+        return null;
+      case "export_stream_open": {
+        const handle = nextStream++;
+        streams.set(handle, 0);
+        return handle;
+      }
+      case "export_stream_write":
+      case "export_stream_finish":
+      case "export_stream_abort": {
+        const handle = Number(args.handleId);
+        if (cmd === "export_stream_abort") {
+          streams.delete(handle);
+          return null;
+        }
+        const bytes = streams.get(handle);
+        if (bytes === undefined) throw new Error("导出流句柄不存在或已关闭");
+        if (cmd === "export_stream_write") {
+          const total = bytes + b64ToU8(String(args.dataB64)).length;
+          streams.set(handle, total);
+          return total;
+        }
+        streams.delete(handle);
+        if (args.expectedBytes != null && args.expectedBytes !== bytes) throw new Error("导出长度不符");
+        return bytes;
+      }
+      case "attachment_save_to_path": {
+        const file = db.attFiles.get(String(args.fileId));
+        if (!file || db.attUnverified.has(String(args.fileId))) throw new Error("附件不存在或未验证");
+        return file.byteLength;
+      }
       case "identity_gate_status": {
         if (db.failNextIdentityGate) {
           const e = db.failNextIdentityGate;
@@ -689,26 +723,7 @@ export function createMockTauriDb(): {
           throw new Error("本机已存在身份，拒绝覆盖恢复备份");
         }
         const identity = prepareIdentityForStore(args.identity as Identity);
-        const contacts = (args.contacts as Contact[]) ?? [];
-        const groups = (args.groups as Group[]) ?? [];
-        // NEW-P2-01: 对齐 db.ts / webDb.ts / db.rs 参数名 settingsEntries（同时向后兼容 settings）
-        const settingsEntries = Array.isArray(args.settingsEntries)
-          ? (args.settingsEntries as SettingEntry[])
-          : Array.isArray(args.settings)
-            ? (args.settings as SettingEntry[])
-            : [];
-        const savedContacts: Contact[] = [];
-        for (const c of contacts) {
-          const added = { ...c, id: db.nextContactId++ };
-          db.contacts.push(added);
-          savedContacts.push({ ...added });
-        }
-        const savedGroups: Group[] = [];
-        for (const g of groups) {
-          const copy = { ...g };
-          db.groups = [...db.groups.filter((x) => x.id !== copy.id), copy];
-          savedGroups.push({ ...copy });
-        }
+        const settingsEntries = args.settingsEntries as SettingEntry[];
         for (const s of settingsEntries) {
           db.settings.set(s.key, s.value);
         }
@@ -719,8 +734,6 @@ export function createMockTauriDb(): {
         return {
           identity: redactIdentityIfNative(db.identity),
           workspaceEpoch: db.workspaceEpoch,
-          contacts: savedContacts,
-          groups: savedGroups,
         };
       }
       case "commit_replacement_workspace_atomic": {
@@ -798,7 +811,9 @@ export function createMockTauriDb(): {
       case "failed_unlock_increment": {
         ensureEpochMatches(args.expectedEpoch, false);
         const cur = Number.parseInt(db.settings.get(FAILED_UNLOCK_COUNT_KEY) ?? "0", 10) || 0;
-        const dbLimit = parseFailedWipeLimit(db.settings.get(FAILED_WIPE_LIMIT_KEY) ?? null);
+        const dbLimit = db.settings.has(FAILED_WIPE_LIMIT_KEY)
+          ? parseFailedWipeLimit(db.settings.get(FAILED_WIPE_LIMIT_KEY))
+          : Number(args.limit);
         const next = cur + 1;
         db.settings.set(FAILED_UNLOCK_COUNT_KEY, String(next));
         return {
@@ -858,7 +873,9 @@ export function createMockTauriDb(): {
         return null;
       }
       case "message_exists_by_msg_id":
-        return db.messages.some((m) => m.msgId === args.msgId);
+        return db.messages.some((m) => m.msgId === args.msgId &&
+          (args.senderFpr == null || m.senderFpr == null || m.senderFpr.toLowerCase() === String(args.senderFpr).toLowerCase()) &&
+          (args.groupId == null || m.groupId == null || m.groupId === args.groupId));
       case "groups_list":
         return db.groups.map((g) => ({ ...g }));
       case "group_upsert": {
@@ -1026,7 +1043,7 @@ export function createMockTauriDb(): {
         const fid = String(args.fileId);
         const buf = db.attFiles.get(fid);
         if (!buf) {
-          return { exists: false, size: 0, verified: false };
+          return { exists: false, size: 0, verified: false, legacy: false, format: null, plainSize: null, sha256: null, totalChunks: null };
         }
         const isVerified = db.attVerified.has(fid);
         const isUnverified = db.attUnverified.has(fid);
@@ -1037,10 +1054,10 @@ export function createMockTauriDb(): {
           size: buf.byteLength,
           verified: isVerified || isLegacy,
           legacy: isLegacy,
-          format: meta?.format ?? (isLegacy ? "plain" : undefined),
-          plainSize: meta?.plainSize,
-          sha256: meta?.sha256,
-          totalChunks: meta?.totalChunks,
+          format: meta?.format ?? (isLegacy ? "plain" : null),
+          plainSize: meta?.plainSize ?? (isLegacy ? buf.byteLength : null),
+          sha256: meta?.sha256 ?? null,
+          totalChunks: meta?.totalChunks ?? null,
         };
       }
       case "attachment_read_chunk": {
