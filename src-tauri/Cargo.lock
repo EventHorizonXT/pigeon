@@ -3544,7 +3544,7 @@ dependencies = [
 
 [[package]]
 name = "pigeon"
-version = "26.12.20"
+version = "26.12.21"
 dependencies = [
  "libc",
  "pigeon-core",
