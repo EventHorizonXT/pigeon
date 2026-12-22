@@ -13,6 +13,13 @@ pub struct DiscoverableAccountRow {
     pub has_bundle: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeliveredReceipt {
+    pub from_fpr: String,
+    pub to: String,
+    pub msg_id: String,
+}
+
 pub fn open(path: &Path) -> Result<Store, String> {
     let conn = Connection::open(path).map_err(|e| e.to_string())?;
     conn.execute_batch(
@@ -83,6 +90,31 @@ pub fn open(path: &Path) -> Result<Store, String> {
         )
         .map_err(|e| e.to_string())?;
     }
+    // 幂等补齐旧版 queue 表的 notify_sender 列（默认 0，仅离线排队消息置 1）
+    {
+        let mut has_notify_sender = false;
+        let mut stmt = conn
+            .prepare("PRAGMA table_info(queue)")
+            .map_err(|e| e.to_string())?;
+        let mut rows = stmt.query([]).map_err(|e| e.to_string())?;
+        while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+            let name: String = row.get(1).map_err(|e| e.to_string())?;
+            if name == "notify_sender" {
+                has_notify_sender = true;
+                break;
+            }
+        }
+        drop(rows);
+        drop(stmt);
+        if !has_notify_sender {
+            conn.execute(
+                "ALTER TABLE queue ADD COLUMN notify_sender INTEGER NOT NULL DEFAULT 0",
+                [],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+    }
+
     Ok(Store(conn))
 }
 
@@ -410,21 +442,100 @@ impl Store {
 
     /// P0-11: 仅删除属于该接收者且被客户端显式确认（ACK）的队列项
     pub fn queue_ack(&self, fpr: &str, ids: &[i64]) -> Result<usize, String> {
+        self.queue_ack_with_receipts(fpr, ids).map(|(deleted, _)| deleted)
+    }
+
+    /// 标记返回 queued=true 的队列行在接收方 ACK 后向在线发送方回推 delivered 回执
+    pub fn queue_mark_notify_sender(&self, ids: &[i64]) -> Result<(), String> {
         if ids.is_empty() {
-            return Ok(0);
+            return Ok(());
         }
         let tx = self.0.unchecked_transaction().map_err(|e| e.to_string())?;
-        let mut deleted = 0usize;
         for &id in ids {
-            deleted += tx
-                .execute(
-                    "DELETE FROM queue WHERE to_fpr = ?1 AND id = ?2",
-                    params![fpr, id],
-                )
-                .map_err(|e| e.to_string())?;
+            if id <= 0 {
+                continue;
+            }
+            tx.execute(
+                "UPDATE queue SET notify_sender = 1 WHERE id = ?1",
+                params![id],
+            )
+            .map_err(|e| e.to_string())?;
         }
         tx.commit().map_err(|e| e.to_string())?;
-        Ok(deleted)
+        Ok(())
+    }
+
+    /// 删除已确认队列项并在同一事务内返回可回推给发送方的送达回执（仅针对 queued=true 入队的消息：私聊即时回推，群聊待全员确认后回推）
+    pub fn queue_ack_with_receipts(
+        &self,
+        fpr: &str,
+        ids: &[i64],
+    ) -> Result<(usize, Vec<DeliveredReceipt>), String> {
+        if ids.is_empty() {
+            return Ok((0, Vec::new()));
+        }
+        let now = now_ms();
+        let tx = self.0.unchecked_transaction().map_err(|e| e.to_string())?;
+        let mut seen = std::collections::HashSet::new();
+        let mut deleted = 0usize;
+        let mut acked_rows: Vec<(String, Option<String>, String, bool)> = Vec::new();
+        for &id in ids {
+            if id <= 0 || !seen.insert(id) {
+                continue;
+            }
+            let row: Option<(String, Option<String>, String, i64)> = tx
+                .query_row(
+                    "SELECT from_fpr, group_id, msg_id, notify_sender FROM queue WHERE to_fpr = ?1 AND id = ?2",
+                    params![fpr, id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .optional()
+                .map_err(|e| e.to_string())?;
+            if let Some((from_fpr, group_id, msg_id, notify)) = row {
+                let n = tx
+                    .execute(
+                        "DELETE FROM queue WHERE to_fpr = ?1 AND id = ?2",
+                        params![fpr, id],
+                    )
+                    .map_err(|e| e.to_string())?;
+                if n > 0 {
+                    deleted += n;
+                    acked_rows.push((from_fpr, group_id, msg_id, notify != 0));
+                }
+            }
+        }
+        let mut receipts = Vec::new();
+        let mut emitted = std::collections::HashSet::new();
+        for (from_fpr, group_id, msg_id, notify_sender) in acked_rows {
+            if !notify_sender {
+                continue;
+            }
+            let to = group_id.clone().unwrap_or_else(|| fpr.to_string());
+            let key = (from_fpr.clone(), to.clone(), msg_id.clone());
+            if !emitted.insert(key) {
+                continue;
+            }
+            if let Some(ref gid) = group_id {
+                let has_remaining: Option<i64> = tx
+                    .query_row(
+                        "SELECT 1 FROM queue WHERE from_fpr = ?1 AND group_id = ?2 AND msg_id = ?3 AND expires_at >= ?4 LIMIT 1",
+                        params![from_fpr, gid, msg_id, now],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(|e| e.to_string())?;
+                if has_remaining.is_some() {
+                    continue;
+                }
+            }
+            receipts.push(DeliveredReceipt {
+                from_fpr,
+                to,
+                msg_id,
+            });
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok((deleted, receipts))
     }
 
     // ---------- 会话令牌 ----------

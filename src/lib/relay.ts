@@ -117,6 +117,7 @@ export interface RelayHandlers {
   onGroupState?: (g: { groupId: string; name: string; creator: string; members: string[] }) => void;
   onPresence?: (online: string[]) => void;
   onSentAck?: (msgId: string, to: string, queued: boolean) => void;
+  onDelivered?: (msgId: string, to: string) => void;
   onError?: (code: string, message: string, fatal?: boolean, ctx?: RelayErrorContext) => void;
   onKey?: (fingerprint: string, publicKey: string | null, bundle?: string | null) => void;
   onBundlePublished?: (generation: number, hash: string) => void;
@@ -338,6 +339,11 @@ export class RelayClient {
 
   setSecret(secret: string) {
     this.secret = secret.trim();
+  }
+
+  /** 当前 WebSocket 连接代次（每次断连/关闭单调递增，供上层严格隔离在途重放与 ACK） */
+  getConnectionGen(): number {
+    return this.connGen;
   }
 
   private setStatus(s: RelayStatus, serverName?: string) {
@@ -643,6 +649,14 @@ export class RelayClient {
           frame["to"] as string,
           frame["queued"] as boolean,
         );
+        break;
+      }
+      case "delivered": {
+        const msgId = typeof frame["msg_id"] === "string" ? frame["msg_id"].trim() : "";
+        const to = typeof frame["to"] === "string" ? frame["to"].trim() : "";
+        if (msgId && to) {
+          this.handlers.onDelivered?.(msgId, to);
+        }
         break;
       }
       case "key": {

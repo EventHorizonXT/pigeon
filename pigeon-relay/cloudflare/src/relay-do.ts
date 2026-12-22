@@ -22,7 +22,12 @@ import {
   type DirectoryKeyMeta,
   type ValidatedBundleInfo,
 } from "./auth.js";
-import { RelaySqliteStore, migrateRelaySchema, type GroupSnapshot } from "./sqlite-store.js";
+import {
+  RelaySqliteStore,
+  migrateRelaySchema,
+  type DeliveredReceipt,
+  type GroupSnapshot,
+} from "./sqlite-store.js";
 
 export interface CloudflareRelayEnv extends RelayEnvVars {
   RELAY: DurableObjectNamespace<PigeonRelayDO>;
@@ -958,7 +963,41 @@ export class PigeonRelayDO extends DurableObject<CloudflareRelayEnv> {
       if (!delivered) anyQueued = true;
     }
 
+    if (anyQueued) {
+      this.store.queueMarkNotifySender(batch.results.map((r) => r.id));
+    }
+
     sendJson(ws, { type: "sent_ack", msg_id: msgId, to: toNorm, queued: anyQueued });
+  }
+
+  private notifyDelivered(config: RelayConfig, receipts: DeliveredReceipt[]): void {
+    if (receipts.length === 0) return;
+    const bySender = new Map<string, DeliveredReceipt[]>();
+    for (const r of receipts) {
+      let list = bySender.get(r.fromFpr);
+      if (!list) {
+        list = [];
+        bySender.set(r.fromFpr, list);
+      }
+      list.push(r);
+    }
+    for (const sock of this.ctx.getWebSockets()) {
+      const att = this.getAttachment(sock);
+      if (!att.fpr) continue;
+      const list = bySender.get(att.fpr);
+      if (!list) continue;
+      if (!this.isFprAllowed(config, att.fpr)) {
+        this.disconnectSocketAsNotAllowed(sock);
+        continue;
+      }
+      for (const r of list) {
+        sendJson(sock, {
+          type: "delivered",
+          msg_id: r.msgId,
+          to: r.to,
+        });
+      }
+    }
   }
 
   private handleAck(
@@ -983,8 +1022,9 @@ export class PigeonRelayDO extends DurableObject<CloudflareRelayEnv> {
     }
     const removedFromInFlight = beforeLen - att.inFlight.length;
 
-    const deleted = this.store.queueAck(from, ids);
+    const { deleted, delivered } = this.store.queueAckWithReceipts(from, ids, now);
     sendJson(ws, { type: "ack_ok", deleted });
+    this.notifyDelivered(config, delivered);
 
     if (att.inFlight.length < QUEUE_PAGE_SIZE && (deleted > 0 || removedFromInFlight > 0 || beforeLen < QUEUE_PAGE_SIZE)) {
       this.flushQueue(ws, from, now);

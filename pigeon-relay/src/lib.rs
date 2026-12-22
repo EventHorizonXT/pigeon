@@ -167,6 +167,7 @@ pub enum ServerFrame {
         group_id: Option<String>,
     },
     SentAck { msg_id: String, to: String, queued: bool },
+    Delivered { msg_id: String, to: String },
     Message {
         from: String,
         group_id: Option<String>,
@@ -758,10 +759,24 @@ pub fn handle_frame(state: &AppState, ctx: &mut ConnCtx, raw: &str, sink: &Sink)
                 return FrameOutcome::Reply(err("not_authed", "请先认证"));
             };
             if blocks.is_empty() || blocks.len() > state.0.config.max_blocks {
-                return FrameOutcome::Reply(err("bad_blocks", format!("密文块数量须在 1–{} 之间", state.0.config.max_blocks)));
+                return FrameOutcome::Reply(err_ctx(
+                    "bad_blocks",
+                    format!("密文块数量须在 1–{} 之间", state.0.config.max_blocks),
+                    Some("send"),
+                    Some(&msg_id),
+                    None,
+                    None,
+                ));
             }
             if blocks.iter().any(|b| b.len() > state.0.config.max_block_bytes) {
-                return FrameOutcome::Reply(err("bad_blocks", "单个密文块过大"));
+                return FrameOutcome::Reply(err_ctx(
+                    "bad_blocks",
+                    "单个密文块过大",
+                    Some("send"),
+                    Some(&msg_id),
+                    None,
+                    None,
+                ));
             }
             let to_raw = to.trim().to_lowercase();
             let is_group = to_raw.starts_with("g_");
@@ -771,7 +786,14 @@ pub fn handle_frame(state: &AppState, ctx: &mut ConnCtx, raw: &str, sink: &Sink)
                 store::normalize_fpr(&to_raw)
             };
             if !is_group && to_norm.len() != 40 && to_norm.len() != 64 {
-                return FrameOutcome::Reply(err("bad_target", "目标指纹格式错误"));
+                return FrameOutcome::Reply(err_ctx(
+                    "bad_target",
+                    "目标指纹格式错误",
+                    Some("send"),
+                    Some(&msg_id),
+                    Some(&to_norm),
+                    None,
+                ));
             }
 
             let group_members: Option<Vec<String>> = if is_group {
@@ -779,10 +801,28 @@ pub fn handle_frame(state: &AppState, ctx: &mut ConnCtx, raw: &str, sink: &Sink)
                 match db.group_get(&to_norm) {
                     Ok(Some((_, _))) => match db.group_members(&to_norm) {
                         Ok(m) if m.contains(&from) => Some(m),
-                        Ok(_) => return FrameOutcome::Reply(err("not_member", "你不是群成员")),
+                        Ok(_) => {
+                            return FrameOutcome::Reply(err_ctx(
+                                "not_member",
+                                "你不是群成员",
+                                Some("send"),
+                                Some(&msg_id),
+                                Some(&to_norm),
+                                None,
+                            ))
+                        }
                         Err(e) => return FrameOutcome::Reply(err("internal", e)),
                     },
-                    Ok(None) => return FrameOutcome::Reply(err("unknown_group", "群组不存在")),
+                    Ok(None) => {
+                        return FrameOutcome::Reply(err_ctx(
+                            "unknown_group",
+                            "群组不存在",
+                            Some("send"),
+                            Some(&msg_id),
+                            Some(&to_norm),
+                            None,
+                        ))
+                    }
                     Err(e) => return FrameOutcome::Reply(err("internal", e)),
                 }
             } else {
@@ -811,6 +851,7 @@ pub fn handle_frame(state: &AppState, ctx: &mut ConnCtx, raw: &str, sink: &Sink)
             // 无论写出前断连还是离线，消息均保留至接收方本地落库并发送 Ack 后才删除，彻底消除断连丢包！
             let blocks_json = serde_json::to_string(&blocks).unwrap_or_default();
             let mut any_queued = false;
+            let mut pushed_ids: Vec<i64> = Vec::with_capacity(recipients.len());
             for recipient in &recipients {
                 let qid_res = {
                     let db = state.0.db.lock().unwrap();
@@ -831,9 +872,19 @@ pub fn handle_frame(state: &AppState, ctx: &mut ConnCtx, raw: &str, sink: &Sink)
                 };
                 let queue_id = match qid_res {
                     Ok(id) => id,
-                    Err("queue_full") => return FrameOutcome::Reply(err("queue_full", "对方离线消息队列已满")),
+                    Err("queue_full") => {
+                        return FrameOutcome::Reply(err_ctx(
+                            "queue_full",
+                            "对方离线消息队列已满",
+                            Some("send"),
+                            Some(&msg_id),
+                            Some(&to_norm),
+                            None,
+                        ))
+                    }
                     Err(_) => return FrameOutcome::Reply(err("internal", "队列持久化失败")),
                 };
+                pushed_ids.push(queue_id);
                 let msg = ServerFrame::Message {
                     from: from.clone(),
                     group_id: group_members.as_ref().map(|_| to_norm.clone()),
@@ -844,6 +895,10 @@ pub fn handle_frame(state: &AppState, ctx: &mut ConnCtx, raw: &str, sink: &Sink)
                 if !state.route(recipient, Outbound::Frame(msg)) {
                     any_queued = true;
                 }
+            }
+            if any_queued {
+                let db = state.0.db.lock().unwrap();
+                let _ = db.queue_mark_notify_sender(&pushed_ids);
             }
             FrameOutcome::Reply(ServerFrame::SentAck {
                 msg_id,
@@ -1150,13 +1205,22 @@ pub fn handle_frame(state: &AppState, ctx: &mut ConnCtx, raw: &str, sink: &Sink)
             for &id in &ids {
                 ctx.in_flight.remove(&id);
             }
-            let (deleted, remaining) = {
+            let (deleted, receipts, remaining) = {
                 let db = state.0.db.lock().unwrap();
-                match db.queue_ack(&from, &ids) {
-                    Ok(d) => (d, db.queue_count(&from).unwrap_or(0)),
+                match db.queue_ack_with_receipts(&from, &ids) {
+                    Ok((d, r)) => (d, r, db.queue_count(&from).unwrap_or(0)),
                     Err(e) => return FrameOutcome::Reply(err("internal", e)),
                 }
             };
+            for receipt in receipts {
+                let _ = state.route(
+                    &receipt.from_fpr,
+                    Outbound::Frame(ServerFrame::Delivered {
+                        msg_id: receipt.msg_id,
+                        to: receipt.to,
+                    }),
+                );
+            }
             let reply = ServerFrame::AckOk { deleted };
             // NEW-P1-01: 仅当数据库内还有尚未推进到当前游标之后的消息时才补填窗口空位
             if deleted > 0 && remaining > (ctx.in_flight.len() as i64) {

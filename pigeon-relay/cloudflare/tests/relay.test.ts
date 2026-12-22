@@ -1146,13 +1146,16 @@ describe("Cloudflare Workers Relay (PigeonRelayDO)", () => {
     migrateRelaySchema(sql); // 二次执行须完全幂等
 
     const maxVer = Number(sql.exec<{ v: number }>("SELECT MAX(id) AS v FROM _relay_schema_migrations").one().v);
-    expect(maxVer).toBe(2);
+    expect(maxVer).toBe(3);
     const accRow = sql
       .exec<{ fingerprint: string; discoverable: number }>("SELECT fingerprint, discoverable FROM accounts WHERE fingerprint = ?", alice.fpr)
       .one();
     expect(accRow.discoverable).toBe(1);
     expect(sql.exec<{ id: string }>("SELECT id FROM groups WHERE id = 'g_keep'").toArray()).toHaveLength(1);
-    expect(sql.exec<{ msg_id: string }>("SELECT msg_id FROM queue WHERE msg_id = 'm_keep'").toArray()).toHaveLength(1);
+    const keepQueueRow = sql
+      .exec<{ msg_id: string; notify_sender: number }>("SELECT msg_id, notify_sender FROM queue WHERE msg_id = 'm_keep'")
+      .one();
+    expect(keepQueueRow).toEqual({ msg_id: "m_keep", notify_sender: 0 });
     expect(sql.exec<{ token_hash: string }>("SELECT token_hash FROM sessions WHERE token_hash = 'tokhash'").toArray()).toHaveLength(1);
     expect(sql.exec<{ nonce: string }>("SELECT nonce FROM nonces WHERE nonce = 'n_keep'").toArray()).toHaveLength(1);
   });
@@ -1513,5 +1516,136 @@ describe("Cloudflare Workers Relay (PigeonRelayDO)", () => {
     } finally {
       subClock.mockRestore();
     }
+  });
+
+  it("离线排队消息被接收方 ACK 后向在线发送方回推 delivered（私聊即时、群聊全员确认、白名单隔离）", async () => {
+    const h = createHarness({ RELAY_SECRET: "dlv-sec" });
+
+    // 先注册三方，再让 Bob 与 Carol 下线
+    const a = await h.openSocket();
+    await h.send(a.ws, {
+      type: "register",
+      secret: "dlv-sec",
+      fingerprint: alice.fpr,
+      public_key: alice.pub,
+      sig_b64: await signDetachedB64(alice.priv, authPayload("pigeon-register", alice.fpr, String(a.hello.nonce))),
+    });
+    const bReg = await h.openSocket();
+    const bRegOut = await h.send(bReg.ws, {
+      type: "register",
+      secret: "dlv-sec",
+      fingerprint: bob.fpr,
+      public_key: bob.pub,
+      sig_b64: await signDetachedB64(bob.priv, authPayload("pigeon-register", bob.fpr, String(bReg.hello.nonce))),
+    });
+    const bToken = String(bRegOut[0].token);
+    const cReg = await h.openSocket();
+    const cRegOut = await h.send(cReg.ws, {
+      type: "register",
+      secret: "dlv-sec",
+      fingerprint: charlie.fpr,
+      public_key: charlie.pub,
+      sig_b64: await signDetachedB64(charlie.priv, authPayload("pigeon-register", charlie.fpr, String(cReg.hello.nonce))),
+    });
+    const cToken = String(cRegOut[0].token);
+
+    // 建三人群，随后 Bob 与 Charlie 断连离线
+    const grpFrames = await h.send(a.ws, {
+      type: "group_create",
+      name: "交付测试群",
+      members: [bob.fpr, charlie.fpr],
+    });
+    const gid = String(grpFrames.find((f) => f.type === "group_state")?.group_id);
+    expect(gid.startsWith("g_")).toBe(true);
+    bReg.ws.drain();
+    cReg.ws.drain();
+    bReg.ws.close();
+    cReg.ws.close();
+
+    // 1. 私聊离线排队 -> sent_ack(queued=true) -> Bob 重连冲刷并 ACK -> Alice 立即收到 delivered
+    const dmAck = await h.send(a.ws, {
+      type: "send",
+      to: bob.fpr,
+      msg_id: "DM-OFFLINE-1",
+      blocks: ["blk-dm-1"],
+    });
+    expect(dmAck[0]).toEqual({ type: "sent_ack", msg_id: "DM-OFFLINE-1", to: bob.fpr, queued: true });
+
+    // 2. 群聊离线排队 -> sent_ack(queued=true)
+    const grpAck = await h.send(a.ws, {
+      type: "send",
+      to: gid,
+      msg_id: "GRP-OFFLINE-1",
+      blocks: ["blk-grp-1"],
+    });
+    expect(grpAck[0]).toEqual({ type: "sent_ack", msg_id: "GRP-OFFLINE-1", to: gid, queued: true });
+
+    // Bob 上线收到 DM 与群消息
+    const bOnline = await h.openSocket();
+    const bFrames = await h.send(bOnline.ws, { type: "resume", token: bToken });
+    const bDmMsg = bFrames.find((f) => f.type === "message" && f.msg_id === "DM-OFFLINE-1");
+    const bGrpMsg = bFrames.find((f) => f.type === "message" && f.msg_id === "GRP-OFFLINE-1");
+    expect(bDmMsg).toBeDefined();
+    expect(bGrpMsg).toBeDefined();
+
+    // Bob 确认两条消息：私聊应立刻向 Alice 回推 delivered；群聊尚有 Charlie 未确认，不得提前回推
+    const bAckRes = await h.send(bOnline.ws, {
+      type: "ack",
+      ids: [Number(bDmMsg!.queue_id), Number(bGrpMsg!.queue_id)],
+    });
+    expect(bAckRes[0]).toEqual({ type: "ack_ok", deleted: 2 });
+    const aAfterBob = a.ws.drain();
+    expect(aAfterBob).toEqual([{ type: "delivered", msg_id: "DM-OFFLINE-1", to: bob.fpr }]);
+
+    // Charlie 上线收到群消息并 ACK -> 全员确认，Alice 此时收到群消息 delivered
+    const cOnline = await h.openSocket();
+    const cFrames = await h.send(cOnline.ws, { type: "resume", token: cToken });
+    const cGrpMsg = cFrames.find((f) => f.type === "message" && f.msg_id === "GRP-OFFLINE-1");
+    expect(cGrpMsg).toBeDefined();
+    const cAckRes = await h.send(cOnline.ws, { type: "ack", ids: [Number(cGrpMsg!.queue_id)] });
+    expect(cAckRes[0]).toEqual({ type: "ack_ok", deleted: 1 });
+    const aAfterCharlie = a.ws.drain();
+    expect(aAfterCharlie).toEqual([{ type: "delivered", msg_id: "GRP-OFFLINE-1", to: gid }]);
+
+    // 3. 在线直投消息（queued=false）被 ACK 后不得多发冗余 delivered 帧
+    const liveAck = await h.send(a.ws, { type: "send", to: bob.fpr, msg_id: "DM-LIVE-1", blocks: ["blk-live"] });
+    expect(liveAck[0]).toEqual({ type: "sent_ack", msg_id: "DM-LIVE-1", to: bob.fpr, queued: false });
+    const liveMsg = bOnline.ws.drain().find((f) => f.type === "message" && f.msg_id === "DM-LIVE-1");
+    expect(liveMsg).toBeDefined();
+    await h.send(bOnline.ws, { type: "ack", ids: [Number(liveMsg!.queue_id)] });
+    expect(a.ws.drain()).toEqual([]);
+
+    // 4. 白名单剔除后的发送方不得收到 delivered，且旧连接被踢下线
+    bOnline.ws.close();
+    const kickAck = await h.send(a.ws, { type: "send", to: bob.fpr, msg_id: "DM-KICK-1", blocks: ["blk-kick"] });
+    expect(kickAck[0]).toEqual({ type: "sent_ack", msg_id: "DM-KICK-1", to: bob.fpr, queued: true });
+    const bOnline2 = await h.openSocket();
+    const b2Frames = await h.send(bOnline2.ws, { type: "resume", token: bToken });
+    const kickMsg = b2Frames.find((f) => f.type === "message" && f.msg_id === "DM-KICK-1");
+    expect(kickMsg).toBeDefined();
+
+    // 重建 DO，将 Alice 移出白名单
+    const restrictedCtx = {
+      storage: {
+        sql: h.sql,
+        async getAlarm() { return null; },
+        async setAlarm() {},
+      },
+      blockConcurrencyWhile<T>(cb: () => Promise<T>): Promise<T> { return cb(); },
+      acceptWebSocket() {},
+      getWebSockets: () => [...h.sockets].filter((s) => !s.closed),
+    } as unknown as DurableObjectState;
+    const restrictedRelay = new PigeonRelayDO(restrictedCtx, {
+      RELAY: {} as DurableObjectNamespace<PigeonRelayDO>,
+      ALLOWED_FPRS: `${bob.fpr},${charlie.fpr}`,
+    });
+    a.ws.drain();
+    await restrictedRelay.webSocketMessage(
+      bOnline2.ws as unknown as WebSocket,
+      JSON.stringify({ type: "ack", ids: [Number(kickMsg!.queue_id)] }),
+    );
+    const aKickOut = a.ws.drain();
+    expect(aKickOut.some((f) => f.type === "delivered")).toBe(false);
+    expect(a.ws.closed).toBe(true);
   });
 });

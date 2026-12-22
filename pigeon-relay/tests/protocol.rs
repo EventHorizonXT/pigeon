@@ -1106,6 +1106,9 @@ async fn full_protocol_flow() {
     b2.send_json(json!({ "type": "ack", "ids": [qid] })).await;
     let ack_ok = b2.expect_type("ack_ok").await;
     assert_eq!(ack_ok["deleted"], json!(1));
+    let dlv = a.expect_type("delivered").await;
+    assert_eq!(dlv["msg_id"], json!("M3"));
+    assert_eq!(dlv["to"], json!(b_fpr));
 
     // ACK 后再重连应为空队列
     b2.close().await;
@@ -1480,4 +1483,80 @@ async fn group_add_enforces_max_group_members_atomically() {
     let err = a.expect_type("error").await;
     assert_eq!(err["code"], json!("too_many_members"));
     assert_eq!(err["op"], json!("group_add"));
+}
+
+#[cfg(feature = "testing")]
+#[tokio::test(flavor = "multi_thread")]
+async fn offline_queue_ack_emits_delivered_receipts_and_send_errors_include_context() {
+    let (port, _dir, _handle) = spawn_server().await;
+    let a_fpr = fpr("aa");
+    let b_fpr = fpr("bb");
+    let c_fpr = fpr("cc");
+
+    let mut a = TestClient::connect(port).await;
+    a.register(&a_fpr).await;
+    let mut b = TestClient::connect(port).await;
+    let b_token = b.register(&b_fpr).await;
+    let mut c = TestClient::connect(port).await;
+    let c_token = c.register(&c_fpr).await;
+
+    a.send_json(json!({ "type": "group_create", "name": "交付群", "members": [b_fpr, c_fpr] }))
+        .await;
+    let g = a.expect_type("group_state").await;
+    let gid = g["group_id"].as_str().unwrap().to_string();
+    let _ = b.expect_type("group_state").await;
+    let _ = c.expect_type("group_state").await;
+
+    // 断开 b 和 c，让二者离线
+    drop(b);
+    drop(c);
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    // 私聊与群聊离线入队
+    a.send_json(json!({ "type": "send", "to": b_fpr, "msg_id": "DM-DLV-1", "blocks": ["b1"] }))
+        .await;
+    let dm_ack = a.expect_type("sent_ack").await;
+    assert_eq!(dm_ack["queued"], json!(true));
+
+    a.send_json(json!({ "type": "send", "to": gid, "msg_id": "GRP-DLV-1", "blocks": ["g1"] }))
+        .await;
+    let grp_ack = a.expect_type("sent_ack").await;
+    assert_eq!(grp_ack["queued"], json!(true));
+
+    // 发送到不存在群组时，错误帧包含 op="send" 和 msg_id
+    a.send_json(json!({ "type": "send", "to": "g_deadbeef1234", "msg_id": "BAD-GRP-1", "blocks": ["x"] }))
+        .await;
+    let bad_err = a.expect_type("error").await;
+    assert_eq!(bad_err["code"], json!("unknown_group"));
+    assert_eq!(bad_err["op"], json!("send"));
+    assert_eq!(bad_err["msg_id"], json!("BAD-GRP-1"));
+
+    // Bob 上线冲刷并 ACK 两条消息：Alice 收到私聊 delivered，但不提前收到群聊 delivered
+    let mut b2 = TestClient::connect(port).await;
+    b2.send_json(json!({ "type": "resume", "token": b_token })).await;
+    let _ = b2.expect_type("auth_ok").await;
+    let m1 = b2.expect_type("message").await;
+    let m2 = b2.expect_type("message").await;
+    let dm_qid = if m1["msg_id"] == "DM-DLV-1" { m1["queue_id"].as_i64().unwrap() } else { m2["queue_id"].as_i64().unwrap() };
+    let grp_qid = if m1["msg_id"] == "GRP-DLV-1" { m1["queue_id"].as_i64().unwrap() } else { m2["queue_id"].as_i64().unwrap() };
+    b2.send_json(json!({ "type": "ack", "ids": [dm_qid, grp_qid] })).await;
+    assert_eq!(b2.expect_type("ack_ok").await["deleted"], json!(2));
+
+    let dlv_dm = a.expect_type("delivered").await;
+    assert_eq!(dlv_dm["msg_id"], json!("DM-DLV-1"));
+    assert_eq!(dlv_dm["to"], json!(b_fpr));
+
+    // Carol 上线并 ACK 群消息 -> Alice 收到群聊 delivered
+    let mut c2 = TestClient::connect(port).await;
+    c2.send_json(json!({ "type": "resume", "token": c_token })).await;
+    let _ = c2.expect_type("auth_ok").await;
+    let cm = c2.expect_type("message").await;
+    assert_eq!(cm["msg_id"], json!("GRP-DLV-1"));
+    c2.send_json(json!({ "type": "ack", "ids": [cm["queue_id"].as_i64().unwrap()] }))
+        .await;
+    assert_eq!(c2.expect_type("ack_ok").await["deleted"], json!(1));
+
+    let dlv_grp = a.expect_type("delivered").await;
+    assert_eq!(dlv_grp["msg_id"], json!("GRP-DLV-1"));
+    assert_eq!(dlv_grp["to"], json!(gid));
 }

@@ -39,6 +39,12 @@ export interface QueuedRelayRow {
   blocks: string[];
 }
 
+export interface DeliveredReceipt {
+  fromFpr: string;
+  to: string;
+  msgId: string;
+}
+
 export type QueuePushResult =
   | { ok: true; id: number; duplicate: boolean }
   | { ok: false; reason: "queue_full" };
@@ -125,6 +131,15 @@ export function migrateRelaySchema(sql: SqlStorageLike): void {
       sql.exec("ALTER TABLE accounts ADD COLUMN discoverable INTEGER NOT NULL DEFAULT 1");
     }
     sql.exec("INSERT INTO _relay_schema_migrations (id, applied_at) VALUES (2, ?)", Date.now());
+  }
+
+  if (currentVersion < 3) {
+    const cols = sql.exec<{ name: string }>("PRAGMA table_info(queue)").toArray();
+    const hasNotifySender = cols.some((c) => c.name === "notify_sender");
+    if (!hasNotifySender) {
+      sql.exec("ALTER TABLE queue ADD COLUMN notify_sender INTEGER NOT NULL DEFAULT 0");
+    }
+    sql.exec("INSERT INTO _relay_schema_migrations (id, applied_at) VALUES (3, ?)", Date.now());
   }
 }
 
@@ -581,22 +596,81 @@ export class RelaySqliteStore {
     });
   }
 
-  queueAck(toFpr: string, ids: number[]): number {
-    if (ids.length === 0) return 0;
-    const seen = new Set<number>();
-    let deleted = 0;
-    for (const rawId of ids) {
-      if (!Number.isSafeInteger(rawId) || rawId <= 0 || seen.has(rawId)) continue;
-      seen.add(rawId);
-      const exists = this.sql
-        .exec<{ id: number }>("SELECT id FROM queue WHERE to_fpr = ? AND id = ?", toFpr, rawId)
-        .toArray();
-      if (exists.length > 0) {
-        this.sql.exec("DELETE FROM queue WHERE to_fpr = ? AND id = ?", toFpr, rawId);
-        deleted += 1;
+  queueAck(toFpr: string, ids: number[], now = Date.now()): number {
+    return this.queueAckWithReceipts(toFpr, ids, now).deleted;
+  }
+
+  /** 标记该批已返回 queued=true 的队列行在最终被接收方确认后向在线发送方回推 delivered 回执 */
+  queueMarkNotifySender(ids: number[]): void {
+    const valid = [...new Set(ids.filter((id) => Number.isSafeInteger(id) && id > 0))];
+    if (valid.length === 0) return;
+    this.runTransactionSync(() => {
+      const CHUNK = 64;
+      for (let i = 0; i < valid.length; i += CHUNK) {
+        const slice = valid.slice(i, i + CHUNK);
+        const placeholders = slice.map(() => "?").join(", ");
+        this.sql.exec(`UPDATE queue SET notify_sender = 1 WHERE id IN (${placeholders})`, ...slice);
       }
-    }
-    return deleted;
+    });
+  }
+
+  /** 删除已确认队列项并在同一事务内计算可回推给发送方的送达回执（仅针对 queued=true 入队的消息：私聊即时回推，群聊待全员确认后回推） */
+  queueAckWithReceipts(
+    toFpr: string,
+    ids: number[],
+    now = Date.now(),
+  ): { deleted: number; delivered: DeliveredReceipt[] } {
+    if (ids.length === 0) return { deleted: 0, delivered: [] };
+    return this.runTransactionSync(() => {
+      const seen = new Set<number>();
+      let deleted = 0;
+      const ackedRows: Array<{ fromFpr: string; groupId: string | null; msgId: string; notifySender: boolean }> = [];
+      for (const rawId of ids) {
+        if (!Number.isSafeInteger(rawId) || rawId <= 0 || seen.has(rawId)) continue;
+        seen.add(rawId);
+        const rows = this.sql
+          .exec<{ from_fpr: string; group_id: string | null; msg_id: string; notify_sender: number }>(
+            "SELECT from_fpr, group_id, msg_id, notify_sender FROM queue WHERE to_fpr = ? AND id = ?",
+            toFpr,
+            rawId,
+          )
+          .toArray();
+        if (rows.length > 0) {
+          this.sql.exec("DELETE FROM queue WHERE to_fpr = ? AND id = ?", toFpr, rawId);
+          deleted += 1;
+          ackedRows.push({
+            fromFpr: rows[0].from_fpr,
+            groupId: rows[0].group_id ?? null,
+            msgId: rows[0].msg_id,
+            notifySender: Number(rows[0].notify_sender ?? 0) !== 0,
+          });
+        }
+      }
+
+      const delivered: DeliveredReceipt[] = [];
+      const emitted = new Set<string>();
+      for (const row of ackedRows) {
+        if (!row.notifySender) continue;
+        const to = row.groupId ?? toFpr;
+        const key = `${row.fromFpr}|${to}|${row.msgId}`;
+        if (emitted.has(key)) continue;
+        if (row.groupId !== null) {
+          const remaining = this.sql
+            .exec<{ present: number }>(
+              "SELECT 1 AS present FROM queue WHERE from_fpr = ? AND group_id = ? AND msg_id = ? AND expires_at >= ? LIMIT 1",
+              row.fromFpr,
+              row.groupId,
+              row.msgId,
+              now,
+            )
+            .toArray();
+          if (remaining.length > 0) continue;
+        }
+        emitted.add(key);
+        delivered.push({ fromFpr: row.fromFpr, to, msgId: row.msgId });
+      }
+      return { deleted, delivered };
+    });
   }
 
   // ---------- 会话令牌（仅存 SHA-256 哈希） ----------
