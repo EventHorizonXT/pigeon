@@ -1,6 +1,7 @@
 import React, { useState } from "react";
 import { useStore } from "../lib/store";
-import { parseRoomInvite, type ParsedRoomInvite } from "../lib/roomInvite";
+import { normalizeRelayUrl, type RelayHealthInfo } from "../lib/relay";
+import { parseRelayInvite, parseRoomInvite, type ParsedRoomInvite } from "../lib/roomInvite";
 import type { RoomHealthInfo } from "../lib/types";
 import { Field, Icon, Modal, transportLabel } from "./common";
 
@@ -10,25 +11,46 @@ interface JoinRoomProps {
 }
 
 export default function JoinRoomModal({ initial = {}, onClose }: JoinRoomProps) {
-  const { probeRoom, joinRoomEndpoint } = useStore();
+  const { probeRelay, probeRoom, joinRoomEndpoint, connectRelay } = useStore();
   const [address, setAddress] = useState(initial.url ?? "");
   const [secret, setSecret] = useState(initial.secret ?? "");
   const [alias, setAlias] = useState(initial.name ?? "");
   const [note, setNote] = useState(initial.note ?? "");
   const [expectedPeerFpr, setExpectedPeerFpr] = useState(initial.peer ?? "");
   const [inviteUrl, setInviteUrl] = useState(initial.url ?? "");
+  const [isRelayInvite, setIsRelayInvite] = useState(false);
   const [preview, setPreview] = useState<RoomHealthInfo>();
+  const [relayPreview, setRelayPreview] = useState<RelayHealthInfo>();
   const [busy, setBusy] = useState<"probe" | "join" | null>(null);
   const [error, setError] = useState("");
 
   function changeAddress(value: string) {
     setPreview(undefined);
+    setRelayPreview(undefined);
     setError("");
-    if (/^pigeon:\/\/room\?/i.test(value.trim())) {
+    const trimmed = value.trim();
+    if (/^pigeon:\/\/relay\?/i.test(trimmed)) {
       setAlias("");
       setSecret("");
       setExpectedPeerFpr("");
       setInviteUrl("");
+      setIsRelayInvite(true);
+      try {
+        const invite = parseRelayInvite(value);
+        setAddress(invite.url);
+        setInviteUrl(invite.url);
+        setAlias(invite.name);
+        setSecret(invite.secret);
+        return;
+      } catch (err) {
+        setError((err as Error).message);
+      }
+    } else if (/^pigeon:\/\/room\?/i.test(trimmed)) {
+      setAlias("");
+      setSecret("");
+      setExpectedPeerFpr("");
+      setInviteUrl("");
+      setIsRelayInvite(false);
       try {
         const invite = parseRoomInvite(value);
         setAddress(invite.url);
@@ -45,6 +67,7 @@ export default function JoinRoomModal({ initial = {}, onClose }: JoinRoomProps) 
       setAlias("");
       setSecret("");
       setExpectedPeerFpr("");
+      setIsRelayInvite(false);
     }
     setAddress(value);
   }
@@ -53,15 +76,32 @@ export default function JoinRoomModal({ initial = {}, onClose }: JoinRoomProps) 
     if (busy || !address.trim()) return;
     setBusy(action);
     setError("");
-    if (action === "probe") setPreview(undefined);
+    if (action === "probe") {
+      setPreview(undefined);
+      setRelayPreview(undefined);
+    }
     try {
-      if (/^[a-z][\w+.-]*:\/\//i.test(address.trim()) && !/^(?:https?|wss?|pigeon):\/\//i.test(address.trim())) {
-        throw new Error("请粘贴密鸽邀请链接，或填写 HTTP(S)、WS(S) 房间地址。");
+      const trimmed = address.trim();
+      if (/^[a-z][\w+.-]*:\/\//i.test(trimmed) && !/^(?:https?|wss?|pigeon):\/\//i.test(trimmed)) {
+        throw new Error("请粘贴密鸽邀请链接，或填写 HTTP(S)、WS(S) 地址。");
       }
-      if (/^pigeon:\/\//i.test(address.trim()) && !/^pigeon:\/\/room\?/i.test(address.trim())) {
-        throw new Error("邀请链接应以 pigeon://room? 开头，请重新复制。");
+      if (/^pigeon:\/\//i.test(trimmed) && !/^pigeon:\/\/(?:room|relay)\?/i.test(trimmed)) {
+        throw new Error("邀请链接应以 pigeon://relay? 或 pigeon://room? 开头，请重新复制。");
       }
-      const parsedInvite = parseRoomInvite(address);
+      const treatAsRelay = isRelayInvite || /^pigeon:\/\/relay\?/i.test(trimmed);
+      if (treatAsRelay) {
+        const parsedRelay = parseRelayInvite(trimmed);
+        setAddress(parsedRelay.url);
+        setIsRelayInvite(true);
+        if (action === "probe") {
+          setRelayPreview(await probeRelay(parsedRelay.url));
+        } else {
+          connectRelay(normalizeRelayUrl(parsedRelay.url), secret.trim() || parsedRelay.secret);
+          onClose();
+        }
+        return;
+      }
+      const parsedInvite = parseRoomInvite(trimmed);
       const url = parsedInvite.url;
       setAddress(url);
       if (action === "probe") {
@@ -80,7 +120,9 @@ export default function JoinRoomModal({ initial = {}, onClose }: JoinRoomProps) 
       const message = err instanceof Error ? err.message : String(err);
       setError(
         /fetch|network|load failed|unexpected token/i.test(message)
-          ? "无法访问密鸽房间，请检查节点地址和网络后重试。"
+          ? isRelayInvite
+            ? "无法访问该私人中继，请检查地址和网络后重试。"
+            : "无法访问密鸽房间，请检查节点地址和网络后重试。"
           : message,
       );
     } finally {
@@ -89,14 +131,17 @@ export default function JoinRoomModal({ initial = {}, onClose }: JoinRoomProps) 
   }
 
   const transport = preview?.transports.includes("ws") ? "ws" : "http";
-  const showNote = !preview || preview.mode === "group";
+  const showNote = !isRelayInvite && (!preview || preview.mode === "group");
   return (
-    <Modal title="加入加密房间" onClose={onClose} dismissible={busy !== "join"} width={500}>
+    <Modal title={isRelayInvite ? "连接私人中继" : "加入加密房间"} onClose={onClose} dismissible={busy !== "join"} width={500}>
       <form className="flex flex-col gap-4" onSubmit={(event) => { event.preventDefault(); void connect("join"); }}>
-        <Field label="邀请链接或房间地址" hint="粘贴邀请链接后，密鸽会自动填入地址和口令。">
+        <Field
+          label={isRelayInvite ? "邀请链接或中继地址" : "邀请链接或房间地址"}
+          hint="支持 pigeon://relay?…（私人中继，推荐）或 pigeon://room?…（独立单房间），粘贴后自动填充。"
+        >
           <input
             className="input"
-            placeholder="pigeon://room?… 或 https://…"
+            placeholder="pigeon://relay?… / pigeon://room?… / https://…"
             value={address}
             autoCapitalize="none"
             inputMode="url"
@@ -107,13 +152,35 @@ export default function JoinRoomModal({ initial = {}, onClose }: JoinRoomProps) 
             required
           />
         </Field>
-        <Field label={preview?.requiresSecret ? "房间口令（必填）" : "房间口令（如有）"}>
+        {isRelayInvite && (
+          <div className="room-preview" role="status">
+            <div className="flex flex-wrap items-center gap-2">
+              <strong>{relayPreview?.serverName || alias || "私人中继邀请"}</strong>
+              <span className="role-badge role-owner">推荐</span>
+            </div>
+            <p>
+              已识别为私人中继链接{secret.trim() ? "（已自动填入注册口令）" : "（未附带口令）"}
+              {relayPreview ? ` · 单群上限 ${relayPreview.limits?.maxGroupMembers ?? 128} 人` : ""}
+            </p>
+          </div>
+        )}
+        <Field
+          label={
+            isRelayInvite
+              ? relayPreview?.requiresSecret
+                ? "中继口令 RELAY_SECRET（必填）"
+                : "中继口令 RELAY_SECRET（如有）"
+              : preview?.requiresSecret
+                ? "房间口令（必填）"
+                : "房间口令（如有）"
+          }
+        >
           <input
             type="password"
             className="input font-mono"
             autoComplete="off"
             value={secret}
-            required={preview?.requiresSecret}
+            required={isRelayInvite ? relayPreview?.requiresSecret : preview?.requiresSecret}
             readOnly={!!busy}
             onChange={(event) => { setSecret(event.target.value); setError(""); }}
           />
@@ -133,7 +200,7 @@ export default function JoinRoomModal({ initial = {}, onClose }: JoinRoomProps) 
             />
           </Field>
         )}
-        {preview && (
+        {preview && !isRelayInvite && (
           <div className="room-preview" role="status">
             <div className="flex flex-wrap items-center gap-2">
               <strong>{preview.roomName}</strong>
@@ -145,14 +212,34 @@ export default function JoinRoomModal({ initial = {}, onClose }: JoinRoomProps) 
             </span>
           </div>
         )}
-        <p className="hint">加入时，密鸽会用本机私钥签名验证身份，并与房间成员交换公钥。</p>
+        <p className="hint">
+          {isRelayInvite
+            ? "连接时，密鸽会用本机私钥签名认证身份，1 个私人中继支持全部私聊与无限群聊。"
+            : "加入时，密鸽会用本机私钥签名验证身份，并与房间成员交换公钥。"}
+        </p>
         {error && <p className="error" role="alert">{error}</p>}
         <div className="button-row">
           <button type="button" className="button secondary" onClick={() => connect("probe")} disabled={!address.trim() || !!busy}>
-            <Icon name="globe" size={16} />{busy === "probe" ? "探测中…" : "探测房间"}
+            <Icon name="globe" size={16} />{busy === "probe" ? "探测中…" : isRelayInvite ? "探测中继" : "探测房间"}
           </button>
-          <button className="button primary" disabled={!address.trim() || !!busy || (preview?.requiresSecret && !secret.trim())}>
-            <Icon name="key" size={16} />{busy === "join" ? "正在验证…" : preview?.joinApproval ? "提交入群申请" : "验证并加入"}
+          <button
+            className="button primary"
+            disabled={
+              !address.trim() ||
+              !!busy ||
+              (isRelayInvite ? Boolean(relayPreview?.requiresSecret && !secret.trim()) : Boolean(preview?.requiresSecret && !secret.trim()))
+            }
+          >
+            <Icon name={isRelayInvite ? "link" : "key"} size={16} />
+            {busy === "join"
+              ? isRelayInvite
+                ? "正在连接…"
+                : "正在验证…"
+              : isRelayInvite
+                ? "连接私人中继"
+                : preview?.joinApproval
+                  ? "提交入群申请"
+                  : "验证并加入"}
           </button>
         </div>
       </form>

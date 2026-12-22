@@ -1,0 +1,987 @@
+// Cloudflare Durable Object：多房间私人中继（与经典 pigeon-relay 线路协议 100% 兼容）
+// 支持 WebSocket Hibernation、SQLite 先持久化再推送、有界在途窗口 + 显式 ACK、
+// 常量时间 RELAY_SECRET 校验、ALLOWED_FPRS 白名单与动态断开、公钥生命周期复检。
+import { DurableObject } from "cloudflare:workers";
+import {
+  RelayError,
+  isValidFpr,
+  normalizeFpr,
+  parseRelayConfig,
+  type RelayConfig,
+  type RelayEnvVars,
+} from "./config.js";
+import {
+  authPayload,
+  constantTimeSecretEqual,
+  parseAndValidatePublicKeyActive,
+  randomHex,
+  sha256Hex,
+  validateBundle,
+  verifyDetachedSignature,
+} from "./auth.js";
+import { RelaySqliteStore, migrateRelaySchema, type GroupSnapshot } from "./sqlite-store.js";
+
+export interface CloudflareRelayEnv extends RelayEnvVars {
+  RELAY: DurableObjectNamespace<PigeonRelayDO>;
+}
+
+interface WsAttachment {
+  nonce: string;
+  fpr: string | null;
+  inFlight: number[];
+  lastFlushedId: number;
+}
+
+interface RateBucket {
+  sec: number;
+  frames: number;
+  acks: number;
+}
+
+const QUEUE_PAGE_SIZE = 64;
+const RATE_LIMIT_PER_SEC = 30;
+const ACK_RATE_LIMIT_PER_SEC = 300;
+const MAX_GROUP_NAME_CHARS = 64;
+const MAX_MSG_ID_LEN = 128;
+const MAX_PRESENCE_FPRS = 256;
+const encoder = new TextEncoder();
+
+const CORS_HEADERS: Record<string, string> = {
+  "Access-Control-Allow-Origin": "*",
+  "Access-Control-Allow-Methods": "GET, OPTIONS",
+  "Access-Control-Allow-Headers": "Content-Type",
+};
+
+function jsonResponse(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: {
+      "Content-Type": "application/json; charset=utf-8",
+      ...CORS_HEADERS,
+    },
+  });
+}
+
+function sendJson(ws: WebSocket, frame: Record<string, unknown>): boolean {
+  try {
+    ws.send(JSON.stringify(frame));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export class PigeonRelayDO extends DurableObject<CloudflareRelayEnv> {
+  private readonly store: RelaySqliteStore;
+  private readonly config: RelayConfig | null = null;
+  private readonly configError: RelayError | null = null;
+  private readonly rateBuckets = new WeakMap<WebSocket, RateBucket>();
+
+  constructor(ctx: DurableObjectState, env: CloudflareRelayEnv) {
+    super(ctx, env);
+    this.store = new RelaySqliteStore(ctx.storage.sql);
+    try {
+      this.config = parseRelayConfig(env);
+    } catch (err) {
+      this.configError =
+        err instanceof RelayError
+          ? err
+          : new RelayError("bad_config", err instanceof Error ? err.message : "中继配置无效", 500);
+    }
+    ctx.blockConcurrencyWhile(async () => {
+      migrateRelaySchema(this.ctx.storage.sql);
+      if (this.config?.allowedFprs) {
+        this.enforceAllowedFprsOnAllSockets(this.config.allowedFprs);
+      }
+    });
+  }
+
+  private requireConfig(): RelayConfig {
+    if (this.configError || !this.config) {
+      throw this.configError ?? new RelayError("bad_config", "中继配置无效", 500);
+    }
+    return this.config;
+  }
+
+  private getAttachment(ws: WebSocket): WsAttachment {
+    const raw = ws.deserializeAttachment() as Partial<WsAttachment> | null;
+    return {
+      nonce: typeof raw?.nonce === "string" ? raw.nonce : "",
+      fpr: typeof raw?.fpr === "string" && raw.fpr ? raw.fpr : null,
+      inFlight: Array.isArray(raw?.inFlight)
+        ? raw.inFlight.filter((id): id is number => typeof id === "number" && Number.isSafeInteger(id) && id > 0)
+        : [],
+      lastFlushedId:
+        typeof raw?.lastFlushedId === "number" && Number.isSafeInteger(raw.lastFlushedId) && raw.lastFlushedId >= 0
+          ? raw.lastFlushedId
+          : 0,
+    };
+  }
+
+  private setAttachment(ws: WebSocket, att: WsAttachment): void {
+    ws.serializeAttachment(att);
+  }
+
+  private isFprAllowed(config: RelayConfig, fpr: string): boolean {
+    return config.allowedFprs === null || config.allowedFprs.has(fpr);
+  }
+
+  private disconnectSocketAsNotAllowed(ws: WebSocket): void {
+    this.setAttachment(ws, { nonce: "", fpr: null, inFlight: [], lastFlushedId: 0 });
+    sendJson(ws, { type: "error", code: "not_allowed", message: "你的指纹不在该中继白名单内" });
+    try {
+      ws.close(4001, "not_allowed");
+    } catch {
+      // 忽略关闭失败
+    }
+  }
+
+  private enforceAllowedFprsOnAllSockets(allowedFprs: Set<string>): void {
+    for (const ws of this.ctx.getWebSockets()) {
+      const att = this.getAttachment(ws);
+      if (att.fpr && !allowedFprs.has(att.fpr)) {
+        this.disconnectSocketAsNotAllowed(ws);
+      }
+    }
+  }
+
+  private issueNonce(config: RelayConfig, now = Date.now()): string {
+    const nonce = randomHex(16);
+    this.store.noncePut(nonce, now + config.nonceTtlSecs * 1000);
+    return nonce;
+  }
+
+  private async ensureCleanupAlarm(): Promise<void> {
+    const existing = await this.ctx.storage.getAlarm();
+    if (!existing) {
+      await this.ctx.storage.setAlarm(Date.now() + 3600_000);
+    }
+  }
+
+  private consumeRateBudget(ws: WebSocket, isAck: boolean, now: number): boolean {
+    const sec = Math.floor(now / 1000);
+    let bucket = this.rateBuckets.get(ws);
+    if (!bucket || bucket.sec !== sec) {
+      bucket = { sec, frames: 0, acks: 0 };
+      this.rateBuckets.set(ws, bucket);
+    }
+    if (isAck) {
+      bucket.acks += 1;
+      return bucket.acks <= ACK_RATE_LIMIT_PER_SEC;
+    }
+    bucket.frames += 1;
+    return bucket.frames <= RATE_LIMIT_PER_SEC;
+  }
+
+  private pushGroupStates(ws: WebSocket, fpr: string): void {
+    const groups = this.store.groupsForMember(fpr);
+    for (const g of groups) {
+      this.sendGroupState(ws, g);
+    }
+  }
+
+  private sendGroupState(ws: WebSocket, g: GroupSnapshot): void {
+    sendJson(ws, {
+      type: "group_state",
+      group_id: g.groupId,
+      name: g.name,
+      creator: g.creator,
+      members: g.members,
+    });
+  }
+
+  private broadcastGroupState(config: RelayConfig, members: string[], g: GroupSnapshot): void {
+    const memberSet = new Set(members);
+    for (const ws of this.ctx.getWebSockets()) {
+      const att = this.getAttachment(ws);
+      if (!att.fpr || !memberSet.has(att.fpr)) continue;
+      if (!this.isFprAllowed(config, att.fpr)) {
+        this.disconnectSocketAsNotAllowed(ws);
+        continue;
+      }
+      this.sendGroupState(ws, g);
+    }
+  }
+
+  private flushQueue(ws: WebSocket, fpr: string, now: number): void {
+    const att = this.getAttachment(ws);
+    if (att.fpr !== fpr) return;
+    const freeSlots = Math.max(0, QUEUE_PAGE_SIZE - att.inFlight.length);
+    if (freeSlots === 0) return;
+
+    const inFlightSet = new Set(att.inFlight);
+    const rows = this.store.queuePeekAfter(fpr, att.lastFlushedId, freeSlots, now);
+    let updated = false;
+
+    for (const row of rows) {
+      if (inFlightSet.has(row.id)) continue;
+      const sent = sendJson(ws, {
+        type: "message",
+        from: row.fromFpr,
+        group_id: row.groupId,
+        msg_id: row.msgId,
+        blocks: row.blocks,
+        queue_id: row.id,
+      });
+      if (!sent) break;
+      att.inFlight.push(row.id);
+      inFlightSet.add(row.id);
+      if (row.id > att.lastFlushedId) att.lastFlushedId = row.id;
+      updated = true;
+    }
+
+    if (updated) {
+      this.setAttachment(ws, att);
+    }
+  }
+
+  private deliverLiveMessage(
+    config: RelayConfig,
+    recipientFpr: string,
+    msg: { queueId: number; from: string; groupId: string | null; msgId: string; blocks: string[] },
+    now: number,
+  ): boolean {
+    let delivered = false;
+    for (const ws of this.ctx.getWebSockets()) {
+      const att = this.getAttachment(ws);
+      if (att.fpr !== recipientFpr) continue;
+      if (!this.isFprAllowed(config, att.fpr)) {
+        this.disconnectSocketAsNotAllowed(ws);
+        continue;
+      }
+      // 保留在途窗口上限，避免单连接堆积无限未确认帧；满窗时留在队列等待 ACK 后补发
+      if (att.inFlight.length >= QUEUE_PAGE_SIZE || att.inFlight.includes(msg.queueId)) {
+        continue;
+      }
+      // 严禁实时消息越过尚未冲刷的积压行（防止 lastFlushedId 跳过旧队列导致漏发）
+      if (this.store.queueHasBetween(recipientFpr, att.lastFlushedId, msg.queueId, now)) {
+        this.flushQueue(ws, recipientFpr, now);
+        continue;
+      }
+      const sent = sendJson(ws, {
+        type: "message",
+        from: msg.from,
+        group_id: msg.groupId,
+        msg_id: msg.msgId,
+        blocks: msg.blocks,
+        queue_id: msg.queueId,
+      });
+      if (!sent) continue;
+      att.inFlight.push(msg.queueId);
+      if (msg.queueId > att.lastFlushedId) att.lastFlushedId = msg.queueId;
+      this.setAttachment(ws, att);
+      delivered = true;
+    }
+    return delivered;
+  }
+
+  private async issueSessionToken(fpr: string, now: number): Promise<string> {
+    const token = randomHex(32);
+    const tokenHash = await sha256Hex(token);
+    this.store.sessionPut(tokenHash, fpr, now);
+    return token;
+  }
+
+  private replyAuthErrorWithFreshNonce(ws: WebSocket, config: RelayConfig, code: string, message: string, now: number): void {
+    const freshNonce = this.issueNonce(config, now);
+    this.setAttachment(ws, { nonce: freshNonce, fpr: null, inFlight: [], lastFlushedId: 0 });
+    sendJson(ws, { type: "error", code, message, nonce: freshNonce });
+  }
+
+  private requireAuthedAllowed(ws: WebSocket, config: RelayConfig): string {
+    const att = this.getAttachment(ws);
+    if (!att.fpr) {
+      throw new RelayError("not_authed", "请先认证");
+    }
+    if (!this.isFprAllowed(config, att.fpr)) {
+      this.disconnectSocketAsNotAllowed(ws);
+      throw new RelayError("not_allowed", "你的指纹不在该中继白名单内");
+    }
+    return att.fpr;
+  }
+
+  override async alarm(): Promise<void> {
+    this.store.purgeExpired(Date.now());
+    if (this.store.hasExpiringRecords()) {
+      await this.ctx.storage.setAlarm(Date.now() + 3600_000);
+    }
+  }
+
+  override async fetch(request: Request): Promise<Response> {
+    if (request.method === "OPTIONS") {
+      return new Response(null, { status: 204, headers: CORS_HEADERS });
+    }
+
+    const url = new URL(request.url);
+    const path = url.pathname.replace(/\/+$/, "") || "/";
+
+    try {
+      const config = this.requireConfig();
+      if (config.allowedFprs) {
+        this.enforceAllowedFprsOnAllSockets(config.allowedFprs);
+      }
+
+      if (path === "/" || path === "/health") {
+        // 严格零泄露：仅返回公开能力声明，绝不暴露账号、群组或指纹信息
+        return jsonResponse({
+          ok: true,
+          kind: "pigeon-relay",
+          runtime: "cloudflare-workers",
+          protocol: 1,
+          server_name: config.serverName,
+          requires_secret: config.relaySecret !== null,
+          limits: {
+            max_blocks: config.maxBlocks,
+            max_block_bytes: config.maxBlockBytes,
+            max_group_members: config.maxGroupMembers,
+          },
+        });
+      }
+
+      if (path === "/ws") {
+        if (request.headers.get("Upgrade")?.toLowerCase() !== "websocket") {
+          return jsonResponse({ error: { code: "upgrade_required", message: "需要 WebSocket 升级请求" } }, 426);
+        }
+        return await this.handleWebSocketUpgrade(config);
+      }
+
+      return jsonResponse({ error: { code: "not_found", message: "未找到接口" } }, 404);
+    } catch (err) {
+      if (err instanceof RelayError) {
+        return jsonResponse({ error: { code: err.code, message: err.message } }, err.httpStatus);
+      }
+      return jsonResponse({ error: { code: "internal", message: "服务内部错误" } }, 500);
+    }
+  }
+
+  private async handleWebSocketUpgrade(config: RelayConfig): Promise<Response> {
+    const pair = new WebSocketPair();
+    const [client, server] = Object.values(pair);
+
+    const now = Date.now();
+    const nonce = this.issueNonce(config, now);
+    await this.ensureCleanupAlarm();
+
+    this.ctx.acceptWebSocket(server);
+    this.setAttachment(server, { nonce, fpr: null, inFlight: [], lastFlushedId: 0 });
+
+    sendJson(server, {
+      type: "hello",
+      server_name: config.serverName,
+      nonce,
+      requires_secret: config.relaySecret !== null,
+    });
+
+    return new Response(null, { status: 101, webSocket: client });
+  }
+
+  override async webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): Promise<void> {
+    if (typeof message !== "string") {
+      sendJson(ws, { type: "error", code: "bad_frame", message: "仅支持 JSON 文本帧" });
+      return;
+    }
+
+    let config: RelayConfig;
+    try {
+      config = this.requireConfig();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "中继配置无效";
+      sendJson(ws, { type: "error", code: "bad_config", message: msg });
+      return;
+    }
+
+    if (config.allowedFprs) {
+      this.enforceAllowedFprsOnAllSockets(config.allowedFprs);
+    }
+
+    if (encoder.encode(message).byteLength > config.maxFrameBytes) {
+      sendJson(ws, { type: "error", code: "payload_too_large", message: "消息帧超出大小上限" });
+      return;
+    }
+
+    let frame: Record<string, unknown>;
+    try {
+      const parsed = JSON.parse(message);
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        throw new Error("bad_frame");
+      }
+      frame = parsed as Record<string, unknown>;
+    } catch {
+      sendJson(ws, { type: "error", code: "bad_frame", message: "JSON 格式错误" });
+      return;
+    }
+
+    const now = Date.now();
+    const type = typeof frame.type === "string" ? frame.type : "";
+    if (!this.consumeRateBudget(ws, type === "ack", now)) {
+      sendJson(ws, {
+        type: "error",
+        code: "rate_limited",
+        message: type === "ack" ? "确认帧过于频繁" : "发送过于频繁",
+      });
+      return;
+    }
+
+    try {
+      switch (type) {
+        case "ping": {
+          sendJson(ws, { type: "pong" });
+          return;
+        }
+        case "register": {
+          await this.handleRegister(ws, config, frame, now);
+          return;
+        }
+        case "auth": {
+          await this.handleAuth(ws, config, frame, now);
+          return;
+        }
+        case "resume": {
+          await this.handleResume(ws, config, frame, now);
+          return;
+        }
+        case "send": {
+          await this.handleSend(ws, config, frame, now);
+          return;
+        }
+        case "ack": {
+          this.handleAck(ws, config, frame, now);
+          return;
+        }
+        case "group_create": {
+          this.handleGroupCreate(ws, config, frame, now);
+          return;
+        }
+        case "group_add": {
+          this.handleGroupAdd(ws, config, frame);
+          return;
+        }
+        case "group_leave": {
+          this.handleGroupLeave(ws, config, frame);
+          return;
+        }
+        case "presence": {
+          this.handlePresence(ws, config, frame);
+          return;
+        }
+        case "key_lookup": {
+          this.handleKeyLookup(ws, config, frame);
+          return;
+        }
+        default: {
+          sendJson(ws, { type: "error", code: "bad_frame", message: `未知帧类型: ${type}` });
+        }
+      }
+    } catch (err) {
+      if (err instanceof RelayError) {
+        sendJson(ws, { type: "error", code: err.code, message: err.message });
+      } else {
+        sendJson(ws, { type: "error", code: "internal", message: "服务内部错误" });
+      }
+    }
+  }
+
+  private async handleRegister(
+    ws: WebSocket,
+    config: RelayConfig,
+    frame: Record<string, unknown>,
+    now: number,
+  ): Promise<void> {
+    if (config.relaySecret !== null) {
+      const provided = typeof frame.secret === "string" ? frame.secret.trim() : "";
+      if (!provided || !(await constantTimeSecretEqual(provided, config.relaySecret))) {
+        throw new RelayError("bad_secret", "中继口令不正确", 403);
+      }
+    }
+
+    const claimedFpr = normalizeFpr(typeof frame.fingerprint === "string" ? frame.fingerprint : "");
+    if (!isValidFpr(claimedFpr)) {
+      throw new RelayError("bad_key", "指纹格式无效");
+    }
+    if (!this.isFprAllowed(config, claimedFpr)) {
+      throw new RelayError("not_allowed", "你的指纹不在该中继白名单内", 403);
+    }
+
+    const publicKey = typeof frame.public_key === "string" ? frame.public_key : "";
+    let parsedKey: Awaited<ReturnType<typeof parseAndValidatePublicKeyActive>>;
+    try {
+      parsedKey = await parseAndValidatePublicKeyActive(publicKey, new Date(now));
+    } catch (err) {
+      throw new RelayError("bad_key", err instanceof Error ? err.message : "公钥无效");
+    }
+    if (parsedKey.fingerprint !== claimedFpr) {
+      throw new RelayError("fpr_mismatch", "指纹与公钥不符");
+    }
+
+    const bundleRaw = typeof frame.bundle === "string" && frame.bundle.trim() ? frame.bundle.trim() : null;
+    if (bundleRaw !== null) {
+      try {
+        await validateBundle(bundleRaw, parsedKey.fingerprint, new Date(now));
+      } catch (err) {
+        throw new RelayError("bad_bundle", err instanceof Error ? err.message : "密钥束无效");
+      }
+    }
+
+    const att = this.getAttachment(ws);
+    if (!att.nonce) {
+      this.replyAuthErrorWithFreshNonce(ws, config, "bad_nonce", "挑战已失效，请重试", now);
+      return;
+    }
+
+    const sigB64 = typeof frame.sig_b64 === "string" ? frame.sig_b64 : "";
+    const sigOk = await verifyDetachedSignature(
+      parsedKey.normalizedKey,
+      sigB64,
+      authPayload("pigeon-register", parsedKey.fingerprint, att.nonce),
+      new Date(now),
+    );
+    if (!sigOk) {
+      this.replyAuthErrorWithFreshNonce(ws, config, "bad_sig", "注册签名验证失败", now);
+      return;
+    }
+
+    if (!this.store.nonceConsume(att.nonce, now)) {
+      this.replyAuthErrorWithFreshNonce(ws, config, "bad_nonce", "挑战已过期或已被使用，请重试", now);
+      return;
+    }
+
+    this.store.accountUpsert(parsedKey.fingerprint, parsedKey.normalizedKey, bundleRaw, now);
+    const token = await this.issueSessionToken(parsedKey.fingerprint, now);
+    this.setAttachment(ws, { nonce: "", fpr: parsedKey.fingerprint, inFlight: [], lastFlushedId: 0 });
+    sendJson(ws, { type: "register_ok", token });
+
+    this.pushGroupStates(ws, parsedKey.fingerprint);
+    this.flushQueue(ws, parsedKey.fingerprint, now);
+  }
+
+  private async handleAuth(
+    ws: WebSocket,
+    config: RelayConfig,
+    frame: Record<string, unknown>,
+    now: number,
+  ): Promise<void> {
+    const fpr = normalizeFpr(typeof frame.fingerprint === "string" ? frame.fingerprint : "");
+    if (!isValidFpr(fpr)) {
+      throw new RelayError("bad_key", "指纹格式无效");
+    }
+    if (!this.isFprAllowed(config, fpr)) {
+      throw new RelayError("not_allowed", "你的指纹不在该中继白名单内", 403);
+    }
+
+    const storedKey = this.store.accountGet(fpr);
+    if (!storedKey) {
+      // 关键：不消费 att.nonce，以便 RelayClient 能在单次 WS 往返内直接衔接 register
+      sendJson(ws, { type: "error", code: "unknown_account", message: "账号不存在，请先注册" });
+      return;
+    }
+
+    let parsedStored: Awaited<ReturnType<typeof parseAndValidatePublicKeyActive>>;
+    try {
+      parsedStored = await parseAndValidatePublicKeyActive(storedKey, new Date(now));
+    } catch (err) {
+      throw new RelayError("bad_key", err instanceof Error ? err.message : "存储公钥已失效");
+    }
+    if (parsedStored.fingerprint !== fpr) {
+      throw new RelayError("bad_key", "存储公钥与指纹不匹配");
+    }
+
+    const att = this.getAttachment(ws);
+    if (!att.nonce) {
+      this.replyAuthErrorWithFreshNonce(ws, config, "bad_nonce", "挑战已失效，请重试", now);
+      return;
+    }
+
+    const sigB64 = typeof frame.sig_b64 === "string" ? frame.sig_b64 : "";
+    const sigOk = await verifyDetachedSignature(
+      parsedStored.normalizedKey,
+      sigB64,
+      authPayload("pigeon-auth", fpr, att.nonce),
+      new Date(now),
+    );
+    if (!sigOk) {
+      this.replyAuthErrorWithFreshNonce(ws, config, "bad_sig", "认证签名验证失败", now);
+      return;
+    }
+
+    if (!this.store.nonceConsume(att.nonce, now)) {
+      this.replyAuthErrorWithFreshNonce(ws, config, "bad_nonce", "挑战已过期或已被使用，请重试", now);
+      return;
+    }
+
+    const bundleRaw = typeof frame.bundle === "string" && frame.bundle.trim() ? frame.bundle.trim() : null;
+    if (bundleRaw !== null) {
+      try {
+        await validateBundle(bundleRaw, fpr, new Date(now));
+      } catch (err) {
+        throw new RelayError("bad_bundle", err instanceof Error ? err.message : "密钥束无效");
+      }
+      this.store.accountUpdateBundle(fpr, bundleRaw, now);
+    }
+
+    const token = await this.issueSessionToken(fpr, now);
+    this.setAttachment(ws, { nonce: "", fpr, inFlight: [], lastFlushedId: 0 });
+    const queued = this.store.queueCount(fpr, now);
+    sendJson(ws, { type: "auth_ok", token, queued });
+
+    this.pushGroupStates(ws, fpr);
+    this.flushQueue(ws, fpr, now);
+  }
+
+  private async handleResume(
+    ws: WebSocket,
+    config: RelayConfig,
+    frame: Record<string, unknown>,
+    now: number,
+  ): Promise<void> {
+    const token = typeof frame.token === "string" ? frame.token.trim() : "";
+    if (!token) {
+      this.replyAuthErrorWithFreshNonce(ws, config, "bad_token", "会话已失效，请重新认证", now);
+      return;
+    }
+
+    const tokenHash = await sha256Hex(token);
+    const fpr = this.store.sessionGetFpr(tokenHash);
+    if (!fpr) {
+      this.replyAuthErrorWithFreshNonce(ws, config, "bad_token", "会话已失效，请重新认证", now);
+      return;
+    }
+
+    if (!this.isFprAllowed(config, fpr)) {
+      this.store.sessionDelete(tokenHash);
+      this.store.sessionDeleteForFpr(fpr);
+      throw new RelayError("not_allowed", "你的指纹不在该中继白名单内", 403);
+    }
+
+    const storedKey = this.store.accountGet(fpr);
+    if (!storedKey) {
+      this.store.sessionDelete(tokenHash);
+      this.store.sessionDeleteForFpr(fpr);
+      this.replyAuthErrorWithFreshNonce(ws, config, "bad_token", "会话关联账号不存在，请重新认证", now);
+      return;
+    }
+
+    try {
+      const active = await parseAndValidatePublicKeyActive(storedKey, new Date(now));
+      if (active.fingerprint !== fpr) {
+        this.store.sessionDelete(tokenHash);
+        this.store.sessionDeleteForFpr(fpr);
+        this.replyAuthErrorWithFreshNonce(ws, config, "bad_token", "存储公钥与会话指纹不匹配，请重新认证", now);
+        return;
+      }
+    } catch (err) {
+      // F-02 对齐：恢复会话时复检存储公钥活性，吊销或过期立即作废全部旧会话并下发新挑战
+      this.store.sessionDelete(tokenHash);
+      this.store.sessionDeleteForFpr(fpr);
+      this.replyAuthErrorWithFreshNonce(
+        ws,
+        config,
+        "bad_token",
+        err instanceof Error ? err.message : "存储公钥已吊销或过期，请重新认证",
+        now,
+      );
+      return;
+    }
+
+    this.setAttachment(ws, { nonce: "", fpr, inFlight: [], lastFlushedId: 0 });
+    const queued = this.store.queueCount(fpr, now);
+    sendJson(ws, { type: "auth_ok", token, queued });
+
+    this.pushGroupStates(ws, fpr);
+    this.flushQueue(ws, fpr, now);
+  }
+
+  private async handleSend(
+    ws: WebSocket,
+    config: RelayConfig,
+    frame: Record<string, unknown>,
+    now: number,
+  ): Promise<void> {
+    const from = this.requireAuthedAllowed(ws, config);
+    const msgId = typeof frame.msg_id === "string" ? frame.msg_id.trim() : "";
+    if (!msgId || msgId.length > MAX_MSG_ID_LEN) {
+      throw new RelayError("bad_msg_id", "消息 ID 格式无效");
+    }
+
+    const rawBlocks = frame.blocks;
+    if (!Array.isArray(rawBlocks) || rawBlocks.length === 0 || rawBlocks.length > config.maxBlocks) {
+      throw new RelayError("bad_blocks", `密文块数量须在 1–${config.maxBlocks} 之间`);
+    }
+    const blocks: string[] = [];
+    for (const item of rawBlocks) {
+      if (typeof item !== "string" || encoder.encode(item).byteLength > config.maxBlockBytes) {
+        throw new RelayError("bad_blocks", "单个密文块格式无效或过大");
+      }
+      blocks.push(item);
+    }
+
+    const toRaw = typeof frame.to === "string" ? frame.to.trim().toLowerCase() : "";
+    const isGroup = toRaw.startsWith("g_");
+    const toNorm = isGroup ? toRaw : normalizeFpr(toRaw);
+
+    let recipients: string[];
+    let groupId: string | null = null;
+
+    if (isGroup) {
+      const group = this.store.groupGet(toNorm);
+      if (!group) {
+        throw new RelayError("unknown_group", "群组不存在");
+      }
+      const members = this.store.groupMembers(toNorm);
+      if (!members.includes(from)) {
+        throw new RelayError("not_member", "你不是群成员");
+      }
+      groupId = toNorm;
+      recipients = members.filter((m) => m !== from && this.isFprAllowed(config, m));
+    } else {
+      if (!isValidFpr(toNorm)) {
+        throw new RelayError("bad_target", "目标指纹格式错误");
+      }
+      if (!this.isFprAllowed(config, toNorm)) {
+        throw new RelayError("not_allowed", "对方指纹不在该中继白名单内");
+      }
+      if (!this.store.accountGet(toNorm)) {
+        throw new RelayError("unknown_account", "对方未在此中继注册");
+      }
+      recipients = [toNorm];
+    }
+
+    // P0-11：所有目标一律先持久化写入 SQLite 队列，再向在线连接直推并计入接收方在途窗口
+    let anyQueued = false;
+    const expiresAt = now + config.queueTtlSecs * 1000;
+    for (const recipient of recipients) {
+      const pushed = this.store.queuePush(
+        {
+          toFpr: recipient,
+          fromFpr: from,
+          groupId,
+          msgId,
+          blocks,
+          createdAt: now,
+          expiresAt,
+        },
+        {
+          queueMax: config.queueMax,
+          maxQueueBytesPerRecipient: config.maxQueueBytesPerRecipient,
+        },
+        now,
+      );
+      if (!pushed.ok) {
+        throw new RelayError("queue_full", "对方离线消息队列已满");
+      }
+      const delivered = this.deliverLiveMessage(
+        config,
+        recipient,
+        {
+          queueId: pushed.id,
+          from,
+          groupId,
+          msgId,
+          blocks,
+        },
+        now,
+      );
+      if (!delivered) anyQueued = true;
+    }
+
+    await this.ensureCleanupAlarm();
+    sendJson(ws, { type: "sent_ack", msg_id: msgId, to: toNorm, queued: anyQueued });
+  }
+
+  private handleAck(
+    ws: WebSocket,
+    config: RelayConfig,
+    frame: Record<string, unknown>,
+    now: number,
+  ): void {
+    const from = this.requireAuthedAllowed(ws, config);
+    const ids = Array.isArray(frame.ids)
+      ? frame.ids.filter((x): x is number => typeof x === "number" && Number.isSafeInteger(x) && x > 0)
+      : [];
+
+    const att = this.getAttachment(ws);
+    const beforeLen = att.inFlight.length;
+    if (ids.length > 0 && beforeLen > 0) {
+      const ackedSet = new Set(ids);
+      att.inFlight = att.inFlight.filter((id) => !ackedSet.has(id));
+      if (att.inFlight.length !== beforeLen) {
+        this.setAttachment(ws, att);
+      }
+    }
+    const removedFromInFlight = beforeLen - att.inFlight.length;
+
+    const deleted = this.store.queueAck(from, ids);
+    sendJson(ws, { type: "ack_ok", deleted });
+
+    if ((deleted > 0 || removedFromInFlight > 0) && att.inFlight.length < QUEUE_PAGE_SIZE) {
+      this.flushQueue(ws, from, now);
+    }
+  }
+
+  private handleGroupCreate(
+    ws: WebSocket,
+    config: RelayConfig,
+    frame: Record<string, unknown>,
+    now: number,
+  ): void {
+    const from = this.requireAuthedAllowed(ws, config);
+    const name = typeof frame.name === "string" ? frame.name.trim() : "";
+    const charLen = [...name].length;
+    if (charLen === 0 || charLen > MAX_GROUP_NAME_CHARS) {
+      throw new RelayError("bad_name", `群名长度须为 1–${MAX_GROUP_NAME_CHARS}`);
+    }
+
+    const rawMembers = Array.isArray(frame.members) ? frame.members : [];
+    const memberSet = new Set<string>([from]);
+    for (const raw of rawMembers) {
+      if (typeof raw !== "string") continue;
+      const norm = normalizeFpr(raw);
+      if (!isValidFpr(norm)) {
+        throw new RelayError("bad_target", "群成员指纹格式错误");
+      }
+      memberSet.add(norm);
+    }
+    const all = [...memberSet].sort();
+    if (all.length > config.maxGroupMembers) {
+      throw new RelayError("too_many_members", "成员数量超出上限");
+    }
+
+    for (const m of all) {
+      if (!this.isFprAllowed(config, m)) {
+        throw new RelayError("not_allowed", `${m} 不在该中继白名单内`);
+      }
+      if (!this.store.accountGet(m)) {
+        throw new RelayError("unknown_account", `${m} 未在此中继注册`);
+      }
+    }
+
+    const groupId = `g_${randomHex(6)}`;
+    this.store.groupCreate(groupId, name, from, all, now);
+    this.broadcastGroupState(config, all, { groupId, name, creator: from, members: all });
+  }
+
+  private handleGroupAdd(
+    ws: WebSocket,
+    config: RelayConfig,
+    frame: Record<string, unknown>,
+  ): void {
+    const from = this.requireAuthedAllowed(ws, config);
+    const groupId = typeof frame.group_id === "string" ? frame.group_id.trim().toLowerCase() : "";
+    const newMember = normalizeFpr(typeof frame.fpr === "string" ? frame.fpr : "");
+    if (!isValidFpr(newMember)) {
+      throw new RelayError("bad_target", "目标指纹格式错误");
+    }
+
+    const group = this.store.groupGet(groupId);
+    if (!group) {
+      throw new RelayError("unknown_group", "群组不存在");
+    }
+    const currentMembers = this.store.groupMembers(groupId);
+    if (!currentMembers.includes(from)) {
+      throw new RelayError("not_member", "你不是群成员");
+    }
+    if (!this.isFprAllowed(config, newMember)) {
+      throw new RelayError("not_allowed", "对方指纹不在该中继白名单内");
+    }
+    if (!this.store.accountGet(newMember)) {
+      throw new RelayError("unknown_account", "对方未在此中继注册");
+    }
+
+    if (!currentMembers.includes(newMember)) {
+      if (currentMembers.length + 1 > config.maxGroupMembers) {
+        throw new RelayError("too_many_members", "成员数量超出上限");
+      }
+      this.store.groupMemberAdd(groupId, newMember);
+    }
+
+    const nextMembers = this.store.groupMembers(groupId);
+    this.broadcastGroupState(config, nextMembers, {
+      groupId,
+      name: group.name,
+      creator: group.creator,
+      members: nextMembers,
+    });
+  }
+
+  private handleGroupLeave(
+    ws: WebSocket,
+    config: RelayConfig,
+    frame: Record<string, unknown>,
+  ): void {
+    const from = this.requireAuthedAllowed(ws, config);
+    const groupId = typeof frame.group_id === "string" ? frame.group_id.trim().toLowerCase() : "";
+
+    const group = this.store.groupGet(groupId);
+    if (!group) {
+      throw new RelayError("unknown_group", "群组不存在");
+    }
+    const currentMembers = this.store.groupMembers(groupId);
+    if (!currentMembers.includes(from)) {
+      throw new RelayError("not_member", "你不是群成员");
+    }
+
+    const remaining = this.store.groupMemberRemove(groupId, from);
+    const state: GroupSnapshot = {
+      groupId,
+      name: group.name,
+      creator: group.creator,
+      members: remaining,
+    };
+    this.broadcastGroupState(config, [...remaining, from], state);
+  }
+
+  private handlePresence(
+    ws: WebSocket,
+    config: RelayConfig,
+    frame: Record<string, unknown>,
+  ): void {
+    this.requireAuthedAllowed(ws, config);
+    const requested = Array.isArray(frame.fprs)
+      ? frame.fprs.slice(0, MAX_PRESENCE_FPRS).filter((x): x is string => typeof x === "string").map(normalizeFpr)
+      : [];
+
+    const liveSet = new Set<string>();
+    for (const sock of this.ctx.getWebSockets()) {
+      const att = this.getAttachment(sock);
+      if (att.fpr && this.isFprAllowed(config, att.fpr)) {
+        liveSet.add(att.fpr);
+      }
+    }
+
+    const online = [...new Set(requested.filter((f) => liveSet.has(f)))];
+    sendJson(ws, { type: "presence", online });
+  }
+
+  private handleKeyLookup(
+    ws: WebSocket,
+    config: RelayConfig,
+    frame: Record<string, unknown>,
+  ): void {
+    // 严格仅限已认证成员查询，防止陌生人枚举/抓取私人中继公钥，且不泄露已移出白名单的账号
+    this.requireAuthedAllowed(ws, config);
+    const fpr = normalizeFpr(typeof frame.fingerprint === "string" ? frame.fingerprint : "");
+    const row = isValidFpr(fpr) && this.isFprAllowed(config, fpr) ? this.store.accountGetFull(fpr) : null;
+    if (row) {
+      sendJson(ws, {
+        type: "key",
+        fingerprint: fpr,
+        public_key: row.publicKey,
+        bundle: row.bundle,
+      });
+    } else {
+      sendJson(ws, {
+        type: "key",
+        fingerprint: fpr,
+        public_key: null,
+        bundle: null,
+      });
+    }
+  }
+
+  override async webSocketClose(ws: WebSocket): Promise<void> {
+    this.setAttachment(ws, { nonce: "", fpr: null, inFlight: [], lastFlushedId: 0 });
+  }
+
+  override async webSocketError(ws: WebSocket): Promise<void> {
+    this.setAttachment(ws, { nonce: "", fpr: null, inFlight: [], lastFlushedId: 0 });
+  }
+}

@@ -1,6 +1,10 @@
-# pigeon-relay 密鸽中继
+# pigeon-relay 密鸽私人中继
 
-自部署的端到端加密消息中继服务端。为密鸽 Pigeon 客户端提供实时私聊、群组与离线消息保管。
+端到端加密消息中继服务端，为密鸽 Pigeon 客户端提供**实时私聊、无限多个群组与 7 天离线消息保管**。
+
+- **推荐默认：Cloudflare Workers 一键部署（[`cloudflare/`](cloudflare/README.md)）** — 只需 **1 个免费 Worker**（内置 Durable Objects SQLite + WebSocket Hibernation），零 VPS、零外置数据库，支持 `RELAY_SECRET`、`ALLOWED_FPRS` 与 `pigeon://relay?...` 邀请链接！
+  [![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/EventHorizonXT/pigeon/tree/main/pigeon-relay/cloudflare)
+- **进阶选项：Rust / Docker 自建中继（本目录源码）** — 适合已有 VPS、NAS 或内网服务器的团队。
 
 **安全模型：服务端不可信。**
 
@@ -21,7 +25,10 @@ docker build -t pigeon-relay .
 docker run -p 7347:7347 -v pigeon-data:/data pigeon-relay
 ```
 
-客户端（密鸽 Pigeon）中点击左侧栏底部「**经典中继**」，输入 `ws://你的地址:7347` 连接后，即可在「**新建房间**」→「**经典中继群聊**」创建多成员群组。
+客户端（密鸽 Pigeon）中点击左侧栏底部「**私人中继**」：
+- 在「**1 分钟部署 Workers 中继（推荐）**」可一键免费部署到 Cloudflare Workers；
+- 或在「**连接私人中继**」输入 `pigeon://relay?...` 邀请链接、`https://你的中继.workers.dev`（需填 `RELAY_SECRET`）或自建 Rust 地址 `ws://你的地址:7347`（口令留空）；
+- 连接后即可在「**新建房间**」→「**私人中继群聊（推荐）**」创建无限多个加密群组。
 
 生产环境建议在前面挂一层 Nginx/Caddy 做 TLS（客户端填 `wss://`）：
 

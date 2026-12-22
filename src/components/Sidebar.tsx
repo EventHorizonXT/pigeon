@@ -161,7 +161,7 @@ export default function Sidebar({ onAddContact, onCreateRoom, onServerSettings, 
               <>
                 <PigeonIcon />
                 <p>还没有会话</p>
-                <p>在下方加入房间、新建房间或添加联系人。</p>
+                <p>在下方部署或连接「私人中继」（推荐 Workers）即可无限私聊建群，也支持独立单房间或离线密文。</p>
               </>
             )}
           </div>
@@ -170,7 +170,7 @@ export default function Sidebar({ onAddContact, onCreateRoom, onServerSettings, 
           const runtime = endpoint && roomRuntimes[endpoint.id];
           const transport = runtime?.transport ?? endpoint?.transport;
           const status = endpoint ? runtime?.status ?? "disconnected" : relay ? relayStatus : "disconnected";
-          const label = transport === "ws" ? "CF 实时" : transport === "http" ? "Vercel 同步" : relay ? "经典中继" : "离线密文";
+          const label = transport === "ws" ? "CF 实时" : transport === "http" ? "Vercel 同步" : relay ? "私人中继" : "离线密文";
           const group = target.type === "group";
           const myRole =
             group && runtime
@@ -218,13 +218,13 @@ export default function Sidebar({ onAddContact, onCreateRoom, onServerSettings, 
         {partials.length > 0 && <p className="pb-2 text-center text-xs text-clay">{partials.length} 条消息在等待剩余密文块</p>}
         <div className="sidebar-actions">
           <button onClick={onJoin}><Icon name="link" size={19} />加入房间</button>
-          <button onClick={onCreateRoom} title="部署独立私聊/群聊，或通过经典中继新建群组" aria-haspopup="dialog">
+          <button onClick={onCreateRoom} title="在私人中继无限建群，或部署进阶独立单房间" aria-haspopup="dialog">
             <Icon name="edit" size={19} />新建房间
           </button>
           <button onClick={onAddContact}><Icon name="userPlus" size={19} />添加联系人</button>
         </div>
-        <button className="relay-action" onClick={onServerSettings} title="经典中继服务器设置">
-          <Icon name="globe" size={16} />经典中继
+        <button className="relay-action" onClick={onServerSettings} title="私人中继设置（推荐 Cloudflare Workers）">
+          <Icon name="globe" size={16} />私人中继
           <span className="dot ml-auto" data-status={relayStatus} />
           <span className="min-w-0 truncate">{relayStatus === "online" && relayServerName ? relayServerName : roomStatusLabel[relayStatus]}</span>
           <Icon name="chevronDown" className="-rotate-90" size={14} />

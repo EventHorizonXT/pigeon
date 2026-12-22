@@ -8,11 +8,17 @@ export const PIGEON_GITHUB_REPO_NAME = "pigeon";
 export const PIGEON_GITHUB_REPO = `https://github.com/${PIGEON_GITHUB_OWNER}/${PIGEON_GITHUB_REPO_NAME}`;
 export const PIGEON_RELEASES_URL = `${PIGEON_GITHUB_REPO}/releases/latest`;
 export const PIGEON_CLOUDFLARE_TEMPLATE_URL = `${PIGEON_GITHUB_REPO}/tree/main/pigeon-room/cloudflare`;
+export const PIGEON_CLOUDFLARE_RELAY_TEMPLATE_URL = `${PIGEON_GITHUB_REPO}/tree/main/pigeon-relay/cloudflare`;
 export const PIGEON_VERCEL_TEMPLATE_URL = `${PIGEON_GITHUB_REPO}/tree/main/pigeon-room/vercel`;
 
-/** 官方 Cloudflare Workers 一键部署链接（克隆独立的 pigeon-room/cloudflare 子目录） */
+/** 官方 Cloudflare Workers 一键部署链接（克隆独立的 pigeon-room/cloudflare 单房间子目录） */
 export function buildCloudflareDeployUrl(): string {
   return `https://deploy.workers.cloudflare.com/?url=${PIGEON_CLOUDFLARE_TEMPLATE_URL}`;
+}
+
+/** 官方 Cloudflare Workers 私人中继一键部署链接（1 个 Worker = 全部私聊 + 无限群聊） */
+export function buildCloudflareRelayDeployUrl(): string {
+  return `https://deploy.workers.cloudflare.com/?url=${PIGEON_CLOUDFLARE_RELAY_TEMPLATE_URL}`;
 }
 
 /** 官方 Vercel 一键部署链接（克隆独立的 pigeon-room/vercel 子目录并预填所需环境变量清单；受限模式自动附带 ALLOWED_FPRS，P1-22） */
@@ -252,4 +258,120 @@ export function buildVercelEnvBlock(input: DeployConfigInput): string {
   return buildRoomEnvPairs(input)
     .map((p) => `${p.key}=${p.value}`)
     .join("\n");
+}
+
+// ---------- Cloudflare Workers 私人中继（推荐默认：1 Worker = 全部私聊 + 无限群聊） ----------
+
+export interface ParsedRelayInvite {
+  url: string;
+  secret: string;
+  name: string;
+}
+
+/** 生成可复制分享的私人中继邀请链接（pigeon://relay?...） */
+export function buildRelayInvite(opts: { url: string; secret?: string; name?: string }): string {
+  const base = normalizeRoomHttpUrl(opts.url);
+  const params = new URLSearchParams();
+  params.set("url", base);
+  if (opts.secret && opts.secret.trim()) params.set("secret", opts.secret.trim());
+  if (opts.name && opts.name.trim()) params.set("name", opts.name.trim());
+  return `pigeon://relay?${params.toString()}`;
+}
+
+/** 解析私人中继邀请链接（支持 pigeon://relay?... 或直接粘贴 URL） */
+export function parseRelayInvite(raw: string): ParsedRelayInvite {
+  const text = raw.trim();
+  if (!text) throw new Error("请输入中继地址或邀请链接");
+
+  if (/^pigeon:\/\/relay\b/i.test(text)) {
+    const qIdx = text.indexOf("?");
+    const params = new URLSearchParams(qIdx >= 0 ? text.slice(qIdx + 1) : "");
+    const rawUrl = params.get("url");
+    if (!rawUrl) throw new Error("中继邀请链接缺少地址（url）");
+    return {
+      url: normalizeRoomHttpUrl(rawUrl),
+      secret: (params.get("secret") ?? "").trim(),
+      name: (params.get("name") ?? "").trim(),
+    };
+  }
+
+  return {
+    url: normalizeRoomHttpUrl(text),
+    secret: "",
+    name: "",
+  };
+}
+
+/** 根据中继名称生成合法的 Cloudflare Worker 名称 */
+export function sanitizeRelayWorkerName(name: string): string {
+  const ascii = name
+    .toLowerCase()
+    .replace(/[^a-z0-9-]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 32);
+  return ascii ? `pigeon-relay-${ascii}` : "pigeon-relay";
+}
+
+export interface RelayDeployConfigInput {
+  relayName: string;
+  secret: string;
+  allowedFprs?: string[];
+  workerName?: string;
+}
+
+export function buildRelayEnvPairs(input: RelayDeployConfigInput): EnvPair[] {
+  const fprs = (input.allowedFprs ?? []).map((f) => f.trim().toLowerCase()).filter(Boolean);
+  const pairs: EnvPair[] = [
+    {
+      key: "RELAY_NAME",
+      value: input.relayName.trim() || "密鸽私人中继",
+      note: "连接后在客户端显示的私人中继名称",
+    },
+  ];
+  if (input.secret.trim()) {
+    pairs.push({
+      key: "RELAY_SECRET",
+      value: input.secret.trim(),
+      secret: true,
+      note: "首次注册口令（建议作为加密 Secret 保存）",
+    });
+  }
+  if (fprs.length > 0) {
+    pairs.push({
+      key: "ALLOWED_FPRS",
+      value: fprs.join(","),
+      note: "可选严格白名单：仅允许列表内 PGP 指纹接入",
+    });
+  }
+  return pairs;
+}
+
+export function buildRelayEnvBlock(input: RelayDeployConfigInput): string {
+  return buildRelayEnvPairs(input)
+    .map((p) => `${p.key}=${p.value}`)
+    .join("\n");
+}
+
+function shellSingleQuote(value: string): string {
+  return `'${value.replaceAll("'", "'\\''")}'`;
+}
+
+export function buildCloudflareRelayCommands(input: RelayDeployConfigInput): string {
+  const workerName = (input.workerName?.trim() || sanitizeRelayWorkerName(input.relayName)).replace(/[^a-z0-9-]/gi, "-");
+  const relayName = input.relayName.trim() || "密鸽私人中继";
+  const allowed = (input.allowedFprs ?? []).map((f) => f.trim().toLowerCase()).filter(Boolean).join(",");
+  const extraVars = allowed ? ` --var ${shellSingleQuote(`ALLOWED_FPRS:${allowed}`)}` : "";
+
+  const lines = [
+    "cd pigeon-relay/cloudflare",
+    "npm install",
+    `npx wrangler deploy --name ${workerName} --var ${shellSingleQuote(`RELAY_NAME:${relayName}`)}${extraVars}`,
+  ];
+  if (input.secret.trim()) {
+    lines.push(
+      `# 设置私人中继注册口令（按提示粘贴：${input.secret.trim()}）`,
+      `npx wrangler secret put RELAY_SECRET --name ${workerName}`,
+    );
+  }
+  return lines.join("\n");
 }

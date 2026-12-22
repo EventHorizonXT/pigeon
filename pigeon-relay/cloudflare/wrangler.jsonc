@@ -1,0 +1,34 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "pigeon-relay",
+  "main": "src/index.ts",
+  "compatibility_date": "2025-09-01",
+  "compatibility_flags": ["nodejs_compat"],
+  "observability": {
+    "enabled": true
+  },
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "RELAY",
+        "class_name": "PigeonRelayDO"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["PigeonRelayDO"]
+    }
+  ],
+  "vars": {
+    // 客户端连接后显示的私人中继名称
+    "RELAY_NAME": "密鸽私人中继",
+    // 可选：逗号、分号或换行分隔的 PGP 指纹白名单（支持 4 位分组空格）；留空则凭 RELAY_SECRET 注册接入
+    "ALLOWED_FPRS": ""
+    // 强烈建议通过加密 Secret 设置注册口令（请勿把真实口令提交进配置文件）：
+    // npx wrangler secret put RELAY_SECRET
+    // 仅在确需无口令且无白名单的公开测试中继时才显式开启：
+    // "ALLOW_PUBLIC_RELAY": "true"
+  }
+}

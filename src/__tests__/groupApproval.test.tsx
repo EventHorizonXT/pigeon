@@ -351,6 +351,7 @@ describe("Group Admin Join Approval — frontend protocol & UI", () => {
     } as unknown as ReturnType<typeof useStore>;
 
     const { unmount } = render(<CreateRoomModal onClose={vi.fn()} onJoin={vi.fn()} />);
+    fireEvent.click(screen.getByRole("tab", { name: "独立单房间（进阶高隔离）" }));
     fireEvent.click(screen.getByRole("button", { name: "群聊" }));
     expect((screen.getByRole("checkbox", { name: /开启群聊管理员审批入群/ }) as HTMLInputElement).checked).toBe(true);
     expect(screen.getByText(/JOIN_APPROVAL=true/)).toBeTruthy();

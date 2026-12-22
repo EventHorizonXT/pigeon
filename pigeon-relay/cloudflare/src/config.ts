@@ -1,0 +1,123 @@
+// 环境变量解析与严格校验（默认 fail-closed，与 pigeon-room/core 保持一致）
+
+export class RelayError extends Error {
+  readonly code: string;
+  readonly httpStatus: number;
+
+  constructor(code: string, message: string, httpStatus = 400) {
+    super(message);
+    this.name = "RelayError";
+    this.code = code;
+    this.httpStatus = httpStatus;
+  }
+}
+
+export interface RelayEnvVars {
+  RELAY_NAME?: string;
+  RELAY_SECRET?: string;
+  ALLOWED_FPRS?: string;
+  ALLOW_PUBLIC_RELAY?: string;
+  QUEUE_TTL_SECS?: string;
+  QUEUE_MAX?: string;
+  MAX_QUEUE_BYTES_PER_RECIPIENT?: string;
+  MAX_BLOCKS?: string;
+  MAX_BLOCK_BYTES?: string;
+  MAX_GROUP_MEMBERS?: string;
+}
+
+export interface RelayConfig {
+  serverName: string;
+  relaySecret: string | null;
+  allowedFprs: Set<string> | null;
+  allowPublicRelay: boolean;
+  queueTtlSecs: number;
+  queueMax: number;
+  maxQueueBytesPerRecipient: number;
+  maxBlocks: number;
+  maxBlockBytes: number;
+  maxGroupMembers: number;
+  nonceTtlSecs: number;
+  maxFrameBytes: number;
+}
+
+export function normalizeFpr(raw: string): string {
+  return raw.replace(/[\s:-]+/g, "").toLowerCase();
+}
+
+export function isValidFpr(fpr: string): boolean {
+  return /^[0-9a-f]{40}$/.test(fpr) || /^[0-9a-f]{64}$/.test(fpr);
+}
+
+function parseBoundedInt(val: string | undefined, fallback: number, min: number, max: number): number {
+  if (!val || !val.trim()) return fallback;
+  const n = Number.parseInt(val.trim(), 10);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.min(max, Math.max(min, n));
+}
+
+function parseBoolEnv(val: string | undefined): boolean {
+  const raw = (val ?? "").trim().toLowerCase();
+  return raw === "true" || raw === "1";
+}
+
+function parseFprSet(raw: string | undefined, envName: string): Set<string> | null {
+  if (raw === undefined || raw.trim().length === 0) return null;
+  // 按逗号、分号或换行拆分条目，保留单条指纹内的 4 位分组空格
+  const rawEntries = raw
+    .split(/[,;\r\n]+/)
+    .map((entry) => entry.trim())
+    .filter((entry) => entry.length > 0);
+  if (rawEntries.length === 0) {
+    throw new RelayError("bad_config", `${envName} 配置为空或仅含分隔符，已拒绝开放中继`, 500);
+  }
+  const parsed = new Set<string>();
+  for (const entry of rawEntries) {
+    const norm = normalizeFpr(entry);
+    if (!isValidFpr(norm)) {
+      throw new RelayError(
+        "bad_config",
+        `${envName} 包含非法指纹条目 "${entry.slice(0, 24)}"（应为 40 或 64 位十六进制，多条请用逗号或换行分隔）`,
+        500,
+      );
+    }
+    parsed.add(norm);
+  }
+  return parsed;
+}
+
+export function parseRelayConfig(env: RelayEnvVars): RelayConfig {
+  const serverName = (env.RELAY_NAME ?? "").trim().slice(0, 64) || "密鸽私人中继";
+  const secretRaw = (env.RELAY_SECRET ?? "").trim();
+  const relaySecret = secretRaw.length > 0 ? secretRaw : null;
+  const allowedFprs = parseFprSet(env.ALLOWED_FPRS, "ALLOWED_FPRS");
+  const allowPublicRelay = parseBoolEnv(env.ALLOW_PUBLIC_RELAY);
+
+  // 默认 fail-closed：必须至少配置 RELAY_SECRET 或 ALLOWED_FPRS，除非显式开启 ALLOW_PUBLIC_RELAY=true
+  if (relaySecret === null && allowedFprs === null && !allowPublicRelay) {
+    throw new RelayError(
+      "bad_config",
+      "私人中继未配置访问控制：请至少设置 RELAY_SECRET 或 ALLOWED_FPRS（若确需公开开放请显式设置 ALLOW_PUBLIC_RELAY=true）",
+      500,
+    );
+  }
+
+  return {
+    serverName,
+    relaySecret,
+    allowedFprs,
+    allowPublicRelay,
+    queueTtlSecs: parseBoundedInt(env.QUEUE_TTL_SECS, 7 * 24 * 3600, 60, 30 * 24 * 3600),
+    queueMax: parseBoundedInt(env.QUEUE_MAX, 500, 10, 5000),
+    maxQueueBytesPerRecipient: parseBoundedInt(
+      env.MAX_QUEUE_BYTES_PER_RECIPIENT,
+      16 * 1024 * 1024,
+      65536,
+      64 * 1024 * 1024,
+    ),
+    maxBlocks: parseBoundedInt(env.MAX_BLOCKS, 512, 1, 2048),
+    maxBlockBytes: parseBoundedInt(env.MAX_BLOCK_BYTES, 16384, 256, 65536),
+    maxGroupMembers: parseBoundedInt(env.MAX_GROUP_MEMBERS, 128, 2, 256),
+    nonceTtlSecs: 120,
+    maxFrameBytes: 2 * 1024 * 1024,
+  };
+}

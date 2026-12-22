@@ -1,6 +1,6 @@
 // RelayClient 协议测试：真实 PGP 挑战签名 + 协议替身服务器（模拟 pigeon-relay 语义）
 import { describe, expect, it, beforeEach, vi } from "vitest";
-import { RelayClient, type RelayHandlers, type WebSocketLike } from "../lib/relay";
+import { RelayClient, probeRelayEndpoint, type RelayHandlers, type WebSocketLike } from "../lib/relay";
 import * as pgp from "../lib/pgp";
 import { randomMsgId } from "../lib/envelope";
 
@@ -366,5 +366,133 @@ describe("RelayClient ↔ 协议替身（真实 PGP 挑战签名）", () => {
     await waitUntil(() => bStatuses.includes("online"));
     const pk = await a.keyLookupOnce(bob.fingerprint, 1000);
     expect(pk).toBe(bob.publicKey);
+  }, 60000);
+
+  it("发送 register secret、采纳服务端新 nonce、致命错误停止重连并拦截过期异步签名", async () => {
+    const sentFrames: Record<string, unknown>[] = [];
+    let socketCount = 0;
+    let activeSocket: FakeSocket | null = null;
+    const errors: Array<{ code: string; message: string; fatal?: boolean }> = [];
+    const statuses: string[] = [];
+    let currentToken: string | null = "stale-tok";
+
+    const client = new RelayClient({
+      secret: "workers-secret-1",
+      handlers: {
+        onStatus: (s) => statuses.push(s),
+        onError: (code, message, fatal) => errors.push({ code, message, fatal }),
+      },
+      identity: {
+        getPgpPublicKey: () => alice.publicKey,
+        getBundle: () => null,
+        getFingerprint: () => alice.fingerprint,
+        canSign: () => true,
+      },
+      getToken: () => currentToken,
+      setToken: (t) => {
+        currentToken = t || null;
+      },
+      socketFactory: () => {
+        socketCount += 1;
+        const sock = {
+          onopen: null as (() => void) | null,
+          onmessage: null as ((ev: { data: unknown }) => void) | null,
+          onclose: null as (() => void) | null,
+          onerror: null as (() => void) | null,
+          send(data: string) {
+            const parsed = JSON.parse(data) as Record<string, unknown>;
+            sentFrames.push(parsed);
+            if (parsed.type === "resume") {
+              sock.onmessage?.({ data: JSON.stringify({ type: "error", code: "bad_token", message: "过期", nonce: "nonce-fresh-2" }) });
+            } else if (parsed.type === "auth") {
+              sock.onmessage?.({ data: JSON.stringify({ type: "error", code: "unknown_account", message: "未注册" }) });
+            } else if (parsed.type === "register") {
+              sock.onmessage?.({ data: JSON.stringify({ type: "error", code: "bad_secret", message: "口令错误" }) });
+            }
+          },
+          close() {
+            sock.onclose?.();
+          },
+        } as unknown as FakeSocket;
+        activeSocket = sock;
+        setTimeout(() => {
+          sock.onmessage?.({ data: JSON.stringify({ type: "hello", server_name: "Workers 中继", nonce: "nonce-1" }) });
+        }, 0);
+        return sock;
+      },
+    });
+
+    client.connect("wss://relay.example.workers.dev");
+    await waitUntil(() => errors.length >= 1);
+    expect(sentFrames.some((f) => f.type === "register" && f.secret === "workers-secret-1")).toBe(true);
+    expect(errors[0]).toEqual({ code: "bad_secret", message: "口令错误", fatal: true });
+    expect(statuses[statuses.length - 1]).toBe("disconnected");
+    const countAfterFatal = socketCount;
+    await wait(100);
+    expect(socketCount).toBe(countAfterFatal);
+    expect(activeSocket).toBeTruthy();
+
+    // Stale async signDetachedB64 guard after disconnect()
+    const deferredSign = new Promise<string>((resolve) => {
+      setTimeout(() => resolve("stale-sig"), 40);
+    });
+    const signSpy = vi.spyOn(pgp, "signDetachedB64").mockReturnValueOnce(deferredSign);
+    const sentAfterDisconnect: string[] = [];
+    const client2 = new RelayClient({
+      handlers: {},
+      identity: {
+        getPgpPublicKey: () => alice.publicKey,
+        getBundle: () => null,
+        getFingerprint: () => alice.fingerprint,
+        canSign: () => true,
+      },
+      getToken: () => null,
+      setToken: () => {},
+      socketFactory: () => {
+        const s = {
+          onopen: null as (() => void) | null,
+          onmessage: null as ((ev: { data: unknown }) => void) | null,
+          onclose: null as (() => void) | null,
+          onerror: null as (() => void) | null,
+          send: (d: string) => sentAfterDisconnect.push(d),
+          close: () => {},
+        };
+        setTimeout(() => s.onmessage?.({ data: JSON.stringify({ type: "hello", server_name: "S", nonce: "n" }) }), 0);
+        return s;
+      },
+    });
+    client2.connect("wss://relay.example.workers.dev");
+    await waitUntil(() => signSpy.mock.calls.length === 1);
+    client2.disconnect();
+    await wait(60);
+    expect(sentAfterDisconnect).toHaveLength(0);
+    signSpy.mockRestore();
+
+    // probeRelayEndpoint validates HTTPS and parses Workers /health
+    await expect(probeRelayEndpoint("http://relay.example.com")).rejects.toThrow(/https/i);
+    const mockFetch = vi.fn().mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          ok: true,
+          kind: "pigeon-relay",
+          runtime: "cloudflare-workers",
+          protocol: 1,
+          server_name: "我的 Workers 中继",
+          requires_secret: true,
+          limits: { max_blocks: 512, max_block_bytes: 16384, max_group_members: 128 },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      ),
+    );
+    const probed = await probeRelayEndpoint("https://relay.example.workers.dev", mockFetch);
+    expect(probed).toEqual({
+      ok: true,
+      kind: "pigeon-relay",
+      runtime: "cloudflare-workers",
+      protocol: 1,
+      serverName: "我的 Workers 中继",
+      requiresSecret: true,
+      limits: { maxBlocks: 512, maxBlockBytes: 16384, maxGroupMembers: 128 },
+    });
   }, 60000);
 });

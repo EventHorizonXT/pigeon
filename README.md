@@ -2,11 +2,15 @@
 
 <img src="public/icons/pigeon.svg" alt="从信封里探出头的小信鸽" align="right" width="96" />
 
-> 基于 OpenPGP 与抗量子混合密码（X25519 + ML-KEM-768 / Ed25519 + ML-DSA-65）的端到端加密聊天工具 —— **一个 Cloudflare Worker 或 Vercel 项目，就是一个属于你自己的加密私聊或群聊房间。**
+> 基于 OpenPGP 与抗量子混合密码（X25519 + ML-KEM-768 / Ed25519 + ML-DSA-65）的端到端加密聊天工具 —— **只需 1 个免费 Cloudflare Worker（私人中继），即可承载你的全部私聊与无限多个加密群聊。**
 
 <p align="left">
+  <a href="https://deploy.workers.cloudflare.com/?url=https://github.com/EventHorizonXT/pigeon/tree/main/pigeon-relay/cloudflare">
+    <img src="https://deploy.workers.cloudflare.com/button" alt="Deploy Workers Relay to Cloudflare" />
+  </a>
+  &nbsp;
   <a href="https://deploy.workers.cloudflare.com/?url=https://github.com/EventHorizonXT/pigeon/tree/main/pigeon-room/cloudflare">
-    <img src="https://deploy.workers.cloudflare.com/button" alt="Deploy to Cloudflare" />
+    <img src="https://deploy.workers.cloudflare.com/button" alt="Deploy Single Room to Cloudflare" />
   </a>
   &nbsp;
   <a href="https://vercel.com/new/clone?repository-url=https%3A%2F%2Fgithub.com%2FEventHorizonXT%2Fpigeon%2Ftree%2Fmain%2Fpigeon-room%2Fvercel&project-name=pigeon-room&repository-name=pigeon-room&env=ROOM_MODE,ROOM_NAME,ROOM_SECRET,UPSTASH_REDIS_REST_URL,UPSTASH_REDIS_REST_TOKEN,REDIS_KEY_PREFIX&envDescription=%E9%85%8D%E7%BD%AE%E6%88%BF%E9%97%B4%E7%B1%BB%E5%9E%8B%EF%BC%88dm%20%E6%88%96%20group%EF%BC%89%E3%80%81%E5%90%8D%E7%A7%B0%E3%80%81%E9%AB%98%E7%86%B5%E5%8A%A0%E5%85%A5%E5%8F%A3%E4%BB%A4%E4%BB%A5%E5%8F%8A%20Upstash%20Redis%20REST%20%E5%87%AD%E8%AF%81&envLink=https%3A%2F%2Fgithub.com%2FEventHorizonXT%2Fpigeon%2Fblob%2Fmain%2Fpigeon-room%2Fvercel%2FREADME.md">
@@ -14,26 +18,27 @@
   </a>
 </p>
 
-**核心原则：加密在本地完成，服务器不可信。** 消息在发送端完成端到端加密与抗量子双签后，可自动切分为带消息 ID 与 CRC32 校验的密文块——既可零服务器通过邮件/微信/网盘等任意信道收发，也可接入你自己 1 分钟部署在 Cloudflare Workers / Vercel 上的专属单房间节点，或者自建 Rust 经典多房间中继。服务器只按指纹转发密文块，永远看不到明文内容。
+**核心原则：加密在本地完成，服务器不可信。** 消息在发送端完成端到端加密与抗量子双签后，可自动切分为带消息 ID 与 CRC32 校验的密文块——推荐默认部署 **1 个免费的 Cloudflare Workers 私人中继**搞定全部私聊与无限群聊；也可按需使用 **独立单房间（`pigeon-room/{cloudflare,vercel}`）** 获得物理级单房间高隔离/管理员审批群，或自建 **Rust/Docker 中继**，甚至零服务器离线复制粘贴密文块。服务器永远看不到明文内容。
 
 ---
 
-## 一键部署你自己的私聊 / 群聊节点
+## 一键部署（推荐默认：Cloudflare Workers 私人中继）
 
-每个部署实例即为一个独立加密房间（`ROOM_MODE=dm` 满 2 人自动锁房；`ROOM_MODE=group` 支持最多 128 人加密群聊）。两个平台子目录均已独立自包含核心协议，可直接一键克隆部署：
+所有部署模板子目录均已完全自包含，可直接通过按钮一键克隆部署：
 
-| 平台 | 特点 | 一键部署 |
-| --- | --- | --- |
-| **Cloudflare Workers**（推荐） | 零外部数据库（内置 Durable Objects SQLite）、WebSocket Hibernation 毫秒级实时推送 + HTTP 自动降级、支持 Workers 免费计划 | [![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/EventHorizonXT/pigeon/tree/main/pigeon-room/cloudflare) |
-| **Vercel** | 单入口 Serverless Function + Upstash Redis / Vercel KV、HTTP 自适应同步（客户端自动识别） | [![Deploy with Vercel](https://vercel.com/button)](https://vercel.com/new/clone?repository-url=https%3A%2F%2Fgithub.com%2FEventHorizonXT%2Fpigeon%2Ftree%2Fmain%2Fpigeon-room%2Fvercel&project-name=pigeon-room&repository-name=pigeon-room&env=ROOM_MODE,ROOM_NAME,ROOM_SECRET,UPSTASH_REDIS_REST_URL,UPSTASH_REDIS_REST_TOKEN,REDIS_KEY_PREFIX&envDescription=%E9%85%8D%E7%BD%AE%E6%88%BF%E9%97%B4%E7%B1%BB%E5%9E%8B%EF%BC%88dm%20%E6%88%96%20group%EF%BC%89%E3%80%81%E5%90%8D%E7%A7%B0%E3%80%81%E9%AB%98%E7%86%B5%E5%8A%A0%E5%85%A5%E5%8F%A3%E4%BB%A4%E4%BB%A5%E5%8F%8A%20Upstash%20Redis%20REST%20%E5%87%AD%E8%AF%81&envLink=https%3A%2F%2Fgithub.com%2FEventHorizonXT%2Fpigeon%2Fblob%2Fmain%2Fpigeon-room%2Fvercel%2FREADME.md) |
+| 方案 | 模型与特点 | 适合场景 | 一键部署 |
+| --- | --- | --- | --- |
+| **Cloudflare Workers 私人中继**（推荐默认） | **1 个免费 Worker = 全部私聊 + 无限多个群聊**；内置 Durable Objects SQLite + WebSocket Hibernation；支持 `RELAY_SECRET`、`ALLOWED_FPRS` 与 `pigeon://relay?...` 邀请链接 | 绝大多数个人、家庭、小团队日常主力（零 VPS、零外置数据库） | [![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/EventHorizonXT/pigeon/tree/main/pigeon-relay/cloudflare) |
+| **独立单房间 · Cloudflare Workers**（进阶高隔离） | **1 个 Worker = 1 个独立私聊（满 2 人锁房）或审批群**（支持 `JOIN_APPROVAL`、`ADMIN_FPRS`、`ALLOWED_FPRS`） | 需要物理级单房间隔离、审批入群或阅后即删项目的场景 | [![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/EventHorizonXT/pigeon/tree/main/pigeon-room/cloudflare) |
+| **独立单房间 · Vercel**（进阶备选） | 单入口 Serverless Function + Upstash Redis / Vercel KV、HTTP 自适应同步（客户端自动识别） | 偏好 Vercel 托管的独立单房间部署 | [![Deploy with Vercel](https://vercel.com/button)](https://vercel.com/new/clone?repository-url=https%3A%2F%2Fgithub.com%2FEventHorizonXT%2Fpigeon%2Ftree%2Fmain%2Fpigeon-room%2Fvercel&project-name=pigeon-room&repository-name=pigeon-room&env=ROOM_MODE,ROOM_NAME,ROOM_SECRET,UPSTASH_REDIS_REST_URL,UPSTASH_REDIS_REST_TOKEN,REDIS_KEY_PREFIX&envDescription=%E9%85%8D%E7%BD%AE%E6%88%BF%E9%97%B4%E7%B1%BB%E5%9E%8B%EF%BC%88dm%20%E6%88%96%20group%EF%BC%89%E3%80%81%E5%90%8D%E7%A7%B0%E3%80%81%E9%AB%98%E7%86%B5%E5%8A%A0%E5%85%A5%E5%8F%A3%E4%BB%A4%E4%BB%A5%E5%8F%8A%20Upstash%20Redis%20REST%20%E5%87%AD%E8%AF%81&envLink=https%3A%2F%2Fgithub.com%2FEventHorizonXT%2Fpigeon%2Fblob%2Fmain%2Fpigeon-room%2Fvercel%2FREADME.md) |
 
-> **使用步骤**：
-> 1. 在本仓库右上角点个 **Star** ⭐ 收藏，方便后续给新的好友或群聊快速开房间；
-> 2. 在密鸽 App 侧栏点击「**新建房间**」→「**部署独立房间**」，生成你的高熵 `ROOM_SECRET` 并选择 `dm`（私聊）或 `group`（群聊）；
-> 3. 点击上方 **Deploy to Cloudflare**（部署后在 Worker 的 *Settings → Variables and Secrets* 添加 `ROOM_MODE`、`ROOM_NAME` 与加密变量 `ROOM_SECRET`）或 **Deploy with Vercel**（在弹窗中直接填入房间变量与 Upstash Redis 凭证）；
-> 4. 复制部署好的域名，在 App 内点击「**加入房间**」粘贴地址与口令，自动完成抗量子密钥束交换并开始加密通信。
+> **推荐默认使用步骤（1 分钟）**：
+> 1. 在密鸽 App 侧栏底部点击「**私人中继**」→ 切换到「**1 分钟部署 Workers 中继（推荐）**」，查看自动生成的高熵 `RELAY_SECRET`；
+> 2. 点击上方 **Deploy Workers Relay to Cloudflare**（或 App 内一键部署按钮），部署后在 Worker 的 *Settings → Variables and Secrets* 添加 `RELAY_NAME` 与加密 Secret `RELAY_SECRET`（可选 `ALLOWED_FPRS`）；
+> 3. 回到 App「**连接私人中继**」粘贴域名与口令即可连接；连接成功后一键复制 `pigeon://relay?...` 邀请链接发给好友，对方在「**加入房间**」粘贴即可接入；
+> 4. 点击侧栏「**新建房间**」→「**私人中继群聊（推荐）**」，即可随时创建无限多个加密群组！
 
-详细配置与本地 CLI 部署参见 [pigeon-room/cloudflare/README.md](pigeon-room/cloudflare/README.md) 与 [pigeon-room/vercel/README.md](pigeon-room/vercel/README.md)。
+详细配置与本地 CLI 部署参见 [pigeon-relay/cloudflare/README.md](pigeon-relay/cloudflare/README.md)、[pigeon-relay/README.md](pigeon-relay/README.md)、[pigeon-room/cloudflare/README.md](pigeon-room/cloudflare/README.md) 与 [pigeon-room/vercel/README.md](pigeon-room/vercel/README.md)。
 
 ---
 
@@ -56,11 +61,13 @@
 
 ```text
 pigeon/                 全平台客户端（Tauri 2 + React + openpgp.js + 抗量子 PigeonSeal v2）
-pigeon-room/            Serverless 单房间中继（一部署 = 一私聊或一群聊）
+pigeon-relay/           私人中继服务端（1 实例 = 全部私聊 + 无限多个群聊）
+  ├── cloudflare/       推荐默认：独立可一键部署 Cloudflare Workers + Durable Objects SQLite + WS Hibernation
+  └── src/              进阶自建：Rust 单二进制服务端（MIT，Docker / VPS 可部署）
+pigeon-room/            进阶独立单房间中继（一部署 = 一物理隔离私聊或审批群）
   ├── core/             平台无关 TypeScript 协议核心（源码唯一真源，npm run sync:core 同步到双端）
   ├── cloudflare/       独立可一键部署：Cloudflare Workers + Durable Objects SQLite + WS Hibernation
   └── vercel/           独立可一键部署：Vercel Serverless Function + Upstash Redis / Vercel KV
-pigeon-relay/           传统多房间自部署中继服务端（Rust 单二进制，MIT，Docker 可部署）
 harmony/                鸿蒙 HarmonyOS NEXT（API 12+）ArkTS + ArkWeb 容器工程
 ```
 
@@ -93,18 +100,24 @@ npm install
 npm run typecheck
 npm test
 
-# 2. Serverless 单房间（校验 core 同步 + CF SQLite DO + Vercel Upstash Redis + CF dry-run）
-cd pigeon-room && npm install
+# 2. Cloudflare Workers 私人中继（推荐默认）
+cd pigeon-relay/cloudflare && npm install
+npm run typecheck
+npm test
+npm run dry-run
+
+# 3. Serverless 独立单房间（校验 core 同步 + CF SQLite DO + Vercel Upstash Redis + CF dry-run）
+cd ../../pigeon-room && npm install
 npm run check:sync
 npm run typecheck
 npm test
 npm run dry-run:cloudflare
 
-# 3. Rust 后端（Tauri 本地库 + 经典中继服务端）
-cd src-tauri && cargo test
+# 4. Rust 后端（Tauri 本地库 + 自建 Rust 中继服务端）
+cd ../src-tauri && cargo test
 cd ../pigeon-relay && cargo test --features testing
 
-# 4. 本地启动桌面客户端或 Web/PWA 预览（真实 IndexedDB 持久化与真实加解密）
+# 5. 本地启动桌面客户端或 Web/PWA 预览（真实 IndexedDB 持久化与真实加解密）
 npm run tauri dev
 npm run dev
 ```

@@ -125,7 +125,7 @@ import {
   sealToBytes,
   type BundleLookupEntry,
 } from "./km";
-import { RelayClient, type RelayStatus, type WebSocketLike } from "./relay";
+import { RelayClient, normalizeRelayUrl, probeRelayEndpoint, type RelayHealthInfo, type RelayStatus, type WebSocketLike } from "./relay";
 import { EndpointManager } from "./endpointManager";
 import {
   approvePendingJoin,
@@ -283,6 +283,8 @@ interface StoreValue {
   toasts: Toast[];
 
   relayUrl: string;
+  relaySecret: string;
+  relayError: string | null;
   relayStatus: RelayStatus;
   relayServerName: string;
   onlineFprs: string[];
@@ -290,6 +292,7 @@ interface StoreValue {
   /* Serverless 单房间端点（Cloudflare Workers / Vercel，一部署一房间） */
   roomEndpoints: RoomEndpoint[];
   roomRuntimes: Record<string, RoomEndpointRuntime>;
+  probeRelay: (url: string) => Promise<RelayHealthInfo>;
   probeRoom: (url: string) => Promise<RoomHealthInfo>;
   joinRoomEndpoint: (opts: {
     url: string;
@@ -413,7 +416,7 @@ interface StoreValue {
   receivePaste: (text: string, contextContactId: number | null) => Promise<ReceiveReport>;
   clearPartial: (msgId: string) => Promise<void>;
 
-  connectRelay: (url: string) => void;
+  connectRelay: (url: string, secret?: string) => void;
   disconnectRelay: () => void;
   isOnline: (fpr: string | null | undefined) => boolean;
   createGroup: (name: string, contactIds: number[]) => Promise<void>;
@@ -531,6 +534,8 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
   const [toasts, setToasts] = useState<Toast[]>([]);
 
   const [relayUrl, setRelayUrl] = useState("");
+  const [relaySecret, setRelaySecret] = useState("");
+  const [relayError, setRelayError] = useState<string | null>(null);
   const [relayStatus, setRelayStatus] = useState<RelayStatus>("disconnected");
   const [relayServerName, setRelayServerName] = useState("");
   const [onlineFprs, setOnlineFprs] = useState<string[]>([]);
@@ -637,6 +642,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
   const groupsRef = useRef<Group[]>([]);
   const messagesRef = useRef<Record<string, Message[]>>({});
   const relayUrlRef = useRef("");
+  const relaySecretRef = useRef("");
   const roomEndpointsRef = useRef<RoomEndpoint[]>([]);
   const roomRuntimesRef = useRef<Record<string, RoomEndpointRuntime>>({});
   identityRef.current = identity;
@@ -644,6 +650,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
   groupsRef.current = groups;
   messagesRef.current = messages;
   relayUrlRef.current = relayUrl;
+  relaySecretRef.current = relaySecret;
   roomEndpointsRef.current = roomEndpoints;
   roomRuntimesRef.current = roomRuntimes;
 
@@ -3519,6 +3526,9 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       setFileTransfers({});
       setView(null);
       setRelayStatus("disconnected");
+      setRelayError(null);
+      relaySecretRef.current = "";
+      setRelaySecret("");
       setOnlineFprs([]);
       clearToasts();
       if (broadcastLock) {
@@ -3816,10 +3826,10 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
     );
   }, []);
 
-  // ---------- 经典中继连接 ----------
+  // ---------- 私人中继连接（Cloudflare Workers / 经典 Rust pigeon-relay） ----------
 
   const connectRelay = useCallback(
-    (urlInput: string) => {
+    (urlInput: string, secretArg?: string) => {
       if (demoMode) {
         toast("演示模式已隔离真实网络，请关闭 ?demo=1 后创建独立身份", "error");
         return;
@@ -3832,9 +3842,21 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         toast("请先解锁私钥，才能连接服务器", "error");
         return;
       }
+
+      // 先严格校验 URL（WRELAY-P1-03）：非法地址绝不切断现有连接、改写内存状态或落盘脏数据
+      let url: string;
+      try {
+        url = normalizeRelayUrl(urlInput, { allowInsecure: allowInsecureRoomUrls });
+      } catch (err) {
+        const errMsg = err instanceof Error ? err.message : String(err);
+        setRelayError(errMsg);
+        toast(errMsg, "error");
+        return;
+      }
+
       relayClientRef.current?.disconnect();
 
-      const url = urlInput;
+      const effectiveSecret = secretArg !== undefined ? secretArg.trim() : relaySecretRef.current;
       const connectEpoch = sessionEpochRef.current;
       const connectWriteToken = activeWriteTokenRef.current;
       const isBoundClientCurrent = () =>
@@ -3843,12 +3865,15 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         activeWriteTokenRef.current === connectWriteToken &&
         unlockedRef.current;
       const client = new RelayClient({
+        secret: effectiveSecret,
+        allowInsecure: allowInsecureRoomUrls,
         handlers: {
           onStatus: (status, serverName) => {
             if (!isBoundClientCurrent()) return;
             setRelayStatus(status);
             if (serverName) setRelayServerName(serverName);
             if (status === "online") {
+              setRelayError(null);
               toast(`已连接 ${serverName || url}`, "success");
               refreshPresence();
               if (presenceTimerRef.current) clearInterval(presenceTimerRef.current);
@@ -3877,10 +3902,16 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
             if (!isBoundClientCurrent()) return;
             settlePendingAck(msgId, queued ? "queued" : "sent");
           },
-          onError: (code, message) => {
+          onError: (code, message, fatal) => {
             if (!isBoundClientCurrent()) return;
             if (code === "bad_token" || code === "unknown_account") return;
-            toast(`服务器：${message || code}`, code === "locked" ? "error" : "info");
+            const text = message || code;
+            if (fatal) {
+              setRelayError(text);
+              toast(`私人中继：${text}`, "error");
+            } else {
+              toast(`服务器：${text}`, code === "locked" ? "error" : "info");
+            }
           },
           onKey: (fpr, publicKey, bundle) => {
             if (!isBoundClientCurrent()) return;
@@ -3914,18 +3945,46 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         },
       });
       relayClientRef.current = client;
+      relayUrlRef.current = url;
+      relaySecretRef.current = effectiveSecret;
       setRelayUrl(url);
+      setRelaySecret(effectiveSecret);
+      setRelayError(null);
       setRelayStatus("connecting");
       void tauri.settingsSet("relayUrl", url);
+      if (effectiveSecret) {
+        // 加密持久化中继口令（绝不写明文），且锁定或切换后严禁落盘
+        void (async () => {
+          try {
+            const enc = await pqSession.encryptLocalStringWithSession(null, effectiveSecret, "relay-secret");
+            if (
+              sessionEpochRef.current === connectEpoch &&
+              activeWriteTokenRef.current === connectWriteToken &&
+              unlockedRef.current &&
+              relaySecretRef.current === effectiveSecret &&
+              relayUrlRef.current === url
+            ) {
+              await tauri.settingsSet("relaySecretEnc", enc);
+            }
+          } catch {
+            // 锁定或加密不可用时 fail-closed，绝不回退明文写入
+          }
+        })();
+      } else if (secretArg !== undefined) {
+        void tauri.settingsSet("relaySecretEnc", "");
+      }
       try {
         client.connect(url);
       } catch (err) {
         relayClientRef.current = null;
         setRelayStatus("disconnected");
-        toast(err instanceof Error ? err.message : String(err), "error");
+        const errMsg = err instanceof Error ? err.message : String(err);
+        setRelayError(errMsg);
+        toast(errMsg, "error");
       }
     },
     [
+      allowInsecureRoomUrls,
       buildMyBundle,
       demoMode,
       handleGroupState,
@@ -3946,9 +4005,14 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       presenceTimerRef.current = null;
     }
     setRelayStatus("disconnected");
+    setRelayError(null);
     setOnlineFprs([]);
+    relayUrlRef.current = "";
+    relaySecretRef.current = "";
     void tauri.settingsSet("relayUrl", "");
+    void tauri.settingsSet("relaySecretEnc", "");
     setRelayUrl("");
+    setRelaySecret("");
     toast("已断开服务器连接", "info");
   }, [toast]);
 
@@ -4057,6 +4121,19 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       }
     },
     [allowInsecureRoomUrls, demoMode, getEndpointManager, toast],
+  );
+
+  const probeRelay = useCallback(
+    async (url: string) => {
+      const ctrl = new AbortController();
+      inFlightAbortersRef.current.add(ctrl);
+      try {
+        return await probeRelayEndpoint(url, roomFetch, { allowInsecure: allowInsecureRoomUrls, signal: ctrl.signal });
+      } finally {
+        inFlightAbortersRef.current.delete(ctrl);
+      }
+    },
+    [allowInsecureRoomUrls, roomFetch],
   );
 
   const probeRoom = useCallback(
@@ -5118,6 +5195,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         autoCheckUpdatesRaw,
         ignoredUpdateVersion,
         savedRelayUrl,
+        savedRelaySecretEnc,
         cs,
         gs,
         certsRaw,
@@ -5131,6 +5209,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         tauri.settingsGet("autoCheckUpdates"),
         tauri.settingsGet("ignoredUpdateVersion"),
         tauri.settingsGet("relayUrl"),
+        tauri.settingsGet("relaySecretEnc"),
         tauri.contactsList(),
         tauri.groupsList(),
         tauri.settingsGet("myCerts"),
@@ -5139,6 +5218,21 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         tauri.settingsGet(COMPLETED_CHUNK_KEYS_SETTING),
       ]);
       ensureStillActive();
+      let nextRelaySecret = "";
+      if (savedRelaySecretEnc) {
+        try {
+          nextRelaySecret = await pqSession.decryptLocalStringWithSession(
+            pqHandle,
+            savedRelaySecretEnc,
+            "relay-secret",
+            { allowLegacyPlaintext: false },
+          );
+          ensureStillActive();
+        } catch (err) {
+          if (err instanceof UnlockCancelledError) throw err;
+          nextRelaySecret = "";
+        }
+      }
       const nextCompletedChunkKeys = new Set<string>();
       if (completedChunkKeysRaw) {
         try {
@@ -5788,6 +5882,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       return {
         nextSettings,
         savedRelayUrl: nextRelay,
+        savedRelaySecret: nextRelaySecret,
         cs,
         gs,
         loadedMessages,
@@ -5819,7 +5914,11 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         st.writeToken = writeToken;
       }
       setSettingsState(prep.nextSettings);
+      relayUrlRef.current = prep.savedRelayUrl;
+      relaySecretRef.current = prep.savedRelaySecret;
       setRelayUrl(prep.savedRelayUrl);
+      setRelaySecret(prep.savedRelaySecret);
+      setRelayError(null);
       contactsRef.current = prep.cs;
       setContacts(prep.cs);
       groupsRef.current = prep.gs;
@@ -5895,7 +5994,11 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       if (!pqHandle && !pqSession.isPqUnlocked()) throw new Error("本地数据密钥未就绪");
       const prep = await prepareUnlockedWorkspace(pqHandle, workspaceEpochRef.current, startEpoch);
       commitPreparedWorkspace(prep, startEpoch, writeToken);
-      return { savedRelayUrl: prep.savedRelayUrl, loadedEndpoints: prep.loadedEndpoints };
+      return {
+        savedRelayUrl: prep.savedRelayUrl,
+        savedRelaySecret: prep.savedRelaySecret,
+        loadedEndpoints: prep.loadedEndpoints,
+      };
     },
     [commitPreparedWorkspace, prepareUnlockedWorkspace],
   );
@@ -6093,7 +6196,9 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
             commitPreparedWorkspace(prep, bootEpoch, writeToken);
             if (!demoMode && prep.savedRelayUrl) {
               const t = setTimeout(() => {
-                if (alive && sessionEpochRef.current === bootEpoch) connectRelay(prep.savedRelayUrl);
+                if (alive && sessionEpochRef.current === bootEpoch) {
+                  connectRelay(prep.savedRelayUrl, prep.savedRelaySecret);
+                }
               }, 100);
               startupTimersRef.current.push(t);
             }
@@ -6854,7 +6959,11 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       wipeProtectionRef.current = clearedProtection;
       setWipeProtection(clearedProtection);
       setSettingsState(DEFAULT_SETTINGS);
+      relayUrlRef.current = "";
+      relaySecretRef.current = "";
       setRelayUrl("");
+      setRelaySecret("");
+      setRelayError(null);
 
       const seed = generateMundaneWorkspaceSeed();
       const effectivePass = enteredPassphrase.length >= 6 ? enteredPassphrase : toHex(randomSeed(12));
@@ -7380,7 +7489,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
           } else if (wipeVerifierCorrupted) {
             toast("检测到备用抹除口令验证数据损坏，已跳过该配置，请在设置中重新配置", "error");
           }
-          if (!demoMode && prep.savedRelayUrl) connectRelay(prep.savedRelayUrl);
+          if (!demoMode && prep.savedRelayUrl) connectRelay(prep.savedRelayUrl, prep.savedRelaySecret);
           if (!demoMode && prep.loadedEndpoints.length > 0) connectSavedRoomEndpoints(prep.loadedEndpoints);
         } catch (postErr) {
           if (sessionEpochRef.current === startEpoch) {
@@ -9612,7 +9721,11 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       setGateStatus({ exists: false, hasPassphrase: false, workspaceEpoch: "" });
       setWipeProtection({ hasWipePassphrase: false, failedWipeLimit: 0, failedUnlockCount: 0 });
       setSettingsState(DEFAULT_SETTINGS);
+      relayUrlRef.current = "";
+      relaySecretRef.current = "";
       setRelayUrl("");
+      setRelaySecret("");
+      setRelayError(null);
       broadcastWorkspaceEvent("wipe", "");
       toast("已彻底清空全部本地数据、密钥、附件与会话令牌", "success");
     });
@@ -9640,12 +9753,15 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
     toasts,
 
     relayUrl,
+    relaySecret,
+    relayError,
     relayStatus,
     relayServerName,
     onlineFprs,
 
     roomEndpoints,
     roomRuntimes,
+    probeRelay,
     probeRoom,
     joinRoomEndpoint,
     updateRoomEndpoint,

@@ -32,12 +32,27 @@ jobs:
           npm run dry-run:cloudflare
           npm --workspace pigeon-room-vercel run compile
 
-      - name: Verify standalone one-click deploy isolation (Cloudflare & Vercel)
+      - name: Verify pigeon-relay/cloudflare worker & tests
+        working-directory: pigeon-relay/cloudflare
         run: |
-          rm -rf /tmp/pigeon-isolated-cf /tmp/pigeon-isolated-vc
+          npm install
+          npm run typecheck
+          npm test
+          npm run dry-run
+
+      - name: Verify standalone one-click deploy isolation (Cloudflare Relay, Cloudflare Room & Vercel Room)
+        run: |
+          rm -rf /tmp/pigeon-isolated-cf-relay /tmp/pigeon-isolated-cf /tmp/pigeon-isolated-vc
+          cp -R pigeon-relay/cloudflare /tmp/pigeon-isolated-cf-relay
           cp -R pigeon-room/cloudflare /tmp/pigeon-isolated-cf
           cp -R pigeon-room/vercel /tmp/pigeon-isolated-vc
-          rm -rf /tmp/pigeon-isolated-cf/node_modules /tmp/pigeon-isolated-cf/.wrangler /tmp/pigeon-isolated-vc/node_modules /tmp/pigeon-isolated-vc/dist
+          rm -rf /tmp/pigeon-isolated-cf-relay/node_modules /tmp/pigeon-isolated-cf-relay/.wrangler /tmp/pigeon-isolated-cf/node_modules /tmp/pigeon-isolated-cf/.wrangler /tmp/pigeon-isolated-vc/node_modules /tmp/pigeon-isolated-vc/dist
+
+          cd /tmp/pigeon-isolated-cf-relay
+          npm install
+          npm run typecheck
+          npm test
+          npm run dry-run
 
           cd /tmp/pigeon-isolated-cf
           npm install

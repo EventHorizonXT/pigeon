@@ -42,9 +42,10 @@ export default function CreateRoomModal({ onClose, onJoin }: CreateRoomProps) {
   const { contacts, createGroup, relayStatus } = useStore();
   const online = relayStatus === "online";
   const id = useId();
-  const deployTab = useRef<HTMLButtonElement>(null);
   const relayTab = useRef<HTMLButtonElement>(null);
-  const [tab, setTab] = useState<"deploy" | "relay">(online ? "relay" : "deploy");
+  const deployTab = useRef<HTMLButtonElement>(null);
+  // 无论私人中继是否已连接，始终默认显示「私人中继群聊（推荐）」
+  const [tab, setTab] = useState<"relay" | "deploy">("relay");
   const [name, setName] = useState("");
   const [selected, setSelected] = useState<Set<number>>(new Set());
   const [busy, setBusy] = useState(false);
@@ -54,17 +55,17 @@ export default function CreateRoomModal({ onClose, onJoin }: CreateRoomProps) {
   const candidates = tab === "relay" ? contacts.filter((c) => c.fingerprint) : [];
   const canCreate = tab === "relay" && !busy && online && !!name.trim() && selected.size > 0;
 
-  function selectTab(next: "deploy" | "relay") {
+  function selectTab(next: "relay" | "deploy") {
     if (busy) return;
     setTab(next);
-    const target = next === "deploy" ? deployTab : relayTab;
+    const target = next === "relay" ? relayTab : deployTab;
     target.current?.focus();
   }
 
   function handleTabKey(event: React.KeyboardEvent) {
-    if (event.key === "Home") selectTab("deploy");
-    else if (event.key === "End") selectTab("relay");
-    else if (event.key === "ArrowLeft" || event.key === "ArrowRight") selectTab(tab === "deploy" ? "relay" : "deploy");
+    if (event.key === "Home") selectTab("relay");
+    else if (event.key === "End") selectTab("deploy");
+    else if (event.key === "ArrowLeft" || event.key === "ArrowRight") selectTab(tab === "relay" ? "deploy" : "relay");
     else return;
     event.preventDefault();
   }
@@ -93,8 +94,24 @@ export default function CreateRoomModal({ onClose, onJoin }: CreateRoomProps) {
   }
 
   return (
-    <Modal title="新建房间" onClose={onClose} dismissible={!busy} width={610}>
+    <Modal title="新建房间" onClose={onClose} dismissible={!busy} width={620}>
       <div className="tabs mb-4" role="tablist" aria-label="创建方式" onKeyDown={handleTabKey}>
+        <button
+          ref={relayTab}
+          type="button"
+          role="tab"
+          id={`${id}-relay-tab`}
+          aria-controls={`${id}-relay`}
+          aria-selected={tab === "relay"}
+          tabIndex={tab === "relay" ? 0 : -1}
+          className="flex items-center justify-center gap-1.5"
+          title={online ? "私人中继已连接" : undefined}
+          disabled={busy}
+          onClick={() => selectTab("relay")}
+        >
+          <Icon name="users" size={17} />私人中继群聊（推荐）
+          {online && <span className="dot" data-status="online" aria-hidden="true" />}
+        </button>
         <button
           ref={deployTab}
           type="button"
@@ -107,48 +124,31 @@ export default function CreateRoomModal({ onClose, onJoin }: CreateRoomProps) {
           disabled={busy}
           onClick={() => selectTab("deploy")}
         >
-          <Icon name="cloud" size={17} />部署独立房间
-        </button>
-        <button
-          ref={relayTab}
-          type="button"
-          role="tab"
-          id={`${id}-relay-tab`}
-          aria-controls={`${id}-relay`}
-          aria-selected={tab === "relay"}
-          tabIndex={tab === "relay" ? 0 : -1}
-          className="flex items-center justify-center gap-1.5"
-          title={online ? "经典中继已连接" : undefined}
-          disabled={busy}
-          onClick={() => selectTab("relay")}
-        >
-          <Icon name="users" size={17} />经典中继群聊
-          {online && <span className="dot" data-status="online" aria-hidden="true" />}
+          <Icon name="cloud" size={17} />独立单房间（进阶高隔离）
         </button>
       </div>
 
-      <div role="tabpanel" id={`${id}-deploy`} aria-labelledby={`${id}-deploy-tab`} hidden={tab !== "deploy"}>
-        <IndependentRoom active={tab === "deploy"} onJoin={onJoin} />
-      </div>
       <div role="tabpanel" id={`${id}-relay`} aria-labelledby={`${id}-relay-tab`} hidden={tab !== "relay"}>
-        <form className="flex flex-col gap-4" onSubmit={(event) => {
-          event.preventDefault();
-          void submit();
-        }}>
+        <form
+          className="flex flex-col gap-4"
+          onSubmit={(event) => {
+            event.preventDefault();
+            void submit();
+          }}
+        >
           {online ? (
-            <p className="hint">勾选联系人即可建群。同一个中继可以创建多个群聊。</p>
+            <p className="hint">勾选联系人即可建群。同一个私人中继可以创建无限多个群聊。</p>
           ) : (
             <div className="rounded-lg bg-linen px-4 py-3 text-[13px] leading-6 text-body">
               <p>
-                {relayStatus === "connecting" ? "正在连接经典中继。" : "还没连接经典中继。"}
-                连接后就能勾选联系人建群。没有中继地址也可以使用独立房间。
+                {relayStatus === "connecting" ? "正在连接私人中继。" : "先部署或连上 1 个 Cloudflare Workers 私人中继，就能无限建群与私聊。"}
               </p>
               <div className="mt-2 flex flex-wrap items-center gap-2">
-                <button type="button" className="button secondary" aria-haspopup="dialog" disabled={busy} onClick={() => setShowServer(true)}>
-                  <Icon name="globe" size={16} />连接经典中继
+                <button type="button" className="button primary" aria-haspopup="dialog" disabled={busy} onClick={() => setShowServer(true)}>
+                  <Icon name="cloud" size={16} />部署 / 连接私人中继（推荐）
                 </button>
                 <button type="button" className="quiet-action text-clay" disabled={busy} onClick={() => selectTab("deploy")}>
-                  改用独立房间（1 分钟免费建群）
+                  改用进阶「独立单房间」（1 个 Worker = 1 个高隔离房间）
                 </button>
               </div>
             </div>
@@ -201,6 +201,10 @@ export default function CreateRoomModal({ onClose, onJoin }: CreateRoomProps) {
             {busy ? "创建中…" : "创建群组"}
           </button>
         </form>
+      </div>
+
+      <div role="tabpanel" id={`${id}-deploy`} aria-labelledby={`${id}-deploy-tab`} hidden={tab !== "deploy"}>
+        <IndependentRoom active={tab === "deploy"} onJoin={onJoin} />
       </div>
       {showServer && <ServerModal onClose={() => setShowServer(false)} />}
     </Modal>
@@ -255,7 +259,9 @@ function IndependentRoom({ active, onJoin }: { active: boolean; onJoin: CreateRo
 
   return (
     <div className="flex flex-col gap-4">
-      <p className="hint text-balance">用 Cloudflare 或 Vercel 开启私聊或群聊，无需自备服务器。</p>
+      <p className="hint text-balance">
+        进阶选项：1 个 Cloudflare / Vercel 部署 = 1 个物理隔离房间（支持群聊管理员审批、用完即删）。常规多群聊与私聊推荐使用「私人中继」。
+      </p>
       {/* 第 1 步：打开仓库并点亮 Star */}
       <section className="deploy-step">
         <div className="deploy-step-head">

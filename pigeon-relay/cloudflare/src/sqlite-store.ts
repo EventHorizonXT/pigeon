@@ -1,0 +1,445 @@
+// Cloudflare Durable Object SQLite 存储层（accounts / groups / group_members / queue / sessions / nonces）
+// 所有多步操作均在单次同步 JS 执行帧内完成，避免 await 间隙引发竞态。
+
+export type SqlStorageValueLike = ArrayBuffer | string | number | null;
+
+export interface SqlCursorLike<T extends Record<string, SqlStorageValueLike> = Record<string, SqlStorageValueLike>> {
+  toArray(): T[];
+  one(): T;
+  [Symbol.iterator]?(): Iterator<T>;
+}
+
+export interface SqlStorageLike {
+  exec<T extends Record<string, SqlStorageValueLike> = Record<string, SqlStorageValueLike>>(
+    query: string,
+    ...bindings: unknown[]
+  ): SqlCursorLike<T>;
+}
+
+export interface AccountRow {
+  fingerprint: string;
+  publicKey: string;
+  bundle: string | null;
+}
+
+export interface GroupSnapshot {
+  groupId: string;
+  name: string;
+  creator: string;
+  members: string[];
+}
+
+export interface QueuedRelayRow {
+  id: number;
+  fromFpr: string;
+  groupId: string | null;
+  msgId: string;
+  blocks: string[];
+}
+
+export type QueuePushResult =
+  | { ok: true; id: number; duplicate: boolean }
+  | { ok: false; reason: "queue_full" };
+
+const encoder = new TextEncoder();
+
+/** 幂等 Schema 迁移（v1） */
+export function migrateRelaySchema(sql: SqlStorageLike): void {
+  sql.exec(`
+    CREATE TABLE IF NOT EXISTS _relay_schema_migrations (
+      id INTEGER PRIMARY KEY,
+      applied_at INTEGER NOT NULL
+    )
+  `);
+
+  const row = sql
+    .exec<{ version: number }>("SELECT COALESCE(MAX(id), 0) AS version FROM _relay_schema_migrations")
+    .one();
+  const currentVersion = Number(row?.version ?? 0);
+
+  if (currentVersion < 1) {
+    sql.exec(`
+      CREATE TABLE IF NOT EXISTS accounts (
+        fingerprint TEXT PRIMARY KEY,
+        public_key TEXT NOT NULL,
+        bundle TEXT,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS groups (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        creator TEXT NOT NULL,
+        created_at INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS group_members (
+        group_id TEXT NOT NULL,
+        fingerprint TEXT NOT NULL,
+        PRIMARY KEY (group_id, fingerprint)
+      );
+      CREATE INDEX IF NOT EXISTS idx_group_members_fpr ON group_members(fingerprint);
+
+      CREATE TABLE IF NOT EXISTS queue (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        to_fpr TEXT NOT NULL,
+        from_fpr TEXT NOT NULL,
+        group_id TEXT,
+        msg_id TEXT NOT NULL,
+        blocks TEXT NOT NULL,
+        byte_size INTEGER NOT NULL DEFAULT 0,
+        created_at INTEGER NOT NULL,
+        expires_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_queue_to ON queue(to_fpr, id);
+      CREATE INDEX IF NOT EXISTS idx_queue_exp ON queue(expires_at);
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_queue_dedup ON queue(to_fpr, from_fpr, msg_id);
+
+      CREATE TABLE IF NOT EXISTS sessions (
+        token_hash TEXT PRIMARY KEY,
+        fingerprint TEXT NOT NULL,
+        created_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_sessions_fpr ON sessions(fingerprint);
+
+      CREATE TABLE IF NOT EXISTS nonces (
+        nonce TEXT PRIMARY KEY,
+        expires_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_nonces_exp ON nonces(expires_at);
+    `);
+    sql.exec("INSERT INTO _relay_schema_migrations (id, applied_at) VALUES (1, ?)", Date.now());
+  }
+}
+
+export class RelaySqliteStore {
+  constructor(private readonly sql: SqlStorageLike) {}
+
+  // ---------- 挑战 Nonce ----------
+
+  noncePut(nonce: string, expiresAt: number): void {
+    this.sql.exec("INSERT OR REPLACE INTO nonces (nonce, expires_at) VALUES (?, ?)", nonce, expiresAt);
+  }
+
+  nonceConsume(nonce: string, now: number): boolean {
+    if (!nonce) return false;
+    const rows = this.sql
+      .exec<{ expires_at: number }>("SELECT expires_at FROM nonces WHERE nonce = ?", nonce)
+      .toArray();
+    if (rows.length === 0) return false;
+    this.sql.exec("DELETE FROM nonces WHERE nonce = ?", nonce);
+    return Number(rows[0].expires_at) >= now;
+  }
+
+  // ---------- 账号 ----------
+
+  accountGet(fpr: string): string | null {
+    const rows = this.sql
+      .exec<{ public_key: string }>("SELECT public_key FROM accounts WHERE fingerprint = ?", fpr)
+      .toArray();
+    return rows.length > 0 ? rows[0].public_key : null;
+  }
+
+  accountGetFull(fpr: string): AccountRow | null {
+    const rows = this.sql
+      .exec<{ fingerprint: string; public_key: string; bundle: string | null }>(
+        "SELECT fingerprint, public_key, bundle FROM accounts WHERE fingerprint = ?",
+        fpr,
+      )
+      .toArray();
+    if (rows.length === 0) return null;
+    return {
+      fingerprint: rows[0].fingerprint,
+      publicKey: rows[0].public_key,
+      bundle: rows[0].bundle ?? null,
+    };
+  }
+
+  accountUpsert(fpr: string, publicKey: string, bundle: string | null, now: number): void {
+    const existing = this.accountGet(fpr);
+    this.sql.exec(
+      `INSERT INTO accounts (fingerprint, public_key, bundle, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?)
+       ON CONFLICT(fingerprint) DO UPDATE SET
+         public_key = excluded.public_key,
+         bundle = excluded.bundle,
+         updated_at = excluded.updated_at`,
+      fpr,
+      publicKey,
+      bundle,
+      now,
+      now,
+    );
+    if (existing !== null && existing !== publicKey) {
+      this.sql.exec("DELETE FROM sessions WHERE fingerprint = ?", fpr);
+    }
+  }
+
+  accountUpdateBundle(fpr: string, bundle: string | null, now: number): void {
+    this.sql.exec("UPDATE accounts SET bundle = ?, updated_at = ? WHERE fingerprint = ?", bundle, now, fpr);
+  }
+
+  // ---------- 群组 ----------
+
+  groupCreate(id: string, name: string, creator: string, members: string[], now: number): void {
+    this.sql.exec(
+      "INSERT INTO groups (id, name, creator, created_at) VALUES (?, ?, ?, ?)",
+      id,
+      name,
+      creator,
+      now,
+    );
+    for (const m of members) {
+      this.sql.exec("INSERT OR IGNORE INTO group_members (group_id, fingerprint) VALUES (?, ?)", id, m);
+    }
+  }
+
+  groupGet(id: string): { name: string; creator: string } | null {
+    const rows = this.sql
+      .exec<{ name: string; creator: string }>("SELECT name, creator FROM groups WHERE id = ?", id)
+      .toArray();
+    if (rows.length === 0) return null;
+    return { name: rows[0].name, creator: rows[0].creator };
+  }
+
+  groupMembers(id: string): string[] {
+    return this.sql
+      .exec<{ fingerprint: string }>(
+        "SELECT fingerprint FROM group_members WHERE group_id = ? ORDER BY fingerprint ASC",
+        id,
+      )
+      .toArray()
+      .map((r) => r.fingerprint);
+  }
+
+  groupMemberAdd(id: string, fpr: string): void {
+    this.sql.exec("INSERT OR IGNORE INTO group_members (group_id, fingerprint) VALUES (?, ?)", id, fpr);
+  }
+
+  /** 移除成员并在群为空时清理群元数据，返回剩余成员列表 */
+  groupMemberRemove(id: string, fpr: string): string[] {
+    this.sql.exec("DELETE FROM group_members WHERE group_id = ? AND fingerprint = ?", id, fpr);
+    const remaining = this.groupMembers(id);
+    if (remaining.length === 0) {
+      this.sql.exec("DELETE FROM groups WHERE id = ?", id);
+    }
+    return remaining;
+  }
+
+  groupsForMember(fpr: string): GroupSnapshot[] {
+    const rows = this.sql
+      .exec<{ id: string; name: string; creator: string }>(
+        `SELECT g.id, g.name, g.creator
+         FROM groups g
+         INNER JOIN group_members gm ON gm.group_id = g.id
+         WHERE gm.fingerprint = ?
+         ORDER BY g.created_at ASC, g.id ASC`,
+        fpr,
+      )
+      .toArray();
+    return rows.map((r) => ({
+      groupId: r.id,
+      name: r.name,
+      creator: r.creator,
+      members: this.groupMembers(r.id),
+    }));
+  }
+
+  // ---------- 离线与在途消息队列 ----------
+
+  queueCount(toFpr: string, now: number): number {
+    const row = this.sql
+      .exec<{ cnt: number }>("SELECT COUNT(*) AS cnt FROM queue WHERE to_fpr = ? AND expires_at >= ?", toFpr, now)
+      .one();
+    return Number(row?.cnt ?? 0);
+  }
+
+  queueHasBetween(toFpr: string, afterId: number, beforeId: number, now: number): boolean {
+    if (beforeId <= afterId + 1) return false;
+    const rows = this.sql
+      .exec<{ present: number }>(
+        "SELECT 1 AS present FROM queue WHERE to_fpr = ? AND expires_at >= ? AND id > ? AND id < ? LIMIT 1",
+        toFpr,
+        now,
+        afterId,
+        beforeId,
+      )
+      .toArray();
+    return rows.length > 0;
+  }
+
+  queuePush(
+    item: {
+      toFpr: string;
+      fromFpr: string;
+      groupId: string | null;
+      msgId: string;
+      blocks: string[];
+      createdAt: number;
+      expiresAt: number;
+    },
+    limits: { queueMax: number; maxQueueBytesPerRecipient: number },
+    now: number,
+  ): QueuePushResult {
+    // 先清理该接收者已过期记录，避免过期条目误占配额
+    this.sql.exec("DELETE FROM queue WHERE to_fpr = ? AND expires_at < ?", item.toFpr, now);
+
+    // 幂等去重 (to_fpr, from_fpr, msg_id)
+    const existing = this.sql
+      .exec<{ id: number }>(
+        "SELECT id FROM queue WHERE to_fpr = ? AND from_fpr = ? AND msg_id = ?",
+        item.toFpr,
+        item.fromFpr,
+        item.msgId,
+      )
+      .toArray();
+    if (existing.length > 0) {
+      return { ok: true, id: Number(existing[0].id), duplicate: true };
+    }
+
+    const blocksJson = JSON.stringify(item.blocks);
+    const byteSize = encoder.encode(blocksJson).byteLength;
+    const stats = this.sql
+      .exec<{ cnt: number; total_bytes: number }>(
+        "SELECT COUNT(*) AS cnt, COALESCE(SUM(byte_size), 0) AS total_bytes FROM queue WHERE to_fpr = ? AND expires_at >= ?",
+        item.toFpr,
+        now,
+      )
+      .one();
+
+    const currentCount = Number(stats?.cnt ?? 0);
+    const currentBytes = Number(stats?.total_bytes ?? 0);
+    if (currentCount >= limits.queueMax || currentBytes + byteSize > limits.maxQueueBytesPerRecipient) {
+      return { ok: false, reason: "queue_full" };
+    }
+
+    this.sql.exec(
+      `INSERT INTO queue (to_fpr, from_fpr, group_id, msg_id, blocks, byte_size, created_at, expires_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      item.toFpr,
+      item.fromFpr,
+      item.groupId,
+      item.msgId,
+      blocksJson,
+      byteSize,
+      item.createdAt,
+      item.expiresAt,
+    );
+
+    const inserted = this.sql
+      .exec<{ id: number }>(
+        "SELECT id FROM queue WHERE to_fpr = ? AND from_fpr = ? AND msg_id = ?",
+        item.toFpr,
+        item.fromFpr,
+        item.msgId,
+      )
+      .one();
+    return { ok: true, id: Number(inserted.id), duplicate: false };
+  }
+
+  queuePeekAfter(toFpr: string, afterId: number, limit: number, now: number): QueuedRelayRow[] {
+    const cap = Math.max(1, Math.min(256, Math.floor(limit)));
+    const rows = this.sql
+      .exec<{ id: number; from_fpr: string; group_id: string | null; msg_id: string; blocks: string }>(
+        `SELECT id, from_fpr, group_id, msg_id, blocks
+         FROM queue
+         WHERE to_fpr = ? AND expires_at >= ? AND id > ?
+         ORDER BY id ASC
+         LIMIT ?`,
+        toFpr,
+        now,
+        afterId,
+        cap,
+      )
+      .toArray();
+
+    return rows.map((r) => {
+      let blocks: string[] = [];
+      try {
+        const parsed = JSON.parse(r.blocks);
+        if (Array.isArray(parsed)) blocks = parsed.filter((x): x is string => typeof x === "string");
+      } catch {
+        blocks = [];
+      }
+      return {
+        id: Number(r.id),
+        fromFpr: r.from_fpr,
+        groupId: r.group_id ?? null,
+        msgId: r.msg_id,
+        blocks,
+      };
+    });
+  }
+
+  queueAck(toFpr: string, ids: number[]): number {
+    if (ids.length === 0) return 0;
+    const seen = new Set<number>();
+    let deleted = 0;
+    for (const rawId of ids) {
+      if (!Number.isSafeInteger(rawId) || rawId <= 0 || seen.has(rawId)) continue;
+      seen.add(rawId);
+      const exists = this.sql
+        .exec<{ id: number }>("SELECT id FROM queue WHERE to_fpr = ? AND id = ?", toFpr, rawId)
+        .toArray();
+      if (exists.length > 0) {
+        this.sql.exec("DELETE FROM queue WHERE to_fpr = ? AND id = ?", toFpr, rawId);
+        deleted += 1;
+      }
+    }
+    return deleted;
+  }
+
+  // ---------- 会话令牌（仅存 SHA-256 哈希） ----------
+
+  sessionPut(tokenHash: string, fpr: string, now: number): void {
+    this.sql.exec(
+      "INSERT OR REPLACE INTO sessions (token_hash, fingerprint, created_at) VALUES (?, ?, ?)",
+      tokenHash,
+      fpr,
+      now,
+    );
+  }
+
+  sessionGetFpr(tokenHash: string): string | null {
+    if (!tokenHash) return null;
+    const rows = this.sql
+      .exec<{ fingerprint: string }>("SELECT fingerprint FROM sessions WHERE token_hash = ?", tokenHash)
+      .toArray();
+    return rows.length > 0 ? rows[0].fingerprint : null;
+  }
+
+  sessionDelete(tokenHash: string): number {
+    const exists = this.sql
+      .exec<{ token_hash: string }>("SELECT token_hash FROM sessions WHERE token_hash = ?", tokenHash)
+      .toArray();
+    if (exists.length === 0) return 0;
+    this.sql.exec("DELETE FROM sessions WHERE token_hash = ?", tokenHash);
+    return 1;
+  }
+
+  sessionDeleteForFpr(fpr: string): number {
+    const cnt = this.sql
+      .exec<{ cnt: number }>("SELECT COUNT(*) AS cnt FROM sessions WHERE fingerprint = ?", fpr)
+      .one();
+    const total = Number(cnt?.cnt ?? 0);
+    if (total > 0) {
+      this.sql.exec("DELETE FROM sessions WHERE fingerprint = ?", fpr);
+    }
+    return total;
+  }
+
+  // ---------- 定时清理 ----------
+
+  purgeExpired(now: number): void {
+    this.sql.exec("DELETE FROM queue WHERE expires_at < ?", now);
+    this.sql.exec("DELETE FROM nonces WHERE expires_at < ?", now);
+  }
+
+  hasExpiringRecords(): boolean {
+    const q = this.sql.exec<{ cnt: number }>("SELECT COUNT(*) AS cnt FROM queue").one();
+    if (Number(q?.cnt ?? 0) > 0) return true;
+    const n = this.sql.exec<{ cnt: number }>("SELECT COUNT(*) AS cnt FROM nonces").one();
+    return Number(n?.cnt ?? 0) > 0;
+  }
+}

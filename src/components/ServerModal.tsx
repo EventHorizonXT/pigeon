@@ -1,84 +1,480 @@
-// 服务器连接弹窗：地址、连接/断开、说明
-import React, { useState } from "react";
+// 私人中继中心：Tab 1 连接私人中继（Workers / Rust），Tab 2 1 分钟部署 Cloudflare Workers 中继（推荐默认）
+import React, { useId, useRef, useState } from "react";
+import { openExternalUrl } from "../lib/platform";
 import { useStore } from "../lib/store";
-import { normalizeRelayUrl } from "../lib/relay";
-import { Field, Icon, Modal, inputCls, primaryBtnCls, secondaryBtnCls } from "./common";
+import { normalizeRelayUrl, type RelayHealthInfo } from "../lib/relay";
+import {
+  buildCloudflareRelayCommands,
+  buildCloudflareRelayDeployUrl,
+  buildRelayEnvBlock,
+  buildRelayInvite,
+  generateRoomSecret,
+  parseRelayInvite,
+  sanitizeRelayWorkerName,
+} from "../lib/roomInvite";
+import { CopyButton, Field, Icon, Modal, inputCls, primaryBtnCls, secondaryBtnCls } from "./common";
 
 export default function ServerModal({ onClose }: { onClose: () => void }) {
-  const { relayUrl, relayStatus, relayServerName, connectRelay, disconnectRelay, toast } = useStore();
+  const {
+    identity,
+    relayUrl,
+    relaySecret,
+    relayError,
+    relayStatus,
+    relayServerName,
+    probeRelay,
+    connectRelay,
+    disconnectRelay,
+    toast,
+  } = useStore();
+  const id = useId();
+  const connectTabRef = useRef<HTMLButtonElement>(null);
+  const deployTabRef = useRef<HTMLButtonElement>(null);
+  const urlInputRef = useRef<HTMLInputElement>(null);
+
+  const [tab, setTab] = useState<"connect" | "deploy">("connect");
+
+  // Tab 1: 连接草稿
   const [url, setUrl] = useState(relayUrl);
-  const [busy, setBusy] = useState(false);
+  const [secret, setSecret] = useState(relaySecret);
+  const [inviteName, setInviteName] = useState("");
+  const [showSecret, setShowSecret] = useState(false);
+  const [busy, setBusy] = useState<"probe" | "connect" | null>(null);
+  const [preview, setPreview] = useState<RelayHealthInfo | null>(null);
+  const [localError, setLocalError] = useState("");
+
+  // Tab 2: Workers 一键部署草稿
+  const [relayName, setRelayName] = useState("密鸽私人中继");
+  const [deploySecret, setDeploySecret] = useState(() => generateRoomSecret());
+  const [workerId] = useState(() => crypto.getRandomValues(new Uint32Array(1))[0].toString(16));
+  const [restricted, setRestricted] = useState(false);
+  const [extraFprs, setExtraFprs] = useState("");
 
   const online = relayStatus === "online";
+  const connecting = relayStatus === "connecting";
 
-  async function doConnect() {
-    setBusy(true);
+  const parsedExtraFprs = extraFprs
+    .split(/[,，;；\n]/)
+    .map((item) => item.replace(/\s+/g, "").toLowerCase())
+    .filter(Boolean);
+  const invalidFpr = restricted && parsedExtraFprs.some((fpr) => !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(fpr));
+  const allowedFprs = restricted && identity ? [identity.fingerprint, ...parsedExtraFprs] : [];
+  const workerName = sanitizeRelayWorkerName(relayName) + "-" + workerId;
+  const deployConfig = {
+    relayName: relayName.trim() || "密鸽私人中继",
+    secret: deploySecret,
+    allowedFprs,
+    workerName,
+  };
+  const envBlock = buildRelayEnvBlock(deployConfig);
+  const cliSnippet = buildCloudflareRelayCommands(deployConfig);
+  const deployUrl = buildCloudflareRelayDeployUrl();
+
+  function selectTab(next: "connect" | "deploy") {
+    setTab(next);
+    const ref = next === "connect" ? connectTabRef : deployTabRef;
+    ref.current?.focus();
+  }
+
+  function handleTabKey(event: React.KeyboardEvent) {
+    if (event.key === "Home") selectTab("connect");
+    else if (event.key === "End") selectTab("deploy");
+    else if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
+      selectTab(tab === "connect" ? "deploy" : "connect");
+    } else return;
+    event.preventDefault();
+  }
+
+  function changeUrl(value: string) {
+    setPreview(null);
+    setLocalError("");
+    if (/^pigeon:\/\/relay\?/i.test(value.trim())) {
+      try {
+        const invite = parseRelayInvite(value);
+        setUrl(invite.url);
+        setSecret(invite.secret);
+        setInviteName(invite.name);
+        return;
+      } catch (e) {
+        setLocalError(String(e).replace(/^Error:\s*/, ""));
+      }
+    } else {
+      setInviteName("");
+    }
+    setUrl(value);
+  }
+
+  async function doProbe() {
+    if (busy || !url.trim()) return;
+    setBusy("probe");
+    setLocalError("");
+    setPreview(null);
     try {
-      const normalized = normalizeRelayUrl(url);
+      const normalized = parseRelayInvite(url).url;
       setUrl(normalized);
-      connectRelay(normalized);
+      const info = await probeRelay(normalized);
+      setPreview(info);
     } catch (e) {
-      toast(String(e).replace(/^Error:\s*/, ""), "error");
+      const msg = e instanceof Error ? e.message : String(e);
+      setLocalError(
+        /fetch|network|load failed/i.test(msg)
+          ? "无法访问该中继地址，请检查域名与网络后重试。"
+          : msg.replace(/^Error:\s*/, ""),
+      );
     } finally {
-      setBusy(false);
+      setBusy(null);
     }
   }
 
+  async function doConnect() {
+    if (busy || online || connecting || !url.trim()) return;
+    setBusy("connect");
+    setLocalError("");
+    try {
+      const trimmed = url.trim();
+      const parsed = /^pigeon:\/\/relay\?/i.test(trimmed) ? parseRelayInvite(trimmed) : null;
+      const targetRaw = parsed ? parsed.url : trimmed;
+      const normalized = normalizeRelayUrl(targetRaw);
+      const effectiveSecret = parsed && parsed.secret ? parsed.secret : secret.trim();
+      setUrl(normalized);
+      if (parsed && parsed.secret) setSecret(parsed.secret);
+      connectRelay(normalized, effectiveSecret);
+    } catch (e) {
+      const msg = String(e).replace(/^Error:\s*/, "");
+      setLocalError(msg);
+      toast(msg, "error");
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function launchUrl(targetUrl: string, label: string) {
+    try {
+      await openExternalUrl(targetUrl);
+    } catch {
+      toast(`无法自动打开${label}，请复制链接在浏览器中打开`, "error");
+    }
+  }
+
+  let relayInvite = "";
+  if (online && relayUrl) {
+    try {
+      relayInvite = buildRelayInvite({
+        url: relayUrl,
+        secret: relaySecret,
+        name: relayServerName,
+      });
+    } catch {
+      relayInvite = "";
+    }
+  }
+
+  const displayError = localError || (!online ? relayError ?? "" : "");
+
   return (
-    <Modal title="经典中继服务器" onClose={onClose} width={480}>
-      <form className="flex flex-col gap-4" onSubmit={(event) => {
-        event.preventDefault();
-        if (!busy && !online && relayStatus !== "connecting" && url.trim()) void doConnect();
-      }}>
-        <div
-          className={
-            "flex items-center gap-2 rounded-lg px-4 py-3 text-[13px] " +
-            (online
-              ? "bg-sage text-safe"
-              : relayStatus === "connecting"
-                ? "bg-peach text-clay"
-                : "bg-linen text-body")
-          }
+    <Modal title="私人中继（推荐）" onClose={onClose} width={580}>
+      <div className="tabs mb-4" role="tablist" aria-label="私人中继操作" onKeyDown={handleTabKey}>
+        <button
+          ref={connectTabRef}
+          type="button"
+          role="tab"
+          id={`${id}-connect-tab`}
+          aria-controls={`${id}-connect`}
+          aria-selected={tab === "connect"}
+          tabIndex={tab === "connect" ? 0 : -1}
+          className="flex items-center justify-center gap-1.5"
+          onClick={() => selectTab("connect")}
         >
-          <span className="dot" data-status={relayStatus} />
-          {online
-            ? `已连接：${relayServerName || relayUrl}`
-            : relayStatus === "connecting"
-              ? "正在连接…"
-              : "未连接服务器"}
+          <Icon name="globe" size={16} />
+          连接私人中继
+          {online && <span className="dot" data-status="online" aria-hidden="true" />}
+        </button>
+        <button
+          ref={deployTabRef}
+          type="button"
+          role="tab"
+          id={`${id}-deploy-tab`}
+          aria-controls={`${id}-deploy`}
+          aria-selected={tab === "deploy"}
+          tabIndex={tab === "deploy" ? 0 : -1}
+          className="flex items-center justify-center gap-1.5"
+          onClick={() => selectTab("deploy")}
+        >
+          <Icon name="cloud" size={16} />
+          1 分钟部署 Workers 中继（推荐）
+        </button>
+      </div>
+
+      <div role="tabpanel" id={`${id}-connect`} aria-labelledby={`${id}-connect-tab`} hidden={tab !== "connect"}>
+        <form
+          className="flex flex-col gap-4"
+          onSubmit={(event) => {
+            event.preventDefault();
+            void doConnect();
+          }}
+        >
+          <div
+            className={
+              "flex items-center gap-2 rounded-lg px-4 py-3 text-[13px] " +
+              (online
+                ? "bg-sage text-safe"
+                : connecting
+                  ? "bg-peach text-clay"
+                  : "bg-linen text-body")
+            }
+          >
+            <span className="dot" data-status={relayStatus} />
+            <span className="min-w-0 flex-1 truncate">
+              {online
+                ? `已连接：${relayServerName || relayUrl}`
+                : connecting
+                  ? "正在连接…"
+                  : "未连接私人中继"}
+            </span>
+            {online && relayInvite && (
+              <CopyButton text={relayInvite} label="复制中继邀请链接" title="复制 pigeon://relay 邀请链接发给好友" />
+            )}
+          </div>
+
+          {displayError && (
+            <p className="error" role="alert">
+              {displayError}
+            </p>
+          )}
+
+          <Field
+            label="中继地址或邀请链接"
+            hint="支持 pigeon://relay?… 邀请链接、https://xxx.workers.dev 或 wss://…"
+          >
+            <input
+              ref={urlInputRef}
+              className={inputCls}
+              autoComplete="off"
+              autoCapitalize="none"
+              inputMode="url"
+              spellCheck={false}
+              value={url}
+              onChange={(e) => changeUrl(e.target.value)}
+              placeholder="pigeon://relay?… 或 https://pigeon-relay.xxx.workers.dev"
+              disabled={online || connecting}
+            />
+          </Field>
+
+          {inviteName && (
+            <p className="-mt-2 text-xs text-safe">
+              已识别中继邀请：<strong>{inviteName}</strong>
+            </p>
+          )}
+
+          <Field label="中继注册口令 RELAY_SECRET（可选）" hint="Workers 中继填入部署时设置的口令；开放或自建 Rust 中继可留空">
+            <div className="flex items-center gap-2">
+              <input
+                type={showSecret ? "text" : "password"}
+                className={inputCls + " flex-1 font-mono"}
+                autoComplete="off"
+                value={secret}
+                onChange={(e) => {
+                  setSecret(e.target.value);
+                  setLocalError("");
+                }}
+                placeholder="留空表示免口令接入"
+                disabled={online || connecting}
+              />
+              <button
+                type="button"
+                className={secondaryBtnCls + " shrink-0 px-3"}
+                aria-label={showSecret ? "隐藏口令" : "显示口令"}
+                aria-pressed={showSecret}
+                onClick={() => setShowSecret((v) => !v)}
+              >
+                <Icon name={showSecret ? "eyeOff" : "eye"} size={16} />
+              </button>
+            </div>
+          </Field>
+
+          {preview && (
+            <div className="room-preview" role="status">
+              <div className="flex flex-wrap items-center gap-2">
+                <strong>{preview.serverName}</strong>
+                {preview.runtime === "cloudflare-workers" && <span className="role-badge role-owner">Workers</span>}
+              </div>
+              <p>
+                {preview.requiresSecret ? "需要注册口令（RELAY_SECRET）" : "无需口令"}
+                {preview.limits ? ` · 单群上限 ${preview.limits.maxGroupMembers} 人` : ""}
+              </p>
+            </div>
+          )}
+
+          {online || connecting ? (
+            <button
+              type="button"
+              className={secondaryBtnCls + " justify-center text-danger hover:bg-blush"}
+              onClick={disconnectRelay}
+            >
+              {online ? "断开连接" : "取消连接"}
+            </button>
+          ) : (
+            <div className="button-row">
+              <button
+                type="button"
+                className={secondaryBtnCls}
+                disabled={busy !== null || !url.trim()}
+                onClick={() => void doProbe()}
+              >
+                <Icon name="globe" size={15} />
+                {busy === "probe" ? "探测中…" : "探测中继"}
+              </button>
+              <button
+                type="submit"
+                className={primaryBtnCls + " justify-center"}
+                disabled={busy !== null || !url.trim()}
+              >
+                <Icon name="link" size={15} />
+                连接私人中继
+              </button>
+            </div>
+          )}
+
+          <div className="rounded-lg bg-linen px-4 py-3 text-[12px] leading-5 text-body ring-1 ring-line">
+            <p className="mb-1 font-medium text-body">为什么推荐 Cloudflare Workers 私人中继？</p>
+            1 个免费 Cloudflare Worker 就能承载你的<strong>全部私聊 + 无限多个群组</strong>，零 VPS 成本，支持离线 7 天暂存与显式 ACK 防丢包。中继只转发端到端密文，永远无法读取消息内容。
+            <div className="mt-2">
+              <button
+                type="button"
+                className="quiet-action text-clay"
+                onClick={() => selectTab("deploy")}
+              >
+                还没有私人中继？1 分钟免费部署 Workers 中继 →
+              </button>
+            </div>
+          </div>
+        </form>
+      </div>
+
+      <div role="tabpanel" id={`${id}-deploy`} aria-labelledby={`${id}-deploy-tab`} hidden={tab !== "deploy"}>
+        <div className="flex flex-col gap-4">
+          <p className="hint text-balance">
+            <strong>1 个免费 Cloudflare Worker = 所有私聊 + 无限多个群聊</strong>，零服务器费用、零外置数据库（内置 SQLite Durable Object）。
+          </p>
+
+          <section className="deploy-step flex flex-col gap-3.5">
+            <div className="deploy-step-head mb-0">
+              <span className="deploy-step-num" aria-hidden="true">1</span>
+              <h3>配置中继名称与访问控制</h3>
+            </div>
+            <Field label="中继显示名称 RELAY_NAME">
+              <input
+                className={inputCls}
+                value={relayName}
+                maxLength={64}
+                placeholder="密鸽私人中继"
+                onChange={(e) => setRelayName(e.target.value)}
+              />
+            </Field>
+            <div>
+              <div className="flex items-center justify-between gap-2">
+                <span className="field-label">注册口令 <code>RELAY_SECRET</code></span>
+                <button type="button" className="quiet-action" onClick={() => setDeploySecret(generateRoomSecret())}>
+                  <Icon name="refresh" size={14} />重新生成
+                </button>
+              </div>
+              <div className="secret-line" role="group" aria-label="中继注册口令">
+                <code>{deploySecret}</code>
+                <CopyButton iconOnly text={deploySecret} title="复制中继注册口令" />
+              </div>
+            </div>
+            <label className="flex cursor-pointer items-center gap-2 text-[13px]">
+              <input type="checkbox" checked={restricted} onChange={(e) => setRestricted(e.target.checked)} />
+              将本机 PGP 指纹加入白名单（ALLOWED_FPRS）
+            </label>
+            {restricted && (
+              <Field label="其他允许接入的 PGP 指纹" hint="留空时仅允许本机身份接入；支持逗号或换行分隔。">
+                <textarea
+                  className={inputCls + " resize-none font-mono"}
+                  value={extraFprs}
+                  placeholder="每行一条，或用逗号分隔"
+                  onChange={(e) => setExtraFprs(e.target.value)}
+                />
+              </Field>
+            )}
+          </section>
+
+          <section className="deploy-step flex flex-col gap-3">
+            <div className="deploy-step-head mb-0">
+              <span className="deploy-step-num" aria-hidden="true">2</span>
+              <h3>一键部署到 Cloudflare Workers</h3>
+            </div>
+            {invalidFpr ? (
+              <p className="error" role="alert">请检查白名单，每条指纹应含 40 或 64 位十六进制字符。</p>
+            ) : (
+              <>
+                <p className="text-[13px] leading-6 text-body">
+                  点击下方按钮将自动克隆独立的 <code>pigeon-relay/cloudflare</code> 模板并创建 Worker。部署后在 Cloudflare 的 <strong>Settings → Variables and Secrets</strong> 填入下方变量，并将 <code>RELAY_SECRET</code> 设为加密 Secret。
+                </p>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    className={primaryBtnCls}
+                    onClick={() => void launchUrl(deployUrl, "Cloudflare 一键部署页")}
+                  >
+                    <Icon name="cloud" size={16} />
+                    一键部署到 Cloudflare Workers
+                    <Icon name="externalLink" size={14} />
+                  </button>
+                  <CopyButton text={deployUrl} label="复制部署链接" />
+                </div>
+                <div className="code-pane">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="flex items-center gap-2 text-xs text-body">
+                      <Icon name="key" size={15} />需填入的中继变量
+                    </span>
+                    <CopyButton text={envBlock} label="复制全部" />
+                  </div>
+                  <pre>{envBlock}</pre>
+                </div>
+                <details className="deploy-details">
+                  <summary>进阶：本地命令行（Wrangler CLI）部署命令</summary>
+                  <div className="code-pane mt-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="flex items-center gap-2 text-xs text-body">
+                        <Icon name="terminal" size={15} />Wrangler 命令
+                      </span>
+                      <CopyButton text={cliSnippet} label="复制命令" />
+                    </div>
+                    <pre>{cliSnippet}</pre>
+                  </div>
+                </details>
+              </>
+            )}
+          </section>
+
+          {!invalidFpr && (
+            <button
+              type="button"
+              className={primaryBtnCls + " justify-center"}
+              onClick={() => {
+                setSecret(deploySecret);
+                setLocalError("");
+                setPreview(null);
+                setTab("connect");
+                setTimeout(() => urlInputRef.current?.focus(), 0);
+              }}
+            >
+              <Icon name="link" size={16} />
+              部署好了，去连接中继
+            </button>
+          )}
+
+          <details className="deploy-details rounded-lg bg-linen px-4 py-3 text-[12px] leading-5 text-body ring-1 ring-line">
+            <summary className="cursor-pointer font-medium text-body">
+              进阶：自建 Rust pigeon-relay（VPS / Docker）
+            </summary>
+            <p className="mt-2">
+              如果你已有自己的 Linux VPS 或 NAS，也可以用仓库中的 <code>pigeon-relay/</code> 运行 Rust 单二进制或 Docker 容器（详见 <code>pigeon-relay/README.md</code>），配合 Nginx/Caddy 开启 <code>wss://</code> 后在「连接私人中继」填入地址即可，口令留空。
+            </p>
+          </details>
         </div>
-
-        <Field label="中继服务器地址" hint="例如 pigeon.example.com 或 ws://192.168.1.10:7347（自部署，见 pigeon-relay）">
-          <input
-            className={inputCls}
-            autoComplete="off"
-            autoCapitalize="none"
-            inputMode="url"
-            spellCheck={false}
-            value={url}
-            onChange={(e) => setUrl(e.target.value)}
-            placeholder="ws://localhost:7347"
-            disabled={online || relayStatus === "connecting"}
-          />
-        </Field>
-
-        {online || relayStatus === "connecting" ? (
-          <button type="button" className={secondaryBtnCls + " justify-center text-danger hover:bg-blush"} onClick={disconnectRelay}>
-            {online ? "断开连接" : "取消连接"}
-          </button>
-        ) : (
-          <button type="submit" className={primaryBtnCls + " justify-center"} disabled={busy || !url.trim()}>
-            <Icon name="globe" size={15} />
-            连接中继
-          </button>
-        )}
-
-        <div className="rounded-lg bg-linen px-4 py-3 text-[12px] leading-5 text-body ring-1 ring-line">
-          <p className="mb-1 font-medium text-body">经典中继如何传递消息？</p>
-          经典中继按指纹转发密文，支持私聊和群组。对方离线时，节点可暂存密文 7 天。只有通信双方能解密消息。
-          <p className="mt-2">密鸽用指纹标识身份，通过私钥签名登录。你可以连接信任的自建中继，也可以离线复制粘贴密文块。</p>
-        </div>
-      </form>
+      </div>
     </Modal>
   );
 }
