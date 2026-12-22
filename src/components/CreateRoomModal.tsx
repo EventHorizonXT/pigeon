@@ -215,6 +215,8 @@ function IndependentRoom({ active, onJoin }: { active: boolean; onJoin: CreateRo
   // 全中文名称会得到同一个默认前缀，每次新建使用独立后缀。
   const [workerId] = useState(() => crypto.getRandomValues(new Uint32Array(1))[0].toString(16));
   const [restricted, setRestricted] = useState(false);
+  const [joinApproval, setJoinApproval] = useState(true);
+  const [pinOwner, setPinOwner] = useState(false);
   const [guests, setGuests] = useState("");
   const [platform, setPlatform] = useState<"cloudflare" | "vercel">("cloudflare");
 
@@ -228,14 +230,20 @@ function IndependentRoom({ active, onJoin }: { active: boolean; onJoin: CreateRo
     .filter(Boolean);
   const invalidFpr = restricted && fingerprints.some((fpr) => !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(fpr));
   const allowedFprs = restricted && identity ? [identity.fingerprint, ...fingerprints] : [];
+  const adminFprs = mode === "group" && pinOwner && identity ? [identity.fingerprint] : [];
   const workerName = sanitizeWorkerName(roomName, mode).replace(/-+$/, "") + "-" + workerId;
-  const config = { mode, roomName, secret, allowedFprs, workerName };
+  const config = { mode, roomName, secret, allowedFprs, joinApproval: mode === "group" && joinApproval, adminFprs, workerName };
   const name = buildRoomEnvPairs(config).find((item) => item.key === "ROOM_NAME")!.value;
   const envBlock = buildVercelEnvBlock(config);
   const cliSnippet = cloudflareScript(config, name);
   const deployUrl = cloudflare
     ? buildCloudflareDeployUrl()
-    : buildVercelDeployUrl({ projectName: workerName, restricted: allowedFprs.length > 0 });
+    : buildVercelDeployUrl({
+        projectName: workerName,
+        restricted: allowedFprs.length > 0,
+        joinApproval: mode === "group" && joinApproval,
+        adminFprs: adminFprs.length > 0,
+      });
 
   async function launchUrl(url: string, label: string) {
     try {
@@ -311,6 +319,18 @@ function IndependentRoom({ active, onJoin }: { active: boolean; onJoin: CreateRo
             <CopyButton iconOnly text={secret} title="复制房间口令" />
           </div>
         </div>
+        {mode === "group" && (
+          <div className="flex flex-col gap-2">
+            <label className="flex cursor-pointer items-center gap-2 text-[13px]">
+              <input type="checkbox" checked={joinApproval} onChange={(event) => setJoinApproval(event.target.checked)} />
+              开启群聊管理员审批入群（推荐）
+            </label>
+            <label className="flex cursor-pointer items-center gap-2 text-[13px]">
+              <input type="checkbox" checked={pinOwner} onChange={(event) => setPinOwner(event.target.checked)} />
+              将我的指纹设为固定群主（留空则首位加入者自动成为群主）
+            </label>
+          </div>
+        )}
         <label className="flex cursor-pointer items-center gap-2 text-[13px]">
           <input type="checkbox" checked={restricted} onChange={(event) => setRestricted(event.target.checked)} />
           将本机 PGP 指纹加入白名单（ALLOWED_FPRS）

@@ -117,7 +117,7 @@ describe("新建房间", () => {
     fireEvent.click(button("复制全部"));
     await screen.findAllByText("已复制");
     expect(copyText).toHaveBeenCalledWith(deployUrl);
-    expect(copyText).toHaveBeenCalledWith("ROOM_MODE=group\nROOM_NAME=密鸽群聊\nROOM_SECRET=" + roomSecret);
+    expect(copyText).toHaveBeenCalledWith("ROOM_MODE=group\nROOM_NAME=密鸽群聊\nROOM_SECRET=" + roomSecret + "\nJOIN_APPROVAL=true");
   });
 
   it("验证白名单后将房间名称和新生成的口令带入加入流程", async () => {

@@ -120,3 +120,49 @@ export const openpgpVerifier: SignatureVerifier = {
     }
   },
 };
+
+export function sanitizePlainText(raw: string | null | undefined, maxChars: number): string {
+  if (!raw || typeof raw !== "string") return "";
+  const cleaned = raw.replace(/[\u0000-\u001f\u007f-\u009f]+/g, " ").trim();
+  return [...cleaned].slice(0, maxChars).join("");
+}
+
+export async function extractDisplayNameFromPublicKey(armored: string): Promise<string> {
+  try {
+    const key = await openpgp.readKey({ armoredKey: armored.trim() });
+    const raw = (key.getUserIDs()[0] ?? "").trim();
+    if (!raw) return "";
+    const lt = raw.indexOf("<");
+    const gt = raw.lastIndexOf(">");
+    let candidate = raw;
+    if (lt >= 0 && gt > lt) {
+      const before = raw.slice(0, lt).trim();
+      const lp = before.indexOf("(");
+      const rp = before.lastIndexOf(")");
+      candidate = lp >= 0 && rp > lp ? before.slice(0, lp).trim() : before;
+      if (!candidate) candidate = raw.slice(lt + 1, gt).trim();
+    } else if (raw.endsWith(")")) {
+      const lp = raw.indexOf("(");
+      if (lp >= 0) {
+        const before = raw.slice(0, lp).trim();
+        if (before) candidate = before;
+      }
+    }
+    return sanitizePlainText(candidate, 64);
+  } catch {
+    return "";
+  }
+}
+
+export async function derivePqAnchorPreview(bundle: string | null): Promise<string | null> {
+  if (!bundle || !bundle.trim()) return null;
+  try {
+    const parsed = JSON.parse(bundle) as Record<string, unknown>;
+    if (typeof parsed.edPk === "string" && typeof parsed.mldsaPk === "string") {
+      return (await sha256Hex(`${parsed.edPk}:${parsed.mldsaPk}`)).slice(0, 16);
+    }
+  } catch {
+    // 非 JSON 束退回整束 SHA-256 预览
+  }
+  return (await sha256Hex(bundle)).slice(0, 16);
+}

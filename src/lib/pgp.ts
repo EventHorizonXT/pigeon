@@ -1050,6 +1050,48 @@ export async function discardPendingPrivateKey(keyRef: string | null | undefined
 
 // ---------- 解析与导入 ----------
 
+function isOpenPgpEmail(s: string): boolean {
+  const parts = s.split("@");
+  if (parts.length !== 2) return false;
+  const [local, domain] = parts;
+  if (!local || !domain) return false;
+  return !/\s/.test(local) && !/\s/.test(domain);
+}
+
+/** 与 pigeon-core::pgp::parse_user_id 完全一致：保留无邮箱昵称（如 "小明"、"Alice (phone)"），不退化为空字符串 */
+function parseWebUserId(uid?: { userID?: string; name?: string; email?: string } | null): { name: string; email: string } {
+  const fallbackName = (uid?.name ?? "").trim();
+  const fallbackEmail = (uid?.email ?? "").trim();
+  if (fallbackName || fallbackEmail) {
+    return { name: fallbackName, email: fallbackEmail };
+  }
+  const raw = (uid?.userID ?? "").trim();
+  if (!raw) return { name: "", email: "" };
+  const lt = raw.indexOf("<");
+  const gt = raw.lastIndexOf(">");
+  if (lt >= 0 && gt > lt) {
+    const inside = raw.slice(lt + 1, gt);
+    if (isOpenPgpEmail(inside)) {
+      const before = raw.slice(0, lt).trim();
+      const lp = before.indexOf("(");
+      const rp = before.lastIndexOf(")");
+      const name = lp >= 0 && rp > lp ? before.slice(0, lp).trim() : before;
+      return { name, email: inside };
+    }
+  }
+  if (isOpenPgpEmail(raw)) {
+    return { name: "", email: raw };
+  }
+  if (raw.endsWith(")")) {
+    const lp = raw.indexOf("(");
+    if (lp >= 0) {
+      const before = raw.slice(0, lp).trim();
+      if (before) return { name: before, email: "" };
+    }
+  }
+  return { name: raw, email: "" };
+}
+
 export async function inspectPublicKey(armored: string): Promise<KeyInfo> {
   if (hasNativeCoreBridge()) {
     const raw = await invoke<unknown>("core_pgp_inspect_public_key", { armored });
@@ -1070,11 +1112,11 @@ export async function inspectPublicKey(armored: string): Promise<KeyInfo> {
   }
 
   const key = await readStrictWebPublicKey(armored, "公钥");
-  const uid = key.users.find((u) => u.userID)?.userID ?? { name: "", email: "" };
+  const uid = parseWebUserId(key.users.find((u) => u.userID)?.userID);
   return {
     fingerprint: key.getFingerprint().toLowerCase(),
-    name: uid.name ?? "",
-    email: uid.email ?? "",
+    name: uid.name,
+    email: uid.email,
     keyId: keyIdHex(key.getKeyID()) ?? "",
   };
 }
@@ -1266,13 +1308,13 @@ export async function importIdentity(
       throw err instanceof Error ? err : new Error("私钥解密失败（数据损坏或运行环境异常）");
     }
   }
-  const uid = key.users.find((u) => u.userID)?.userID ?? { name: "", email: "" };
+  const uid = parseWebUserId(key.users.find((u) => u.userID)?.userID);
   return {
     publicKey: key.toPublic().armor(),
     privateKey: armoredPrivateKey,
     fingerprint: key.getFingerprint().toLowerCase(),
-    name: uid.name ?? "",
-    email: uid.email ?? "",
+    name: uid.name,
+    email: uid.email,
     hasPassphrase,
   };
 }

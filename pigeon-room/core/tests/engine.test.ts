@@ -148,6 +148,7 @@ describe("pigeon-room core", () => {
       secret: "pigeon-pass-99",
     });
     expect(res1.fingerprint).toBe(alice.fpr);
+    if ("status" in res1) throw new Error("expected member join result");
     expect(res1.room.members).toHaveLength(1);
     expect(res1.room.members[0].bundle).toBe('{"v":2,"tag":"alice-bundle"}');
 
@@ -172,6 +173,7 @@ describe("pigeon-room core", () => {
       nonce: c2.nonce,
       secret: "pigeon-pass-99",
     });
+    if ("status" in res2) throw new Error("expected member join result");
     expect(res2.room.members).toHaveLength(2);
 
     // 第 3 人 Charlie 即使知道口令也被 DM 自动锁房拦截
@@ -623,6 +625,7 @@ describe("pigeon-room core", () => {
       },
       { peekQueue: true },
     );
+    if ("status" in joinRes) throw new Error("expected member join result");
 
     // 首次 join 响应 UTF-8 字节严格 <= 1,500,000 B（此前为 ~7.6 MB 直接爆 Vercel 4.5MB 限制）
     expect(enc.encode(JSON.stringify(joinRes)).byteLength).toBeLessThanOrEqual(budget);

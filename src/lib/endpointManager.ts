@@ -1,12 +1,15 @@
 // 多端点房间管理器：并发管理多个独立的 Cloudflare Workers / Vercel 单房间连接
 // 保证已移除/重连的旧客户端回调不再污染状态，且暴露显式 ACK 与立即同步接口。
-import { RoomClient, type RoomSendFailureRecipient, type RoomStateEvent } from "./roomClient";
+import { RoomClient, type RoomPendingApprovalEvent, type RoomSendFailureRecipient, type RoomStateEvent } from "./roomClient";
 import type { RelayIdentitySource, WebSocketLike } from "./relay";
 import type { RoomEndpoint, RoomEndpointRuntime } from "./types";
 
 export interface EndpointManagerHandlers {
   onRuntimeChange: (endpointId: string, runtime: RoomEndpointRuntime) => void;
   onRoomState: (endpoint: RoomEndpoint, state: RoomStateEvent) => void | Promise<void>;
+  onPendingApproval?: (endpoint: RoomEndpoint, info: RoomPendingApprovalEvent) => void;
+  onPendingJoinsUpdated?: (endpoint: RoomEndpoint, count: number) => void;
+  onJoinDecision?: (endpoint: RoomEndpoint, status: "approved" | "rejected", reason?: string) => void;
   onMessage: (
     endpoint: RoomEndpoint,
     from: string,
@@ -52,7 +55,7 @@ export class EndpointManager {
   }
 
   /** 启动或重新连接一个端点 */
-  connect(endpoint: RoomEndpoint): void {
+  connect(endpoint: RoomEndpoint, opts?: { preferAuth?: boolean }): void {
     this.endpoints.set(endpoint.id, endpoint);
     const existing = this.clients.get(endpoint.id);
     if (existing) {
@@ -60,9 +63,15 @@ export class EndpointManager {
       this.clients.delete(endpoint.id);
     }
 
+    const isTerminalApproval = endpoint.approvalStatus === "rejected" || endpoint.approvalStatus === "expired";
     const baseRuntime: RoomEndpointRuntime = {
       endpointId: endpoint.id,
-      status: "connecting",
+      status:
+        endpoint.approvalStatus === "pending"
+          ? "pending_approval"
+          : isTerminalApproval
+            ? "error"
+            : "connecting",
       transport: endpoint.transport,
       mode: endpoint.mode,
       roomName: endpoint.name,
@@ -71,11 +80,23 @@ export class EndpointManager {
       onlineFprs: [],
       limits: endpoint.limits,
       roomScope: null,
-      lastError: null,
+      lastError:
+        endpoint.approvalStatus === "rejected"
+          ? endpoint.approvalReason
+            ? `管理员已拒绝你的入群申请：${endpoint.approvalReason}`
+            : "管理员已拒绝你的入群申请"
+          : endpoint.approvalStatus === "expired"
+            ? endpoint.approvalReason || "入群申请已过期或已失效，请重新申请"
+            : null,
       lastSyncAt: null,
     };
     this.runtimes.set(endpoint.id, baseRuntime);
     this.opts.handlers.onRuntimeChange(endpoint.id, { ...baseRuntime });
+
+    // 待审批、已拒绝或已过期的群端点严禁启动成员 WS / HTTP sync 轮询，仅由等待页受控查询审批状态
+    if (endpoint.approvalStatus === "pending" || isTerminalApproval) {
+      return;
+    }
 
     const isCurrent = (c: RoomClient) => this.clients.get(endpoint.id) === c;
 
@@ -84,6 +105,8 @@ export class EndpointManager {
       secret: endpoint.secret,
       preferredTransport: endpoint.transport,
       expectedMode: endpoint.mode,
+      joinNote: endpoint.pendingNote ?? undefined,
+      preferAuth: opts?.preferAuth,
       allowInsecure: this.opts.allowInsecure ?? false,
       identity: this.opts.identity,
       fetchImpl: this.opts.fetchImpl,
@@ -122,6 +145,14 @@ export class EndpointManager {
             return;
           }
           const prev = this.runtimes.get(endpoint.id) ?? baseRuntime;
+          const myFpr = (this.opts.identity.getFingerprint() ?? "").replace(/[\s:-]+/g, "").toLowerCase();
+          const myRole = state.members.find((m) => m.fingerprint.toLowerCase() === myFpr)?.role ?? prev.myRole;
+          const isAdmin = myRole === "owner" || myRole === "admin";
+          const nextPendingCount = isAdmin
+            ? state.pendingJoinCount !== undefined
+              ? state.pendingJoinCount
+              : prev.pendingJoinCount
+            : undefined;
           const next: RoomEndpointRuntime = {
             ...prev,
             mode: state.mode,
@@ -129,12 +160,34 @@ export class EndpointManager {
             maxMembers: state.maxMembers,
             members: state.members,
             onlineFprs: state.online,
+            myRole,
+            pendingJoinCount: nextPendingCount,
+            pendingJoins: isAdmin ? prev.pendingJoins : undefined,
             lastError: null,
             lastSyncAt: Date.now(),
           };
           this.runtimes.set(endpoint.id, next);
           this.opts.handlers.onRuntimeChange(endpoint.id, { ...next });
           await this.opts.handlers.onRoomState(currentEp, state);
+        },
+        onPendingApproval: (info) => {
+          if (!isCurrent(client)) return;
+          const currentEp = this.endpoints.get(endpoint.id) ?? endpoint;
+          this.opts.handlers.onPendingApproval?.(currentEp, info);
+        },
+        onPendingJoinsUpdated: (count) => {
+          if (!isCurrent(client)) return;
+          const currentEp = this.endpoints.get(endpoint.id) ?? endpoint;
+          const prev = this.runtimes.get(endpoint.id) ?? baseRuntime;
+          const next: RoomEndpointRuntime = { ...prev, pendingJoinCount: count };
+          this.runtimes.set(endpoint.id, next);
+          this.opts.handlers.onRuntimeChange(endpoint.id, { ...next });
+          this.opts.handlers.onPendingJoinsUpdated?.(currentEp, count);
+        },
+        onJoinDecision: (status, reason) => {
+          if (!isCurrent(client)) return;
+          const currentEp = this.endpoints.get(endpoint.id) ?? endpoint;
+          this.opts.handlers.onJoinDecision?.(currentEp, status, reason);
         },
         onMessage: async (from, msgId, blocks, createdAt, queueId) => {
           if (!isCurrent(client)) return;

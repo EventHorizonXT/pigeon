@@ -242,7 +242,7 @@ fn generate_rust_phase3_fixture() -> Phase3Fixture {
 
     let uid_specs = [
         ("name_and_email", "Alice", "alice@example.com", "Alice", "alice@example.com"),
-        ("name_only", "Carol", "", "", ""),
+        ("name_only", "Carol", "", "Carol", ""),
         ("email_only", "", "only@example.com", "", "only@example.com"),
         ("cjk_with_comment", "张三 (Dev)", "zs@example.com", "张三", "zs@example.com"),
         ("empty_uid", "", "", "", ""),

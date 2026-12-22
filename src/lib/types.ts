@@ -182,7 +182,17 @@ export interface PersistedFileTransfer {
 
 export type RoomMode = "dm" | "group";
 export type RoomTransport = "ws" | "http";
-export type RoomStatus = "disconnected" | "connecting" | "online" | "error";
+export type RoomMemberRole = "owner" | "admin" | "member";
+export type RoomStatus = "disconnected" | "connecting" | "online" | "pending_approval" | "error";
+
+export interface PendingJoinSummary {
+  fingerprint: string;
+  displayName: string;
+  pqAnchor: string | null;
+  note: string;
+  requestedAt: number;
+  expiresAt: number;
+}
 
 export interface RoomLimitsInfo {
   maxBlocks: number;
@@ -198,6 +208,7 @@ export interface RoomHealthInfo {
   mode: RoomMode;
   roomName: string;
   requiresSecret: boolean;
+  joinApproval?: boolean;
   transports: RoomTransport[];
   limits?: RoomLimitsInfo;
   roomScope?: string;
@@ -210,6 +221,7 @@ export interface RoomMemberInfo {
   bundle: string | null;
   joinedAt: number;
   online: boolean;
+  role?: RoomMemberRole;
 }
 
 export interface RoomEndpoint {
@@ -227,6 +239,14 @@ export interface RoomEndpoint {
   expectedPeerFpr?: string | null;
   /** 最近一次已知的房间容量限制 */
   limits?: RoomLimitsInfo;
+  /** 群聊管理员审批待审令牌（严格受限，仅用于查询/撤回自身入群申请） */
+  pendingToken?: string | null;
+  /** 申请人提交的验证附言 */
+  pendingNote?: string | null;
+  /** 群聊入群审批状态：pending（待审批）| rejected（已拒绝）| expired（已过期或已失效） */
+  approvalStatus?: "pending" | "rejected" | "expired" | null;
+  /** 管理员拒绝理由（如有） */
+  approvalReason?: string | null;
   createdAt: number;
 }
 
@@ -239,6 +259,9 @@ export interface RoomEndpointRuntime {
   maxMembers: number;
   members: RoomMemberInfo[];
   onlineFprs: string[];
+  myRole?: RoomMemberRole;
+  pendingJoinCount?: number;
+  pendingJoins?: PendingJoinSummary[];
   limits?: RoomLimitsInfo;
   roomScope?: string | null;
   lastError: string | null;

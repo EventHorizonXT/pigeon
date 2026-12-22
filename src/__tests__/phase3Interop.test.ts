@@ -220,7 +220,7 @@ async function generateTsPhase3Fixture(): Promise<Phase3Fixture> {
     expectedEmail: string;
   }> = [
     { label: "name_and_email", uid: { name: "Alice", email: "alice@example.com" }, expectedName: "Alice", expectedEmail: "alice@example.com" },
-    { label: "name_only", uid: { name: "Carol", email: "" }, expectedName: "", expectedEmail: "" },
+    { label: "name_only", uid: { name: "Carol", email: "" }, expectedName: "Carol", expectedEmail: "" },
     { label: "email_only", uid: { name: "", email: "only@example.com" }, expectedName: "", expectedEmail: "only@example.com" },
     { label: "cjk_with_comment", uid: { name: "张三", comment: "Dev", email: "zs@example.com" }, expectedName: "张三", expectedEmail: "zs@example.com" },
     { label: "empty_uid", uid: { name: "", email: "" }, expectedName: "", expectedEmail: "" },

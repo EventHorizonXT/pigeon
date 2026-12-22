@@ -110,6 +110,44 @@ function strictB64ToU8(raw: string): Uint8Array {
   return out;
 }
 
+function isMockOpenPgpEmail(s: string): boolean {
+  const parts = s.split("@");
+  if (parts.length !== 2) return false;
+  const [local, domain] = parts;
+  return Boolean(local && domain && !/\s/.test(local) && !/\s/.test(domain));
+}
+
+function parseMockUserId(uid?: { userID?: string; name?: string; email?: string } | null): { name: string; email: string } {
+  const fallbackName = (uid?.name ?? "").trim();
+  const fallbackEmail = (uid?.email ?? "").trim();
+  if (fallbackName || fallbackEmail) {
+    return { name: fallbackName, email: fallbackEmail };
+  }
+  const raw = (uid?.userID ?? "").trim();
+  if (!raw) return { name: "", email: "" };
+  const lt = raw.indexOf("<");
+  const gt = raw.lastIndexOf(">");
+  if (lt >= 0 && gt > lt) {
+    const inside = raw.slice(lt + 1, gt);
+    if (isMockOpenPgpEmail(inside)) {
+      const before = raw.slice(0, lt).trim();
+      const lp = before.indexOf("(");
+      const rp = before.lastIndexOf(")");
+      const name = lp >= 0 && rp > lp ? before.slice(0, lp).trim() : before;
+      return { name, email: inside };
+    }
+  }
+  if (isMockOpenPgpEmail(raw)) return { name: "", email: raw };
+  if (raw.endsWith(")")) {
+    const lp = raw.indexOf("(");
+    if (lp >= 0) {
+      const before = raw.slice(0, lp).trim();
+      if (before) return { name: before, email: "" };
+    }
+  }
+  return { name: raw, email: "" };
+}
+
 function mockKeyIdHex(kid: unknown): string | null {
   if (!kid) return null;
   const bytes = (kid as { bytes?: unknown }).bytes;
@@ -1189,11 +1227,11 @@ export function createMockTauriDb(): {
         }
         const key = await openpgp.readKey({ armoredKey: armored });
         if (key.isPrivate()) throw new Error("检测到私钥，请仅提供公钥");
-        const uid = key.users.find((u) => u.userID)?.userID ?? { name: "", email: "" };
+        const uid = parseMockUserId(key.users.find((u) => u.userID)?.userID);
         return {
           fingerprint: key.getFingerprint().toLowerCase(),
-          name: uid.name ?? "",
-          email: uid.email ?? "",
+          name: uid.name,
+          email: uid.email,
           keyId: mockKeyIdHex(key.getKeyID()) ?? "",
         };
       }
@@ -1261,7 +1299,7 @@ export function createMockTauriDb(): {
               return { status: "corrupted", reason: err instanceof Error ? err.message : "私钥解密失败" };
             }
           }
-          const uid = key.users.find((u) => u.userID)?.userID ?? { name: "", email: "" };
+          const uid = parseMockUserId(key.users.find((u) => u.userID)?.userID);
           const handleToken = finishPendingIssuance(resv, armoredPrivateKey)!;
           return {
             status: "ok",
@@ -1269,8 +1307,8 @@ export function createMockTauriDb(): {
               publicKey: key.toPublic().armor(),
               privateKey: handleToken,
               fingerprint: key.getFingerprint().toLowerCase(),
-              name: uid.name ?? "",
-              email: uid.email ?? "",
+              name: uid.name,
+              email: uid.email,
               hasPassphrase,
             },
           };

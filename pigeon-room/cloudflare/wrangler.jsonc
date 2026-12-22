@@ -27,6 +27,10 @@
     "ROOM_NAME": "密鸽加密房间",
     // 可选：逗号分隔的 PGP 指纹白名单；留空则凭 ROOM_SECRET 加入
     "ALLOWED_FPRS": ""
+    // 可选（仅 group 模式）：设为 "true" 开启群聊管理员审批入群（推荐，防止转发邀请链接陌生人直入）
+    // "JOIN_APPROVAL": "true",
+    // 可选（仅 group 模式）：固定群主 PGP 指纹（逗号分隔）；留空则首位加入者自动成为群主
+    // "ADMIN_FPRS": "",
     // ROOM_SECRET 请勿写死在配置文件里！请运行：npx wrangler secret put ROOM_SECRET
   }
 }

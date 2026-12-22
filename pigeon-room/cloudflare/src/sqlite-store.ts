@@ -1,8 +1,14 @@
 // Cloudflare Durable Object SQLite 存储适配（实现 @pigeon/room-core 的 RoomStore）
 // 所有多步读写均在单次同步 JS 执行帧内完成，杜绝 await 间隙引发的并发竞态。
 import type {
+  ApprovePendingResult,
+  MemberJoinOrPendingParams,
+  MemberJoinOrPendingResult,
   MemberJoinResult,
+  MemberRole,
   MemberUpdateResult,
+  PendingDecisionRecord,
+  PendingJoinRecord,
   QueuedMessage,
   QueuePeekResult,
   QueuePushResult,
@@ -54,8 +60,31 @@ export function migrateRoomSchema(sql: SqlStorageLike): void {
         bundle TEXT,
         joined_at INTEGER NOT NULL,
         updated_at INTEGER NOT NULL,
-        gen INTEGER NOT NULL DEFAULT 1
+        gen INTEGER NOT NULL DEFAULT 1,
+        role TEXT NOT NULL DEFAULT 'member'
       );
+      CREATE TABLE IF NOT EXISTS pending_joins (
+        fingerprint TEXT PRIMARY KEY,
+        public_key TEXT NOT NULL,
+        bundle TEXT,
+        display_name TEXT NOT NULL DEFAULT '',
+        note TEXT NOT NULL DEFAULT '',
+        requested_at INTEGER NOT NULL,
+        expires_at INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS pending_decisions (
+        fingerprint TEXT PRIMARY KEY,
+        status TEXT NOT NULL,
+        reason TEXT NOT NULL DEFAULT '',
+        decided_at INTEGER NOT NULL,
+        expires_at INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS pending_sessions (
+        token_hash TEXT PRIMARY KEY,
+        fingerprint TEXT NOT NULL,
+        expires_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_pending_sessions_fpr ON pending_sessions(fingerprint);
       CREATE TABLE IF NOT EXISTS sessions (
         token_hash TEXT PRIMARY KEY,
         fingerprint TEXT NOT NULL,
@@ -80,7 +109,7 @@ export function migrateRoomSchema(sql: SqlStorageLike): void {
       CREATE INDEX IF NOT EXISTS idx_queue_exp ON queue(expires_at);
       CREATE UNIQUE INDEX IF NOT EXISTS idx_queue_dedup ON queue(to_fpr, from_fpr, msg_id);
     `);
-    sql.exec("INSERT INTO _sql_schema_migrations (id, applied_at) VALUES (3, ?)", Date.now());
+    sql.exec("INSERT INTO _sql_schema_migrations (id, applied_at) VALUES (4, ?)", Date.now());
   } else {
     if (currentVersion < 2) {
       sql.exec("ALTER TABLE members ADD COLUMN gen INTEGER NOT NULL DEFAULT 1");
@@ -92,7 +121,48 @@ export function migrateRoomSchema(sql: SqlStorageLike): void {
       sql.exec("UPDATE queue SET byte_size = LENGTH(CAST(blocks AS BLOB)) WHERE byte_size = 0");
       sql.exec("INSERT INTO _sql_schema_migrations (id, applied_at) VALUES (3, ?)", Date.now());
     }
+    if (currentVersion < 4) {
+      sql.exec("ALTER TABLE members ADD COLUMN role TEXT NOT NULL DEFAULT 'member'");
+      // 兼容存量 v3 群聊：若尚无任何 owner，自动提升最早加入的成员避免群聊无管理员
+      sql.exec(`
+        UPDATE members
+        SET role = 'owner'
+        WHERE fingerprint = (
+          SELECT fingerprint FROM members ORDER BY joined_at ASC LIMIT 1
+        )
+        AND NOT EXISTS (SELECT 1 FROM members WHERE role = 'owner')
+      `);
+      sql.exec(`
+        CREATE TABLE IF NOT EXISTS pending_joins (
+          fingerprint TEXT PRIMARY KEY,
+          public_key TEXT NOT NULL,
+          bundle TEXT,
+          display_name TEXT NOT NULL DEFAULT '',
+          note TEXT NOT NULL DEFAULT '',
+          requested_at INTEGER NOT NULL,
+          expires_at INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS pending_decisions (
+          fingerprint TEXT PRIMARY KEY,
+          status TEXT NOT NULL,
+          reason TEXT NOT NULL DEFAULT '',
+          decided_at INTEGER NOT NULL,
+          expires_at INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS pending_sessions (
+          token_hash TEXT PRIMARY KEY,
+          fingerprint TEXT NOT NULL,
+          expires_at INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_pending_sessions_fpr ON pending_sessions(fingerprint);
+      `);
+      sql.exec("INSERT INTO _sql_schema_migrations (id, applied_at) VALUES (4, ?)", Date.now());
+    }
   }
+}
+
+function normalizeRole(raw: string | null | undefined): MemberRole {
+  return raw === "owner" || raw === "admin" ? raw : "member";
 }
 
 export class DurableObjectSqliteStore implements RoomStore {
@@ -107,7 +177,8 @@ export class DurableObjectSqliteStore implements RoomStore {
         joined_at: number;
         updated_at: number;
         gen: number;
-      }>("SELECT fingerprint, public_key, bundle, joined_at, updated_at, gen FROM members WHERE fingerprint = ?", fpr)
+        role: string;
+      }>("SELECT fingerprint, public_key, bundle, joined_at, updated_at, gen, role FROM members WHERE fingerprint = ?", fpr)
       .toArray();
     if (rows.length === 0) return null;
     const r = rows[0];
@@ -118,7 +189,43 @@ export class DurableObjectSqliteStore implements RoomStore {
       joinedAt: Number(r.joined_at),
       updatedAt: Number(r.updated_at),
       gen: Number(r.gen ?? 1),
+      role: normalizeRole(r.role),
     };
+  }
+
+  private memberListSync(): StoredMember[] {
+    const rows = this.sql
+      .exec<{
+        fingerprint: string;
+        public_key: string;
+        bundle: string | null;
+        joined_at: number;
+        updated_at: number;
+        gen: number;
+        role: string;
+      }>("SELECT fingerprint, public_key, bundle, joined_at, updated_at, gen, role FROM members ORDER BY joined_at ASC")
+      .toArray();
+    return rows.map((r) => ({
+      fingerprint: r.fingerprint,
+      publicKey: r.public_key,
+      bundle: r.bundle ?? null,
+      joinedAt: Number(r.joined_at),
+      updatedAt: Number(r.updated_at),
+      gen: Number(r.gen ?? 1),
+      role: normalizeRole(r.role),
+    }));
+  }
+
+  private purgePendingExpiredSync(now: number): void {
+    this.sql.exec("DELETE FROM pending_joins WHERE expires_at < ?", now);
+    this.sql.exec("DELETE FROM pending_decisions WHERE expires_at < ?", now);
+    this.sql.exec("DELETE FROM pending_sessions WHERE expires_at < ?", now);
+  }
+
+  private clearPendingForFprSync(fpr: string): void {
+    this.sql.exec("DELETE FROM pending_joins WHERE fingerprint = ?", fpr);
+    this.sql.exec("DELETE FROM pending_decisions WHERE fingerprint = ?", fpr);
+    this.sql.exec("DELETE FROM pending_sessions WHERE fingerprint = ?", fpr);
   }
 
   async noncePut(nonce: string, expiresAt: number): Promise<void> {
@@ -139,39 +246,28 @@ export class DurableObjectSqliteStore implements RoomStore {
   }
 
   async memberList(): Promise<StoredMember[]> {
-    const rows = this.sql
-      .exec<{
-        fingerprint: string;
-        public_key: string;
-        bundle: string | null;
-        joined_at: number;
-        updated_at: number;
-        gen: number;
-      }>("SELECT fingerprint, public_key, bundle, joined_at, updated_at, gen FROM members ORDER BY joined_at ASC")
-      .toArray();
-    return rows.map((r) => ({
-      fingerprint: r.fingerprint,
-      publicKey: r.public_key,
-      bundle: r.bundle ?? null,
-      joinedAt: Number(r.joined_at),
-      updatedAt: Number(r.updated_at),
-      gen: Number(r.gen ?? 1),
-    }));
+    return this.memberListSync();
   }
 
-  async memberJoinAtomic(member: Omit<StoredMember, "gen">, maxMembers: number): Promise<MemberJoinResult> {
+  async memberJoinAtomic(
+    member: Omit<StoredMember, "gen" | "role"> & { role?: MemberRole },
+    maxMembers: number,
+  ): Promise<MemberJoinResult> {
     const existing = this.memberGetSync(member.fingerprint);
     if (existing) {
       const nextGen = existing.gen + 1;
       const nextBundle = member.bundle ?? existing.bundle;
+      const nextRole: MemberRole = member.role === "owner" ? "owner" : existing.role;
       this.sql.exec(
-        "UPDATE members SET public_key = ?, bundle = ?, updated_at = ?, gen = ? WHERE fingerprint = ?",
+        "UPDATE members SET public_key = ?, bundle = ?, updated_at = ?, gen = ?, role = ? WHERE fingerprint = ?",
         member.publicKey,
         nextBundle,
         member.updatedAt,
         nextGen,
+        nextRole,
         member.fingerprint,
       );
+      this.clearPendingForFprSync(member.fingerprint);
       return {
         status: "updated",
         member: {
@@ -180,6 +276,7 @@ export class DurableObjectSqliteStore implements RoomStore {
           bundle: nextBundle,
           updatedAt: member.updatedAt,
           gen: nextGen,
+          role: nextRole,
         },
       };
     }
@@ -187,15 +284,128 @@ export class DurableObjectSqliteStore implements RoomStore {
     if (Number(countRow?.cnt ?? 0) >= maxMembers) {
       return { status: "room_full" };
     }
+    const role: MemberRole = member.role ?? "member";
     this.sql.exec(
-      "INSERT INTO members (fingerprint, public_key, bundle, joined_at, updated_at, gen) VALUES (?, ?, ?, ?, ?, 1)",
+      "INSERT INTO members (fingerprint, public_key, bundle, joined_at, updated_at, gen, role) VALUES (?, ?, ?, ?, ?, 1, ?)",
       member.fingerprint,
       member.publicKey,
       member.bundle,
       member.joinedAt,
       member.updatedAt,
+      role,
     );
-    return { status: "inserted", member: { ...member, gen: 1 } };
+    this.clearPendingForFprSync(member.fingerprint);
+    return { status: "inserted", member: { ...member, gen: 1, role } };
+  }
+
+  async memberJoinOrPendingAtomic(params: MemberJoinOrPendingParams): Promise<MemberJoinOrPendingResult> {
+    const {
+      member,
+      mode,
+      maxMembers,
+      joinApproval,
+      isEnvOwner,
+      hasEnvAdmins,
+      pendingMeta,
+      maxPending,
+      pendingTokenHash,
+      now,
+    } = params;
+    // 单次同步帧执行：清理过期 -> 既有成员刷新 -> 容量校验 -> 首个群主/白名单直接准入或入队待审批
+    this.purgePendingExpiredSync(now);
+
+    const existing = this.memberGetSync(member.fingerprint);
+    if (existing) {
+      const nextGen = existing.gen + 1;
+      const nextBundle = member.bundle ?? existing.bundle;
+      const nextRole: MemberRole = isEnvOwner ? "owner" : existing.role;
+      this.sql.exec(
+        "UPDATE members SET public_key = ?, bundle = ?, updated_at = ?, gen = ?, role = ? WHERE fingerprint = ?",
+        member.publicKey,
+        nextBundle,
+        member.updatedAt,
+        nextGen,
+        nextRole,
+        member.fingerprint,
+      );
+      this.clearPendingForFprSync(member.fingerprint);
+      return {
+        status: "updated",
+        member: {
+          ...existing,
+          publicKey: member.publicKey,
+          bundle: nextBundle,
+          updatedAt: member.updatedAt,
+          gen: nextGen,
+          role: nextRole,
+        },
+      };
+    }
+
+    const memberCount = Number(this.sql.exec<{ cnt: number }>("SELECT COUNT(*) AS cnt FROM members").one()?.cnt ?? 0);
+    if (memberCount >= maxMembers) {
+      return { status: "room_full" };
+    }
+
+    const isFoundingOwner = mode === "group" && !hasEnvAdmins && memberCount === 0;
+    const directAdmit = !joinApproval || isEnvOwner || isFoundingOwner;
+    if (directAdmit) {
+      const role: MemberRole = mode === "group" && (isEnvOwner || isFoundingOwner) ? "owner" : "member";
+      this.sql.exec(
+        "INSERT INTO members (fingerprint, public_key, bundle, joined_at, updated_at, gen, role) VALUES (?, ?, ?, ?, ?, 1, ?)",
+        member.fingerprint,
+        member.publicKey,
+        member.bundle,
+        member.joinedAt,
+        member.updatedAt,
+        role,
+      );
+      this.clearPendingForFprSync(member.fingerprint);
+      return { status: "inserted", member: { ...member, gen: 1, role } };
+    }
+
+    const existingPending = this.sql
+      .exec<{ fingerprint: string }>("SELECT fingerprint FROM pending_joins WHERE fingerprint = ?", member.fingerprint)
+      .toArray();
+    if (existingPending.length === 0) {
+      const pendingCnt = Number(
+        this.sql.exec<{ cnt: number }>("SELECT COUNT(*) AS cnt FROM pending_joins WHERE expires_at >= ?", now).one()?.cnt ?? 0,
+      );
+      if (pendingCnt >= maxPending) {
+        return { status: "pending_full" };
+      }
+    }
+
+    this.sql.exec(
+      "INSERT OR REPLACE INTO pending_joins (fingerprint, public_key, bundle, display_name, note, requested_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+      member.fingerprint,
+      member.publicKey,
+      member.bundle,
+      pendingMeta.displayName,
+      pendingMeta.note,
+      pendingMeta.requestedAt,
+      pendingMeta.expiresAt,
+    );
+    this.sql.exec("DELETE FROM pending_decisions WHERE fingerprint = ?", member.fingerprint);
+    this.sql.exec("DELETE FROM pending_sessions WHERE fingerprint = ?", member.fingerprint);
+    this.sql.exec(
+      "INSERT OR REPLACE INTO pending_sessions (token_hash, fingerprint, expires_at) VALUES (?, ?, ?)",
+      pendingTokenHash,
+      member.fingerprint,
+      pendingMeta.expiresAt,
+    );
+    return {
+      status: "pending",
+      pending: {
+        fingerprint: member.fingerprint,
+        publicKey: member.publicKey,
+        bundle: member.bundle,
+        displayName: pendingMeta.displayName,
+        note: pendingMeta.note,
+        requestedAt: pendingMeta.requestedAt,
+        expiresAt: pendingMeta.expiresAt,
+      },
+    };
   }
 
   async memberUpdateIfExists(
@@ -231,11 +441,26 @@ export class DurableObjectSqliteStore implements RoomStore {
     };
   }
 
-  async memberDelete(fpr: string): Promise<void> {
+  async memberSetRole(fpr: string, role: MemberRole): Promise<MemberUpdateResult> {
+    const existing = this.memberGetSync(fpr);
+    if (!existing) return { status: "not_found" };
+    this.sql.exec("UPDATE members SET role = ? WHERE fingerprint = ?", role, fpr);
+    return { status: "updated", member: { ...existing, role } };
+  }
+
+  async memberDelete(fpr: string, opts?: { promoteSuccessor?: boolean }): Promise<void> {
     this.sql.exec("DELETE FROM members WHERE fingerprint = ?", fpr);
     this.sql.exec("DELETE FROM sessions WHERE fingerprint = ?", fpr);
     this.sql.exec("DELETE FROM presence WHERE fingerprint = ?", fpr);
     this.sql.exec("DELETE FROM queue WHERE to_fpr = ?", fpr);
+    this.clearPendingForFprSync(fpr);
+    if (opts?.promoteSuccessor) {
+      const remaining = this.memberListSync();
+      if (remaining.length > 0 && !remaining.some((m) => m.role === "owner")) {
+        const successor = remaining.find((m) => m.role === "admin") ?? remaining[0];
+        this.sql.exec("UPDATE members SET role = 'owner' WHERE fingerprint = ?", successor.fingerprint);
+      }
+    }
   }
 
   async sessionPutIfMember(tokenHash: string, fpr: string, expectedGen: number, now: number): Promise<boolean> {
@@ -255,6 +480,204 @@ export class DurableObjectSqliteStore implements RoomStore {
       .exec<{ fingerprint: string }>("SELECT fingerprint FROM sessions WHERE token_hash = ?", tokenHash)
       .toArray();
     return rows.length > 0 ? rows[0].fingerprint : null;
+  }
+
+  async pendingCount(now: number): Promise<number> {
+    this.purgePendingExpiredSync(now);
+    const row = this.sql
+      .exec<{ cnt: number }>("SELECT COUNT(*) AS cnt FROM pending_joins WHERE expires_at >= ?", now)
+      .one();
+    return Number(row?.cnt ?? 0);
+  }
+
+  async pendingList(now: number): Promise<PendingJoinRecord[]> {
+    this.purgePendingExpiredSync(now);
+    const rows = this.sql
+      .exec<{
+        fingerprint: string;
+        public_key: string;
+        bundle: string | null;
+        display_name: string;
+        note: string;
+        requested_at: number;
+        expires_at: number;
+      }>(
+        "SELECT fingerprint, public_key, bundle, display_name, note, requested_at, expires_at FROM pending_joins WHERE expires_at >= ? ORDER BY requested_at ASC",
+        now,
+      )
+      .toArray();
+    return rows.map((r) => ({
+      fingerprint: r.fingerprint,
+      publicKey: r.public_key,
+      bundle: r.bundle ?? null,
+      displayName: r.display_name ?? "",
+      note: r.note ?? "",
+      requestedAt: Number(r.requested_at),
+      expiresAt: Number(r.expires_at),
+    }));
+  }
+
+  async pendingGet(fpr: string, now: number): Promise<PendingJoinRecord | null> {
+    this.purgePendingExpiredSync(now);
+    const rows = this.sql
+      .exec<{
+        fingerprint: string;
+        public_key: string;
+        bundle: string | null;
+        display_name: string;
+        note: string;
+        requested_at: number;
+        expires_at: number;
+      }>(
+        "SELECT fingerprint, public_key, bundle, display_name, note, requested_at, expires_at FROM pending_joins WHERE fingerprint = ? AND expires_at >= ?",
+        fpr,
+        now,
+      )
+      .toArray();
+    if (rows.length === 0) return null;
+    const r = rows[0];
+    return {
+      fingerprint: r.fingerprint,
+      publicKey: r.public_key,
+      bundle: r.bundle ?? null,
+      displayName: r.display_name ?? "",
+      note: r.note ?? "",
+      requestedAt: Number(r.requested_at),
+      expiresAt: Number(r.expires_at),
+    };
+  }
+
+  async pendingTokenGetFpr(tokenHash: string, now: number): Promise<string | null> {
+    this.purgePendingExpiredSync(now);
+    const rows = this.sql
+      .exec<{ fingerprint: string }>(
+        "SELECT fingerprint FROM pending_sessions WHERE token_hash = ? AND expires_at >= ?",
+        tokenHash,
+        now,
+      )
+      .toArray();
+    return rows.length > 0 ? rows[0].fingerprint : null;
+  }
+
+  async pendingDecisionGet(fpr: string, now: number): Promise<PendingDecisionRecord | null> {
+    this.purgePendingExpiredSync(now);
+    const rows = this.sql
+      .exec<{
+        fingerprint: string;
+        status: string;
+        reason: string;
+        decided_at: number;
+        expires_at: number;
+      }>(
+        "SELECT fingerprint, status, reason, decided_at, expires_at FROM pending_decisions WHERE fingerprint = ? AND expires_at >= ?",
+        fpr,
+        now,
+      )
+      .toArray();
+    if (rows.length === 0) return null;
+    const r = rows[0];
+    return {
+      fingerprint: r.fingerprint,
+      status: r.status === "approved" ? "approved" : "rejected",
+      reason: r.reason ?? "",
+      decidedAt: Number(r.decided_at),
+      expiresAt: Number(r.expires_at),
+    };
+  }
+
+  async pendingApproveAtomic(params: {
+    targetFpr: string;
+    maxMembers: number;
+    now: number;
+    decisionExpiresAt: number;
+  }): Promise<ApprovePendingResult> {
+    this.purgePendingExpiredSync(params.now);
+    const rows = this.sql
+      .exec<{
+        fingerprint: string;
+        public_key: string;
+        bundle: string | null;
+      }>(
+        "SELECT fingerprint, public_key, bundle FROM pending_joins WHERE fingerprint = ? AND expires_at >= ?",
+        params.targetFpr,
+        params.now,
+      )
+      .toArray();
+    if (rows.length === 0) return { status: "not_found" };
+    const p = rows[0];
+    const existing = this.memberGetSync(params.targetFpr);
+    if (!existing) {
+      const cnt = Number(this.sql.exec<{ cnt: number }>("SELECT COUNT(*) AS cnt FROM members").one()?.cnt ?? 0);
+      if (cnt >= params.maxMembers) return { status: "room_full" };
+      this.sql.exec(
+        "INSERT INTO members (fingerprint, public_key, bundle, joined_at, updated_at, gen, role) VALUES (?, ?, ?, ?, ?, 1, 'member')",
+        p.fingerprint,
+        p.public_key,
+        p.bundle,
+        params.now,
+        params.now,
+      );
+    } else {
+      const nextGen = existing.gen + 1;
+      const nextBundle = p.bundle ?? existing.bundle;
+      this.sql.exec(
+        "UPDATE members SET public_key = ?, bundle = ?, updated_at = ?, gen = ? WHERE fingerprint = ?",
+        p.public_key,
+        nextBundle,
+        params.now,
+        nextGen,
+        params.targetFpr,
+      );
+    }
+    this.sql.exec("DELETE FROM pending_joins WHERE fingerprint = ?", params.targetFpr);
+    this.sql.exec(
+      "INSERT OR REPLACE INTO pending_decisions (fingerprint, status, reason, decided_at, expires_at) VALUES (?, 'approved', '', ?, ?)",
+      params.targetFpr,
+      params.now,
+      params.decisionExpiresAt,
+    );
+    this.sql.exec(
+      "UPDATE pending_sessions SET expires_at = ? WHERE fingerprint = ?",
+      params.decisionExpiresAt,
+      params.targetFpr,
+    );
+    const member = this.memberGetSync(params.targetFpr)!;
+    return { status: "approved", member };
+  }
+
+  async pendingRejectAtomic(params: {
+    targetFpr: string;
+    reason: string;
+    now: number;
+    decisionExpiresAt: number;
+  }): Promise<boolean> {
+    this.purgePendingExpiredSync(params.now);
+    const exists = this.sql
+      .exec<{ fingerprint: string }>("SELECT fingerprint FROM pending_joins WHERE fingerprint = ?", params.targetFpr)
+      .toArray();
+    if (exists.length === 0) return false;
+    this.sql.exec("DELETE FROM pending_joins WHERE fingerprint = ?", params.targetFpr);
+    this.sql.exec(
+      "INSERT OR REPLACE INTO pending_decisions (fingerprint, status, reason, decided_at, expires_at) VALUES (?, 'rejected', ?, ?, ?)",
+      params.targetFpr,
+      params.reason,
+      params.now,
+      params.decisionExpiresAt,
+    );
+    this.sql.exec(
+      "UPDATE pending_sessions SET expires_at = ? WHERE fingerprint = ?",
+      params.decisionExpiresAt,
+      params.targetFpr,
+    );
+    return true;
+  }
+
+  async pendingCancel(targetFpr: string): Promise<boolean> {
+    const exists = this.sql
+      .exec<{ fingerprint: string }>("SELECT fingerprint FROM pending_joins WHERE fingerprint = ?", targetFpr)
+      .toArray();
+    this.clearPendingForFprSync(targetFpr);
+    return exists.length > 0;
   }
 
   async presenceTouch(fpr: string, expiresAt: number): Promise<void> {
@@ -548,6 +971,7 @@ export class DurableObjectSqliteStore implements RoomStore {
     this.sql.exec("DELETE FROM nonces WHERE expires_at < ?", now);
     this.sql.exec("DELETE FROM presence WHERE expires_at < ?", now);
     this.sql.exec("DELETE FROM queue WHERE expires_at < ?", now);
+    this.purgePendingExpiredSync(now);
   }
 
   /** 是否仍有带 TTL 的未过期记录（用于 alarm 自动续期清理） */
@@ -557,7 +981,13 @@ export class DurableObjectSqliteStore implements RoomStore {
     const n = this.sql.exec<{ cnt: number }>("SELECT COUNT(*) AS cnt FROM nonces").one();
     if (Number(n?.cnt ?? 0) > 0) return true;
     const p = this.sql.exec<{ cnt: number }>("SELECT COUNT(*) AS cnt FROM presence").one();
-    return Number(p?.cnt ?? 0) > 0;
+    if (Number(p?.cnt ?? 0) > 0) return true;
+    const pj = this.sql.exec<{ cnt: number }>("SELECT COUNT(*) AS cnt FROM pending_joins").one();
+    if (Number(pj?.cnt ?? 0) > 0) return true;
+    const pd = this.sql.exec<{ cnt: number }>("SELECT COUNT(*) AS cnt FROM pending_decisions").one();
+    if (Number(pd?.cnt ?? 0) > 0) return true;
+    const ps = this.sql.exec<{ cnt: number }>("SELECT COUNT(*) AS cnt FROM pending_sessions").one();
+    return Number(ps?.cnt ?? 0) > 0;
   }
 }
 

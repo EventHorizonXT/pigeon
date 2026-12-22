@@ -9,8 +9,8 @@ import {
 } from "../lib/fileTransfer";
 import { tauri } from "../lib/db";
 import { revokeTrackedPreviewUrl, type AttachmentVerifyExpectation } from "../lib/platform";
-import { CopyButton, Icon, Modal } from "./common";
-import { BACK_PRIORITY } from "../lib/backNavigation";
+import { Avatar, CopyButton, Icon } from "./common";
+import ImageLightbox from "./ImageLightbox";
 
 function CiphertextPanel({ blocks, quickCopy }: { blocks: string[]; quickCopy: boolean }) {
   const [open, setOpen] = useState(false);
@@ -252,23 +252,15 @@ function AttachmentCard({
       {att.caption && <p className="attachment-caption" dir="auto">{att.caption}</p>}
 
       {lightboxOpen && previewUrl && (
-        <Modal title={att.name} width={780} backPriority={BACK_PRIORITY.LIGHTBOX} onClose={() => setLightboxOpen(false)}>
-          <div className="flex flex-col items-center gap-4">
-            <img src={previewUrl} alt={att.name} className="attachment-lightbox-img" />
-            <div className="flex w-full flex-wrap items-center justify-between gap-2 text-xs text-muted">
-              <span>{formatFileSize(att.size)} · SHA-256 {att.sha256.slice(0, 16)}…</span>
-              <button
-                type="button"
-                className="button primary"
-                disabled={saving}
-                onClick={() => void handleSave()}
-              >
-                <Icon name="download" size={15} />
-                {saving ? "保存中…" : "保存图片"}
-              </button>
-            </div>
-          </div>
-        </Modal>
+        <ImageLightbox
+          src={previewUrl}
+          name={att.name}
+          size={att.size}
+          sha256={att.sha256}
+          saving={saving}
+          onSave={handleSave}
+          onClose={() => setLightboxOpen(false)}
+        />
       )}
     </div>
   );
@@ -283,10 +275,55 @@ const delivery: Record<Message["status"], { label: string; title: string; icon: 
   local: { label: "已加密，未发送", title: "请复制密文发给对方", icon: "lock" },
 };
 
+function VerifiedShieldBadge() {
+  const [open, setOpen] = useState(false);
+  const wrapRef = useRef<HTMLSpanElement>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    const onOutside = (event: PointerEvent) => {
+      if (wrapRef.current && !wrapRef.current.contains(event.target as Node)) {
+        setOpen(false);
+      }
+    };
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setOpen(false);
+    };
+    document.addEventListener("pointerdown", onOutside);
+    window.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("pointerdown", onOutside);
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [open]);
+
+  return (
+    <span className="verified-shield-wrap" ref={wrapRef}>
+      <button
+        type="button"
+        className="verified-shield-btn"
+        title="已验证签名"
+        aria-label="已验证签名"
+        aria-expanded={open}
+        onClick={(event) => {
+          event.stopPropagation();
+          setOpen((prev) => !prev);
+        }}
+      >
+        <Icon name="verified" size={14} />
+      </button>
+      <span className="verified-tooltip" role="tooltip" data-open={open}>
+        已验证签名
+      </span>
+    </span>
+  );
+}
+
 export default function MessageBubble({ message, sender }: { message: Message; sender?: string | null }) {
-  const { retryMessage, toast, fileTransfers, cancelFileTransfer, saveAttachmentFile, loadAttachmentPreviewUrl } = useStore();
+  const { retryMessage, toast, fileTransfers, cancelFileTransfer, saveAttachmentFile, loadAttachmentPreviewUrl, identity } = useStore();
   const [retrying, setRetrying] = useState(false);
   const outgoing = message.direction === "out";
+  const displaySender = (sender?.trim() || (outgoing ? identity?.name?.trim() || "我" : "对方"));
   const att = parseAttachmentMessage(message.body);
   // P1-10: 有隔离 storageId 时严格按 storageId 索引传输状态，杜绝不同发送者/会话复用同一 fileId 串扰
   const transfer = att ? (att.storageId ? fileTransfers?.[att.storageId] : fileTransfers?.[att.fileId]) : undefined;
@@ -330,47 +367,52 @@ export default function MessageBubble({ message, sender }: { message: Message; s
 
   return (
     <article className="message" data-direction={message.direction}>
-      {sender && <h3 className="mb-1 text-[13px] font-medium text-body">{sender}</h3>}
-      {att ? (
-        <AttachmentCard
-          att={att}
-          transfer={transfer}
-          onCancel={cancelFileTransfer}
-          onSaveFile={saveAttachmentFile}
-          onLoadPreview={loadAttachmentPreviewUrl}
-          toast={toast}
-        />
-      ) : (
-        <p className="letter" dir="auto">{message.body}</p>
-      )}
-      <div className="message-meta">
-        <time dateTime={new Date(message.createdAt).toISOString()}>{formatTime(message.createdAt)}</time>
-        {outgoing ? (
-          <>
-            <span className={status.tone} title={status.title}>
-              <Icon name={status.icon} size={13} />
-              {status.label}
-            </span>
-            {canRetry && (
-              <button
-                type="button"
-                className="quiet-action ml-1 px-1.5 py-0 text-xs text-clay"
-                disabled={retrying}
-                onClick={doRetry}
-              >
-                {retrying ? "重试中…" : "重试"}
-              </button>
+      <div className="message-row">
+        <Avatar name={displaySender} size={32} />
+        <div className="message-body">
+          <div className="message-sender">{displaySender}</div>
+          {att ? (
+            <AttachmentCard
+              att={att}
+              transfer={transfer}
+              onCancel={cancelFileTransfer}
+              onSaveFile={saveAttachmentFile}
+              onLoadPreview={loadAttachmentPreviewUrl}
+              toast={toast}
+            />
+          ) : (
+            <p className="letter" dir="auto">{message.body}</p>
+          )}
+          <div className="message-meta">
+            <time dateTime={new Date(message.createdAt).toISOString()}>{formatTime(message.createdAt)}</time>
+            {outgoing ? (
+              <>
+                <span className={status.tone} title={status.title}>
+                  <Icon name={status.icon} size={13} />
+                  {status.label}
+                </span>
+                {canRetry && (
+                  <button
+                    type="button"
+                    className="quiet-action ml-1 px-1.5 py-0 text-xs text-clay"
+                    disabled={retrying}
+                    onClick={doRetry}
+                  >
+                    {retrying ? "重试中…" : "重试"}
+                  </button>
+                )}
+              </>
+            ) : message.signatureOk ? (
+              <VerifiedShieldBadge />
+            ) : (
+              <span className="text-clay" title="无法验证发送者签名"><Icon name="alert" size={14} />未验签</span>
             )}
-          </>
-        ) : message.signatureOk ? (
-          <span className="trust-stamp" title="签名验证通过"><Icon name="verified" size={14} />已验签</span>
-        ) : (
-          <span className="text-clay" title="无法验证发送者签名"><Icon name="alert" size={14} />未验签</span>
-        )}
+          </div>
+          {!att && outgoing && message.blocks.length > 0 && (
+            <CiphertextPanel blocks={message.blocks} quickCopy={message.status === "local" || canRetry} />
+          )}
+        </div>
       </div>
-      {!att && outgoing && message.blocks.length > 0 && (
-        <CiphertextPanel blocks={message.blocks} quickCopy={message.status === "local" || canRetry} />
-      )}
     </article>
   );
 }

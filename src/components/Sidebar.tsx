@@ -45,14 +45,27 @@ export default function Sidebar({ onAddContact, onCreateRoom, onServerSettings, 
 
   const conversations: Conversation[] = [];
   for (const endpoint of roomEndpoints) {
-    if (endpoint.mode !== "dm" || contacts.some((contact) => contact.id === endpoint.contactId)) continue;
+    const isPendingGroup =
+      endpoint.mode === "group" &&
+      (endpoint.approvalStatus === "pending" ||
+        endpoint.approvalStatus === "rejected" ||
+        endpoint.approvalStatus === "expired");
+    const isWaitingDm =
+      endpoint.mode === "dm" && !contacts.some((contact) => contact.id === endpoint.contactId);
+    if (!isWaitingDm && !isPendingGroup) continue;
     const status = roomRuntimes[endpoint.id]?.status ?? "disconnected";
     conversations.push({
       title: endpoint.name,
       target: { type: "room", endpointId: endpoint.id },
       active: view?.type === "room" && view.endpointId === endpoint.id,
       createdAt: endpoint.createdAt,
-      preview: roomRuntimes[endpoint.id]?.lastError ?? (status === "online" ? "等待另一位成员加入" : "双人私聊"),
+      preview: isPendingGroup
+        ? endpoint.approvalStatus === "rejected"
+          ? "入群申请已被拒绝"
+          : endpoint.approvalStatus === "expired"
+            ? "入群申请已过期，请重新申请"
+            : "等待管理员审批入群"
+        : roomRuntimes[endpoint.id]?.lastError ?? (status === "online" ? "等待另一位成员加入" : "双人私聊"),
       endpoint,
     });
   }
@@ -159,6 +172,12 @@ export default function Sidebar({ onAddContact, onCreateRoom, onServerSettings, 
           const status = endpoint ? runtime?.status ?? "disconnected" : relay ? relayStatus : "disconnected";
           const label = transport === "ws" ? "CF 实时" : transport === "http" ? "Vercel 同步" : relay ? "经典中继" : "离线密文";
           const group = target.type === "group";
+          const myRole =
+            group && runtime
+              ? runtime.myRole ?? runtime.members.find((m) => m.fingerprint === identity?.fingerprint)?.role
+              : undefined;
+          const pendingCount =
+            group && (myRole === "owner" || myRole === "admin") ? (runtime?.pendingJoinCount ?? 0) : 0;
           const key = group ? target.groupId : target.type === "chat" ? target.contactId : target.endpointId;
           return (
             <button
@@ -181,6 +200,7 @@ export default function Sidebar({ onAddContact, onCreateRoom, onServerSettings, 
                 <span className="channel" data-transport={transport} title={endpoint?.name}>
                   <span className="dot" data-status={status} />{label}
                   {endpoint && status !== "online" && <span> · {roomStatusLabel[status]}</span>}
+                  {pendingCount > 0 && <span className="pending-badge">{pendingCount} 条待审批</span>}
                 </span>
               </span>
             </button>

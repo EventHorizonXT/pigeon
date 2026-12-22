@@ -146,14 +146,17 @@ export default function ChatView({ contact, group, preferredEndpointId, input, s
     return groups;
   }, [list]);
 
-  function senderName(m: Message): string | null {
-    if (!group || m.direction === "out") return null;
-    if (m.senderFpr) {
-      const c = contacts.find((x) => x.fingerprint === m.senderFpr);
-      if (c) return c.name;
-      return `联系人 ${m.senderFpr.slice(0, 8)}`;
+  function senderName(m: Message): string {
+    if (m.direction === "out") return identity?.name?.trim() || "我";
+    if (group) {
+      if (m.senderFpr) {
+        const c = contacts.find((x) => x.fingerprint === m.senderFpr);
+        if (c) return c.name;
+        return `联系人 ${m.senderFpr.slice(0, 8)}`;
+      }
+      return "成员";
     }
-    return null;
+    return contact?.name ?? "对方";
   }
 
   async function doSend() {
@@ -297,6 +300,12 @@ export default function ChatView({ contact, group, preferredEndpointId, input, s
     ? waitingForPeer && onNetwork ? "等待其他成员加入…" : "当前无法发送消息"
     : group ? "为所有群成员加密消息…" : "写一条加密消息…";
   const showWarnings = endpoint && !roomOnline;
+  const myRoomRole =
+    group && endpoint
+      ? runtime?.myRole ?? runtime?.members.find((m) => m.fingerprint === identity?.fingerprint)?.role
+      : undefined;
+  const isRoomAdmin = myRoomRole === "owner" || myRoomRole === "admin";
+  const pendingJoinCount = isRoomAdmin ? (runtime?.pendingJoinCount ?? 0) : 0;
 
   return (
     <div
@@ -344,6 +353,14 @@ export default function ChatView({ contact, group, preferredEndpointId, input, s
       </header>
 
       <div className="chat-notices" aria-live="polite">
+        {pendingJoinCount > 0 && (
+          <div className="approval-bar">
+            <span>有 {pendingJoinCount} 条入群申请待审批</span>
+            <button type="button" className="quiet-action text-clay" onClick={() => setShowDetail(true)}>
+              查看审批
+            </button>
+          </div>
+        )}
         {identity?.revokedAt && <p className="notice danger">本身份已吊销，无法发送消息。</p>}
         {security?.revoked && <p className="notice danger">联系人已被吊销（{security.revoked.reason}），无法发送消息。</p>}
         {contact && !contact.publicKey && <p className="notice">请先添加对方的公钥，再加密发送消息。</p>}

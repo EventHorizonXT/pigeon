@@ -7,13 +7,35 @@ import { sha256 } from "./pq";
 import { normalizeRoomHttpUrl, toRoomWsUrl } from "./roomInvite";
 import type { RelayIdentitySource, WebSocketLike } from "./relay";
 import type {
+  PendingJoinSummary,
   RoomHealthInfo,
   RoomLimitsInfo,
   RoomMemberInfo,
+  RoomMemberRole,
   RoomMode,
   RoomStatus,
   RoomTransport,
 } from "./types";
+
+export interface RoomPendingApprovalEvent {
+  status: "pending_approval";
+  pendingToken: string;
+  fingerprint: string;
+  roomName: string;
+  requestedAt: number;
+  expiresAt: number;
+  note: string;
+}
+
+export interface RoomJoinStatusInfo {
+  status: "pending" | "approved" | "rejected" | "expired";
+  fingerprint: string;
+  roomName: string;
+  requestedAt?: number;
+  expiresAt?: number;
+  decidedAt?: number;
+  reason?: string;
+}
 
 export interface RoomStateEvent {
   mode: RoomMode;
@@ -21,6 +43,7 @@ export interface RoomStateEvent {
   maxMembers: number;
   members: RoomMemberInfo[];
   online: string[];
+  pendingJoinCount?: number;
 }
 
 export interface RoomSendFailureRecipient {
@@ -41,6 +64,9 @@ export interface RoomClientHandlers {
     },
   ) => void;
   onRoomState?: (state: RoomStateEvent) => void | Promise<void>;
+  onPendingApproval?: (info: RoomPendingApprovalEvent) => void;
+  onPendingJoinsUpdated?: (count: number) => void;
+  onJoinDecision?: (status: "approved" | "rejected", reason?: string) => void;
   onMessage?: (
     from: string,
     msgId: string,
@@ -72,6 +98,12 @@ export interface RoomClientOptions {
   allowInsecure?: boolean;
   /** P1-17: 锁定该端点预期房间模式（dm/group），服务端模式不符时立即 fail-closed */
   expectedMode?: RoomMode;
+  /** 可选：群聊入群验证附言 */
+  joinNote?: string;
+  /** 可选：群聊是否已知启用管理员审批 */
+  joinApproval?: boolean;
+  /** 可选：优先走签名 /auth（审批通过后免口令换取正式会话令牌） */
+  preferAuth?: boolean;
   pollIntervalMs?: number;
   backgroundPollIntervalMs?: number;
   requestTimeoutMs?: number;
@@ -85,6 +117,7 @@ interface RawMember {
   bundle?: string | null;
   joined_at?: number;
   online?: boolean;
+  role?: RoomMemberRole;
 }
 
 interface RawRoom {
@@ -104,7 +137,7 @@ interface RawWireMessage {
   byte_size?: number;
 }
 
-function mapRoomState(rawRoom: RawRoom, online: string[]): RoomStateEvent {
+function mapRoomState(rawRoom: RawRoom, online: string[], pendingJoinCount?: number): RoomStateEvent {
   // P1-17: 严格校验 mode 字段，绝不把非法或未知模式静默降级为 group
   if (rawRoom.mode !== "dm" && rawRoom.mode !== "group") {
     throw Object.assign(new Error(`房间快照包含无效的模式字段: ${String((rawRoom as { mode?: unknown }).mode)}`), {
@@ -122,8 +155,10 @@ function mapRoomState(rawRoom: RawRoom, online: string[]): RoomStateEvent {
       bundle: m.bundle ?? null,
       joinedAt: m.joined_at ?? Date.now(),
       online: m.online ?? onlineSet.has(m.fingerprint),
+      ...(m.role === "owner" || m.role === "admin" || m.role === "member" ? { role: m.role } : {}),
     })),
     online,
+    ...(typeof pendingJoinCount === "number" ? { pendingJoinCount } : {}),
   };
 }
 
@@ -190,6 +225,7 @@ const FATAL_CODES = new Set([
   "bad_secret",
   "not_allowed",
   "room_full",
+  "kicked",
   "bad_config",
   "storage_not_configured",
   "mode_mismatch",
@@ -256,6 +292,7 @@ export async function probeRoomEndpoint(
       mode: data.mode,
       roomName: typeof data.room_name === "string" && data.room_name ? data.room_name : "密鸽加密房间",
       requiresSecret: Boolean(data.requires_secret),
+      ...(data.join_approval === true ? { joinApproval: true } : {}),
       transports: transports.length > 0 ? transports : ["http"],
       limits: parseLimits(data.limits),
       roomScope: typeof data.room_scope === "string" && data.room_scope ? data.room_scope : originScope,
@@ -275,6 +312,285 @@ export async function probeRoomEndpoint(
   }
 }
 
+async function roomApiPost<T>(
+  urlInput: string,
+  path: string,
+  body: unknown,
+  token: string | undefined,
+  fetchImpl: typeof fetch = defaultFetch,
+  opts?: { allowInsecure?: boolean; signal?: AbortSignal; timeoutMs?: number },
+): Promise<T> {
+  const allowInsecure = opts?.allowInsecure ?? false;
+  const base = normalizeRoomHttpUrl(urlInput, { allowInsecure });
+  const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+  const onExternalAbort = () => controller?.abort();
+  if (opts?.signal) {
+    if (opts.signal.aborted) {
+      throw Object.assign(new Error("请求已取消"), { code: "aborted" });
+    }
+    opts.signal.addEventListener("abort", onExternalAbort, { once: true });
+  }
+  const timer = controller ? setTimeout(() => controller.abort(), opts?.timeoutMs ?? 12_000) : null;
+  try {
+    const res = await fetchImpl(`${base}${path}`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "application/json",
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      },
+      body: JSON.stringify(body),
+      signal: controller?.signal,
+    });
+    const text = await res.text();
+    if (!res.ok) {
+      let code = `http_${res.status}`;
+      let message = `请求失败 (${res.status})`;
+      try {
+        const parsed = JSON.parse(text) as { error?: { code?: string; message?: string } };
+        if (typeof parsed?.error?.code === "string") code = parsed.error.code;
+        if (typeof parsed?.error?.message === "string") message = parsed.error.message;
+      } catch {
+        // 保留 HTTP 状态码
+      }
+      throw Object.assign(new Error(message), { code, status: res.status });
+    }
+    return parseJsonResponseStrict(res, text) as T;
+  } catch (e) {
+    if (opts?.signal?.aborted) {
+      throw Object.assign(new Error("请求已取消"), { code: "aborted" });
+    }
+    if (e instanceof Error && e.name === "AbortError") {
+      throw Object.assign(new Error("连接房间节点超时，请检查地址或网络"), { code: "timeout" });
+    }
+    throw e instanceof Error ? e : new Error(String(e));
+  } finally {
+    if (timer) clearTimeout(timer);
+    opts?.signal?.removeEventListener("abort", onExternalAbort);
+  }
+}
+
+function parsePendingApprovalPayload(raw: Record<string, unknown>, fallbackName: string): RoomPendingApprovalEvent {
+  return {
+    status: "pending_approval",
+    pendingToken: String(raw.pending_token ?? ""),
+    fingerprint: String(raw.fingerprint ?? ""),
+    roomName: typeof raw.room_name === "string" && raw.room_name ? raw.room_name : fallbackName,
+    requestedAt: Number(raw.requested_at ?? Date.now()),
+    expiresAt: Number(raw.expires_at ?? Date.now()),
+    note: typeof raw.note === "string" ? raw.note : "",
+  };
+}
+
+/** 显式提交一次签名的 HTTP 入群请求（用于审批制群聊：区分 200 直接入群 vs 202 待审批） */
+export async function submitSignedRoomJoin(
+  urlInput: string,
+  params: {
+    identity: RelayIdentitySource;
+    secret?: string;
+    note?: string;
+    roomScope?: string;
+    fallbackRoomName?: string;
+    fetchImpl?: typeof fetch;
+    allowInsecure?: boolean;
+    signal?: AbortSignal;
+  },
+): Promise<{ kind: "joined"; token: string; fingerprint: string; pendingJoinCount?: number } | { kind: "pending"; pending: RoomPendingApprovalEvent }> {
+  const fetchImpl = params.fetchImpl ?? defaultFetch;
+  const allowInsecure = params.allowInsecure ?? false;
+  const base = normalizeRoomHttpUrl(urlInput, { allowInsecure });
+  const scope = (params.roomScope || new URL(base).origin).toLowerCase();
+  const fpr = params.identity.getFingerprint();
+  const pub = params.identity.getPgpPublicKey();
+  if (!fpr || !pub || !params.identity.canSign()) {
+    throw new Error("请先解锁私钥，才能加入加密房间");
+  }
+  const ch = await roomApiPost<{ nonce: string }>(base, "/api/challenge", {}, undefined, fetchImpl, {
+    allowInsecure,
+    signal: params.signal,
+  });
+  const bundle = params.identity.getBundle();
+  const payload = buildAuthV2Payload({
+    kind: "pigeon-room-join",
+    scope,
+    fpr,
+    nonce: ch.nonce,
+    bundle,
+  });
+  const sig = await signDetachedB64(payload);
+  const res = await roomApiPost<Record<string, unknown>>(
+    base,
+    "/api/join",
+    {
+      fingerprint: fpr,
+      public_key: pub,
+      bundle,
+      sig_b64: sig,
+      nonce: ch.nonce,
+      secret: params.secret?.trim() || undefined,
+      note: params.note?.trim() || undefined,
+      auth_v: 2,
+      room_scope: scope,
+    },
+    undefined,
+    fetchImpl,
+    { allowInsecure, signal: params.signal },
+  );
+  if (res.status === "pending_approval") {
+    return {
+      kind: "pending",
+      pending: parsePendingApprovalPayload(res, params.fallbackRoomName ?? "加密群聊"),
+    };
+  }
+  return {
+    kind: "joined",
+    token: String(res.token ?? ""),
+    fingerprint: String(res.fingerprint ?? fpr),
+    ...(typeof res.pending_join_count === "number" ? { pendingJoinCount: res.pending_join_count } : {}),
+  };
+}
+
+export async function checkRoomJoinStatus(
+  urlInput: string,
+  pendingToken: string,
+  fetchImpl: typeof fetch = defaultFetch,
+  opts?: { allowInsecure?: boolean; signal?: AbortSignal },
+): Promise<RoomJoinStatusInfo> {
+  const res = await roomApiPost<Record<string, unknown>>(urlInput, "/api/join-status", {}, pendingToken, fetchImpl, opts);
+  const rawStatus = String(res.status ?? "expired");
+  const status: RoomJoinStatusInfo["status"] =
+    rawStatus === "pending" || rawStatus === "approved" || rawStatus === "rejected" ? rawStatus : "expired";
+  return {
+    status,
+    fingerprint: String(res.fingerprint ?? ""),
+    roomName: String(res.room_name ?? ""),
+    ...(typeof res.requested_at === "number" ? { requestedAt: res.requested_at } : {}),
+    ...(typeof res.expires_at === "number" ? { expiresAt: res.expires_at } : {}),
+    ...(typeof res.decided_at === "number" ? { decidedAt: res.decided_at } : {}),
+    ...(typeof res.reason === "string" && res.reason ? { reason: res.reason } : {}),
+  };
+}
+
+export async function cancelRoomJoin(
+  urlInput: string,
+  pendingToken: string,
+  fetchImpl: typeof fetch = defaultFetch,
+  opts?: { allowInsecure?: boolean; signal?: AbortSignal },
+): Promise<{ cancelled: true; fingerprint: string }> {
+  return roomApiPost<{ cancelled: true; fingerprint: string }>(
+    urlInput,
+    "/api/join-cancel",
+    {},
+    pendingToken,
+    fetchImpl,
+    opts,
+  );
+}
+
+export async function listPendingJoins(
+  urlInput: string,
+  memberToken: string,
+  fetchImpl: typeof fetch = defaultFetch,
+  opts?: { allowInsecure?: boolean; signal?: AbortSignal },
+): Promise<{ pending: PendingJoinSummary[]; total: number }> {
+  const res = await roomApiPost<{
+    pending?: Array<{
+      fingerprint: string;
+      display_name?: string;
+      pq_anchor?: string | null;
+      note?: string;
+      requested_at?: number;
+      expires_at?: number;
+    }>;
+    total?: number;
+  }>(urlInput, "/api/admin/pending", {}, memberToken, fetchImpl, opts);
+  const items: PendingJoinSummary[] = (res.pending ?? []).map((p) => ({
+    fingerprint: String(p.fingerprint ?? ""),
+    displayName: typeof p.display_name === "string" && p.display_name ? p.display_name : `成员 ${String(p.fingerprint ?? "").slice(0, 8)}`,
+    pqAnchor: typeof p.pq_anchor === "string" ? p.pq_anchor : null,
+    note: typeof p.note === "string" ? p.note : "",
+    requestedAt: Number(p.requested_at ?? 0),
+    expiresAt: Number(p.expires_at ?? 0),
+  }));
+  return { pending: items, total: Number(res.total ?? items.length) };
+}
+
+export async function approvePendingJoin(
+  urlInput: string,
+  memberToken: string,
+  targetFpr: string,
+  fetchImpl: typeof fetch = defaultFetch,
+  opts?: { allowInsecure?: boolean; signal?: AbortSignal },
+): Promise<{ approved: true; fingerprint: string; pendingJoinCount: number; roomMemberCount: number }> {
+  const res = await roomApiPost<{
+    approved: true;
+    fingerprint: string;
+    pending_join_count: number;
+    room_member_count: number;
+  }>(urlInput, "/api/admin/approve", { fingerprint: targetFpr }, memberToken, fetchImpl, opts);
+  return {
+    approved: true,
+    fingerprint: res.fingerprint,
+    pendingJoinCount: Number(res.pending_join_count ?? 0),
+    roomMemberCount: Number(res.room_member_count ?? 0),
+  };
+}
+
+export async function rejectPendingJoin(
+  urlInput: string,
+  memberToken: string,
+  targetFpr: string,
+  reason?: string,
+  fetchImpl: typeof fetch = defaultFetch,
+  opts?: { allowInsecure?: boolean; signal?: AbortSignal },
+): Promise<{ rejected: true; fingerprint: string; pendingJoinCount: number }> {
+  const res = await roomApiPost<{
+    rejected: true;
+    fingerprint: string;
+    pending_join_count: number;
+  }>(urlInput, "/api/admin/reject", { fingerprint: targetFpr, reason }, memberToken, fetchImpl, opts);
+  return {
+    rejected: true,
+    fingerprint: res.fingerprint,
+    pendingJoinCount: Number(res.pending_join_count ?? 0),
+  };
+}
+
+export async function kickRoomMember(
+  urlInput: string,
+  memberToken: string,
+  targetFpr: string,
+  fetchImpl: typeof fetch = defaultFetch,
+  opts?: { allowInsecure?: boolean; signal?: AbortSignal },
+): Promise<{ kicked: true; fingerprint: string }> {
+  return roomApiPost<{ kicked: true; fingerprint: string }>(
+    urlInput,
+    "/api/admin/kick",
+    { fingerprint: targetFpr },
+    memberToken,
+    fetchImpl,
+    opts,
+  );
+}
+
+export async function setRoomMemberRole(
+  urlInput: string,
+  memberToken: string,
+  targetFpr: string,
+  role: "admin" | "member",
+  fetchImpl: typeof fetch = defaultFetch,
+  opts?: { allowInsecure?: boolean; signal?: AbortSignal },
+): Promise<{ updated: true; fingerprint: string; role: "admin" | "member" }> {
+  return roomApiPost<{ updated: true; fingerprint: string; role: "admin" | "member" }>(
+    urlInput,
+    "/api/admin/role",
+    { fingerprint: targetFpr, role },
+    memberToken,
+    fetchImpl,
+    opts,
+  );
+}
+
 export class RoomClient {
   readonly baseUrl: string;
   private secret: string;
@@ -291,6 +607,8 @@ export class RoomClient {
   private readonly wsPongTimeoutMs: number;
   private readonly allowInsecure: boolean;
   private readonly expectedMode?: RoomMode;
+  private joinNote: string;
+  private joinApproval = false;
 
   status: RoomStatus = "disconnected";
   transport: RoomTransport;
@@ -351,6 +669,9 @@ export class RoomClient {
     // P1-06: 禁止根据 fetchImpl / socketFactory 注入隐式放行明文 http/ws
     this.allowInsecure = opts.allowInsecure ?? false;
     this.expectedMode = opts.expectedMode;
+    this.joinNote = opts.joinNote?.trim() ?? "";
+    this.joinApproval = opts.joinApproval === true;
+    if (opts.preferAuth) this.everOnline = true;
     this.baseUrl = normalizeRoomHttpUrl(opts.url, { allowInsecure: this.allowInsecure });
     this.secret = opts.secret?.trim() ?? "";
     this.transport = opts.preferredTransport ?? "http";
@@ -437,6 +758,7 @@ export class RoomClient {
       if (!this.assertModeMatches(health.mode)) return;
       this.mode = health.mode;
       this.roomName = health.roomName;
+      if (health.joinApproval === true) this.joinApproval = true;
       this.supportedTransports = health.transports;
       if (health.limits) this.limits = health.limits;
       if (health.roomScope) this.roomScope = health.roomScope;
@@ -612,12 +934,13 @@ export class RoomClient {
     online: string[],
     membersOmitted?: boolean,
     onlineOmitted?: boolean,
+    pendingJoinCount?: number,
   ): RoomStateEvent {
     const effectiveOnline = onlineOmitted && online.length === 0 ? this.lastOnlineCache : online;
     if (!onlineOmitted) {
       this.lastOnlineCache = effectiveOnline;
     }
-    const mapped = mapRoomState(rawRoom, effectiveOnline);
+    const mapped = mapRoomState(rawRoom, effectiveOnline, pendingJoinCount);
     if (membersOmitted && mapped.members.length === 0 && this.lastMembersCache.length > 0) {
       const onlineSet = new Set(effectiveOnline);
       return {
@@ -784,9 +1107,33 @@ export class RoomClient {
           this.mode = frame.mode;
         }
         if (typeof frame.room_scope === "string" && frame.room_scope) this.roomScope = frame.room_scope;
+        if (frame.join_approval === true) this.joinApproval = true;
         const parsedLimits = parseLimits(frame.limits);
         if (parsedLimits) this.limits = parsedLimits;
         this.tryWsAuth(gen);
+        break;
+      }
+      case "join_pending": {
+        this.clearWsPhaseTimers();
+        this.fatalStopped = true;
+        this.stopTimers();
+        const info = parsePendingApprovalPayload(frame, this.roomName || "加密群聊");
+        this.updateStatus("pending_approval", null);
+        this.handlers.onPendingApproval?.(info);
+        break;
+      }
+      case "pending_joins_updated": {
+        const cnt = Number(frame.pending_join_count ?? 0);
+        if (Number.isFinite(cnt) && cnt >= 0) {
+          this.handlers.onPendingJoinsUpdated?.(cnt);
+        }
+        break;
+      }
+      case "join_decision": {
+        const st = frame.status === "approved" || frame.status === "rejected" ? frame.status : null;
+        if (st) {
+          this.handlers.onJoinDecision?.(st, typeof frame.reason === "string" ? frame.reason : undefined);
+        }
         break;
       }
       case "join_ok":
@@ -968,6 +1315,10 @@ export class RoomClient {
         }
         if (code === "unknown_member") {
           this.setToken("");
+          if (this.mode === "group" && this.joinApproval && this.everOnline) {
+            this.failFatal("kicked", "你已不再是该群聊成员（可能已被管理员移出）");
+            return;
+          }
           if (this.wsAuthRetries < 3 && this.nonce) {
             this.wsAuthRetries += 1;
             void this.sendWsJoin(gen);
@@ -1005,6 +1356,8 @@ export class RoomClient {
     const onlineOmitted = frame.online_omitted === true;
     const membersHasMore = frame.members_has_more === true;
     const nextCursor = typeof frame.members_next_cursor === "number" ? frame.members_next_cursor : null;
+    const pendingJoinCount =
+      typeof frame.pending_join_count === "number" ? frame.pending_join_count : undefined;
 
     if (membersHasMore && nextCursor !== null && this.ws && this.status === "online") {
       if (!onlineOmitted) {
@@ -1036,10 +1389,15 @@ export class RoomClient {
       }));
       this.wsMemberAcc = null;
       this.lastMembersCache = fullMembers;
-      finalState = { ...mapped, members: fullMembers, online: effectiveOnline };
+      finalState = {
+        ...mapped,
+        members: fullMembers,
+        online: effectiveOnline,
+        ...(pendingJoinCount !== undefined ? { pendingJoinCount } : {}),
+      };
     } else {
       this.wsMemberAcc = null;
-      finalState = this.normalizeRoomState(rawRoom, online, membersOmitted, onlineOmitted);
+      finalState = this.normalizeRoomState(rawRoom, online, membersOmitted, onlineOmitted, pendingJoinCount);
     }
 
     void this.enqueueDelivery(gen, () => this.handlers.onRoomState?.(finalState));
@@ -1125,6 +1483,7 @@ export class RoomClient {
           bundle,
           sig_b64: sig,
           secret: this.secret || undefined,
+          note: this.joinNote || undefined,
           auth_v: 2,
           room_scope: this.roomScope,
         }),
@@ -1281,6 +1640,10 @@ export class RoomClient {
           }
           return;
         }
+        if (this.mode === "group" && this.joinApproval && this.everOnline) {
+          this.failFatal("kicked", "你已不再是该群聊成员（可能已被管理员移出）");
+          return;
+        }
         // unknown_member → 走下方 join
       }
     }
@@ -1298,24 +1661,41 @@ export class RoomClient {
       });
       const sig = await signDetachedB64(payload);
       if (this.isStale(gen)) return;
-      const joined = await this.httpPost<{
-        token: string;
-        room: RawRoom;
-        online: string[];
-        messages?: RawWireMessage[];
-        has_more?: boolean;
-      }>("/api/join", {
+      const joined = await this.httpPost<Record<string, unknown>>("/api/join", {
         fingerprint: fpr,
         public_key: pub,
         bundle,
         sig_b64: sig,
         nonce: ch.nonce,
         secret: this.secret || undefined,
+        note: this.joinNote || undefined,
         auth_v: 2,
         room_scope: this.roomScope,
       });
       if (this.isStale(gen)) return;
-      await this.finishHttpLogin(gen, joined);
+      if (joined.status === "pending_approval") {
+        this.fatalStopped = true;
+        this.stopTimers();
+        const info = parsePendingApprovalPayload(joined, this.roomName || "加密群聊");
+        this.updateStatus("pending_approval", null);
+        this.handlers.onPendingApproval?.(info);
+        return;
+      }
+      await this.finishHttpLogin(
+        gen,
+        joined as {
+          token: string;
+          room: RawRoom;
+          online: string[];
+          messages?: RawWireMessage[];
+          has_more?: boolean;
+          pending_join_count?: number;
+          members_omitted?: boolean;
+          online_omitted?: boolean;
+          members_has_more?: boolean;
+          members_next_cursor?: number | null;
+        },
+      );
     } catch (e) {
       if (this.isStale(gen)) return;
       const code = (e as { code?: string }).code ?? "network";
@@ -1337,6 +1717,7 @@ export class RoomClient {
       online: string[];
       messages?: RawWireMessage[];
       has_more?: boolean;
+      pending_join_count?: number;
       members_omitted?: boolean;
       online_omitted?: boolean;
       members_has_more?: boolean;
@@ -1365,12 +1746,15 @@ export class RoomClient {
       online: string[];
       messages?: RawWireMessage[];
       has_more?: boolean;
+      pending_join_count?: number;
       members_omitted?: boolean;
       online_omitted?: boolean;
       members_has_more?: boolean;
       members_next_cursor?: number | null;
     },
   ): Promise<boolean> {
+    const pendingJoinCount =
+      typeof res.pending_join_count === "number" ? res.pending_join_count : undefined;
     let firstState: RoomStateEvent;
     try {
       firstState = this.normalizeRoomState(
@@ -1378,6 +1762,7 @@ export class RoomClient {
         res.online ?? [],
         res.members_omitted === true,
         res.online_omitted === true,
+        pendingJoinCount,
       );
     } catch (e) {
       this.failFatal("invalid_response", e instanceof Error ? e.message : String(e));
@@ -1445,6 +1830,7 @@ export class RoomClient {
         ...latestRoom,
         members: finalMembers,
         online: latestOnline,
+        ...(pendingJoinCount !== undefined ? { pendingJoinCount } : {}),
       };
       await this.enqueueDelivery(gen, () => this.handlers.onRoomState?.(combinedState));
       for (const m of allMsgs) {
@@ -1493,10 +1879,11 @@ export class RoomClient {
     msgs: RawWireMessage[],
     membersOmitted?: boolean,
     onlineOmitted?: boolean,
+    pendingJoinCount?: number,
   ): Promise<boolean> {
     let roomState: RoomStateEvent;
     try {
-      roomState = this.normalizeRoomState(rawRoom, online, membersOmitted, onlineOmitted);
+      roomState = this.normalizeRoomState(rawRoom, online, membersOmitted, onlineOmitted, pendingJoinCount);
     } catch (e) {
       this.failFatal("invalid_response", e instanceof Error ? e.message : String(e));
       return false;
@@ -1530,6 +1917,7 @@ export class RoomClient {
         online: string[];
         messages: RawWireMessage[];
         has_more?: boolean;
+        pending_join_count?: number;
         members_omitted?: boolean;
         online_omitted?: boolean;
       }>("/api/sync", { omit_members: this.lastMembersCache.length > 0 }, token);
@@ -1541,6 +1929,7 @@ export class RoomClient {
         synced.messages ?? [],
         synced.members_omitted === true,
         synced.online_omitted === true,
+        typeof synced.pending_join_count === "number" ? synced.pending_join_count : undefined,
       );
       if (!ok || !synced.has_more || !synced.messages?.length) break;
     }
@@ -1557,6 +1946,7 @@ export class RoomClient {
         online: string[];
         messages: RawWireMessage[];
         has_more?: boolean;
+        pending_join_count?: number;
         members_omitted?: boolean;
         online_omitted?: boolean;
         members_has_more?: boolean;

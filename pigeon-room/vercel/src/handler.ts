@@ -3,6 +3,7 @@ import {
   MemoryRoomStore,
   RoomEngine,
   RoomError,
+  isPendingJoinResponse,
   parseRoomConfig,
   type RoomEnvVars,
   type RoomStore,
@@ -208,12 +209,52 @@ export function createVercelRoomHandler(opts: { env?: VercelRoomEnv; store?: Roo
           sig_b64: string;
           nonce: string;
           secret?: string | null;
+          note?: string | null;
+          display_name?: string | null;
           auth_v?: 1 | 2;
           room_scope?: string;
           members_cursor?: number;
           omit_members?: boolean;
         }>(request, maxBodyBytes);
-        return jsonResponse(await engine.join(body, { peekQueue: true, expectedScope: effectiveScope }));
+        const res = await engine.join(body, { peekQueue: true, expectedScope: effectiveScope });
+        return jsonResponse(res, isPendingJoinResponse(res) ? 202 : 200);
+      }
+
+      if (route === "join-status") {
+        return jsonResponse(await engine.getJoinStatus(extractBearerToken(request)));
+      }
+
+      if (route === "join-cancel") {
+        return jsonResponse(await engine.cancelJoin(extractBearerToken(request)));
+      }
+
+      if (route === "admin/pending") {
+        const fpr = await engine.authenticateToken(extractBearerToken(request));
+        return jsonResponse(await engine.listPendingJoins(fpr));
+      }
+
+      if (route === "admin/approve") {
+        const fpr = await engine.authenticateToken(extractBearerToken(request));
+        const body = await readJsonBody<{ fingerprint?: string }>(request, maxBodyBytes);
+        return jsonResponse(await engine.approveJoin(fpr, String(body.fingerprint ?? "")));
+      }
+
+      if (route === "admin/reject") {
+        const fpr = await engine.authenticateToken(extractBearerToken(request));
+        const body = await readJsonBody<{ fingerprint?: string; reason?: string }>(request, maxBodyBytes);
+        return jsonResponse(await engine.rejectJoin(fpr, String(body.fingerprint ?? ""), body.reason));
+      }
+
+      if (route === "admin/kick") {
+        const fpr = await engine.authenticateToken(extractBearerToken(request));
+        const body = await readJsonBody<{ fingerprint?: string }>(request, maxBodyBytes);
+        return jsonResponse(await engine.kickMember(fpr, String(body.fingerprint ?? "")));
+      }
+
+      if (route === "admin/role") {
+        const fpr = await engine.authenticateToken(extractBearerToken(request));
+        const body = await readJsonBody<{ fingerprint?: string; role?: string }>(request, maxBodyBytes);
+        return jsonResponse(await engine.setMemberRole(fpr, String(body.fingerprint ?? ""), String(body.role ?? "")));
       }
 
       if (route === "auth") {

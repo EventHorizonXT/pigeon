@@ -135,6 +135,7 @@ describe("Cloudflare DurableObjectSqliteStore + RoomEngine", () => {
       nonce: c1.nonce,
       secret: "cf-secret-42",
     });
+    if ("status" in j1) throw new Error("expected member join result");
 
     const c2 = await engine.issueChallenge();
     const j2 = await engine.join({
@@ -145,6 +146,7 @@ describe("Cloudflare DurableObjectSqliteStore + RoomEngine", () => {
       nonce: c2.nonce,
       secret: "cf-secret-42",
     });
+    if ("status" in j2) throw new Error("expected member join result");
 
     // 第 3 人加入应返回 room_full
     const c3 = await engine.issueChallenge();

@@ -16,7 +16,9 @@ export function buildCloudflareDeployUrl(): string {
 }
 
 /** 官方 Vercel 一键部署链接（克隆独立的 pigeon-room/vercel 子目录并预填所需环境变量清单；受限模式自动附带 ALLOWED_FPRS，P1-22） */
-export function buildVercelDeployUrl(opts: { projectName?: string; restricted?: boolean } = {}): string {
+export function buildVercelDeployUrl(
+  opts: { projectName?: string; restricted?: boolean; joinApproval?: boolean; adminFprs?: boolean } = {},
+): string {
   const project =
     (opts.projectName ?? "pigeon-room")
       .toLowerCase()
@@ -27,6 +29,8 @@ export function buildVercelDeployUrl(opts: { projectName?: string; restricted?: 
     "ROOM_MODE",
     "ROOM_NAME",
     "ROOM_SECRET",
+    ...(opts.joinApproval ? ["JOIN_APPROVAL"] : []),
+    ...(opts.adminFprs ? ["ADMIN_FPRS"] : []),
     ...(opts.restricted ? ["ALLOWED_FPRS"] : []),
     "UPSTASH_REDIS_REST_URL",
     "UPSTASH_REDIS_REST_TOKEN",
@@ -160,6 +164,8 @@ export interface DeployConfigInput {
   roomName: string;
   secret: string;
   allowedFprs?: string[];
+  joinApproval?: boolean;
+  adminFprs?: string[];
   workerName?: string;
 }
 
@@ -172,6 +178,7 @@ export interface EnvPair {
 
 export function buildRoomEnvPairs(input: DeployConfigInput): EnvPair[] {
   const fprs = (input.allowedFprs ?? []).map((f) => f.trim().toLowerCase()).filter(Boolean);
+  const admins = (input.adminFprs ?? []).map((f) => f.trim().toLowerCase()).filter(Boolean);
   const pairs: EnvPair[] = [
     {
       key: "ROOM_MODE",
@@ -192,6 +199,20 @@ export function buildRoomEnvPairs(input: DeployConfigInput): EnvPair[] {
       note: "首次加入口令（建议作为加密 Secret 保存）",
     });
   }
+  if (input.mode === "group" && input.joinApproval) {
+    pairs.push({
+      key: "JOIN_APPROVAL",
+      value: "true",
+      note: "开启群聊管理员审批入群（防止转发邀请链接陌生人直入）",
+    });
+  }
+  if (input.mode === "group" && admins.length > 0) {
+    pairs.push({
+      key: "ADMIN_FPRS",
+      value: admins.join(","),
+      note: "可选固定群主 PGP 指纹（留空则首位加入者自动成为群主）",
+    });
+  }
   if (fprs.length > 0) {
     pairs.push({
       key: "ALLOWED_FPRS",
@@ -206,11 +227,17 @@ export function buildCloudflareCommands(input: DeployConfigInput): string {
   const workerName = (input.workerName?.trim() || sanitizeWorkerName(input.roomName, input.mode)).replace(/[^a-z0-9-]/gi, "-");
   const roomName = (input.roomName.trim() || (input.mode === "dm" ? "密鸽私聊" : "密鸽群聊")).replace(/"/g, '\\"');
   const allowed = (input.allowedFprs ?? []).map((f) => f.trim().toLowerCase()).filter(Boolean).join(",");
+  const admins = (input.adminFprs ?? []).map((f) => f.trim().toLowerCase()).filter(Boolean).join(",");
+  const extraVars = [
+    input.mode === "group" && input.joinApproval ? " --var JOIN_APPROVAL:true" : "",
+    input.mode === "group" && admins ? ` --var ADMIN_FPRS:${admins}` : "",
+    allowed ? ` --var ALLOWED_FPRS:${allowed}` : "",
+  ].join("");
 
   const lines = [
     "cd pigeon-room/cloudflare",
     "npm install",
-    `npx wrangler deploy --name ${workerName} --var ROOM_MODE:${input.mode} --var "ROOM_NAME:${roomName}"${allowed ? ` --var ALLOWED_FPRS:${allowed}` : ""}`,
+    `npx wrangler deploy --name ${workerName} --var ROOM_MODE:${input.mode} --var "ROOM_NAME:${roomName}"${extraVars}`,
   ];
   if (input.secret.trim()) {
     lines.push(

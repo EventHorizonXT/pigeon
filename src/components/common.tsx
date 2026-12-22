@@ -15,6 +15,7 @@ const paths: Record<string, React.ReactNode> = {
   terminal: <><rect x="2" y="4" width="20" height="16" rx="3" /><path d="m6 9 3 3-3 3m6 0h5" /></>,
   arrowLeft: <path d="M20 12H4m7-7-7 7 7 7" />,
   refresh: <path d="M20 10a8 8 0 0 0-14-4L3 9m0-6v6h6m-5 5a8 8 0 0 0 14 4l3-3m0 6v-6h-6" />,
+  rotateCw: <><path d="M21 12a9 9 0 1 1-3-6.7L21 8" /><path d="M21 3v5h-5" /></>,
   users: <><circle cx="9" cy="8" r="3.5" /><path d="M2 20v-1a5 5 0 0 1 5-5h4a5 5 0 0 1 5 5v1m0-15a3.5 3.5 0 0 1 0 6.5m2 3a5 5 0 0 1 4 5.5" /></>,
   more: <path d="M5 12h.1m6.9 0h.1m6.9 0h.1" strokeWidth="3.3" />,
   verified: <path d="M12 2 20 6v6c0 5-3.5 8.5-8 10-4.5-1.5-8-5-8-10V6zM8.5 12l2.5 2.5 4.5-5" />,
@@ -174,6 +175,7 @@ export const roomStatusLabel = {
   online: "已连接",
   connecting: "连接中",
   disconnected: "未连接",
+  pending_approval: "待审批",
   error: "连接失败",
 };
 

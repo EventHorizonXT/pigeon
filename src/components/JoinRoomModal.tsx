@@ -5,7 +5,7 @@ import type { RoomHealthInfo } from "../lib/types";
 import { Field, Icon, Modal, transportLabel } from "./common";
 
 interface JoinRoomProps {
-  initial?: Partial<ParsedRoomInvite>;
+  initial?: Partial<ParsedRoomInvite> & { note?: string };
   onClose: () => void;
 }
 
@@ -14,6 +14,7 @@ export default function JoinRoomModal({ initial = {}, onClose }: JoinRoomProps) 
   const [address, setAddress] = useState(initial.url ?? "");
   const [secret, setSecret] = useState(initial.secret ?? "");
   const [alias, setAlias] = useState(initial.name ?? "");
+  const [note, setNote] = useState(initial.note ?? "");
   const [expectedPeerFpr, setExpectedPeerFpr] = useState(initial.peer ?? "");
   const [inviteUrl, setInviteUrl] = useState(initial.url ?? "");
   const [preview, setPreview] = useState<RoomHealthInfo>();
@@ -66,20 +67,29 @@ export default function JoinRoomModal({ initial = {}, onClose }: JoinRoomProps) 
       if (action === "probe") {
         setPreview(await probeRoom(url));
       } else {
-        await joinRoomEndpoint({ url, secret, alias, expectedPeerFpr: parsedInvite.peer || expectedPeerFpr || undefined });
+        await joinRoomEndpoint({
+          url,
+          secret,
+          alias,
+          expectedPeerFpr: parsedInvite.peer || expectedPeerFpr || undefined,
+          note: note.trim() || undefined,
+        });
         onClose();
       }
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
-      setError(/fetch|network|load failed|unexpected token/i.test(message)
-        ? "无法访问密鸽房间，请检查节点地址和网络后重试。"
-        : message);
+      setError(
+        /fetch|network|load failed|unexpected token/i.test(message)
+          ? "无法访问密鸽房间，请检查节点地址和网络后重试。"
+          : message,
+      );
     } finally {
       setBusy(null);
     }
   }
 
   const transport = preview?.transports.includes("ws") ? "ws" : "http";
+  const showNote = !preview || preview.mode === "group";
   return (
     <Modal title="加入加密房间" onClose={onClose} dismissible={busy !== "join"} width={500}>
       <form className="flex flex-col gap-4" onSubmit={(event) => { event.preventDefault(); void connect("join"); }}>
@@ -108,9 +118,27 @@ export default function JoinRoomModal({ initial = {}, onClose }: JoinRoomProps) 
             onChange={(event) => { setSecret(event.target.value); setError(""); }}
           />
         </Field>
+        {showNote && (
+          <Field
+            label="入群验证附言（可选，最多 120 字）"
+            hint={preview?.joinApproval ? "该群聊已开启审批，附言将展示给群管理员用于核验身份。" : "若群聊开启了管理员审批，可填写你是谁以便快速通过。"}
+          >
+            <input
+              className="input"
+              maxLength={120}
+              placeholder="例如：我是张三，项目组成员"
+              value={note}
+              readOnly={!!busy}
+              onChange={(event) => setNote(event.target.value)}
+            />
+          </Field>
+        )}
         {preview && (
           <div className="room-preview" role="status">
-            <strong>{preview.roomName}</strong>
+            <div className="flex flex-wrap items-center gap-2">
+              <strong>{preview.roomName}</strong>
+              {preview.joinApproval && <span className="role-badge role-owner">需管理员审批</span>}
+            </div>
             <p>{preview.mode === "dm" ? "私聊，限 2 人" : "群聊"} · {preview.requiresSecret ? "需要口令" : "免口令"}</p>
             <span className="channel" data-transport={transport}>
               <Icon name="globe" size={15} />{transportLabel(transport)}（{transport === "ws" ? "WS 实时" : "HTTP 同步"}）
@@ -124,7 +152,7 @@ export default function JoinRoomModal({ initial = {}, onClose }: JoinRoomProps) 
             <Icon name="globe" size={16} />{busy === "probe" ? "探测中…" : "探测房间"}
           </button>
           <button className="button primary" disabled={!address.trim() || !!busy || (preview?.requiresSecret && !secret.trim())}>
-            <Icon name="key" size={16} />{busy === "join" ? "正在验证…" : "验证并加入"}
+            <Icon name="key" size={16} />{busy === "join" ? "正在验证…" : preview?.joinApproval ? "提交入群申请" : "验证并加入"}
           </button>
         </div>
       </form>

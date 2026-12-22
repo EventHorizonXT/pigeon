@@ -432,7 +432,9 @@ fn is_openpgp_email(s: &str) -> bool {
         && !domain.chars().any(crate::bundle::is_ecmascript_whitespace)
 }
 
-/// Exact parity with `openpgp.js` v6 `UserIDPacket.prototype.read` (`name` and `email` extraction).
+/// Parse OpenPGP User ID (`name`, `email`).
+/// Keeps `openpgp.js` v6 semantics for `Name (Comment) <email>` and bare `user@example.com`,
+/// while also preserving no-email nicknames (e.g. `"小明"`, `"Alice (phone)"`) instead of returning empty strings.
 fn parse_user_id(raw: &str) -> (String, String) {
     match (raw.find('<'), raw.rfind('>')) {
         (Some(lt), Some(gt)) if gt > lt => {
@@ -449,14 +451,24 @@ fn parse_user_id(raw: &str) -> (String, String) {
                 return (name, email);
             }
         }
-        _ => {
-            let trimmed = trim_ecmascript_whitespace(raw);
-            if is_openpgp_email(trimmed) {
-                return (String::new(), trimmed.to_string());
+        _ => {}
+    }
+    let trimmed = trim_ecmascript_whitespace(raw);
+    if trimmed.is_empty() {
+        return (String::new(), String::new());
+    }
+    if is_openpgp_email(trimmed) {
+        return (String::new(), trimmed.to_string());
+    }
+    if trimmed.ends_with(')') {
+        if let Some(lp) = trimmed.find('(') {
+            let before = trim_ecmascript_whitespace(&trimmed[..lp]);
+            if !before.is_empty() {
+                return (before.to_string(), String::new());
             }
         }
     }
-    (String::new(), String::new())
+    (trimmed.to_string(), String::new())
 }
 
 fn extract_first_user_id(users: &[SignedUser]) -> (String, String) {
@@ -4894,5 +4906,29 @@ mod tests {
                 assert!(err_pub.contains("标签 0"), "unexpected error: {err_pub}");
             }
         }
+    }
+
+    #[test]
+    fn parse_user_id_preserves_no_email_nicknames_and_strips_optional_comment() {
+        assert_eq!(parse_user_id("test"), ("test".to_string(), String::new()));
+        assert_eq!(parse_user_id("小明"), ("小明".to_string(), String::new()));
+        assert_eq!(
+            parse_user_id("Alice (phone)"),
+            ("Alice".to_string(), String::new())
+        );
+        assert_eq!(
+            parse_user_id("Bob (手机)"),
+            ("Bob".to_string(), String::new())
+        );
+        assert_eq!(parse_user_id("(dev)"), ("(dev)".to_string(), String::new()));
+        assert_eq!(
+            parse_user_id("only@example.com"),
+            (String::new(), "only@example.com".to_string())
+        );
+        assert_eq!(
+            parse_user_id("张三 (Dev) <zs@example.com>"),
+            ("张三".to_string(), "zs@example.com".to_string())
+        );
+        assert_eq!(parse_user_id("   "), (String::new(), String::new()));
     }
 }

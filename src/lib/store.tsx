@@ -17,6 +17,7 @@ import {
   type PersistedFileTransfer,
   type ReplacementContactInput,
   type ReplacementMessageInput,
+  type PendingJoinSummary,
   type RoomEndpoint,
   type RoomEndpointRuntime,
   type RoomHealthInfo,
@@ -126,7 +127,19 @@ import {
 } from "./km";
 import { RelayClient, type RelayStatus, type WebSocketLike } from "./relay";
 import { EndpointManager } from "./endpointManager";
-import { probeRoomEndpoint, type RoomStateEvent } from "./roomClient";
+import {
+  approvePendingJoin,
+  cancelRoomJoin,
+  checkRoomJoinStatus,
+  kickRoomMember,
+  listPendingJoins,
+  probeRoomEndpoint,
+  rejectPendingJoin,
+  setRoomMemberRole,
+  submitSignedRoomJoin,
+  type RoomPendingApprovalEvent,
+  type RoomStateEvent,
+} from "./roomClient";
 import { normalizeRoomHttpUrl, stableGroupIdForRoomUrl } from "./roomInvite";
 
 export interface Toast {
@@ -278,7 +291,24 @@ interface StoreValue {
   roomEndpoints: RoomEndpoint[];
   roomRuntimes: Record<string, RoomEndpointRuntime>;
   probeRoom: (url: string) => Promise<RoomHealthInfo>;
-  joinRoomEndpoint: (opts: { url: string; secret?: string; alias?: string; expectedPeerFpr?: string }) => Promise<RoomEndpoint>;
+  joinRoomEndpoint: (opts: {
+    url: string;
+    secret?: string;
+    alias?: string;
+    expectedPeerFpr?: string;
+    note?: string;
+  }) => Promise<RoomEndpoint>;
+  updateRoomEndpoint: (
+    endpointId: string,
+    patch: { url: string; secret: string; name?: string; note?: string },
+  ) => Promise<RoomEndpoint>;
+  checkRoomApprovalStatus: (endpointId: string) => Promise<"pending" | "approved" | "rejected" | "expired">;
+  cancelPendingRoomJoin: (endpointId: string) => Promise<void>;
+  fetchPendingJoins: (endpointId: string) => Promise<PendingJoinSummary[]>;
+  approveRoomJoin: (endpointId: string, targetFpr: string) => Promise<void>;
+  rejectRoomJoin: (endpointId: string, targetFpr: string, reason?: string) => Promise<void>;
+  kickRoomMemberAction: (endpointId: string, targetFpr: string) => Promise<void>;
+  setRoomMemberRoleAction: (endpointId: string, targetFpr: string, role: "admin" | "member") => Promise<void>;
   removeRoomEndpoint: (endpointId: string, opts?: boolean | RemoveRoomOptions) => Promise<void>;
   reconnectRoomEndpoint: (endpointId: string) => void;
   endpointForContact: (contactId: number, preferredEndpointId?: string) => RoomEndpoint | undefined;
@@ -3932,6 +3962,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
     await tauri.settingsSet("roomEndpoints", enc);
   }, []);
 
+  const handlePendingApprovalRef = useRef<(ep: RoomEndpoint, info: RoomPendingApprovalEvent) => void>(() => {});
   const handleRoomStateRef = useRef<(ep: RoomEndpoint, state: RoomStateEvent) => Promise<void>>(async () => {});
   const handleRoomMessageRef = useRef<
     (ep: RoomEndpoint, from: string, msgId: string, blocks: string[], createdAt: number, queueId?: string) => Promise<void>
@@ -3974,6 +4005,9 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
           },
           onRoomState: async (ep, state) => {
             await handleRoomStateRef.current(ep, state);
+          },
+          onPendingApproval: (ep, info) => {
+            handlePendingApprovalRef.current(ep, info);
           },
           onMessage: async (ep, from, msgId, blocks, createdAt, queueId) => {
             await handleRoomMessageRef.current(ep, from, msgId, blocks, createdAt, queueId);
@@ -4038,8 +4072,38 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
     [allowInsecureRoomUrls, roomFetch],
   );
 
+  handlePendingApprovalRef.current = (ep: RoomEndpoint, info: RoomPendingApprovalEvent) => {
+    const startEpoch = sessionEpochRef.current;
+    if (!identityRef.current || !pgp.isUnlocked()) return;
+    const latest = roomEndpointsRef.current.find((e) => e.id === ep.id);
+    if (!latest) return;
+    const updated: RoomEndpoint = {
+      ...latest,
+      approvalStatus: "pending",
+      approvalReason: null,
+      pendingToken: info.pendingToken,
+      pendingNote: info.note || latest.pendingNote || null,
+    };
+    const nextList = roomEndpointsRef.current.map((e) => (e.id === updated.id ? updated : e));
+    endpointManagerRef.current?.disconnect(updated.id);
+    void persistRoomEndpoints(nextList)
+      .then(() => {
+        if (sessionEpochRef.current !== startEpoch || !identityRef.current || !pgp.isUnlocked()) return;
+        getEndpointManager().connect(updated);
+        setView({ type: "room", endpointId: updated.id });
+        toast(`已向「${updated.name}」提交入群申请，等待管理员审批`, "info");
+      })
+      .catch(() => {});
+  };
+
   const joinRoomEndpoint = useCallback(
-    async (opts: { url: string; secret?: string; alias?: string; expectedPeerFpr?: string }): Promise<RoomEndpoint> => {
+    async (opts: {
+      url: string;
+      secret?: string;
+      alias?: string;
+      expectedPeerFpr?: string;
+      note?: string;
+    }): Promise<RoomEndpoint> => {
       const startEpoch = sessionEpochRef.current;
       if (demoMode) throw new Error("演示模式已隔离真实网络，请关闭 ?demo=1 后创建独立身份");
       if (!identityRef.current) throw new Error("请先创建或导入身份");
@@ -4057,7 +4121,6 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       } finally {
         inFlightAbortersRef.current.delete(ctrl);
       }
-      // P1-02: 若在探测期间会话已被锁定或切换，立即丢弃结果，绝不写回房间配置或切视图
       if (sessionEpochRef.current !== startEpoch || !identityRef.current || !pgp.isUnlocked()) {
         throw new Error("会话已锁定，加入房间操作已中止");
       }
@@ -4072,14 +4135,88 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       const transport = health.transports.includes("ws") ? "ws" : "http";
       const displayName = opts.alias?.trim() || health.roomName;
       const expectedPeerFpr = opts.expectedPeerFpr ? normalizeFpr(opts.expectedPeerFpr) : null;
+      const note = opts.note?.trim() ?? "";
+      const myFpr = normalizeFpr(identityRef.current.fingerprint);
+
+      const ensureLocalGroup = async (gid: string, createdAt: number) => {
+        const prevGroup = groupsRef.current.find((g) => g.id === gid);
+        const savedGroup = await tauri.groupUpsert({
+          id: gid,
+          name: displayName,
+          creator: prevGroup?.creator ?? myFpr,
+          members: prevGroup?.members?.length ? prevGroup.members : [myFpr],
+          createdAt: prevGroup?.createdAt ?? createdAt,
+        });
+        if (sessionEpochRef.current !== startEpoch) throw new Error("会话已锁定，加入房间操作已中止");
+        groupsRef.current = [...groupsRef.current.filter((x) => x.id !== savedGroup.id), savedGroup];
+        setGroups(groupsRef.current);
+        const prevMsgs = await decryptMessageRows(await tauri.messagesListByGroup(gid));
+        if (sessionEpochRef.current !== startEpoch) throw new Error("会话已锁定，加入房间操作已中止");
+        setMessages((m) => ({ ...m, [gid]: prevMsgs }));
+      };
+
+      const computeGroupId = (excludeId?: string) => {
+        let gid = stableGroupIdForRoomUrl(normalizedUrl);
+        const colliding = roomEndpointsRef.current.find(
+          (e) => e.id !== excludeId && e.mode === "group" && e.groupId === gid && e.url !== normalizedUrl,
+        );
+        if (colliding) {
+          gid = `${gid}_${toHex(nobleSha256(new TextEncoder().encode(`case:${normalizedUrl}`))).slice(0, 8)}`;
+        }
+        return gid;
+      };
 
       const existing = roomEndpointsRef.current.find((e) => e.url === normalizedUrl);
+      let pendingJoinOutcome: { pendingToken: string; note: string } | null = null;
+      let joinedToken: string | null = null;
+      if (health.mode === "group" && health.joinApproval) {
+        const joinCtrl = new AbortController();
+        inFlightAbortersRef.current.add(joinCtrl);
+        try {
+          const outcome = await submitSignedRoomJoin(normalizedUrl, {
+            identity: {
+              getPgpPublicKey: () => identityRef.current?.publicKey ?? null,
+              getBundle: () => {
+                try {
+                  return JSON.stringify(buildMyBundle());
+                } catch {
+                  return null;
+                }
+              },
+              getFingerprint: () => identityRef.current?.fingerprint ?? null,
+              canSign: () => pgp.isUnlocked(),
+            },
+            secret: secret || existing?.secret || "",
+            note,
+            roomScope: health.roomScope,
+            fallbackRoomName: displayName,
+            fetchImpl: roomFetch,
+            allowInsecure: allowInsecureRoomUrls,
+            signal: joinCtrl.signal,
+          });
+          if (sessionEpochRef.current !== startEpoch || !identityRef.current || !pgp.isUnlocked()) {
+            throw new Error("会话已锁定，加入房间操作已中止");
+          }
+          if (outcome.kind === "pending") {
+            pendingJoinOutcome = { pendingToken: outcome.pending.pendingToken, note: outcome.pending.note };
+          } else {
+            joinedToken = outcome.token;
+          }
+        } finally {
+          inFlightAbortersRef.current.delete(joinCtrl);
+        }
+      }
+
       if (existing) {
-        // P1-17: 严禁重新加入同 URL 时按远端 /health 静默覆写已固定的房间模式（如 dm 篡改为 group）
         if (existing.mode !== health.mode) {
           throw new Error(
             `安全警告：房间「${existing.name}」服务端模式已变为 ${health.mode}，与本机已绑定模式 ${existing.mode} 冲突，已拒绝覆盖`,
           );
+        }
+        const nextGroupId =
+          pendingJoinOutcome ? existing.groupId : existing.groupId ?? (existing.mode === "group" ? computeGroupId(existing.id) : null);
+        if (nextGroupId && !pendingJoinOutcome) {
+          await ensureLocalGroup(nextGroupId, existing.createdAt);
         }
         const updated: RoomEndpoint = {
           ...existing,
@@ -4087,36 +4224,41 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
           name: displayName || existing.name,
           mode: existing.mode,
           transport,
+          groupId: nextGroupId,
           expectedPeerFpr: expectedPeerFpr ?? existing.expectedPeerFpr ?? null,
           limits: health.limits ?? existing.limits,
+          approvalStatus: pendingJoinOutcome ? "pending" : null,
+          approvalReason: null,
+          pendingToken: pendingJoinOutcome ? pendingJoinOutcome.pendingToken : null,
+          pendingNote: pendingJoinOutcome ? pendingJoinOutcome.note || note || null : null,
         };
+        if (joinedToken) {
+          sessionTokensRef.current.set(roomTokenKey(normalizedUrl, myFpr), joinedToken);
+          void persistSessionTokens();
+        }
         const nextList = roomEndpointsRef.current.map((e) => (e.id === updated.id ? updated : e));
         if (sessionEpochRef.current !== startEpoch) throw new Error("会话已锁定，加入房间操作已中止");
         await persistRoomEndpoints(nextList);
         if (sessionEpochRef.current !== startEpoch) throw new Error("会话已锁定，加入房间操作已中止");
         getEndpointManager().connect(updated);
-        if (updated.mode === "group" && updated.groupId) {
+        if (pendingJoinOutcome) {
+          setView({ type: "room", endpointId: updated.id });
+          toast("已提交入群申请，等待群管理员同意", "info");
+        } else if (updated.mode === "group" && updated.groupId) {
           setView({ type: "group", groupId: updated.groupId });
+          toast(`已重新连接房间「${updated.name}」`, "info");
         } else if (updated.contactId !== null) {
           setView({ type: "chat", contactId: updated.contactId, endpointId: updated.id });
+          toast(`已重新连接房间「${updated.name}」`, "info");
         } else {
           setView({ type: "room", endpointId: updated.id });
+          toast(`已重新连接房间「${updated.name}」`, "info");
         }
-        toast(`已重新连接房间「${updated.name}」`, "info");
         return updated;
       }
 
       const id = `ep_${randomMsgId().toLowerCase()}`;
-      // P1-9 & P1-29: 使用基于标准化 URL（保留路径大小写）的稳定群 ID，并检测与历史仅大小写不同的群 ID 冲突
-      let groupId = health.mode === "group" ? stableGroupIdForRoomUrl(normalizedUrl) : null;
-      if (groupId) {
-        const colliding = roomEndpointsRef.current.find(
-          (e) => e.mode === "group" && e.groupId === groupId && e.url !== normalizedUrl,
-        );
-        if (colliding) {
-          groupId = `${groupId}_${toHex(nobleSha256(new TextEncoder().encode(`case:${normalizedUrl}`))).slice(0, 8)}`;
-        }
-      }
+      const groupId = !pendingJoinOutcome && health.mode === "group" ? computeGroupId() : null;
       const endpoint: RoomEndpoint = {
         id,
         url: normalizedUrl,
@@ -4128,24 +4270,19 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         groupId,
         expectedPeerFpr,
         limits: health.limits,
+        approvalStatus: pendingJoinOutcome ? "pending" : null,
+        approvalReason: null,
+        pendingToken: pendingJoinOutcome ? pendingJoinOutcome.pendingToken : null,
+        pendingNote: pendingJoinOutcome ? pendingJoinOutcome.note || note || null : null,
         createdAt: Date.now(),
       };
 
       if (groupId) {
-        const prevGroup = groupsRef.current.find((g) => g.id === groupId);
-        const savedGroup = await tauri.groupUpsert({
-          id: groupId,
-          name: displayName,
-          creator: prevGroup?.creator ?? normalizeFpr(identityRef.current.fingerprint),
-          members: prevGroup?.members?.length ? prevGroup.members : [normalizeFpr(identityRef.current.fingerprint)],
-          createdAt: prevGroup?.createdAt ?? endpoint.createdAt,
-        });
-        if (sessionEpochRef.current !== startEpoch) throw new Error("会话已锁定，加入房间操作已中止");
-        groupsRef.current = [...groupsRef.current.filter((x) => x.id !== savedGroup.id), savedGroup];
-        setGroups(groupsRef.current);
-        const prevMsgs = await decryptMessageRows(await tauri.messagesListByGroup(groupId));
-        if (sessionEpochRef.current !== startEpoch) throw new Error("会话已锁定，加入房间操作已中止");
-        setMessages((m) => ({ ...m, [groupId]: prevMsgs }));
+        await ensureLocalGroup(groupId, endpoint.createdAt);
+      }
+      if (joinedToken) {
+        sessionTokensRef.current.set(roomTokenKey(normalizedUrl, myFpr), joinedToken);
+        void persistSessionTokens();
       }
 
       if (sessionEpochRef.current !== startEpoch) throw new Error("会话已锁定，加入房间操作已中止");
@@ -4154,15 +4291,559 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       if (sessionEpochRef.current !== startEpoch) throw new Error("会话已锁定，加入房间操作已中止");
       getEndpointManager().connect(endpoint);
 
-      if (groupId) {
+      if (pendingJoinOutcome) {
+        setView({ type: "room", endpointId: endpoint.id });
+        toast(`已向「${displayName}」提交入群申请，等待管理员审批`, "info");
+      } else if (groupId) {
         setView({ type: "group", groupId });
+        toast(`正在连接群聊房间「${displayName}」`, "success");
       } else {
         setView({ type: "room", endpointId: endpoint.id });
+        toast(`正在连接私聊房间「${displayName}」`, "success");
       }
-      toast(`正在连接${health.mode === "dm" ? "私聊" : "群聊"}房间「${displayName}」`, "success");
       return endpoint;
     },
-    [decryptMessageRows, demoMode, roomFetch, persistRoomEndpoints, getEndpointManager, toast],
+    [allowInsecureRoomUrls, buildMyBundle, decryptMessageRows, demoMode, getEndpointManager, persistRoomEndpoints, persistSessionTokens, roomFetch, toast],
+  );
+
+  const updateRoomEndpoint = useCallback(
+    async (
+      endpointId: string,
+      patch: { url: string; secret: string; name?: string; note?: string },
+    ): Promise<RoomEndpoint> => {
+      const startEpoch = sessionEpochRef.current;
+      if (demoMode) throw new Error("演示模式已隔离真实网络，请关闭 ?demo=1 后创建独立身份");
+      if (!identityRef.current) throw new Error("请先创建或导入身份");
+      if (!pgp.isUnlocked()) throw new Error("请先解锁私钥，才能修改房间节点配置");
+
+      const existing = roomEndpointsRef.current.find((e) => e.id === endpointId);
+      if (!existing) throw new Error("未找到要编辑的房间节点");
+
+      const normalizedUrl = normalizeRoomHttpUrl(patch.url, { allowInsecure: allowInsecureRoomUrls });
+      const duplicate = roomEndpointsRef.current.find(
+        (e) => e.id !== endpointId && e.mode === existing.mode && e.url === normalizedUrl,
+      );
+      if (duplicate) {
+        throw new Error(`已有同类型的房间节点使用此地址（${duplicate.name}），请勿重复绑定`);
+      }
+
+      const ctrl = new AbortController();
+      inFlightAbortersRef.current.add(ctrl);
+      let health: RoomHealthInfo;
+      try {
+        health = await probeRoomEndpoint(normalizedUrl, roomFetch, {
+          allowInsecure: allowInsecureRoomUrls,
+          signal: ctrl.signal,
+        });
+      } finally {
+        inFlightAbortersRef.current.delete(ctrl);
+      }
+      if (sessionEpochRef.current !== startEpoch || !identityRef.current || !pgp.isUnlocked()) {
+        throw new Error("会话已锁定，修改房间节点操作已中止");
+      }
+      if (health.storageReady === false) {
+        throw new Error("该房间服务端尚未配置持久化存储（如 Upstash Redis），请先完成服务端环境变量配置");
+      }
+      if (health.mode !== existing.mode) {
+        throw new Error(
+          `安全警告：目标地址房间模式为 ${health.mode}，与当前绑定模式 ${existing.mode} 不一致，已拒绝修改`,
+        );
+      }
+
+      const nextSecret = patch.secret.trim();
+      if (health.requiresSecret && !nextSecret) {
+        throw new Error("该房间设置了加入口令，请填写房间口令");
+      }
+
+      const myFpr = normalizeFpr(identityRef.current.fingerprint);
+      const nextName = patch.name?.trim() || existing.name || health.roomName;
+      const transport = health.transports.includes("ws") ? "ws" : "http";
+      const note = patch.note?.trim() ?? existing.pendingNote ?? "";
+
+      // 安全不变量：DM 模式始终保留已有对端指纹固定，禁止通过编辑 URL/口令静默改绑到他人
+      const boundContact =
+        existing.mode === "dm" && existing.contactId !== null
+          ? contactsRef.current.find((c) => c.id === existing.contactId)
+          : undefined;
+      const pinnedPeerFpr =
+        existing.mode === "dm"
+          ? existing.expectedPeerFpr ?? (boundContact?.fingerprint ? normalizeFpr(boundContact.fingerprint) : null)
+          : existing.expectedPeerFpr ?? null;
+
+      let pendingJoinOutcome: { pendingToken: string; note: string } | null = null;
+      let joinedToken: string | null = null;
+      if (existing.mode === "group" && health.joinApproval) {
+        const joinCtrl = new AbortController();
+        inFlightAbortersRef.current.add(joinCtrl);
+        try {
+          const outcome = await submitSignedRoomJoin(normalizedUrl, {
+            identity: {
+              getPgpPublicKey: () => identityRef.current?.publicKey ?? null,
+              getBundle: () => {
+                try {
+                  return JSON.stringify(buildMyBundle());
+                } catch {
+                  return null;
+                }
+              },
+              getFingerprint: () => identityRef.current?.fingerprint ?? null,
+              canSign: () => pgp.isUnlocked(),
+            },
+            secret: nextSecret,
+            note,
+            roomScope: health.roomScope,
+            fallbackRoomName: nextName,
+            fetchImpl: roomFetch,
+            allowInsecure: allowInsecureRoomUrls,
+            signal: joinCtrl.signal,
+          });
+          if (sessionEpochRef.current !== startEpoch || !identityRef.current || !pgp.isUnlocked()) {
+            throw new Error("会话已锁定，修改房间节点操作已中止");
+          }
+          if (outcome.kind === "pending") {
+            pendingJoinOutcome = { pendingToken: outcome.pending.pendingToken, note: outcome.pending.note };
+          } else {
+            joinedToken = outcome.token;
+          }
+        } finally {
+          inFlightAbortersRef.current.delete(joinCtrl);
+        }
+      }
+
+      const endpointChanged = existing.url !== normalizedUrl || existing.secret !== nextSecret;
+      let nextGroupId = existing.groupId;
+      if (existing.mode === "group" && !pendingJoinOutcome && !nextGroupId) {
+        let computed = stableGroupIdForRoomUrl(normalizedUrl);
+        const colliding = roomEndpointsRef.current.find(
+          (e) => e.id !== existing.id && e.mode === "group" && e.groupId === computed && e.url !== normalizedUrl,
+        );
+        if (colliding) {
+          computed = `${computed}_${toHex(nobleSha256(new TextEncoder().encode(`case:${normalizedUrl}`))).slice(0, 8)}`;
+        }
+        nextGroupId = computed;
+      }
+
+      if (nextGroupId && !pendingJoinOutcome) {
+        const localGroup = groupsRef.current.find((g) => g.id === nextGroupId);
+        if (!localGroup) {
+          const savedGroup = await tauri.groupUpsert({
+            id: nextGroupId,
+            name: nextName,
+            creator: myFpr,
+            members: [myFpr],
+            createdAt: existing.createdAt,
+          });
+          if (sessionEpochRef.current !== startEpoch || !identityRef.current || !pgp.isUnlocked()) {
+            throw new Error("会话已锁定，修改房间节点操作已中止");
+          }
+          groupsRef.current = [...groupsRef.current.filter((g) => g.id !== savedGroup.id), savedGroup];
+          setGroups(groupsRef.current);
+          const prevMsgs = await decryptMessageRows(await tauri.messagesListByGroup(nextGroupId));
+          if (sessionEpochRef.current !== startEpoch || !identityRef.current || !pgp.isUnlocked()) {
+            throw new Error("会话已锁定，修改房间节点操作已中止");
+          }
+          setMessages((m) => ({ ...m, [nextGroupId!]: prevMsgs }));
+        } else if (nextName !== localGroup.name) {
+          const savedGroup = await tauri.groupUpsert({ ...localGroup, name: nextName });
+          if (sessionEpochRef.current !== startEpoch || !identityRef.current || !pgp.isUnlocked()) {
+            throw new Error("会话已锁定，修改房间节点操作已中止");
+          }
+          groupsRef.current = groupsRef.current.map((g) => (g.id === savedGroup.id ? savedGroup : g));
+          setGroups(groupsRef.current);
+        }
+      }
+
+      const updated: RoomEndpoint = {
+        ...existing,
+        url: normalizedUrl,
+        secret: nextSecret,
+        name: nextName,
+        transport,
+        groupId: nextGroupId,
+        expectedPeerFpr: pinnedPeerFpr,
+        limits: health.limits ?? existing.limits,
+        approvalStatus: pendingJoinOutcome ? "pending" : null,
+        approvalReason: null,
+        pendingToken: pendingJoinOutcome
+          ? pendingJoinOutcome.pendingToken
+          : endpointChanged
+            ? null
+            : existing.pendingToken ?? null,
+        pendingNote: pendingJoinOutcome
+          ? pendingJoinOutcome.note || note || null
+          : endpointChanged
+            ? null
+            : existing.pendingNote ?? null,
+      };
+
+      const nextList = roomEndpointsRef.current.map((e) => (e.id === updated.id ? updated : e));
+      if (sessionEpochRef.current !== startEpoch || !identityRef.current || !pgp.isUnlocked()) {
+        throw new Error("会话已锁定，修改房间节点操作已中止");
+      }
+      await persistRoomEndpoints(nextList);
+      if (sessionEpochRef.current !== startEpoch || !identityRef.current || !pgp.isUnlocked()) {
+        throw new Error("会话已锁定，修改房间节点操作已中止");
+      }
+
+      // 仅在端点持久化成功且会话未锁定后才清理旧地址会话令牌并写入新令牌
+      sessionTokensRef.current.delete(roomTokenKey(existing.url, myFpr));
+      sessionTokensRef.current.delete(roomTokenKey(normalizedUrl, myFpr));
+      if (joinedToken) {
+        sessionTokensRef.current.set(roomTokenKey(normalizedUrl, myFpr), joinedToken);
+      }
+      await persistSessionTokens();
+      if (sessionEpochRef.current !== startEpoch || !identityRef.current || !pgp.isUnlocked()) {
+        throw new Error("会话已锁定，修改房间节点操作已中止");
+      }
+
+      endpointManagerRef.current?.disconnect(endpointId);
+      getEndpointManager().connect(updated);
+
+      if (pendingJoinOutcome) {
+        setView({ type: "room", endpointId: updated.id });
+        toast(`节点已更新，已向「${updated.name}」提交入群申请`, "info");
+      } else if (updated.mode === "group" && updated.groupId) {
+        setView((v) =>
+          v?.type === "room" && v.endpointId === updated.id ? { type: "group", groupId: updated.groupId! } : v,
+        );
+        toast(`已更新房间节点「${updated.name}」并正在重连`, "success");
+      } else {
+        toast(`已更新房间节点「${updated.name}」并正在重连`, "success");
+      }
+      return updated;
+    },
+    [
+      allowInsecureRoomUrls,
+      buildMyBundle,
+      decryptMessageRows,
+      demoMode,
+      getEndpointManager,
+      persistRoomEndpoints,
+      persistSessionTokens,
+      roomFetch,
+      toast,
+    ],
+  );
+
+  const checkRoomApprovalStatus = useCallback(
+    async (endpointId: string): Promise<"pending" | "approved" | "rejected" | "expired"> => {
+      const startEpoch = sessionEpochRef.current;
+      const isAlive = () =>
+        sessionEpochRef.current === startEpoch && Boolean(identityRef.current) && pgp.isUnlocked();
+      const ep = roomEndpointsRef.current.find((e) => e.id === endpointId);
+      if (!ep || !ep.pendingToken || !isAlive()) return "expired";
+      const markExpired = async (): Promise<"expired"> => {
+        if (!isAlive()) return "expired";
+        const latest = roomEndpointsRef.current.find((e) => e.id === endpointId);
+        if (!latest) return "expired";
+        const updated: RoomEndpoint = {
+          ...latest,
+          approvalStatus: "expired",
+          approvalReason: "入群申请已过期或已失效，请重新申请",
+          pendingToken: null,
+        };
+        await persistRoomEndpoints(roomEndpointsRef.current.map((e) => (e.id === updated.id ? updated : e)));
+        if (!isAlive()) return "expired";
+        getEndpointManager().connect(updated);
+        return "expired";
+      };
+
+      const ctrl = new AbortController();
+      inFlightAbortersRef.current.add(ctrl);
+      try {
+        let res: Awaited<ReturnType<typeof checkRoomJoinStatus>>;
+        try {
+          res = await checkRoomJoinStatus(ep.url, ep.pendingToken, roomFetch, {
+            allowInsecure: allowInsecureRoomUrls,
+            signal: ctrl.signal,
+          });
+        } catch (err) {
+          if (!isAlive()) return "pending";
+          const code = (err as { code?: string }).code ?? "";
+          const status = (err as { status?: number }).status;
+          if (status === 401 || code === "bad_token" || code === "bad_pending_token") {
+            return await markExpired();
+          }
+          throw err;
+        }
+        if (!isAlive()) {
+          return "pending";
+        }
+        const latest = roomEndpointsRef.current.find((e) => e.id === endpointId);
+        if (!latest) return res.status;
+        if (res.status === "approved") {
+          const myFpr = normalizeFpr(identityRef.current!.fingerprint);
+          let groupId = latest.groupId ?? stableGroupIdForRoomUrl(latest.url);
+          const colliding = roomEndpointsRef.current.find(
+            (e) => e.id !== latest.id && e.mode === "group" && e.groupId === groupId && e.url !== latest.url,
+          );
+          if (colliding) {
+            groupId = `${groupId}_${toHex(nobleSha256(new TextEncoder().encode(`case:${latest.url}`))).slice(0, 8)}`;
+          }
+          const prevGroup = groupsRef.current.find((g) => g.id === groupId);
+          const savedGroup = await tauri.groupUpsert({
+            id: groupId,
+            name: latest.name || res.roomName || "加密群聊",
+            creator: prevGroup?.creator ?? myFpr,
+            members: prevGroup?.members?.length ? prevGroup.members : [myFpr],
+            createdAt: prevGroup?.createdAt ?? latest.createdAt,
+          });
+          if (!isAlive()) return "pending";
+          groupsRef.current = [...groupsRef.current.filter((x) => x.id !== savedGroup.id), savedGroup];
+          setGroups(groupsRef.current);
+          const prevMsgs = await decryptMessageRows(await tauri.messagesListByGroup(groupId));
+          if (!isAlive()) return "pending";
+          setMessages((m) => ({ ...m, [groupId]: prevMsgs }));
+          const updated: RoomEndpoint = {
+            ...latest,
+            groupId,
+            approvalStatus: null,
+            approvalReason: null,
+            pendingToken: null,
+            pendingNote: null,
+          };
+          await persistRoomEndpoints(roomEndpointsRef.current.map((e) => (e.id === updated.id ? updated : e)));
+          if (!isAlive()) return "pending";
+          getEndpointManager().connect(updated, { preferAuth: true });
+          setView({ type: "group", groupId });
+          toast(`入群申请已通过，欢迎加入「${updated.name}」`, "success");
+        } else if (res.status === "rejected") {
+          const updated: RoomEndpoint = {
+            ...latest,
+            approvalStatus: "rejected",
+            approvalReason: res.reason ?? null,
+          };
+          await persistRoomEndpoints(roomEndpointsRef.current.map((e) => (e.id === updated.id ? updated : e)));
+          if (!isAlive()) return "pending";
+          getEndpointManager().connect(updated);
+        } else if (res.status === "expired") {
+          return await markExpired();
+        }
+        return res.status;
+      } finally {
+        inFlightAbortersRef.current.delete(ctrl);
+      }
+    },
+    [allowInsecureRoomUrls, decryptMessageRows, getEndpointManager, persistRoomEndpoints, roomFetch, toast],
+  );
+
+  const cancelPendingRoomJoin = useCallback(
+    async (endpointId: string) => {
+      const startEpoch = sessionEpochRef.current;
+      const isAlive = () =>
+        sessionEpochRef.current === startEpoch && Boolean(identityRef.current) && pgp.isUnlocked();
+      const ep = roomEndpointsRef.current.find((e) => e.id === endpointId);
+      if (!ep || !isAlive()) return;
+      if (ep.pendingToken) {
+        const ctrl = new AbortController();
+        inFlightAbortersRef.current.add(ctrl);
+        try {
+          await cancelRoomJoin(ep.url, ep.pendingToken, roomFetch, {
+            allowInsecure: allowInsecureRoomUrls,
+            signal: ctrl.signal,
+          }).catch(() => {});
+        } finally {
+          inFlightAbortersRef.current.delete(ctrl);
+        }
+      }
+      if (!isAlive()) return;
+      endpointManagerRef.current?.disconnect(endpointId);
+      await persistRoomEndpoints(roomEndpointsRef.current.filter((e) => e.id !== endpointId));
+      if (!isAlive()) return;
+      setRoomRuntimes((prev) => {
+        const { [endpointId]: _removed, ...rest } = prev;
+        return rest;
+      });
+      setView((v) => (v?.type === "room" && v.endpointId === endpointId ? null : v));
+      toast(`已撤回对「${ep.name}」的入群申请`, "info");
+    },
+    [allowInsecureRoomUrls, persistRoomEndpoints, roomFetch, toast],
+  );
+
+  const tokenForEndpoint = useCallback((endpointId: string): { ep: RoomEndpoint; token: string } => {
+    const ep = roomEndpointsRef.current.find((e) => e.id === endpointId);
+    const fpr = identityRef.current?.fingerprint;
+    if (!ep || !fpr || !pgp.isUnlocked()) throw new Error("请先解锁私钥并连接到群聊房间");
+    const token = sessionTokensRef.current.get(roomTokenKey(ep.url, fpr));
+    if (!token) throw new Error("当前会话令牌缺失，请等待房间连接完成后重试");
+    return { ep, token };
+  }, []);
+
+  const fetchPendingJoins = useCallback(
+    async (endpointId: string): Promise<PendingJoinSummary[]> => {
+      const startEpoch = sessionEpochRef.current;
+      const isAlive = () =>
+        sessionEpochRef.current === startEpoch && Boolean(identityRef.current) && pgp.isUnlocked();
+      const { ep, token } = tokenForEndpoint(endpointId);
+      const ctrl = new AbortController();
+      inFlightAbortersRef.current.add(ctrl);
+      try {
+        const res = await listPendingJoins(ep.url, token, roomFetch, {
+          allowInsecure: allowInsecureRoomUrls,
+          signal: ctrl.signal,
+        });
+        if (!isAlive()) return [];
+        setRoomRuntimes((prev) => {
+          const cur = prev[endpointId];
+          if (!cur) return prev;
+          return { ...prev, [endpointId]: { ...cur, pendingJoins: res.pending, pendingJoinCount: res.total } };
+        });
+        return res.pending;
+      } finally {
+        inFlightAbortersRef.current.delete(ctrl);
+      }
+    },
+    [allowInsecureRoomUrls, roomFetch, tokenForEndpoint],
+  );
+
+  const approveRoomJoin = useCallback(
+    async (endpointId: string, targetFpr: string) => {
+      const startEpoch = sessionEpochRef.current;
+      const isAlive = () =>
+        sessionEpochRef.current === startEpoch && Boolean(identityRef.current) && pgp.isUnlocked();
+      const { ep, token } = tokenForEndpoint(endpointId);
+      const ctrl = new AbortController();
+      inFlightAbortersRef.current.add(ctrl);
+      try {
+        const res = await approvePendingJoin(ep.url, token, targetFpr, roomFetch, {
+          allowInsecure: allowInsecureRoomUrls,
+          signal: ctrl.signal,
+        });
+        if (!isAlive()) return;
+        setRoomRuntimes((prev) => {
+          const cur = prev[endpointId];
+          if (!cur) return prev;
+          return {
+            ...prev,
+            [endpointId]: {
+              ...cur,
+              pendingJoinCount: res.pendingJoinCount,
+              pendingJoins: (cur.pendingJoins ?? []).filter((p) => p.fingerprint !== targetFpr),
+            },
+          };
+        });
+        toast("已同意入群申请", "success");
+      } finally {
+        inFlightAbortersRef.current.delete(ctrl);
+      }
+    },
+    [allowInsecureRoomUrls, roomFetch, toast, tokenForEndpoint],
+  );
+
+  const rejectRoomJoin = useCallback(
+    async (endpointId: string, targetFpr: string, reason?: string) => {
+      const startEpoch = sessionEpochRef.current;
+      const isAlive = () =>
+        sessionEpochRef.current === startEpoch && Boolean(identityRef.current) && pgp.isUnlocked();
+      const { ep, token } = tokenForEndpoint(endpointId);
+      const ctrl = new AbortController();
+      inFlightAbortersRef.current.add(ctrl);
+      try {
+        const res = await rejectPendingJoin(ep.url, token, targetFpr, reason, roomFetch, {
+          allowInsecure: allowInsecureRoomUrls,
+          signal: ctrl.signal,
+        });
+        if (!isAlive()) return;
+        setRoomRuntimes((prev) => {
+          const cur = prev[endpointId];
+          if (!cur) return prev;
+          return {
+            ...prev,
+            [endpointId]: {
+              ...cur,
+              pendingJoinCount: res.pendingJoinCount,
+              pendingJoins: (cur.pendingJoins ?? []).filter((p) => p.fingerprint !== targetFpr),
+            },
+          };
+        });
+        toast("已拒绝入群申请", "info");
+      } finally {
+        inFlightAbortersRef.current.delete(ctrl);
+      }
+    },
+    [allowInsecureRoomUrls, roomFetch, toast, tokenForEndpoint],
+  );
+
+  const kickRoomMemberAction = useCallback(
+    async (endpointId: string, targetFpr: string) => {
+      const startEpoch = sessionEpochRef.current;
+      const isAlive = () =>
+        sessionEpochRef.current === startEpoch && Boolean(identityRef.current) && pgp.isUnlocked();
+      const { ep, token } = tokenForEndpoint(endpointId);
+      const ctrl = new AbortController();
+      inFlightAbortersRef.current.add(ctrl);
+      try {
+        await kickRoomMember(ep.url, token, targetFpr, roomFetch, {
+          allowInsecure: allowInsecureRoomUrls,
+          signal: ctrl.signal,
+        });
+        if (!isAlive()) return;
+        const normTarget = normalizeFpr(targetFpr);
+        setRoomRuntimes((prev) => {
+          const cur = prev[endpointId];
+          if (!cur) return prev;
+          return {
+            ...prev,
+            [endpointId]: {
+              ...cur,
+              members: cur.members.filter((m) => normalizeFpr(m.fingerprint) !== normTarget),
+              onlineFprs: cur.onlineFprs.filter((f) => normalizeFpr(f) !== normTarget),
+            },
+          };
+        });
+        // 立即从本地群成员列表剔除被踢成员，杜绝 HTTP 轮询间隙内继续向其公钥封包
+        if (ep.groupId) {
+          const localGroup = groupsRef.current.find((g) => g.id === ep.groupId);
+          if (localGroup && localGroup.members.some((f) => normalizeFpr(f) === normTarget)) {
+            const nextGroup: Group = {
+              ...localGroup,
+              members: localGroup.members.filter((f) => normalizeFpr(f) !== normTarget),
+            };
+            const saved = await tauri.groupUpsert(nextGroup);
+            if (!isAlive()) return;
+            groupsRef.current = groupsRef.current.map((g) => (g.id === saved.id ? saved : g));
+            setGroups(groupsRef.current);
+          }
+        }
+        toast("已将该成员移出群聊", "success");
+      } finally {
+        inFlightAbortersRef.current.delete(ctrl);
+      }
+    },
+    [allowInsecureRoomUrls, roomFetch, toast, tokenForEndpoint],
+  );
+
+  const setRoomMemberRoleAction = useCallback(
+    async (endpointId: string, targetFpr: string, role: "admin" | "member") => {
+      const startEpoch = sessionEpochRef.current;
+      const isAlive = () =>
+        sessionEpochRef.current === startEpoch && Boolean(identityRef.current) && pgp.isUnlocked();
+      const { ep, token } = tokenForEndpoint(endpointId);
+      const ctrl = new AbortController();
+      inFlightAbortersRef.current.add(ctrl);
+      try {
+        await setRoomMemberRole(ep.url, token, targetFpr, role, roomFetch, {
+          allowInsecure: allowInsecureRoomUrls,
+          signal: ctrl.signal,
+        });
+        if (!isAlive()) return;
+        setRoomRuntimes((prev) => {
+          const cur = prev[endpointId];
+          if (!cur) return prev;
+          return {
+            ...prev,
+            [endpointId]: {
+              ...cur,
+              members: cur.members.map((m) => (m.fingerprint === targetFpr ? { ...m, role } : m)),
+            },
+          };
+        });
+        toast(role === "admin" ? "已设为群管理员" : "已取消管理员身份", "success");
+      } finally {
+        inFlightAbortersRef.current.delete(ctrl);
+      }
+    },
+    [allowInsecureRoomUrls, roomFetch, toast, tokenForEndpoint],
   );
 
   const removeRoomEndpoint = useCallback(
@@ -7132,8 +7813,11 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
   // ---------- Serverless 房间状态同步与消息路由（P0-2, P0-5, P1-5, P1-10, P1-17） ----------
 
   handleRoomStateRef.current = async (ep: RoomEndpoint, state: RoomStateEvent) => {
+    const startEpoch = sessionEpochRef.current;
+    const isAlive = () =>
+      sessionEpochRef.current === startEpoch && Boolean(identityRef.current) && pgp.isUnlocked();
     const myFpr = normalizeFpr(identityRef.current?.fingerprint);
-    if (!myFpr) return;
+    if (!myFpr || !isAlive()) return;
     const latestEpPre = roomEndpointsRef.current.find((x) => x.id === ep.id);
     if (!latestEpPre) return;
 
@@ -7149,6 +7833,8 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
     // P1-17: 第一阶段纯内存校验全部成员公钥与 PQ 密钥束，不写入任何联系人数据
     interface VerifiedPeerEntry {
       fpr: string;
+      keyId: string;
+      name: string;
       publicKey: string;
       verifiedBundle: BundleV2 | null;
       verifiedBundleText: string | null;
@@ -7165,10 +7851,16 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
 
       // 1. 严格校验快照公钥（拒私钥、核对派生指纹与声明指纹一致）
       let derivedPubFpr: string;
+      let peerKeyId = "";
+      let peerDisplayName = "";
       try {
         const info = await pgp.inspectPublicKey(m.publicKey);
+        if (!isAlive()) return;
         derivedPubFpr = normalizeFpr(info.fingerprint);
+        peerKeyId = info.keyId ?? "";
+        peerDisplayName = (info.name ?? "").trim();
       } catch {
+        if (!isAlive()) return;
         continue; // 跳过非法公钥成员
       }
       if (derivedPubFpr !== claimedFpr) {
@@ -7189,6 +7881,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
           expectedFpr: claimedFpr,
           requirePgpSig: true,
         });
+        if (!isAlive()) return;
         if (!check.ok) {
           toast(`安全警告：成员 ${claimedFpr.slice(0, 8)} 的密钥束校验失败（${check.reason}），已拒绝`, "error");
           continue;
@@ -7200,6 +7893,8 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       verifiedMemberFprs.push(claimedFpr);
       verifiedPeers.push({
         fpr: claimedFpr,
+        keyId: peerKeyId,
+        name: peerDisplayName,
         publicKey: m.publicKey,
         verifiedBundle,
         verifiedBundleText,
@@ -7235,22 +7930,36 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
     // 第二阶段：通过安全门禁后再落库同步联系人
     const syncedContacts = new Map<string, Contact>();
     for (const peer of verifiedPeers) {
-      const { fpr: claimedFpr, publicKey, verifiedBundle, verifiedBundleText } = peer;
+      if (!isAlive()) return;
+      const { fpr: claimedFpr, keyId: peerKeyId, name: peerName, publicKey, verifiedBundle, verifiedBundleText } = peer;
       const existingContact = contactsRef.current.find((c) => normalizeFpr(c.fingerprint) === claimedFpr);
 
       if (!existingContact) {
         try {
           const material = verifiedBundleText ?? publicKey;
-          const added = await addContactFromKey(material, undefined, {
+          const added = await addContactFromKey(material, peerName || undefined, {
             expectedFpr: claimedFpr,
             requirePgpSig: Boolean(verifiedBundleText),
           });
+          if (!isAlive()) return;
           syncedContacts.set(claimedFpr, added);
         } catch {
+          if (!isAlive()) return;
           /* 跳过入库失败 */
         }
       } else {
-        syncedContacts.set(claimedFpr, existingContact);
+        // 仅当联系人名称为系统自动生成的 KeyID / 指纹占位名时自动修复为公钥真实昵称，绝不覆盖用户自定义备注
+        const curNameUpper = existingContact.name.trim().toUpperCase();
+        const isFallbackName =
+          Boolean(peerName) &&
+          ((peerKeyId && curNameUpper === peerKeyId.toUpperCase()) ||
+            curNameUpper === claimedFpr.slice(0, 16).toUpperCase() ||
+            existingContact.name.trim().toLowerCase() === `联系人 ${claimedFpr.slice(0, 8)}`);
+        let currentContact = existingContact;
+        let nextPatch: Partial<Contact> | null = null;
+        if (isFallbackName && peerName !== existingContact.name) {
+          nextPatch = { name: peerName };
+        }
         if (verifiedBundle && verifiedBundleText) {
           const currentBundle = parseContactBundle(existingContact);
           if (currentBundle) {
@@ -7260,27 +7969,25 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
             if (!sameAnchor) {
               toast(`安全警告：联系人「${existingContact.name}」的长期抗量子身份锚发生变更，已拒绝自动替换，请当面重新核验`, "error");
             } else if (incGen >= curGen && existingContact.publicKey !== verifiedBundleText) {
-              const updated = await tauri.contactUpdate({ ...existingContact, publicKey: verifiedBundleText });
-              contactsRef.current = contactsRef.current.map((x) => (x.id === updated.id ? updated : x));
-              setContacts(contactsRef.current);
-              syncedContacts.set(claimedFpr, updated);
+              nextPatch = { ...(nextPatch ?? {}), publicKey: verifiedBundleText };
             }
           } else {
             // 原仅存 v1 PGP，现经 PGP 交叉签名升级为 v2 密钥束；原已核验状态重置，要求重新核验安全码 v2（P0-2）
             const wasVerified = existingContact.verified;
-            const updated = await tauri.contactUpdate({
-              ...existingContact,
-              publicKey: verifiedBundleText,
-              verified: false,
-            });
-            contactsRef.current = contactsRef.current.map((x) => (x.id === updated.id ? updated : x));
-            setContacts(contactsRef.current);
-            syncedContacts.set(claimedFpr, updated);
+            nextPatch = { ...(nextPatch ?? {}), publicKey: verifiedBundleText, verified: false };
             if (wasVerified) {
               toast(`联系人「${existingContact.name}」已启用抗量子密钥束，请重新核验安全码 v2`, "info");
             }
           }
         }
+        if (nextPatch) {
+          if (!isAlive()) return;
+          currentContact = await tauri.contactUpdate({ ...existingContact, ...nextPatch });
+          if (!isAlive()) return;
+          contactsRef.current = contactsRef.current.map((x) => (x.id === currentContact.id ? currentContact : x));
+          setContacts(contactsRef.current);
+        }
+        syncedContacts.set(claimedFpr, currentContact);
       }
     }
 
@@ -7344,6 +8051,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         existingGroup.members.length !== verifiedMemberFprs.length ||
         existingGroup.members.some((f, i) => normalizeFpr(f) !== verifiedMemberFprs[i]);
       if (membersChanged) {
+        if (!isAlive()) return;
         const saved = await tauri.groupUpsert({
           id: groupId,
           name: groupName,
@@ -7351,6 +8059,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
           members: verifiedMemberFprs,
           createdAt: existingGroup?.createdAt ?? latestEpAfter.createdAt,
         });
+        if (!isAlive()) return;
         groupsRef.current = [...groupsRef.current.filter((x) => x.id !== saved.id), saved];
         setGroups(groupsRef.current);
         if (!existingGroup) {
@@ -7366,9 +8075,16 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
     }
 
     if (epChanged) {
+      if (!isAlive()) return;
       const nextList = roomEndpointsRef.current.map((x) => (x.id === nextEp.id ? nextEp : x));
       endpointManagerRef.current?.updateEndpointMeta(nextEp);
       await persistRoomEndpoints(nextList);
+      if (!isAlive()) return;
+      if (state.mode === "group" && nextEp.groupId) {
+        setView((v) =>
+          v?.type === "room" && v.endpointId === nextEp.id ? { type: "group", groupId: nextEp.groupId! } : v,
+        );
+      }
     }
   };
 
@@ -8932,6 +9648,14 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
     roomRuntimes,
     probeRoom,
     joinRoomEndpoint,
+    updateRoomEndpoint,
+    checkRoomApprovalStatus,
+    cancelPendingRoomJoin,
+    fetchPendingJoins,
+    approveRoomJoin,
+    rejectRoomJoin,
+    kickRoomMemberAction,
+    setRoomMemberRoleAction,
     removeRoomEndpoint,
     reconnectRoomEndpoint,
     endpointForContact,

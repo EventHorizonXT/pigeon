@@ -108,6 +108,7 @@ async function preRegisterPeer(engine: RoomEngine, name: string, secret: string,
     nonce: ch.nonce,
     secret,
   });
+  if ("status" in res) throw new Error("expected member join result");
   return { fpr, token: res.token, keyring, publicKey, privateKey, bundle };
 }
 

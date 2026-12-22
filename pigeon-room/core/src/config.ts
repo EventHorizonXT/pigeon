@@ -5,6 +5,10 @@ import { RoomError, type RoomConfig, type RoomEnvVars, type RoomMode } from "./t
 export const ABSOLUTE_SYNC_MAX_BYTES = 1_500_000;
 /** 协议群聊成员数绝对上限 */
 export const ABSOLUTE_MAX_MEMBERS = 256;
+/** 待审批入群队列上限 */
+export const MAX_PENDING_JOINS = 64;
+/** 审批决策回执保留时长（24 小时） */
+export const PENDING_DECISION_TTL_MS = 24 * 3600 * 1000;
 
 export function normalizeFpr(raw: string): string {
   return raw.replace(/[\s:-]+/g, "").toLowerCase();
@@ -21,6 +25,36 @@ function parsePositiveInt(val: string | undefined, fallback: number, min: number
   return Math.min(max, Math.max(min, n));
 }
 
+function parseBoolEnv(val: string | undefined): boolean {
+  const raw = (val ?? "").trim().toLowerCase();
+  return raw === "true" || raw === "1";
+}
+
+function parseFprSet(raw: string | undefined, envName: string): Set<string> | null {
+  if (raw === undefined || raw.trim().length === 0) return null;
+  // 仅按逗号、分号、换行拆条目，保留单条指纹内的 4 位分组空格（如从 UI 直接复制的指纹）
+  const rawEntries = raw
+    .split(/[,;\r\n]+/)
+    .map((entry) => entry.trim())
+    .filter((entry) => entry.length > 0);
+  if (rawEntries.length === 0) {
+    throw new RoomError("bad_config", `${envName} 配置为空或仅含分隔符，已拒绝开放房间`, 500);
+  }
+  const parsed = new Set<string>();
+  for (const entry of rawEntries) {
+    const norm = normalizeFpr(entry);
+    if (!isValidFpr(norm)) {
+      throw new RoomError(
+        "bad_config",
+        `${envName} 包含非法指纹条目 "${entry.slice(0, 24)}"（应为 40 或 64 位十六进制，多条请用逗号或换行分隔）`,
+        500,
+      );
+    }
+    parsed.add(norm);
+  }
+  return parsed;
+}
+
 export function parseRoomConfig(env: RoomEnvVars): RoomConfig {
   const modeRaw = (env.ROOM_MODE ?? "group").trim().toLowerCase();
   const mode: RoomMode = modeRaw === "dm" ? "dm" : "group";
@@ -31,32 +65,11 @@ export function parseRoomConfig(env: RoomEnvVars): RoomConfig {
   const roomIdRaw = (env.ROOM_ID ?? "").trim().slice(0, 128);
   const roomId = roomIdRaw.length > 0 ? roomIdRaw : null;
 
-  let allowedFprs: Set<string> | null = null;
-  if (env.ALLOWED_FPRS !== undefined && env.ALLOWED_FPRS.trim().length > 0) {
-    // 仅按逗号、分号、换行拆条目，保留单条指纹内的 4 位分组空格（如从 UI 直接复制的指纹）
-    const rawEntries = env.ALLOWED_FPRS.split(/[,;\r\n]+/)
-      .map((entry) => entry.trim())
-      .filter((entry) => entry.length > 0);
-    if (rawEntries.length === 0) {
-      throw new RoomError("bad_config", "ALLOWED_FPRS 配置为空或仅含分隔符，已拒绝开放房间", 500);
-    }
-    const parsed = new Set<string>();
-    for (const entry of rawEntries) {
-      const norm = normalizeFpr(entry);
-      if (!isValidFpr(norm)) {
-        throw new RoomError(
-          "bad_config",
-          `ALLOWED_FPRS 包含非法指纹条目 "${entry.slice(0, 24)}"（应为 40 或 64 位十六进制，多条请用逗号或换行分隔）`,
-          500,
-        );
-      }
-      parsed.add(norm);
-    }
-    allowedFprs = parsed;
-  }
-
-  const allowPublicRaw = (env.ALLOW_PUBLIC_ROOM ?? "").trim().toLowerCase();
-  const allowPublicRoom = allowPublicRaw === "true" || allowPublicRaw === "1";
+  const allowedFprs = parseFprSet(env.ALLOWED_FPRS, "ALLOWED_FPRS");
+  const adminFprs = parseFprSet(env.ADMIN_FPRS, "ADMIN_FPRS");
+  // 仅群聊模式支持管理员审批入群，DM 模式强制关闭以保持双人自动锁房语义不变
+  const joinApproval = mode === "group" && parseBoolEnv(env.JOIN_APPROVAL);
+  const allowPublicRoom = parseBoolEnv(env.ALLOW_PUBLIC_ROOM);
 
   // P1-22: 默认 fail-closed —— 必须至少配置 ROOM_SECRET 或 ALLOWED_FPRS，除非显式声明 ALLOW_PUBLIC_ROOM=true
   if (roomSecret === null && allowedFprs === null && !allowPublicRoom) {
@@ -76,6 +89,8 @@ export function parseRoomConfig(env: RoomEnvVars): RoomConfig {
     roomSecret,
     roomId,
     allowedFprs,
+    joinApproval,
+    adminFprs,
     allowPublicRoom,
     maxMembers,
     queueTtlSecs: parsePositiveInt(env.QUEUE_TTL_SECS, 7 * 24 * 3600, 60, 30 * 24 * 3600),

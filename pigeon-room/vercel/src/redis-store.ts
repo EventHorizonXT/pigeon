@@ -3,8 +3,14 @@
 // - 成员加入/更新/删除/会话签发均在 Lua 内合并与校验 gen，杜绝先读后写竞态与离房复活
 // - 队列使用有序集合 + 哈希在 Lua 内原子清理过期、去重、限流、分页读取与幂等 ACK
 import type {
+  ApprovePendingResult,
+  MemberJoinOrPendingParams,
+  MemberJoinOrPendingResult,
   MemberJoinResult,
+  MemberRole,
   MemberUpdateResult,
+  PendingDecisionRecord,
+  PendingJoinRecord,
   QueuedMessage,
   QueuePeekResult,
   QueuePushResult,
@@ -33,7 +39,7 @@ redis.call('DEL', KEYS[1])
 return tonumber(val) >= tonumber(ARGV[1]) and 1 or 0
 `;
 
-// 在 Lua 内部直接合并既有成员字段并递增 gen，无外部 HGET 竞态
+// 在 Lua 内部直接合并既有成员字段并递增 gen，保留既有角色，无外部 HGET 竞态
 const LUA_MEMBER_JOIN = `
 -- TAG:MEMBER_JOIN
 local existingRaw = redis.call('HGET', KEYS[1], ARGV[1])
@@ -46,6 +52,11 @@ if existingRaw then
     existing.bundle = incoming.bundle
   end
   existing.updatedAt = incoming.updatedAt
+  if incoming.role == 'owner' then
+    existing.role = 'owner'
+  elseif not existing.role or existing.role == cjson.null then
+    existing.role = 'member'
+  end
   existing.gen = (tonumber(existing.gen) or 1) + 1
   local encoded = cjson.encode(existing)
   redis.call('HSET', KEYS[1], ARGV[1], encoded)
@@ -56,9 +67,285 @@ if cnt >= maxMembers then
   return {'room_full', ''}
 end
 incoming.gen = 1
+if not incoming.role or incoming.role == cjson.null then
+  incoming.role = 'member'
+end
 local encoded = cjson.encode(incoming)
 redis.call('HSET', KEYS[1], ARGV[1], encoded)
 return {'inserted', encoded}
+`;
+
+// 原子执行「直接入群 / 首个群主 / 入队待审批」判定（KEYS: members, pending_joins, pending_decisions, user_pending_sessions）
+const LUA_MEMBER_JOIN_OR_PENDING = `
+-- TAG:MEMBER_JOIN_OR_PENDING
+local membersKey = KEYS[1]
+local pendingKey = KEYS[2]
+local decisionsKey = KEYS[3]
+local userPendingKey = KEYS[4]
+local fpr = ARGV[1]
+local incoming = cjson.decode(ARGV[2])
+local mode = ARGV[3]
+local maxMembers = tonumber(ARGV[4])
+local joinApproval = ARGV[5] == '1'
+local isEnvOwner = ARGV[6] == '1'
+local hasEnvAdmins = ARGV[7] == '1'
+local pendingRaw = ARGV[8]
+local pendingObj = cjson.decode(pendingRaw)
+local maxPending = tonumber(ARGV[9])
+local pendingTokenHash = ARGV[10]
+local pendingTokenKey = ARGV[11]
+local pendingSessionPrefix = ARGV[12]
+local now = tonumber(ARGV[13])
+local pendingTtlMs = tonumber(ARGV[14])
+
+local function clearPendingFor(targetFpr)
+  redis.call('HDEL', pendingKey, targetFpr)
+  redis.call('HDEL', decisionsKey, targetFpr)
+  local oldHashes = redis.call('SMEMBERS', pendingSessionPrefix .. 'u:' .. targetFpr)
+  for i = 1, #oldHashes do
+    redis.call('DEL', pendingSessionPrefix .. oldHashes[i])
+  end
+  redis.call('DEL', pendingSessionPrefix .. 'u:' .. targetFpr)
+end
+
+-- 先清理已过期 pending 与 pending_decisions 记录（写时有界清理，防止无 alarm 环境堆积）
+local allPending = redis.call('HGETALL', pendingKey)
+local validPendingCount = 0
+for i = 1, #allPending, 2 do
+  local pfpr = allPending[i]
+  local okDec, pdec = pcall(cjson.decode, allPending[i + 1])
+  if (not okDec) or type(pdec) ~= 'table' or (tonumber(pdec.expiresAt) or 0) < now then
+    redis.call('HDEL', pendingKey, pfpr)
+  else
+    validPendingCount = validPendingCount + 1
+  end
+end
+local allDecisions = redis.call('HGETALL', decisionsKey)
+for i = 1, #allDecisions, 2 do
+  local dfpr = allDecisions[i]
+  local okDec, ddec = pcall(cjson.decode, allDecisions[i + 1])
+  if (not okDec) or type(ddec) ~= 'table' or (tonumber(ddec.expiresAt) or 0) < now then
+    redis.call('HDEL', decisionsKey, dfpr)
+  end
+end
+
+local existingRaw = redis.call('HGET', membersKey, fpr)
+if existingRaw then
+  local existing = cjson.decode(existingRaw)
+  existing.publicKey = incoming.publicKey
+  if incoming.bundle ~= cjson.null and incoming.bundle ~= nil then
+    existing.bundle = incoming.bundle
+  end
+  existing.updatedAt = incoming.updatedAt
+  if isEnvOwner then
+    existing.role = 'owner'
+  elseif not existing.role or existing.role == cjson.null then
+    existing.role = 'member'
+  end
+  existing.gen = (tonumber(existing.gen) or 1) + 1
+  local encoded = cjson.encode(existing)
+  redis.call('HSET', membersKey, fpr, encoded)
+  clearPendingFor(fpr)
+  return {'updated', encoded}
+end
+
+local cnt = redis.call('HLEN', membersKey)
+if cnt >= maxMembers then
+  return {'room_full', ''}
+end
+
+local isFoundingOwner = (mode == 'group') and (not hasEnvAdmins) and (cnt == 0)
+if (not joinApproval) or isEnvOwner or isFoundingOwner then
+  incoming.gen = 1
+  if mode == 'group' and (isEnvOwner or isFoundingOwner) then
+    incoming.role = 'owner'
+  else
+    incoming.role = 'member'
+  end
+  local encoded = cjson.encode(incoming)
+  redis.call('HSET', membersKey, fpr, encoded)
+  clearPendingFor(fpr)
+  return {'inserted', encoded}
+end
+
+local alreadyPending = redis.call('HEXISTS', pendingKey, fpr) == 1
+if (not alreadyPending) and validPendingCount >= maxPending then
+  return {'pending_full', ''}
+end
+
+local encodedPending = cjson.encode(pendingObj)
+redis.call('HSET', pendingKey, fpr, encodedPending)
+redis.call('HDEL', decisionsKey, fpr)
+local oldHashes = redis.call('SMEMBERS', userPendingKey)
+for i = 1, #oldHashes do
+  redis.call('DEL', pendingSessionPrefix .. oldHashes[i])
+end
+redis.call('DEL', userPendingKey)
+local ttl = math.max(1000, pendingTtlMs)
+redis.call('SET', pendingTokenKey, fpr, 'PX', ttl)
+redis.call('SADD', userPendingKey, pendingTokenHash)
+redis.call('PEXPIRE', userPendingKey, ttl)
+return {'pending', encodedPending}
+`;
+
+const LUA_MEMBER_SET_ROLE = `
+-- TAG:MEMBER_SET_ROLE
+local existingRaw = redis.call('HGET', KEYS[1], ARGV[1])
+if not existingRaw then return {'not_found', ''} end
+local existing = cjson.decode(existingRaw)
+existing.role = ARGV[2]
+local encoded = cjson.encode(existing)
+redis.call('HSET', KEYS[1], ARGV[1], encoded)
+return {'updated', encoded}
+`;
+
+const LUA_PENDING_APPROVE = `
+-- TAG:PENDING_APPROVE
+local membersKey = KEYS[1]
+local pendingKey = KEYS[2]
+local decisionsKey = KEYS[3]
+local userPendingKey = KEYS[4]
+local targetFpr = ARGV[1]
+local maxMembers = tonumber(ARGV[2])
+local now = tonumber(ARGV[3])
+local decisionExpiresAt = tonumber(ARGV[4])
+local pendingSessionPrefix = ARGV[5]
+
+local allDecisions = redis.call('HGETALL', decisionsKey)
+for i = 1, #allDecisions, 2 do
+  local dfpr = allDecisions[i]
+  local okD, ddec = pcall(cjson.decode, allDecisions[i + 1])
+  if (not okD) or type(ddec) ~= 'table' or (tonumber(ddec.expiresAt) or 0) < now then
+    redis.call('HDEL', decisionsKey, dfpr)
+  end
+end
+local raw = redis.call('HGET', pendingKey, targetFpr)
+if not raw then return {'not_found', ''} end
+local okDec, pending = pcall(cjson.decode, raw)
+if (not okDec) or type(pending) ~= 'table' or (tonumber(pending.expiresAt) or 0) < now then
+  redis.call('HDEL', pendingKey, targetFpr)
+  return {'not_found', ''}
+end
+
+local existingRaw = redis.call('HGET', membersKey, targetFpr)
+local encodedMember = ''
+if existingRaw then
+  local existing = cjson.decode(existingRaw)
+  existing.publicKey = pending.publicKey
+  if pending.bundle ~= cjson.null and pending.bundle ~= nil then
+    existing.bundle = pending.bundle
+  end
+  existing.updatedAt = now
+  existing.gen = (tonumber(existing.gen) or 1) + 1
+  if not existing.role or existing.role == cjson.null then
+    existing.role = 'member'
+  end
+  encodedMember = cjson.encode(existing)
+else
+  local cnt = redis.call('HLEN', membersKey)
+  if cnt >= maxMembers then
+    return {'room_full', ''}
+  end
+  local member = {
+    fingerprint = pending.fingerprint,
+    publicKey = pending.publicKey,
+    bundle = pending.bundle,
+    joinedAt = now,
+    updatedAt = now,
+    gen = 1,
+    role = 'member',
+  }
+  encodedMember = cjson.encode(member)
+end
+redis.call('HSET', membersKey, targetFpr, encodedMember)
+redis.call('HDEL', pendingKey, targetFpr)
+local decision = cjson.encode({
+  fingerprint = targetFpr,
+  status = 'approved',
+  reason = '',
+  decidedAt = now,
+  expiresAt = decisionExpiresAt,
+})
+redis.call('HSET', decisionsKey, targetFpr, decision)
+local ttl = math.max(1000, decisionExpiresAt - now)
+local hashes = redis.call('SMEMBERS', userPendingKey)
+for i = 1, #hashes do
+  if redis.call('EXISTS', pendingSessionPrefix .. hashes[i]) == 1 then
+    redis.call('PEXPIRE', pendingSessionPrefix .. hashes[i], ttl)
+  end
+end
+if #hashes > 0 then
+  redis.call('PEXPIRE', userPendingKey, ttl)
+end
+return {'approved', encodedMember}
+`;
+
+const LUA_PENDING_REJECT = `
+-- TAG:PENDING_REJECT
+local pendingKey = KEYS[1]
+local decisionsKey = KEYS[2]
+local userPendingKey = KEYS[3]
+local targetFpr = ARGV[1]
+local reason = ARGV[2]
+local now = tonumber(ARGV[3])
+local decisionExpiresAt = tonumber(ARGV[4])
+local pendingSessionPrefix = ARGV[5]
+
+local allDecisions = redis.call('HGETALL', decisionsKey)
+for i = 1, #allDecisions, 2 do
+  local dfpr = allDecisions[i]
+  local okD, ddec = pcall(cjson.decode, allDecisions[i + 1])
+  if (not okD) or type(ddec) ~= 'table' or (tonumber(ddec.expiresAt) or 0) < now then
+    redis.call('HDEL', decisionsKey, dfpr)
+  end
+end
+local raw = redis.call('HGET', pendingKey, targetFpr)
+if not raw then
+  return 0
+end
+local okDec, pending = pcall(cjson.decode, raw)
+if (not okDec) or type(pending) ~= 'table' or (tonumber(pending.expiresAt) or 0) < now then
+  redis.call('HDEL', pendingKey, targetFpr)
+  return 0
+end
+redis.call('HDEL', pendingKey, targetFpr)
+local decision = cjson.encode({
+  fingerprint = targetFpr,
+  status = 'rejected',
+  reason = reason,
+  decidedAt = now,
+  expiresAt = decisionExpiresAt,
+})
+redis.call('HSET', decisionsKey, targetFpr, decision)
+local ttl = math.max(1000, decisionExpiresAt - now)
+local hashes = redis.call('SMEMBERS', userPendingKey)
+for i = 1, #hashes do
+  if redis.call('EXISTS', pendingSessionPrefix .. hashes[i]) == 1 then
+    redis.call('PEXPIRE', pendingSessionPrefix .. hashes[i], ttl)
+  end
+end
+if #hashes > 0 then
+  redis.call('PEXPIRE', userPendingKey, ttl)
+end
+return 1
+`;
+
+const LUA_PENDING_CANCEL = `
+-- TAG:PENDING_CANCEL
+local pendingKey = KEYS[1]
+local decisionsKey = KEYS[2]
+local userPendingKey = KEYS[3]
+local targetFpr = ARGV[1]
+local pendingSessionPrefix = ARGV[2]
+
+local existed = redis.call('HDEL', pendingKey, targetFpr)
+redis.call('HDEL', decisionsKey, targetFpr)
+local hashes = redis.call('SMEMBERS', userPendingKey)
+for i = 1, #hashes do
+  redis.call('DEL', pendingSessionPrefix .. hashes[i])
+end
+redis.call('DEL', userPendingKey)
+return existed
 `;
 
 // 仅更新既有成员，支持 expectedGen CAS，绝不复活已删除成员
@@ -88,11 +375,13 @@ redis.call('HSET', KEYS[1], ARGV[1], encoded)
 return {'updated', encoded}
 `;
 
-// 原子删除成员、在线心跳、待收队列（含索引/去重/字节统计）与该成员名下全部会话
+// 原子删除成员、在线心跳、待收队列（含索引/去重/字节统计）、该成员名下全部会话及待审批/审批回执/待审令牌；可选原子继任群主
 const LUA_MEMBER_DELETE = `
 -- TAG:MEMBER_DELETE
 local fpr = ARGV[1]
 local sessionPrefix = ARGV[2]
+local promoteSuccessor = ARGV[3] == '1'
+local pendingSessionPrefix = ARGV[4]
 redis.call('HDEL', KEYS[1], fpr)
 redis.call('ZREM', KEYS[2], fpr)
 redis.call('DEL', KEYS[3], KEYS[4], KEYS[6], KEYS[7], KEYS[8])
@@ -101,6 +390,52 @@ for i = 1, #hashes do
   redis.call('DEL', sessionPrefix .. hashes[i])
 end
 redis.call('DEL', KEYS[5])
+if KEYS[9] then redis.call('HDEL', KEYS[9], fpr) end
+if KEYS[10] then redis.call('HDEL', KEYS[10], fpr) end
+if KEYS[11] and pendingSessionPrefix then
+  local pHashes = redis.call('SMEMBERS', KEYS[11])
+  for i = 1, #pHashes do
+    redis.call('DEL', pendingSessionPrefix .. pHashes[i])
+  end
+  redis.call('DEL', KEYS[11])
+end
+if promoteSuccessor then
+  local all = redis.call('HGETALL', KEYS[1])
+  local hasOwner = false
+  local bestAdmin = nil
+  local bestAdminTs = nil
+  local bestMember = nil
+  local bestMemberTs = nil
+  for i = 1, #all, 2 do
+    local mfpr = all[i]
+    local okDec, m = pcall(cjson.decode, all[i + 1])
+    if okDec and type(m) == 'table' then
+      if m.role == 'owner' then
+        hasOwner = true
+        break
+      end
+      local ts = tonumber(m.joinedAt) or 0
+      if m.role == 'admin' then
+        if (not bestAdmin) or ts < bestAdminTs then
+          bestAdmin = m
+          bestAdminTs = ts
+        end
+      else
+        if (not bestMember) or ts < bestMemberTs then
+          bestMember = m
+          bestMemberTs = ts
+        end
+      end
+    end
+  end
+  if not hasOwner then
+    local pick = bestAdmin or bestMember
+    if pick then
+      pick.role = 'owner'
+      redis.call('HSET', KEYS[1], pick.fingerprint, cjson.encode(pick))
+    end
+  end
+end
 return 1
 `;
 
@@ -682,7 +1017,11 @@ export class UpstashRedisStore implements RoomStore {
     if (!raw) return null;
     try {
       const parsed = JSON.parse(raw) as StoredMember;
-      return { ...parsed, gen: Number(parsed.gen ?? 1) };
+      return {
+        ...parsed,
+        gen: Number(parsed.gen ?? 1),
+        role: parsed.role === "owner" || parsed.role === "admin" ? parsed.role : "member",
+      };
     } catch {
       return null;
     }
@@ -694,7 +1033,11 @@ export class UpstashRedisStore implements RoomStore {
     const pushRaw = (raw: string) => {
       try {
         const parsed = JSON.parse(raw) as StoredMember;
-        list.push({ ...parsed, gen: Number(parsed.gen ?? 1) });
+        list.push({
+          ...parsed,
+          gen: Number(parsed.gen ?? 1),
+          role: parsed.role === "owner" || parsed.role === "admin" ? parsed.role : "member",
+        });
       } catch {
         // 忽略损坏记录
       }
@@ -707,22 +1050,86 @@ export class UpstashRedisStore implements RoomStore {
     return list.sort((a, b) => a.joinedAt - b.joinedAt);
   }
 
-  async memberJoinAtomic(member: Omit<StoredMember, "gen">, maxMembers: number): Promise<MemberJoinResult> {
+  async memberJoinAtomic(
+    member: Omit<StoredMember, "gen" | "role"> & { role?: MemberRole },
+    maxMembers: number,
+  ): Promise<MemberJoinResult> {
     const reply = await this.cmd<[string, string]>([
       "EVAL",
       LUA_MEMBER_JOIN,
       1,
       this.k("members"),
       member.fingerprint,
-      JSON.stringify(member),
+      JSON.stringify({ ...member, role: member.role ?? "member" }),
       String(maxMembers),
     ]);
     const status = Array.isArray(reply) ? reply[0] : "room_full";
     const raw = Array.isArray(reply) ? reply[1] : "";
     if (status === "inserted" || status === "updated") {
-      const parsed = raw ? (JSON.parse(raw) as StoredMember) : { ...member, gen: 1 };
-      return { status, member: { ...parsed, gen: Number(parsed.gen ?? 1) } };
+      const parsed = raw ? (JSON.parse(raw) as StoredMember) : { ...member, gen: 1, role: member.role ?? "member" };
+      return {
+        status,
+        member: {
+          ...parsed,
+          gen: Number(parsed.gen ?? 1),
+          role: parsed.role === "owner" || parsed.role === "admin" ? parsed.role : "member",
+        },
+      };
     }
+    return { status: "room_full" };
+  }
+
+  async memberJoinOrPendingAtomic(params: MemberJoinOrPendingParams): Promise<MemberJoinOrPendingResult> {
+    const pendingObj: PendingJoinRecord = {
+      fingerprint: params.member.fingerprint,
+      publicKey: params.member.publicKey,
+      bundle: params.member.bundle,
+      displayName: params.pendingMeta.displayName,
+      note: params.pendingMeta.note,
+      requestedAt: params.pendingMeta.requestedAt,
+      expiresAt: params.pendingMeta.expiresAt,
+    };
+    const pendingTtlMs = Math.max(1000, params.pendingMeta.expiresAt - params.now);
+    const reply = await this.cmd<[string, string]>([
+      "EVAL",
+      LUA_MEMBER_JOIN_OR_PENDING,
+      4,
+      this.k("members"),
+      this.k("pending_joins"),
+      this.k("pending_decisions"),
+      this.k(`pending_session:u:${params.member.fingerprint}`),
+      params.member.fingerprint,
+      JSON.stringify(params.member),
+      params.mode,
+      String(params.maxMembers),
+      params.joinApproval ? "1" : "0",
+      params.isEnvOwner ? "1" : "0",
+      params.hasEnvAdmins ? "1" : "0",
+      JSON.stringify(pendingObj),
+      String(params.maxPending),
+      params.pendingTokenHash,
+      this.k(`pending_session:${params.pendingTokenHash}`),
+      this.k("pending_session:"),
+      String(params.now),
+      String(pendingTtlMs),
+    ]);
+    const status = Array.isArray(reply) ? reply[0] : "room_full";
+    const raw = Array.isArray(reply) ? reply[1] : "";
+    if (status === "inserted" || status === "updated") {
+      const parsed = JSON.parse(raw) as StoredMember;
+      return {
+        status,
+        member: {
+          ...parsed,
+          gen: Number(parsed.gen ?? 1),
+          role: parsed.role === "owner" || parsed.role === "admin" ? parsed.role : "member",
+        },
+      };
+    }
+    if (status === "pending") {
+      return { status: "pending", pending: raw ? (JSON.parse(raw) as PendingJoinRecord) : pendingObj };
+    }
+    if (status === "pending_full") return { status: "pending_full" };
     return { status: "room_full" };
   }
 
@@ -749,16 +1156,50 @@ export class UpstashRedisStore implements RoomStore {
     const raw = Array.isArray(reply) ? reply[1] : "";
     if (status === "updated" || status === "conflict") {
       const parsed = raw ? (JSON.parse(raw) as StoredMember) : undefined;
-      return { status, member: parsed ? { ...parsed, gen: Number(parsed.gen ?? 1) } : undefined };
+      return {
+        status,
+        member: parsed
+          ? {
+              ...parsed,
+              gen: Number(parsed.gen ?? 1),
+              role: parsed.role === "owner" || parsed.role === "admin" ? parsed.role : "member",
+            }
+          : undefined,
+      };
     }
     return { status: "not_found" };
   }
 
-  async memberDelete(fpr: string): Promise<void> {
+  async memberSetRole(fpr: string, role: MemberRole): Promise<MemberUpdateResult> {
+    const reply = await this.cmd<[string, string]>([
+      "EVAL",
+      LUA_MEMBER_SET_ROLE,
+      1,
+      this.k("members"),
+      fpr,
+      role,
+    ]);
+    const status = Array.isArray(reply) ? reply[0] : "not_found";
+    const raw = Array.isArray(reply) ? reply[1] : "";
+    if (status === "updated" && raw) {
+      const parsed = JSON.parse(raw) as StoredMember;
+      return {
+        status: "updated",
+        member: {
+          ...parsed,
+          gen: Number(parsed.gen ?? 1),
+          role: parsed.role === "owner" || parsed.role === "admin" ? parsed.role : "member",
+        },
+      };
+    }
+    return { status: "not_found" };
+  }
+
+  async memberDelete(fpr: string, opts?: { promoteSuccessor?: boolean }): Promise<void> {
     await this.cmd([
       "EVAL",
       LUA_MEMBER_DELETE,
-      8,
+      11,
       this.k("members"),
       this.k("presence"),
       this.k(`queue_ord:${fpr}`),
@@ -767,8 +1208,13 @@ export class UpstashRedisStore implements RoomStore {
       this.k(`queue_exp:${fpr}`),
       this.k(`queue_dedup:${fpr}`),
       this.k(`queue_meta:${fpr}`),
+      this.k("pending_joins"),
+      this.k("pending_decisions"),
+      this.k(`pending_session:u:${fpr}`),
       fpr,
       this.k("session:"),
+      opts?.promoteSuccessor ? "1" : "0",
+      this.k("pending_session:"),
     ]);
   }
 
@@ -792,6 +1238,145 @@ export class UpstashRedisStore implements RoomStore {
   async sessionGetFpr(tokenHash: string): Promise<string | null> {
     const fpr = await this.cmd<string | null>(["GET", this.k(`session:${tokenHash}`)]);
     return fpr ?? null;
+  }
+
+  async pendingCount(now: number): Promise<number> {
+    return (await this.pendingList(now)).length;
+  }
+
+  async pendingList(now: number): Promise<PendingJoinRecord[]> {
+    const flat = await this.cmd<string[] | Record<string, string>>(["HGETALL", this.k("pending_joins")]);
+    const list: PendingJoinRecord[] = [];
+    const expiredFprs: string[] = [];
+    const handle = (fpr: string, raw: string) => {
+      try {
+        const parsed = JSON.parse(raw) as PendingJoinRecord;
+        if (Number(parsed.expiresAt ?? 0) < now) {
+          expiredFprs.push(fpr);
+        } else {
+          list.push(parsed);
+        }
+      } catch {
+        expiredFprs.push(fpr);
+      }
+    };
+    if (Array.isArray(flat)) {
+      for (let i = 0; i + 1 < flat.length; i += 2) handle(flat[i], flat[i + 1]);
+    } else if (flat && typeof flat === "object") {
+      for (const [k, v] of Object.entries(flat)) handle(k, v);
+    }
+    if (expiredFprs.length > 0) {
+      await this.cmd(["HDEL", this.k("pending_joins"), ...expiredFprs]);
+    }
+    return list.sort((a, b) => a.requestedAt - b.requestedAt);
+  }
+
+  async pendingGet(fpr: string, now: number): Promise<PendingJoinRecord | null> {
+    const raw = await this.cmd<string | null>(["HGET", this.k("pending_joins"), fpr]);
+    if (!raw) return null;
+    try {
+      const parsed = JSON.parse(raw) as PendingJoinRecord;
+      if (Number(parsed.expiresAt ?? 0) < now) {
+        await this.cmd(["HDEL", this.k("pending_joins"), fpr]);
+        return null;
+      }
+      return parsed;
+    } catch {
+      return null;
+    }
+  }
+
+  async pendingTokenGetFpr(tokenHash: string, _now: number): Promise<string | null> {
+    const fpr = await this.cmd<string | null>(["GET", this.k(`pending_session:${tokenHash}`)]);
+    return fpr ?? null;
+  }
+
+  async pendingDecisionGet(fpr: string, now: number): Promise<PendingDecisionRecord | null> {
+    const raw = await this.cmd<string | null>(["HGET", this.k("pending_decisions"), fpr]);
+    if (!raw) return null;
+    try {
+      const parsed = JSON.parse(raw) as PendingDecisionRecord;
+      if (Number(parsed.expiresAt ?? 0) < now) {
+        await this.cmd(["HDEL", this.k("pending_decisions"), fpr]);
+        return null;
+      }
+      return parsed;
+    } catch {
+      return null;
+    }
+  }
+
+  async pendingApproveAtomic(params: {
+    targetFpr: string;
+    maxMembers: number;
+    now: number;
+    decisionExpiresAt: number;
+  }): Promise<ApprovePendingResult> {
+    const reply = await this.cmd<[string, string]>([
+      "EVAL",
+      LUA_PENDING_APPROVE,
+      4,
+      this.k("members"),
+      this.k("pending_joins"),
+      this.k("pending_decisions"),
+      this.k(`pending_session:u:${params.targetFpr}`),
+      params.targetFpr,
+      String(params.maxMembers),
+      String(params.now),
+      String(params.decisionExpiresAt),
+      this.k("pending_session:"),
+    ]);
+    const status = Array.isArray(reply) ? reply[0] : "not_found";
+    const raw = Array.isArray(reply) ? reply[1] : "";
+    if (status === "approved" && raw) {
+      const parsed = JSON.parse(raw) as StoredMember;
+      return {
+        status: "approved",
+        member: {
+          ...parsed,
+          gen: Number(parsed.gen ?? 1),
+          role: parsed.role === "owner" || parsed.role === "admin" ? parsed.role : "member",
+        },
+      };
+    }
+    if (status === "room_full") return { status: "room_full" };
+    return { status: "not_found" };
+  }
+
+  async pendingRejectAtomic(params: {
+    targetFpr: string;
+    reason: string;
+    now: number;
+    decisionExpiresAt: number;
+  }): Promise<boolean> {
+    const ok = await this.cmd<number>([
+      "EVAL",
+      LUA_PENDING_REJECT,
+      3,
+      this.k("pending_joins"),
+      this.k("pending_decisions"),
+      this.k(`pending_session:u:${params.targetFpr}`),
+      params.targetFpr,
+      params.reason,
+      String(params.now),
+      String(params.decisionExpiresAt),
+      this.k("pending_session:"),
+    ]);
+    return Number(ok) === 1;
+  }
+
+  async pendingCancel(targetFpr: string): Promise<boolean> {
+    const removed = await this.cmd<number>([
+      "EVAL",
+      LUA_PENDING_CANCEL,
+      3,
+      this.k("pending_joins"),
+      this.k("pending_decisions"),
+      this.k(`pending_session:u:${targetFpr}`),
+      targetFpr,
+      this.k("pending_session:"),
+    ]);
+    return Number(removed ?? 0) > 0;
   }
 
   async presenceTouch(fpr: string, expiresAt: number): Promise<void> {
@@ -927,6 +1512,25 @@ export class UpstashRedisStore implements RoomStore {
 
   async purgeExpired(now: number): Promise<void> {
     await this.cmd(["ZREMRANGEBYSCORE", this.k("presence"), "-inf", String(now - 1)]);
+    await this.pendingList(now);
+    const flatDec = await this.cmd<string[] | Record<string, string>>(["HGETALL", this.k("pending_decisions")]);
+    const expiredDec: string[] = [];
+    const checkDec = (k: string, raw: string) => {
+      try {
+        const parsed = JSON.parse(raw) as PendingDecisionRecord;
+        if (Number(parsed.expiresAt ?? 0) < now) expiredDec.push(k);
+      } catch {
+        expiredDec.push(k);
+      }
+    };
+    if (Array.isArray(flatDec)) {
+      for (let i = 0; i + 1 < flatDec.length; i += 2) checkDec(flatDec[i], flatDec[i + 1]);
+    } else if (flatDec && typeof flatDec === "object") {
+      for (const [k, v] of Object.entries(flatDec)) checkDec(k, v);
+    }
+    if (expiredDec.length > 0) {
+      await this.cmd(["HDEL", this.k("pending_decisions"), ...expiredDec]);
+    }
   }
 }
 

@@ -3,6 +3,7 @@
 
 export type RoomMode = "dm" | "group";
 export type RoomTransport = "ws" | "http";
+export type MemberRole = "owner" | "admin" | "member";
 
 export interface RoomConfig {
   mode: RoomMode;
@@ -12,6 +13,10 @@ export interface RoomConfig {
   roomId: string | null;
   /** 归一化后的小写指纹集合；null 表示未启用白名单 */
   allowedFprs: Set<string> | null;
+  /** 是否启用群聊管理员审批入群（仅 mode === "group" 时生效） */
+  joinApproval: boolean;
+  /** 归一化后的固定群主指纹集合；null 表示首个加入者自动成为群主 */
+  adminFprs: Set<string> | null;
   /** 是否显式允许开放公开房间（既无 ROOM_SECRET 也无 ALLOWED_FPRS，默认 false 强制 fail-closed，P1-22） */
   allowPublicRoom: boolean;
   maxMembers: number;
@@ -33,6 +38,8 @@ export interface RoomEnvVars {
   ROOM_SECRET?: string;
   ROOM_ID?: string;
   ALLOWED_FPRS?: string;
+  JOIN_APPROVAL?: string;
+  ADMIN_FPRS?: string;
   ALLOW_PUBLIC_ROOM?: string;
   MAX_MEMBERS?: string;
   QUEUE_TTL_SECS?: string;
@@ -52,6 +59,89 @@ export interface StoredMember {
   updatedAt: number;
   /** 单调递增的成员记录代次（用于并发更新与会话签发 CAS，防止退出后复活） */
   gen: number;
+  /** 成员角色（旧记录及 DM 模式默认 "member"） */
+  role: MemberRole;
+}
+
+export interface PendingJoinRecord {
+  fingerprint: string;
+  publicKey: string;
+  bundle: string | null;
+  displayName: string;
+  note: string;
+  requestedAt: number;
+  expiresAt: number;
+}
+
+export interface PendingJoinSummary {
+  fingerprint: string;
+  display_name: string;
+  pq_anchor: string | null;
+  note: string;
+  requested_at: number;
+  expires_at: number;
+}
+
+export interface PendingDecisionRecord {
+  fingerprint: string;
+  status: "approved" | "rejected";
+  reason: string;
+  decidedAt: number;
+  expiresAt: number;
+}
+
+export interface PendingJoinResponse {
+  status: "pending_approval";
+  pending_token: string;
+  fingerprint: string;
+  room_name: string;
+  requested_at: number;
+  expires_at: number;
+  note: string;
+}
+
+export interface JoinStatusResult {
+  status: "pending" | "approved" | "rejected" | "expired";
+  fingerprint: string;
+  room_name: string;
+  requested_at?: number;
+  expires_at?: number;
+  decided_at?: number;
+  reason?: string;
+}
+
+export interface JoinCancelResult {
+  cancelled: true;
+  fingerprint: string;
+}
+
+export interface AdminPendingListResult {
+  pending: PendingJoinSummary[];
+  total: number;
+}
+
+export interface AdminApproveResult {
+  approved: true;
+  fingerprint: string;
+  pending_join_count: number;
+  room_member_count: number;
+}
+
+export interface AdminRejectResult {
+  rejected: true;
+  fingerprint: string;
+  pending_join_count: number;
+}
+
+export interface AdminKickResult {
+  kicked: true;
+  fingerprint: string;
+}
+
+export interface AdminRoleResult {
+  updated: true;
+  fingerprint: string;
+  role: "admin" | "member";
 }
 
 export interface QueuedMessage {
@@ -70,6 +160,7 @@ export interface RoomMemberSnapshot {
   bundle: string | null;
   joined_at: number;
   online: boolean;
+  role?: MemberRole;
 }
 
 export interface RoomSnapshot {
@@ -93,6 +184,8 @@ export interface HealthPayload {
   mode: RoomMode;
   room_name: string;
   requires_secret: boolean;
+  /** 仅返回布尔值，绝不向未鉴权探测泄露 ADMIN_FPRS 或待审批人数 */
+  join_approval?: boolean;
   transport: RoomTransport[];
   limits: RoomLimits;
   room_scope?: string;
@@ -118,6 +211,8 @@ export interface JoinRequest {
   sig_b64: string;
   nonce: string;
   secret?: string | null;
+  note?: string | null;
+  display_name?: string | null;
   auth_v?: 1 | 2;
   room_scope?: string;
   /** P1-20: 成员分页起始游标（默认 0） */
@@ -161,6 +256,8 @@ export interface JoinOrAuthResult {
   queued: number;
   messages?: WireMessage[];
   has_more?: boolean;
+  /** 仅向群主/管理员下发轻量化整数计数，绝不内联待审批公钥/密钥束 */
+  pending_join_count?: number;
   /** P1-20: 成员快照分页状态，保证单次响应严格不超出 sync_max_bytes */
   members_omitted?: boolean;
   /** NEW4-P0-01: 当单条存量消息紧贴硬上限时，在 omit_members 页可临时省略 online 数组保消息完整送达 */
@@ -188,6 +285,8 @@ export interface SyncResult {
   online: string[];
   messages: WireMessage[];
   has_more?: boolean;
+  /** 仅向群主/管理员下发轻量化整数计数 */
+  pending_join_count?: number;
   /** P1-19: 服务端当前持久化生效的调用方 bundle SHA-256 哈希回执 */
   bundle_hash?: string | null;
   /** P1-20: 当分页拉取请求省略成员列表以节省字节预算时置 true */
@@ -216,9 +315,11 @@ export interface SignatureVerifier {
 /** 实时投递回调（Cloudflare DO WebSocket 提供；Vercel HTTP 模式不传或返回 false） */
 export interface LiveDeliveryAdapter {
   deliverMessage(recipientFpr: string, msg: WireMessage): boolean;
-  broadcastRoomState?(room: RoomSnapshot, online: string[], excludeFpr?: string): void;
+  broadcastRoomState?(room: RoomSnapshot, online: string[], excludeFpr?: string, pendingJoinCount?: number): void;
+  notifyPendingJoinsUpdated?(pendingJoinCount: number): void;
+  notifyJoinDecision?(targetFpr: string, status: "approved" | "rejected", reason?: string): void;
   listLiveOnlineFprs?(): string[];
-  /** 立即断开指定指纹的所有实时连接（成员退出或移出白名单时调用） */
+  /** 立即断开指定指纹的所有实时连接（成员退出、被踢或移出白名单时调用） */
   disconnectMember?(fpr: string, reason?: string): void;
 }
 
@@ -226,6 +327,35 @@ export type MemberUpsertStatus = "inserted" | "updated" | "room_full";
 
 export interface MemberJoinResult {
   status: MemberUpsertStatus;
+  member?: StoredMember;
+}
+
+export type MemberJoinOrPendingResult =
+  | { status: "inserted" | "updated"; member: StoredMember }
+  | { status: "pending"; pending: PendingJoinRecord }
+  | { status: "room_full" }
+  | { status: "pending_full" };
+
+export interface MemberJoinOrPendingParams {
+  member: Omit<StoredMember, "gen" | "role">;
+  mode: RoomMode;
+  maxMembers: number;
+  joinApproval: boolean;
+  isEnvOwner: boolean;
+  hasEnvAdmins: boolean;
+  pendingMeta: {
+    displayName: string;
+    note: string;
+    requestedAt: number;
+    expiresAt: number;
+  };
+  maxPending: number;
+  pendingTokenHash: string;
+  now: number;
+}
+
+export interface ApprovePendingResult {
+  status: "approved" | "not_found" | "room_full";
   member?: StoredMember;
 }
 
@@ -262,22 +392,51 @@ export interface RoomStore {
    * - 若不存在且当前人数 >= maxMembers，拒绝并返回 "room_full"
    * - 否则以 gen=1 插入并返回 "inserted"
    */
-  memberJoinAtomic(member: Omit<StoredMember, "gen">, maxMembers: number): Promise<MemberJoinResult>;
+  memberJoinAtomic(member: Omit<StoredMember, "gen" | "role"> & { role?: MemberRole }, maxMembers: number): Promise<MemberJoinResult>;
   /**
-   * 仅更新既有成员（绝不复活已离房成员；支持 expectedGen CAS 防并发覆盖）
+   * 原子执行「直接入群 / 首个加入者成为群主 / 进入待审批队列」判定，杜绝并发首人竞态。
+   */
+  memberJoinOrPendingAtomic(params: MemberJoinOrPendingParams): Promise<MemberJoinOrPendingResult>;
+  /**
+   * 仅更新既有成员（绝不复活已离房成员；保留原有角色；支持 expectedGen CAS 防并发覆盖）
    */
   memberUpdateIfExists(
     fpr: string,
     patch: { publicKey?: string; bundle?: string | null; updatedAt: number },
     expectedGen?: number,
   ): Promise<MemberUpdateResult>;
-  /** 移除成员（同时原子清理其会话、在线心跳与待收队列） */
-  memberDelete(fpr: string): Promise<void>;
+  /** 原子更新成员角色（不更改 gen，避免并发 auth/sync 产生伪冲突） */
+  memberSetRole(fpr: string, role: MemberRole): Promise<MemberUpdateResult>;
+  /** 移除成员（同时原子清理其会话、在线心跳与待收队列；可选原子执行群主继任） */
+  memberDelete(fpr: string, opts?: { promoteSuccessor?: boolean }): Promise<void>;
 
   /** 仅当成员仍存在且代次匹配时签发会话令牌哈希 -> 指纹 */
   sessionPutIfMember(tokenHash: string, fpr: string, expectedGen: number, now: number): Promise<boolean>;
-  /** 按令牌哈希查找指纹 */
+  /** 按令牌哈希查找指纹（仅成员会话；绝不包含 pending_token） */
   sessionGetFpr(tokenHash: string): Promise<string | null>;
+
+  /** 待审批队列与独立 pending_token 隔离存储 */
+  pendingCount(now: number): Promise<number>;
+  pendingList(now: number): Promise<PendingJoinRecord[]>;
+  pendingGet(fpr: string, now: number): Promise<PendingJoinRecord | null>;
+  pendingTokenGetFpr(tokenHash: string, now: number): Promise<string | null>;
+  pendingDecisionGet(fpr: string, now: number): Promise<PendingDecisionRecord | null>;
+  /** 原子审批通过：校验容量、移入成员表（role="member"）、写入 approved 决策并保留 pending_token 至决策过期 */
+  pendingApproveAtomic(params: {
+    targetFpr: string;
+    maxMembers: number;
+    now: number;
+    decisionExpiresAt: number;
+  }): Promise<ApprovePendingResult>;
+  /** 原子拒绝：移除待审批记录、写入 rejected 决策并保留 pending_token 至决策过期 */
+  pendingRejectAtomic(params: {
+    targetFpr: string;
+    reason: string;
+    now: number;
+    decisionExpiresAt: number;
+  }): Promise<boolean>;
+  /** 申请人撤回待审批请求，同时失效 pending_token 与旧决策 */
+  pendingCancel(targetFpr: string): Promise<boolean>;
 
   /** 记录成员心跳在线时间 */
   presenceTouch(fpr: string, expiresAt: number): Promise<void>;
@@ -303,7 +462,7 @@ export interface RoomStore {
   /** 幂等确认并删除已落库的待收消息 ID 列表 */
   queueAck(toFpr: string, queueIds: string[]): Promise<number>;
 
-  /** 清理过期 nonce / 过期离线消息 / 过期心跳 */
+  /** 清理过期 nonce / 过期离线消息 / 过期心跳 / 过期审批记录与令牌 */
   purgeExpired(now: number): Promise<void>;
 }
 

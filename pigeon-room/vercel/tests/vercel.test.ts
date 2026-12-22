@@ -98,8 +98,15 @@ function createMockUpstashFetch(opts?: {
         for (const [k, v] of map.entries()) flat.push(k, v);
         return flat;
       }
-      case "HDEL":
-        return hashes.get(String(cmd[1]))?.delete(String(cmd[2])) ? 1 : 0;
+      case "HDEL": {
+        const map = hashes.get(String(cmd[1]));
+        if (!map) return 0;
+        let removed = 0;
+        for (const field of cmd.slice(2).map(String)) {
+          if (map.delete(field)) removed++;
+        }
+        return removed;
+      }
       case "SADD": {
         const key = String(cmd[1]);
         if (!sets.has(key)) sets.set(key, new Set());
@@ -151,6 +158,98 @@ function createMockUpstashFetch(opts?: {
           strings.delete(keys[0]);
           return Number(val) >= Number(argv[0]) ? 1 : 0;
         }
+        if (script.includes("TAG:MEMBER_JOIN_OR_PENDING")) {
+          const membersMap = getHash(keys[0]);
+          const pendingMap = getHash(keys[1]);
+          const decisionsMap = getHash(keys[2]);
+          const userPendingKey = keys[3];
+          const fpr = argv[0];
+          const incoming = JSON.parse(argv[1]) as Record<string, unknown>;
+          const mode = argv[2];
+          const maxMembers = Number(argv[3]);
+          const joinApproval = argv[4] === "1";
+          const isEnvOwner = argv[5] === "1";
+          const hasEnvAdmins = argv[6] === "1";
+          const pendingObj = JSON.parse(argv[7]) as Record<string, unknown>;
+          const maxPending = Number(argv[8]);
+          const pendingTokenHash = argv[9];
+          const pendingTokenKey = argv[10];
+          const pendingSessionPrefix = argv[11];
+          const now = Number(argv[12]);
+
+          const clearPendingFor = (targetFpr: string) => {
+            pendingMap.delete(targetFpr);
+            decisionsMap.delete(targetFpr);
+            const uKey = `${pendingSessionPrefix}u:${targetFpr}`;
+            const oldHashes = sets.get(uKey);
+            if (oldHashes) {
+              for (const h of oldHashes) strings.delete(`${pendingSessionPrefix}${h}`);
+            }
+            sets.delete(uKey);
+          };
+
+          let validPendingCount = 0;
+          for (const [pfpr, raw] of [...pendingMap.entries()]) {
+            try {
+              const dec = JSON.parse(raw) as { expiresAt?: number };
+              if (Number(dec.expiresAt ?? 0) < now) pendingMap.delete(pfpr);
+              else validPendingCount++;
+            } catch {
+              pendingMap.delete(pfpr);
+            }
+          }
+          for (const [dfpr, raw] of [...decisionsMap.entries()]) {
+            try {
+              const dec = JSON.parse(raw) as { expiresAt?: number };
+              if (Number(dec.expiresAt ?? 0) < now) decisionsMap.delete(dfpr);
+            } catch {
+              decisionsMap.delete(dfpr);
+            }
+          }
+
+          const existingRaw = membersMap.get(fpr);
+          if (existingRaw) {
+            const existing = JSON.parse(existingRaw) as Record<string, unknown>;
+            existing.publicKey = incoming.publicKey;
+            if (incoming.bundle !== null && incoming.bundle !== undefined) existing.bundle = incoming.bundle;
+            existing.updatedAt = incoming.updatedAt;
+            if (isEnvOwner) existing.role = "owner";
+            else if (!existing.role) existing.role = "member";
+            existing.gen = (Number(existing.gen) || 1) + 1;
+            const encoded = JSON.stringify(existing);
+            membersMap.set(fpr, encoded);
+            clearPendingFor(fpr);
+            return ["updated", encoded];
+          }
+
+          if (membersMap.size >= maxMembers) return ["room_full", ""];
+
+          const isFoundingOwner = mode === "group" && !hasEnvAdmins && membersMap.size === 0;
+          if (!joinApproval || isEnvOwner || isFoundingOwner) {
+            incoming.gen = 1;
+            incoming.role = mode === "group" && (isEnvOwner || isFoundingOwner) ? "owner" : "member";
+            const encoded = JSON.stringify(incoming);
+            membersMap.set(fpr, encoded);
+            clearPendingFor(fpr);
+            return ["inserted", encoded];
+          }
+
+          if (!pendingMap.has(fpr) && validPendingCount >= maxPending) {
+            return ["pending_full", ""];
+          }
+
+          const encodedPending = JSON.stringify(pendingObj);
+          pendingMap.set(fpr, encodedPending);
+          decisionsMap.delete(fpr);
+          const oldHashes = sets.get(userPendingKey);
+          if (oldHashes) {
+            for (const h of oldHashes) strings.delete(`${pendingSessionPrefix}${h}`);
+          }
+          sets.delete(userPendingKey);
+          strings.set(pendingTokenKey, fpr);
+          sets.set(userPendingKey, new Set([pendingTokenHash]));
+          return ["pending", encodedPending];
+        }
         if (script.includes("TAG:MEMBER_JOIN")) {
           const map = getHash(keys[0]);
           const fpr = argv[0];
@@ -162,6 +261,8 @@ function createMockUpstashFetch(opts?: {
             existing.publicKey = incoming.publicKey;
             if (incoming.bundle !== null && incoming.bundle !== undefined) existing.bundle = incoming.bundle;
             existing.updatedAt = incoming.updatedAt;
+            if (incoming.role === "owner") existing.role = "owner";
+            else if (!existing.role) existing.role = "member";
             existing.gen = (Number(existing.gen) || 1) + 1;
             const encoded = JSON.stringify(existing);
             map.set(fpr, encoded);
@@ -169,9 +270,134 @@ function createMockUpstashFetch(opts?: {
           }
           if (map.size >= maxMembers) return ["room_full", ""];
           incoming.gen = 1;
+          if (!incoming.role) incoming.role = "member";
           const encoded = JSON.stringify(incoming);
           map.set(fpr, encoded);
           return ["inserted", encoded];
+        }
+        if (script.includes("TAG:MEMBER_SET_ROLE")) {
+          const map = getHash(keys[0]);
+          const existingRaw = map.get(argv[0]);
+          if (!existingRaw) return ["not_found", ""];
+          const existing = JSON.parse(existingRaw) as Record<string, unknown>;
+          existing.role = argv[1];
+          const encoded = JSON.stringify(existing);
+          map.set(argv[0], encoded);
+          return ["updated", encoded];
+        }
+        if (script.includes("TAG:PENDING_APPROVE")) {
+          const membersMap = getHash(keys[0]);
+          const pendingMap = getHash(keys[1]);
+          const decisionsMap = getHash(keys[2]);
+          const targetFpr = argv[0];
+          const maxMembers = Number(argv[1]);
+          const now = Number(argv[2]);
+          const decisionExpiresAt = Number(argv[3]);
+          for (const [dfpr, dRaw] of [...decisionsMap.entries()]) {
+            try {
+              const dec = JSON.parse(dRaw) as { expiresAt?: number };
+              if (Number(dec.expiresAt ?? 0) < now) decisionsMap.delete(dfpr);
+            } catch {
+              decisionsMap.delete(dfpr);
+            }
+          }
+          const raw = pendingMap.get(targetFpr);
+          if (!raw) return ["not_found", ""];
+          const pending = JSON.parse(raw) as Record<string, unknown>;
+          if (Number(pending.expiresAt ?? 0) < now) {
+            pendingMap.delete(targetFpr);
+            return ["not_found", ""];
+          }
+          const existingRaw = membersMap.get(targetFpr);
+          let encodedMember = "";
+          if (existingRaw) {
+            const existing = JSON.parse(existingRaw) as Record<string, unknown>;
+            existing.publicKey = pending.publicKey;
+            if (pending.bundle !== null && pending.bundle !== undefined) existing.bundle = pending.bundle;
+            existing.updatedAt = now;
+            existing.gen = (Number(existing.gen) || 1) + 1;
+            if (!existing.role) existing.role = "member";
+            encodedMember = JSON.stringify(existing);
+          } else {
+            if (membersMap.size >= maxMembers) return ["room_full", ""];
+            encodedMember = JSON.stringify({
+              fingerprint: pending.fingerprint,
+              publicKey: pending.publicKey,
+              bundle: pending.bundle ?? null,
+              joinedAt: now,
+              updatedAt: now,
+              gen: 1,
+              role: "member",
+            });
+          }
+          membersMap.set(targetFpr, encodedMember);
+          pendingMap.delete(targetFpr);
+          decisionsMap.set(
+            targetFpr,
+            JSON.stringify({
+              fingerprint: targetFpr,
+              status: "approved",
+              reason: "",
+              decidedAt: now,
+              expiresAt: decisionExpiresAt,
+            }),
+          );
+          return ["approved", encodedMember];
+        }
+        if (script.includes("TAG:PENDING_REJECT")) {
+          const pendingMap = getHash(keys[0]);
+          const decisionsMap = getHash(keys[1]);
+          const targetFpr = argv[0];
+          const reason = argv[1];
+          const now = Number(argv[2]);
+          const decisionExpiresAt = Number(argv[3]);
+          for (const [dfpr, dRaw] of [...decisionsMap.entries()]) {
+            try {
+              const dec = JSON.parse(dRaw) as { expiresAt?: number };
+              if (Number(dec.expiresAt ?? 0) < now) decisionsMap.delete(dfpr);
+            } catch {
+              decisionsMap.delete(dfpr);
+            }
+          }
+          const raw = pendingMap.get(targetFpr);
+          if (!raw) return 0;
+          try {
+            const pending = JSON.parse(raw) as { expiresAt?: number };
+            if (Number(pending.expiresAt ?? 0) < now) {
+              pendingMap.delete(targetFpr);
+              return 0;
+            }
+          } catch {
+            pendingMap.delete(targetFpr);
+            return 0;
+          }
+          pendingMap.delete(targetFpr);
+          decisionsMap.set(
+            targetFpr,
+            JSON.stringify({
+              fingerprint: targetFpr,
+              status: "rejected",
+              reason,
+              decidedAt: now,
+              expiresAt: decisionExpiresAt,
+            }),
+          );
+          return 1;
+        }
+        if (script.includes("TAG:PENDING_CANCEL")) {
+          const pendingMap = getHash(keys[0]);
+          const decisionsMap = getHash(keys[1]);
+          const userPendingKey = keys[2];
+          const targetFpr = argv[0];
+          const pendingSessionPrefix = argv[1];
+          const existed = pendingMap.delete(targetFpr) ? 1 : 0;
+          decisionsMap.delete(targetFpr);
+          const oldHashes = sets.get(userPendingKey);
+          if (oldHashes) {
+            for (const h of oldHashes) strings.delete(`${pendingSessionPrefix}${h}`);
+          }
+          sets.delete(userPendingKey);
+          return existed;
         }
         if (script.includes("TAG:MEMBER_UPDATE")) {
           const map = getHash(keys[0]);
@@ -199,7 +425,10 @@ function createMockUpstashFetch(opts?: {
         if (script.includes("TAG:MEMBER_DELETE")) {
           const fpr = argv[0];
           const sessionPrefix = argv[1];
-          hashes.get(keys[0])?.delete(fpr);
+          const promoteSuccessor = argv[2] === "1";
+          const pendingSessionPrefix = argv[3];
+          const membersMap = hashes.get(keys[0]);
+          membersMap?.delete(fpr);
           zsets.get(keys[1])?.delete(fpr);
           zsets.delete(keys[2]);
           hashes.delete(keys[3]);
@@ -211,6 +440,26 @@ function createMockUpstashFetch(opts?: {
             for (const h of sess) strings.delete(`${sessionPrefix}${h}`);
           }
           sets.delete(keys[4]);
+          if (keys[8]) hashes.get(keys[8])?.delete(fpr);
+          if (keys[9]) hashes.get(keys[9])?.delete(fpr);
+          if (keys[10] && pendingSessionPrefix) {
+            const pSess = sets.get(keys[10]);
+            if (pSess) {
+              for (const h of pSess) strings.delete(`${pendingSessionPrefix}${h}`);
+            }
+            sets.delete(keys[10]);
+          }
+          if (promoteSuccessor && membersMap && membersMap.size > 0) {
+            const all = [...membersMap.values()].map((r) => JSON.parse(r) as Record<string, unknown>);
+            if (!all.some((m) => m.role === "owner")) {
+              all.sort((a, b) => Number(a.joinedAt ?? 0) - Number(b.joinedAt ?? 0));
+              const pick = all.find((m) => m.role === "admin") ?? all[0];
+              if (pick) {
+                pick.role = "owner";
+                membersMap.set(String(pick.fingerprint), JSON.stringify(pick));
+              }
+            }
+          }
           return 1;
         }
         if (script.includes("TAG:SESSION_PUT_IF_MEMBER")) {
@@ -1176,5 +1425,204 @@ describe("Vercel Serverless Room Handler + UpstashRedisStore", () => {
     expect(stats.peekDataBodyReads).toBe(0);
     expect(stats.peekJsonDecodes).toBe(0);
     expect(stats.peekEvalCalls).toBeLessThanOrEqual(2);
+  });
+
+  it("handles group admin join approval, isolated pending_token, role authority, kick, and owner succession on UpstashRedisStore", async () => {
+    const seededKeys: string[] = [];
+    const mockFetch = createMockUpstashFetch({
+      seed: () => {
+        // placeholder to inspect via custom wrapper below
+      },
+    });
+    const inspectedFetch: typeof fetch = async (input, init) => {
+      if (init?.body) {
+        const parsed = JSON.parse(String(init.body)) as Array<string | number>;
+        if (String(parsed[0]).toUpperCase() === "SET") seededKeys.push(String(parsed[1]));
+      }
+      return mockFetch(input, init);
+    };
+    const store = new UpstashRedisStore({
+      restUrl: "https://mock.upstash.io",
+      restToken: "mock-token",
+      keyPrefix: "pigeon:test:approval-grp:",
+      fetchImpl: inspectedFetch,
+    });
+    const handler = createVercelRoomHandler({
+      env: {
+        ROOM_MODE: "group",
+        ROOM_NAME: "Vercel 审批群",
+        ROOM_SECRET: "vc-grp-secret",
+        JOIN_APPROVAL: "true",
+      },
+      store,
+    });
+
+    const post = async (route: string, body: unknown, token?: string) =>
+      handler(
+        new Request(`https://vc-room.vercel.app/api/room?r=${route}`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            ...(token ? { Authorization: `Bearer ${token}` } : {}),
+          },
+          body: JSON.stringify(body),
+        }),
+      );
+
+    // Health exposes boolean join_approval only
+    const h = (await (await handler(new Request("https://vc-room.vercel.app/api/health"))).json()) as Record<
+      string,
+      unknown
+    >;
+    expect(h.join_approval).toBe(true);
+    expect("admin_fprs" in h).toBe(false);
+
+    // 1. Alice joins first → atomic founding owner
+    const chA = (await (await post("challenge", {})).json()) as { nonce: string };
+    const jARes = await post("join", {
+      fingerprint: alice.fpr,
+      public_key: alice.pub,
+      sig_b64: await sign(alice, "pigeon-room-join", chA.nonce),
+      nonce: chA.nonce,
+      secret: "vc-grp-secret",
+    });
+    expect(jARes.status).toBe(200);
+    const jA = (await jARes.json()) as { token: string; room: { members: Array<{ role?: string }> } };
+    expect(jA.room.members[0].role).toBe("owner");
+
+    // 2. Bob joins → 202 pending_approval, zero leaks
+    const chB = (await (await post("challenge", {})).json()) as { nonce: string };
+    const jBRes = await post("join", {
+      fingerprint: bob.fpr,
+      public_key: bob.pub,
+      sig_b64: await sign(bob, "pigeon-room-join", chB.nonce),
+      nonce: chB.nonce,
+      secret: "vc-grp-secret",
+      note: "Vercel 申请人",
+    });
+    expect(jBRes.status).toBe(202);
+    const jB = (await jBRes.json()) as Record<string, unknown>;
+    expect(jB.status).toBe("pending_approval");
+    expect("members" in jB).toBe(false);
+    expect("token" in jB).toBe(false);
+    const bobPendingToken = String(jB.pending_token);
+
+    // pending_token strictly isolated from member endpoints
+    expect((await post("sync", {}, bobPendingToken)).status).toBe(401);
+    expect((await post("admin/pending", {}, bobPendingToken)).status).toBe(401);
+    expect(((await (await post("join-status", {}, bobPendingToken)).json()) as { status: string }).status).toBe(
+      "pending",
+    );
+
+    // 3. Alice lists pending & approves Bob
+    const listRes = (await (await post("admin/pending", {}, jA.token)).json()) as { total: number };
+    expect(listRes.total).toBe(1);
+    expect((await post("admin/approve", { fingerprint: bob.fpr }, jA.token)).status).toBe(200);
+    expect(((await (await post("join-status", {}, bobPendingToken)).json()) as { status: string }).status).toBe(
+      "approved",
+    );
+
+    // Bob authenticates with signature /api/auth
+    const chBAuth = (await (await post("challenge", {})).json()) as { nonce: string };
+    const aBRes = await post("auth", {
+      fingerprint: bob.fpr,
+      sig_b64: await sign(bob, "pigeon-room-auth", chBAuth.nonce),
+      nonce: chBAuth.nonce,
+    });
+    expect(aBRes.status).toBe(200);
+    const aB = (await aBRes.json()) as { token: string; pending_join_count?: number };
+    expect(aB.pending_join_count).toBeUndefined();
+
+    // 4. Alice promotes Bob to admin; Carol applies and cancels
+    expect((await post("admin/role", { fingerprint: bob.fpr, role: "admin" }, jA.token)).status).toBe(200);
+    const chC = (await (await post("challenge", {})).json()) as { nonce: string };
+    const jCRes = await post("join", {
+      fingerprint: charlie.fpr,
+      public_key: charlie.pub,
+      sig_b64: await sign(charlie, "pigeon-room-join", chC.nonce),
+      nonce: chC.nonce,
+      secret: "vc-grp-secret",
+    });
+    expect(jCRes.status).toBe(202);
+    const jC = (await jCRes.json()) as { pending_token: string };
+    expect((await post("join-cancel", {}, jC.pending_token)).status).toBe(200);
+    expect((await post("join-status", {}, jC.pending_token)).status).toBe(401);
+
+    // 5. Alice leaves → admin Bob automatically promoted to owner
+    expect((await post("leave", {}, jA.token)).status).toBe(200);
+    const syncB = (await (await post("sync", {}, aB.token)).json()) as {
+      room: { members: Array<{ fingerprint: string; role?: string }> };
+      pending_join_count?: number;
+    };
+    expect(syncB.room.members.find((m) => m.fingerprint === bob.fpr)?.role).toBe("owner");
+    expect(syncB.pending_join_count).toBe(0);
+
+    // Verify all keys stayed strictly under keyPrefix
+    for (const k of seededKeys) {
+      expect(k.startsWith("pigeon:test:approval-grp:")).toBe(true);
+    }
+
+    // AUDIT-P1-02: Bob被批准后被踢出，其旧 pending_token 绝不可再返回 "approved"
+    const chBRe = (await (await post("challenge", {})).json()) as { nonce: string };
+    const reJoinB = (await (
+      await post("join", {
+        fingerprint: bob.fpr,
+        public_key: bob.pub,
+        sig_b64: await sign(bob, "pigeon-room-join", chBRe.nonce),
+        nonce: chBRe.nonce,
+        secret: "vc-grp-secret",
+      })
+    ).json()) as { token?: string };
+    expect(reJoinB.token).toBeTruthy();
+
+    // Charlie re-applies, gets approved, then kicked → old pending_token MUST return 401
+    const chC2 = (await (await post("challenge", {})).json()) as { nonce: string };
+    const c2Pending = (await (
+      await post("join", {
+        fingerprint: charlie.fpr,
+        public_key: charlie.pub,
+        sig_b64: await sign(charlie, "pigeon-room-join", chC2.nonce),
+        nonce: chC2.nonce,
+        secret: "vc-grp-secret",
+      })
+    ).json()) as { pending_token: string };
+    expect((await post("admin/approve", { fingerprint: charlie.fpr }, reJoinB.token)).status).toBe(200);
+    expect(((await (await post("join-status", {}, c2Pending.pending_token)).json()) as { status: string }).status).toBe(
+      "approved",
+    );
+    expect((await post("admin/kick", { fingerprint: charlie.fpr }, reJoinB.token)).status).toBe(200);
+    expect((await post("join-status", {}, c2Pending.pending_token)).status).toBe(401);
+  });
+
+  it("AUDIT-P2-01: UpstashRedisStore rejects expired pending requests and prunes expired pending_decisions on write", async () => {
+    let decisionMapRef: Map<string, string> | undefined;
+    let pendingMapRef: Map<string, string> | undefined;
+    const mockFetch = createMockUpstashFetch({
+      seed: ({ hashes }) => {
+        decisionMapRef = new Map([
+          ["expired-dec-fpr", JSON.stringify({ fingerprint: "expired-dec-fpr", status: "rejected", reason: "", decidedAt: 1, expiresAt: 100 })],
+        ]);
+        pendingMapRef = new Map([
+          ["a".repeat(40), JSON.stringify({ fingerprint: "a".repeat(40), publicKey: "pk", bundle: null, displayName: "A", note: "", requestedAt: 1, expiresAt: 500 })],
+        ]);
+        hashes.set("pigeon:test:p2:pending_decisions", decisionMapRef);
+        hashes.set("pigeon:test:p2:pending_joins", pendingMapRef);
+      },
+    });
+    const store = new UpstashRedisStore({
+      restUrl: "https://mock.upstash.io",
+      restToken: "mock-token",
+      keyPrefix: "pigeon:test:p2:",
+      fetchImpl: mockFetch,
+    });
+    const ok = await store.pendingRejectAtomic({
+      targetFpr: "a".repeat(40),
+      reason: "late reject",
+      now: 1000,
+      decisionExpiresAt: 5000,
+    });
+    expect(ok).toBe(false);
+    expect(pendingMapRef?.has("a".repeat(40))).toBe(false);
+    expect(decisionMapRef?.has("expired-dec-fpr")).toBe(false);
   });
 });

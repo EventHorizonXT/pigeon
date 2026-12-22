@@ -39,6 +39,8 @@ npx wrangler secret put ROOM_SECRET --name pigeon-dm-alice
 | `ROOM_NAME` | 房间显示名 | `密鸽加密房间` |
 | `ROOM_SECRET` | 加入口令（通过 Dashboard Secret 或 `wrangler secret put --name <worker>` 设置）；与 `ALLOWED_FPRS` 至少配置一项，否则默认 fail-closed 拒绝开放 | 必填（除非配置 `ALLOWED_FPRS`） |
 | `ALLOWED_FPRS` | 可选，逗号或换行分隔的允许加入的 PGP 指纹白名单（支持 4 位分组空格，非法项拒绝启动） | 空（不限） |
+| `JOIN_APPROVAL` | 可选（仅 `group` 模式），设为 `true` 开启群聊管理员审批入群；非管理员需等待审批通过后入群（`dm` 模式强制关闭） | `false` |
+| `ADMIN_FPRS` | 可选（仅 `group` 模式），逗号或换行分隔的固定群主 PGP 指纹（支持 4 位分组空格，非法项拒绝启动）；留空则首位加入者自动成为群主 | 空（首人自动群主） |
 | `ALLOW_PUBLIC_ROOM` | 仅当确需无口令且无白名单的公开演示房间时设为 `true` | `false`（强制开启访问控制） |
 | `MAX_MEMBERS` | 群聊成员上限（`dm` 强制为 2） | `128` |
 | `QUEUE_TTL_SECS` | 离线密文块保留时间（秒） | `604800`（7 天） |

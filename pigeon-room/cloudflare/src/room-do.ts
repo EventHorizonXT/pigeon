@@ -3,6 +3,7 @@ import { DurableObject } from "cloudflare:workers";
 import {
   RoomEngine,
   RoomError,
+  isPendingJoinResponse,
   parseRoomConfig,
   type RoomEnvVars,
   type RoomSnapshot,
@@ -17,6 +18,7 @@ export interface CloudflareRoomEnv extends RoomEnvVars {
 interface WsAttachment {
   nonce: string;
   fpr: string | null;
+  pendingFpr?: string | null;
   scope?: string;
 }
 
@@ -84,7 +86,13 @@ export class PigeonRoomDO extends DurableObject<CloudflareRoomEnv> {
         transports: ["ws", "http"],
         live: {
           deliverMessage: (recipientFpr, msg) => this.deliverLiveMessage(recipientFpr, msg),
-          broadcastRoomState: (room, online, excludeFpr) => this.broadcastRoomState(room, online, excludeFpr),
+          broadcastRoomState: (room, online, excludeFpr, pendingJoinCount) =>
+            this.broadcastRoomState(room, online, excludeFpr, pendingJoinCount),
+          notifyPendingJoinsUpdated: (pendingJoinCount) => {
+            this.ctx.waitUntil(this.notifyPendingJoinsUpdated(pendingJoinCount));
+          },
+          notifyJoinDecision: (targetFpr, status, reason) =>
+            this.notifyJoinDecision(targetFpr, status, reason),
           listLiveOnlineFprs: () => this.listSocketOnlineFprs(),
           disconnectMember: (fpr, reason) => this.disconnectMemberSockets(fpr, reason),
         },
@@ -129,9 +137,11 @@ export class PigeonRoomDO extends DurableObject<CloudflareRoomEnv> {
     for (const ws of this.ctx.getWebSockets()) {
       const att = this.getAttachment(ws);
       if (att.fpr === fpr) {
-        this.setAttachment(ws, { nonce: "", fpr: null, scope: att.scope });
+        this.setAttachment(ws, { nonce: "", fpr: null, pendingFpr: null, scope: att.scope });
         try {
-          ws.send(JSON.stringify({ type: "error", code: reason, message: "你的成员会话已被终止" }));
+          const message =
+            reason === "kicked" ? "你已被群管理员移出该房间" : "你的成员会话已被终止";
+          ws.send(JSON.stringify({ type: "error", code: reason, message }));
         } catch {
           // 忽略发送失败
         }
@@ -140,6 +150,39 @@ export class PigeonRoomDO extends DurableObject<CloudflareRoomEnv> {
         } catch {
           // 忽略关闭失败
         }
+      }
+    }
+  }
+
+  private async notifyPendingJoinsUpdated(pendingJoinCount: number): Promise<void> {
+    if (!this.engine) return;
+    const adminFprs = await this.engine.listAdminFprs();
+    if (adminFprs.size === 0) return;
+    const payload = JSON.stringify({ type: "pending_joins_updated", pending_join_count: pendingJoinCount });
+    for (const ws of this.ctx.getWebSockets()) {
+      const att = this.getAttachment(ws);
+      if (!att.fpr || !adminFprs.has(att.fpr)) continue;
+      try {
+        ws.send(payload);
+      } catch {
+        // 忽略关闭中的 socket
+      }
+    }
+  }
+
+  private notifyJoinDecision(targetFpr: string, status: "approved" | "rejected", reason?: string): void {
+    const payload = JSON.stringify({
+      type: "join_decision",
+      status,
+      ...(reason ? { reason } : {}),
+    });
+    for (const ws of this.ctx.getWebSockets()) {
+      const att = this.getAttachment(ws);
+      if (att.fpr || att.pendingFpr !== targetFpr) continue;
+      try {
+        ws.send(payload);
+      } catch {
+        // 忽略发送失败
       }
     }
   }
@@ -165,25 +208,30 @@ export class PigeonRoomDO extends DurableObject<CloudflareRoomEnv> {
     return delivered;
   }
 
-  private broadcastRoomState(room: RoomSnapshot, online: string[], excludeFpr?: string): void {
-    const allowedSet = new Set(room.members.map((m) => m.fingerprint));
-    const maxBytes = this.engine?.config.syncMaxBytes ?? 1_500_000;
+  private serializeRoomStatePayload(
+    room: RoomSnapshot,
+    online: string[],
+    maxBytes: number,
+    pendingJoinCount?: number,
+  ): string {
     const enc = new TextEncoder();
-    // P1-20: 广播帧同样遵守单帧字节上限；超大群仅广播首段并携带 members_has_more 引导客户端按游标翻页
-    let payloadObj: Record<string, unknown> = { type: "room_state", room, online };
+    const extra = pendingJoinCount !== undefined ? { pending_join_count: pendingJoinCount } : {};
+    let payloadObj: Record<string, unknown> = { type: "room_state", room, online, ...extra };
     let payload = JSON.stringify(payloadObj);
     if (enc.encode(payload).byteLength > maxBytes && room.members.length > 1) {
       const pageMembers: RoomSnapshot["members"] = [];
-      const baseLen = enc.encode(
-        JSON.stringify({
-          type: "room_state",
-          room: { mode: room.mode, name: room.name, max_members: room.max_members, members: [] },
-          online,
-          members_has_more: true,
-          members_next_cursor: room.members.length,
-          members_total: room.members.length,
-        }),
-      ).byteLength + 128;
+      const baseLen =
+        enc.encode(
+          JSON.stringify({
+            type: "room_state",
+            room: { mode: room.mode, name: room.name, max_members: room.max_members, members: [] },
+            online,
+            ...extra,
+            members_has_more: true,
+            members_next_cursor: room.members.length,
+            members_total: room.members.length,
+          }),
+        ).byteLength + 128;
       let used = baseLen;
       for (const m of room.members) {
         const mLen = enc.encode(JSON.stringify(m)).byteLength + 1;
@@ -197,10 +245,31 @@ export class PigeonRoomDO extends DurableObject<CloudflareRoomEnv> {
         type: "room_state",
         room: { mode: room.mode, name: room.name, max_members: room.max_members, members: pageMembers },
         online,
+        ...extra,
         ...(hasMore ? { members_has_more: true, members_next_cursor: nextCursor, members_total: room.members.length } : {}),
       };
       payload = JSON.stringify(payloadObj);
     }
+    return payload;
+  }
+
+  private broadcastRoomState(
+    room: RoomSnapshot,
+    online: string[],
+    excludeFpr?: string,
+    pendingJoinCount?: number,
+  ): void {
+    const allowedSet = new Set(room.members.map((m) => m.fingerprint));
+    const adminSet = new Set(
+      room.members.filter((m) => m.role === "owner" || m.role === "admin").map((m) => m.fingerprint),
+    );
+    const maxBytes = this.engine?.config.syncMaxBytes ?? 1_500_000;
+    const memberPayload = this.serializeRoomStatePayload(room, online, maxBytes, undefined);
+    const adminPayload =
+      pendingJoinCount !== undefined
+        ? this.serializeRoomStatePayload(room, online, maxBytes, pendingJoinCount)
+        : memberPayload;
+
     for (const ws of this.ctx.getWebSockets()) {
       const att = this.getAttachment(ws);
       if (!att.fpr || att.fpr === excludeFpr) continue;
@@ -209,7 +278,7 @@ export class PigeonRoomDO extends DurableObject<CloudflareRoomEnv> {
         continue;
       }
       try {
-        ws.send(payload);
+        ws.send(adminSet.has(att.fpr) ? adminPayload : memberPayload);
       } catch {
         // 忽略关闭中的 socket
       }
@@ -274,6 +343,8 @@ export class PigeonRoomDO extends DurableObject<CloudflareRoomEnv> {
           sig_b64: string;
           nonce: string;
           secret?: string | null;
+          note?: string | null;
+          display_name?: string | null;
           auth_v?: 1 | 2;
           room_scope?: string;
           members_cursor?: number;
@@ -281,6 +352,52 @@ export class PigeonRoomDO extends DurableObject<CloudflareRoomEnv> {
         }>(request, maxBodyBytes);
         const res = await engine.join(body, { peekQueue: true, expectedScope: effectiveScope });
         await this.ensureCleanupAlarm();
+        return jsonResponse(res, isPendingJoinResponse(res) ? 202 : 200);
+      }
+
+      if (path === "/api/join-status") {
+        const res = await engine.getJoinStatus(extractBearerToken(request));
+        return jsonResponse(res);
+      }
+
+      if (path === "/api/join-cancel") {
+        const res = await engine.cancelJoin(extractBearerToken(request));
+        return jsonResponse(res);
+      }
+
+      if (path === "/api/admin/pending") {
+        const fpr = await engine.authenticateToken(extractBearerToken(request));
+        const res = await engine.listPendingJoins(fpr);
+        return jsonResponse(res);
+      }
+
+      if (path === "/api/admin/approve") {
+        const fpr = await engine.authenticateToken(extractBearerToken(request));
+        const body = await readJsonBody<{ fingerprint?: string }>(request, maxBodyBytes);
+        const res = await engine.approveJoin(fpr, String(body.fingerprint ?? ""));
+        await this.ensureCleanupAlarm();
+        return jsonResponse(res);
+      }
+
+      if (path === "/api/admin/reject") {
+        const fpr = await engine.authenticateToken(extractBearerToken(request));
+        const body = await readJsonBody<{ fingerprint?: string; reason?: string }>(request, maxBodyBytes);
+        const res = await engine.rejectJoin(fpr, String(body.fingerprint ?? ""), body.reason);
+        await this.ensureCleanupAlarm();
+        return jsonResponse(res);
+      }
+
+      if (path === "/api/admin/kick") {
+        const fpr = await engine.authenticateToken(extractBearerToken(request));
+        const body = await readJsonBody<{ fingerprint?: string }>(request, maxBodyBytes);
+        const res = await engine.kickMember(fpr, String(body.fingerprint ?? ""));
+        return jsonResponse(res);
+      }
+
+      if (path === "/api/admin/role") {
+        const fpr = await engine.authenticateToken(extractBearerToken(request));
+        const body = await readJsonBody<{ fingerprint?: string; role?: string }>(request, maxBodyBytes);
+        const res = await engine.setMemberRole(fpr, String(body.fingerprint ?? ""), String(body.role ?? ""));
         return jsonResponse(res);
       }
 
@@ -352,7 +469,7 @@ export class PigeonRoomDO extends DurableObject<CloudflareRoomEnv> {
     await this.ensureCleanupAlarm();
 
     this.ctx.acceptWebSocket(server);
-    this.setAttachment(server, { nonce, fpr: null, scope });
+    this.setAttachment(server, { nonce, fpr: null, pendingFpr: null, scope });
 
     const health = engine.health({ roomScope: scope, storageReady: true });
     server.send(
@@ -361,6 +478,7 @@ export class PigeonRoomDO extends DurableObject<CloudflareRoomEnv> {
         room_name: health.room_name,
         mode: health.mode,
         requires_secret: health.requires_secret,
+        ...(health.join_approval ? { join_approval: true } : {}),
         protocol: health.protocol,
         limits: health.limits,
         room_scope: health.room_scope,
@@ -407,6 +525,8 @@ export class PigeonRoomDO extends DurableObject<CloudflareRoomEnv> {
               sig_b64: String(frame.sig_b64 ?? ""),
               nonce: att.nonce,
               secret: typeof frame.secret === "string" ? frame.secret : null,
+              note: typeof frame.note === "string" ? frame.note : null,
+              display_name: typeof frame.display_name === "string" ? frame.display_name : null,
               auth_v: frame.auth_v === 2 ? 2 : undefined,
               room_scope: typeof frame.room_scope === "string" ? frame.room_scope : undefined,
               members_cursor: typeof frame.members_cursor === "number" ? frame.members_cursor : undefined,
@@ -414,7 +534,15 @@ export class PigeonRoomDO extends DurableObject<CloudflareRoomEnv> {
             },
             { peekQueue: true, expectedScope: scope },
           );
-          this.setAttachment(ws, { nonce: "", fpr: res.fingerprint, scope });
+          if (isPendingJoinResponse(res)) {
+            const nextCh = await engine.issueChallenge();
+            await this.ensureCleanupAlarm();
+            // 严格保持 att.fpr 为 null，仅记录 att.pendingFpr 供后续推送无泄露的审批结果通知
+            this.setAttachment(ws, { nonce: nextCh.nonce, fpr: null, pendingFpr: res.fingerprint, scope });
+            ws.send(JSON.stringify({ type: "join_pending", ...res, nonce: nextCh.nonce }));
+            return;
+          }
+          this.setAttachment(ws, { nonce: "", fpr: res.fingerprint, pendingFpr: null, scope });
           ws.send(
             JSON.stringify({
               type: "join_ok",
@@ -423,6 +551,7 @@ export class PigeonRoomDO extends DurableObject<CloudflareRoomEnv> {
               online: res.online,
               queued: res.queued,
               has_more: res.has_more ?? false,
+              ...(res.pending_join_count !== undefined ? { pending_join_count: res.pending_join_count } : {}),
               ...(res.members_omitted ? { members_omitted: true } : {}),
               ...(res.online_omitted ? { online_omitted: true } : {}),
               ...(res.members_has_more
@@ -458,7 +587,7 @@ export class PigeonRoomDO extends DurableObject<CloudflareRoomEnv> {
             },
             { peekQueue: true, expectedScope: scope },
           );
-          this.setAttachment(ws, { nonce: "", fpr: res.fingerprint, scope });
+          this.setAttachment(ws, { nonce: "", fpr: res.fingerprint, pendingFpr: null, scope });
           ws.send(
             JSON.stringify({
               type: "auth_ok",
@@ -467,6 +596,7 @@ export class PigeonRoomDO extends DurableObject<CloudflareRoomEnv> {
               online: res.online,
               queued: res.queued,
               has_more: res.has_more ?? false,
+              ...(res.pending_join_count !== undefined ? { pending_join_count: res.pending_join_count } : {}),
               ...(res.members_omitted ? { members_omitted: true } : {}),
               ...(res.online_omitted ? { online_omitted: true } : {}),
               ...(res.members_has_more
@@ -494,7 +624,7 @@ export class PigeonRoomDO extends DurableObject<CloudflareRoomEnv> {
             membersCursor: typeof frame.members_cursor === "number" ? frame.members_cursor : undefined,
             omitMembers: frame.omit_members === true,
           });
-          this.setAttachment(ws, { nonce: "", fpr: res.fingerprint, scope });
+          this.setAttachment(ws, { nonce: "", fpr: res.fingerprint, pendingFpr: null, scope });
           ws.send(
             JSON.stringify({
               type: "auth_ok",
@@ -503,6 +633,7 @@ export class PigeonRoomDO extends DurableObject<CloudflareRoomEnv> {
               online: res.online,
               queued: res.queued,
               has_more: res.has_more ?? false,
+              ...(res.pending_join_count !== undefined ? { pending_join_count: res.pending_join_count } : {}),
               ...(res.members_omitted ? { members_omitted: true } : {}),
               ...(res.online_omitted ? { online_omitted: true } : {}),
               ...(res.members_has_more
@@ -561,6 +692,7 @@ export class PigeonRoomDO extends DurableObject<CloudflareRoomEnv> {
               online: res.online,
               has_more: res.has_more ?? false,
               bundle_hash: res.bundle_hash ?? null,
+              ...(res.pending_join_count !== undefined ? { pending_join_count: res.pending_join_count } : {}),
               ...(res.members_omitted ? { members_omitted: true } : {}),
               ...(res.online_omitted ? { online_omitted: true } : {}),
               ...(res.members_has_more
@@ -602,13 +734,52 @@ export class PigeonRoomDO extends DurableObject<CloudflareRoomEnv> {
           );
           return;
         }
+        case "admin_pending": {
+          if (!att.fpr) throw new RoomError("not_authed", "请先认证");
+          const res = await engine.listPendingJoins(att.fpr);
+          ws.send(JSON.stringify({ type: "admin_pending_result", ...res }));
+          return;
+        }
+        case "admin_approve": {
+          if (!att.fpr) throw new RoomError("not_authed", "请先认证");
+          const res = await engine.approveJoin(att.fpr, String(frame.fingerprint ?? ""));
+          await this.ensureCleanupAlarm();
+          ws.send(JSON.stringify({ type: "admin_approve_result", ...res }));
+          return;
+        }
+        case "admin_reject": {
+          if (!att.fpr) throw new RoomError("not_authed", "请先认证");
+          const res = await engine.rejectJoin(
+            att.fpr,
+            String(frame.fingerprint ?? ""),
+            typeof frame.reason === "string" ? frame.reason : undefined,
+          );
+          await this.ensureCleanupAlarm();
+          ws.send(JSON.stringify({ type: "admin_reject_result", ...res }));
+          return;
+        }
+        case "admin_kick": {
+          if (!att.fpr) throw new RoomError("not_authed", "请先认证");
+          const res = await engine.kickMember(att.fpr, String(frame.fingerprint ?? ""));
+          ws.send(JSON.stringify({ type: "admin_kick_result", ...res }));
+          return;
+        }
+        case "admin_role": {
+          if (!att.fpr) throw new RoomError("not_authed", "请先认证");
+          const res = await engine.setMemberRole(
+            att.fpr,
+            String(frame.fingerprint ?? ""),
+            String(frame.role ?? ""),
+          );
+          ws.send(JSON.stringify({ type: "admin_role_result", ...res }));
+          return;
+        }
         case "leave": {
           if (!att.fpr) {
             throw new RoomError("not_authed", "请先认证");
           }
           const fpr = att.fpr;
-          // 先发送 left 确认给发起退出的连接，再由 leave 统一断开其余设备连接
-          this.setAttachment(ws, { nonce: "", fpr: null, scope });
+          this.setAttachment(ws, { nonce: "", fpr: null, pendingFpr: null, scope });
           const res = await engine.leave(fpr);
           ws.send(
             JSON.stringify({
@@ -625,12 +796,11 @@ export class PigeonRoomDO extends DurableObject<CloudflareRoomEnv> {
       }
     } catch (err) {
       if (err instanceof RoomError) {
-        // 未认证阶段任何失败（含 bad_sig / bad_nonce / bad_token / unknown_member / bad_secret）均轮换新 nonce
         let nextNonce: string | undefined;
         if (!att.fpr && this.engine) {
           const ch = await this.engine.issueChallenge();
           nextNonce = ch.nonce;
-          this.setAttachment(ws, { nonce: ch.nonce, fpr: null, scope: att.scope });
+          this.setAttachment(ws, { nonce: ch.nonce, fpr: null, pendingFpr: att.pendingFpr ?? null, scope: att.scope });
         }
         ws.send(
           JSON.stringify({
@@ -666,8 +836,8 @@ export class PigeonRoomDO extends DurableObject<CloudflareRoomEnv> {
     const att = this.getAttachment(ws);
     if (!att.fpr || !this.engine) return;
     const leftFpr = att.fpr;
-    this.setAttachment(ws, { nonce: "", fpr: null, scope: att.scope });
-    const { room, online } = await this.engine.buildSnapshot();
-    this.broadcastRoomState(room, online, leftFpr);
+    this.setAttachment(ws, { nonce: "", fpr: null, pendingFpr: null, scope: att.scope });
+    const { room, online, pendingJoinCount } = await this.engine.buildSnapshot();
+    this.broadcastRoomState(room, online, leftFpr, pendingJoinCount);
   }
 }

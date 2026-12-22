@@ -20,6 +20,8 @@
 | `UPSTASH_REDIS_REST_TOKEN` | Upstash Redis REST Token（也兼容 `KV_REST_API_TOKEN`） | `AX...` |
 | `REDIS_KEY_PREFIX` | 隔离当前房间的 Redis 键前缀（自动纳入 `VERCEL_ENV` 区分 Production 与 Preview） | `room-alice` |
 | `ALLOWED_FPRS` | （可选）逗号或换行分隔的 PGP 指纹白名单，支持 4 位分组空格；非法项拒绝启动 | 留空或填入成员指纹 |
+| `JOIN_APPROVAL` | （可选，仅 `group` 模式）设为 `true` 开启群聊管理员审批入群；非管理员需等待管理员同意后入群 | `false` |
+| `ADMIN_FPRS` | （可选，仅 `group` 模式）逗号或换行分隔的固定群主 PGP 指纹；留空则首位加入者自动成为群主 | 留空（首人自动群主） |
 
 3. 点击 **Deploy**，拿到部署域名（如 `https://pigeon-dm-alice.vercel.app`）。
 4. 打开密鸽客户端 →「**加入房间**」→ 粘贴地址与口令即可自动完成密钥交换与通信。

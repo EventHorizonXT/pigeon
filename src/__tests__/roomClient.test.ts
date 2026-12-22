@@ -133,6 +133,10 @@ class FakeWsRoomHub {
                 { peekQueue: true, expectedScope: "https://dm.workers.dev" },
               );
               meta.fpr = res.fingerprint;
+              if ("status" in res) {
+                ws.onmessage?.({ data: JSON.stringify({ type: "join_pending", ...res }) });
+                return;
+              }
               ws.onmessage?.({
                 data: JSON.stringify({ type: "join_ok", token: res.token, room: res.room, online: res.online, queued: res.queued }),
               });
