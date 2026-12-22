@@ -32,6 +32,8 @@ pub struct Config {
     pub max_block_bytes: usize,
     /// 群成员上限
     pub max_group_members: usize,
+    /// 是否开放同中继成员目录查询
+    pub allow_directory: bool,
 }
 
 impl Default for Config {
@@ -44,21 +46,49 @@ impl Default for Config {
             max_blocks: 128,
             max_block_bytes: 8192,
             max_group_members: 128,
+            allow_directory: true,
         }
     }
 }
 
 // ---------- 协议帧 ----------
 
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+pub struct DirectoryMember {
+    pub fingerprint: String,
+    pub display_name: String,
+    pub has_bundle: bool,
+    pub online: bool,
+}
+
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ClientFrame {
     /// 首次注册：证明持有公钥对应私钥
-    Register { fingerprint: String, public_key: String, #[serde(default)] bundle: Option<String>, sig_b64: String },
+    Register {
+        fingerprint: String,
+        public_key: String,
+        #[serde(default)]
+        bundle: Option<String>,
+        sig_b64: String,
+        #[serde(default)]
+        discoverable: Option<bool>,
+    },
     /// 已注册用户登录（可选附带更新后的密钥束）
-    Auth { fingerprint: String, sig_b64: String, #[serde(default)] bundle: Option<String> },
+    Auth {
+        fingerprint: String,
+        sig_b64: String,
+        #[serde(default)]
+        bundle: Option<String>,
+        #[serde(default)]
+        discoverable: Option<bool>,
+    },
     /// 断线重连（令牌会话）
-    Resume { token: String },
+    Resume {
+        token: String,
+        #[serde(default)]
+        discoverable: Option<bool>,
+    },
     /// 已认证会话刷新密钥束
     UpdateBundle { bundle: String },
     /// 发送消息（to = 指纹 或 g_ 群 ID）
@@ -70,6 +100,19 @@ pub enum ClientFrame {
     /// 在线状态查询
     Presence { fprs: Vec<String> },
     KeyLookup { fingerprint: String },
+    /// 更新本账号在同中继成员目录中的可见性
+    SetDiscoverable { discoverable: bool },
+    /// 查询同中继可发现成员目录
+    DirectoryList {
+        #[serde(default)]
+        req_id: Option<String>,
+        #[serde(default)]
+        query: Option<String>,
+        #[serde(default)]
+        limit: Option<i64>,
+        #[serde(default)]
+        offset: Option<i64>,
+    },
     /// P0-11: 显式确认离线队列消息已本地可靠落库，服务端据此删除队列行
     Ack { ids: Vec<i64> },
 }
@@ -80,6 +123,8 @@ pub enum ServerFrame {
     Hello { server_name: String, nonce: String },
     RegisterOk {
         token: String,
+        discoverable: bool,
+        directory_enabled: bool,
         #[serde(skip_serializing_if = "Option::is_none")]
         bundle_gen: Option<u32>,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -88,10 +133,23 @@ pub enum ServerFrame {
     AuthOk {
         token: String,
         queued: usize,
+        discoverable: bool,
+        directory_enabled: bool,
         #[serde(skip_serializing_if = "Option::is_none")]
         bundle_gen: Option<u32>,
         #[serde(skip_serializing_if = "Option::is_none")]
         bundle_hash: Option<String>,
+    },
+    VisibilityOk {
+        discoverable: bool,
+    },
+    Directory {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        req_id: Option<String>,
+        enabled: bool,
+        members: Vec<DirectoryMember>,
+        total: usize,
+        has_more: bool,
     },
     BundleOk { generation: u32, hash: String },
     Error {
@@ -99,6 +157,8 @@ pub enum ServerFrame {
         message: String,
         #[serde(skip_serializing_if = "Option::is_none")]
         op: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        req_id: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         msg_id: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -204,6 +264,7 @@ fn err(code: &str, message: impl Into<String>) -> ServerFrame {
         code: code.into(),
         message: message.into(),
         op: None,
+        req_id: None,
         msg_id: None,
         target: None,
         group_id: None,
@@ -218,10 +279,23 @@ fn err_ctx(
     target: Option<&str>,
     group_id: Option<&str>,
 ) -> ServerFrame {
+    err_ctx_req(code, message, op, None, msg_id, target, group_id)
+}
+
+fn err_ctx_req(
+    code: &str,
+    message: impl Into<String>,
+    op: Option<&str>,
+    req_id: Option<&str>,
+    msg_id: Option<&str>,
+    target: Option<&str>,
+    group_id: Option<&str>,
+) -> ServerFrame {
     ServerFrame::Error {
         code: code.into(),
         message: message.into(),
         op: op.map(str::to_string),
+        req_id: req_id.map(str::to_string),
         msg_id: msg_id.map(str::to_string),
         target: target.map(str::to_string),
         group_id: group_id.map(str::to_string),
@@ -253,6 +327,49 @@ const ACK_RATE_LIMIT: u32 = 300;
 const MAX_RELAY_PUBLIC_KEY_BYTES: usize = pigeon_core::pgp::MAX_PGP_ARMOR_BYTES;
 const MAX_RELAY_BUNDLE_BYTES: usize = pigeon_core::pgp::MAX_PGP_ARMOR_BYTES;
 const MAX_RELAY_SIG_BYTES: usize = pigeon_core::pgp::MAX_PGP_SIGNATURE_BYTES;
+
+fn sanitize_display_name(raw: &str, max_chars: usize) -> String {
+    let mut cleaned = String::with_capacity(raw.len());
+    let mut prev_space = true;
+    for ch in raw.chars() {
+        if ch.is_control() || ch.is_whitespace() {
+            if !prev_space {
+                cleaned.push(' ');
+                prev_space = true;
+            }
+        } else {
+            cleaned.push(ch);
+            prev_space = false;
+        }
+    }
+    cleaned.trim().chars().take(max_chars).collect()
+}
+
+fn display_name_from_public_key(public_key: &str, fingerprint: &str) -> String {
+    let fallback: String = fingerprint
+        .chars()
+        .rev()
+        .take(16)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect::<String>()
+        .to_ascii_uppercase();
+    let Ok(info) = pigeon_core::pgp::inspect_public_key(public_key) else {
+        return fallback;
+    };
+    let candidate = if !info.name.trim().is_empty() {
+        info.name
+    } else {
+        info.email
+    };
+    let sanitized = sanitize_display_name(&candidate, 64);
+    if sanitized.is_empty() {
+        fallback
+    } else {
+        sanitized
+    }
+}
 
 fn validate_register_bundle(raw_bundle: &str, expected_fpr: &str) -> Result<(u32, String), String> {
     if raw_bundle.len() > MAX_RELAY_BUNDLE_BYTES {
@@ -311,12 +428,84 @@ pub fn handle_frame(state: &AppState, ctx: &mut ConnCtx, raw: &str, sink: &Sink)
         ctx.acks_this_sec = 0;
     }
 
+    // 在强类型反序列化与限速前先提取原始包络 op/req_id（仅用于 directory_list 错误关联，P2-2）
+    let raw_obj = serde_json::from_str::<serde_json::Value>(raw)
+        .ok()
+        .and_then(|v| v.as_object().cloned());
+    let env_is_dir = raw_obj
+        .as_ref()
+        .and_then(|o| o.get("type"))
+        .and_then(|v| v.as_str())
+        == Some("directory_list");
+    let env_req_id = if env_is_dir {
+        raw_obj
+            .as_ref()
+            .and_then(|o| o.get("req_id"))
+            .and_then(|v| v.as_str())
+            .filter(|s| s.chars().count() <= 64)
+            .map(str::to_string)
+    } else {
+        None
+    };
+
+    if env_is_dir {
+        if let Some(obj) = raw_obj.as_ref() {
+            for field in ["req_id", "query", "limit", "offset"] {
+                if obj.get(field).is_some_and(serde_json::Value::is_null) {
+                    ctx.frames_this_sec += 1;
+                    if ctx.frames_this_sec > RATE_LIMIT {
+                        return FrameOutcome::Reply(err_ctx_req(
+                            "rate_limited",
+                            "发送过于频繁",
+                            Some("directory_list"),
+                            env_req_id.as_deref(),
+                            None,
+                            None,
+                            None,
+                        ));
+                    }
+                    return FrameOutcome::Reply(err_ctx_req(
+                        "bad_frame",
+                        format!("{field} 不允许为 null"),
+                        Some("directory_list"),
+                        env_req_id.as_deref(),
+                        None,
+                        None,
+                        None,
+                    ));
+                }
+            }
+        }
+    }
+
     let frame: ClientFrame = match serde_json::from_str(raw) {
         Ok(f) => f,
         Err(e) => {
             ctx.frames_this_sec += 1;
             if ctx.frames_this_sec > RATE_LIMIT {
+                if env_is_dir {
+                    return FrameOutcome::Reply(err_ctx_req(
+                        "rate_limited",
+                        "发送过于频繁",
+                        Some("directory_list"),
+                        env_req_id.as_deref(),
+                        None,
+                        None,
+                        None,
+                    ));
+                }
                 return FrameOutcome::Reply(err("rate_limited", "发送过于频繁"));
+            }
+            if env_is_dir {
+                return FrameOutcome::Reply(err_ctx_req(
+                    "bad_frame",
+                    format!("无法解析: {e}"),
+                    Some("directory_list"),
+                    env_req_id.as_deref(),
+                    None,
+                    None,
+                    None,
+                ));
             }
             return FrameOutcome::Reply(err("bad_frame", format!("无法解析: {e}")));
         }
@@ -331,12 +520,23 @@ pub fn handle_frame(state: &AppState, ctx: &mut ConnCtx, raw: &str, sink: &Sink)
     } else {
         ctx.frames_this_sec += 1;
         if ctx.frames_this_sec > RATE_LIMIT {
+            if env_is_dir {
+                return FrameOutcome::Reply(err_ctx_req(
+                    "rate_limited",
+                    "发送过于频繁",
+                    Some("directory_list"),
+                    env_req_id.as_deref(),
+                    None,
+                    None,
+                    None,
+                ));
+            }
             return FrameOutcome::Reply(err("rate_limited", "发送过于频繁"));
         }
     }
 
     match frame {
-        ClientFrame::Register { fingerprint, public_key, bundle, sig_b64 } => {
+        ClientFrame::Register { fingerprint, public_key, bundle, sig_b64, discoverable } => {
             if public_key.len() > MAX_RELAY_PUBLIC_KEY_BYTES {
                 return FrameOutcome::Reply(err("bad_key", "公钥数据超过长度上限"));
             }
@@ -376,12 +576,16 @@ pub fn handle_frame(state: &AppState, ctx: &mut ConnCtx, raw: &str, sink: &Sink)
                     return FrameOutcome::Reply(err("bad_sig", e));
                 }
             }
-            {
+            let effective_discoverable = {
                 let db = state.0.db.lock().unwrap();
-                if let Err(e) = db.account_upsert(&fpr, &normalized_key, bundle.as_deref()) {
+                if let Err(e) = db.account_upsert(&fpr, &normalized_key, bundle.as_deref(), discoverable) {
                     return FrameOutcome::Reply(err("internal", e));
                 }
-            }
+                db.account_get_discoverable(&fpr)
+                    .ok()
+                    .flatten()
+                    .unwrap_or(discoverable.unwrap_or(true))
+            };
             let token = match issue_token(state, &fpr) {
                 Ok(t) => t,
                 Err(e) => return FrameOutcome::Reply(err("internal", e)),
@@ -389,11 +593,13 @@ pub fn handle_frame(state: &AppState, ctx: &mut ConnCtx, raw: &str, sink: &Sink)
             mark_authed(state, ctx, &fpr, sink);
             FrameOutcome::Reply(ServerFrame::RegisterOk {
                 token,
+                discoverable: effective_discoverable,
+                directory_enabled: state.0.config.allow_directory,
                 bundle_gen: bundle_meta.as_ref().map(|m| m.0),
                 bundle_hash: bundle_meta.map(|m| m.1),
             })
         }
-        ClientFrame::Auth { fingerprint, sig_b64, bundle } => {
+        ClientFrame::Auth { fingerprint, sig_b64, bundle, discoverable } => {
             let fpr = store::normalize_fpr(&fingerprint);
             let stored_key = {
                 let db = state.0.db.lock().unwrap();
@@ -432,6 +638,15 @@ pub fn handle_frame(state: &AppState, ctx: &mut ConnCtx, raw: &str, sink: &Sink)
                     }
                 }
             }
+            let effective_discoverable = {
+                let db = state.0.db.lock().unwrap();
+                if let Some(d) = discoverable {
+                    if let Err(e) = db.account_set_discoverable(&fpr, d) {
+                        return FrameOutcome::Reply(err("internal", e));
+                    }
+                }
+                db.account_get_discoverable(&fpr).ok().flatten().unwrap_or(true)
+            };
             let token = match issue_token(state, &fpr) {
                 Ok(t) => t,
                 Err(e) => return FrameOutcome::Reply(err("internal", e)),
@@ -440,6 +655,8 @@ pub fn handle_frame(state: &AppState, ctx: &mut ConnCtx, raw: &str, sink: &Sink)
             FrameOutcome::ReplyWithFlush(ServerFrame::AuthOk {
                 token,
                 queued,
+                discoverable: effective_discoverable,
+                directory_enabled: state.0.config.allow_directory,
                 bundle_gen: bundle_meta.as_ref().map(|m| m.0),
                 bundle_hash: bundle_meta.map(|m| m.1),
             })
@@ -471,7 +688,7 @@ pub fn handle_frame(state: &AppState, ctx: &mut ConnCtx, raw: &str, sink: &Sink)
             }
             FrameOutcome::Reply(ServerFrame::BundleOk { generation, hash })
         }
-        ClientFrame::Resume { token } => {
+        ClientFrame::Resume { token, discoverable } => {
             let token_hash = sha256_hex(token.as_bytes());
             let lookup = {
                 let db = state.0.db.lock().unwrap();
@@ -507,10 +724,21 @@ pub fn handle_frame(state: &AppState, ctx: &mut ConnCtx, raw: &str, sink: &Sink)
                             }
                         }
                     }
+                    let effective_discoverable = {
+                        let db = state.0.db.lock().unwrap();
+                        if let Some(d) = discoverable {
+                            if let Err(e) = db.account_set_discoverable(&fpr, d) {
+                                return FrameOutcome::Reply(err("internal", e));
+                            }
+                        }
+                        db.account_get_discoverable(&fpr).ok().flatten().unwrap_or(true)
+                    };
                     let queued = mark_authed(state, ctx, &fpr, sink);
                     FrameOutcome::ReplyWithFlush(ServerFrame::AuthOk {
                         token,
                         queued,
+                        discoverable: effective_discoverable,
+                        directory_enabled: state.0.config.allow_directory,
                         bundle_gen: None,
                         bundle_hash: None,
                     })
@@ -674,11 +902,11 @@ pub fn handle_frame(state: &AppState, ctx: &mut ConnCtx, raw: &str, sink: &Sink)
             };
             let group_id = group_id.trim().to_lowercase();
             let new_member = store::normalize_fpr(&fpr);
-            let (name, creator, members) = {
+            let (name, creator) = {
                 let db = state.0.db.lock().unwrap();
                 match db.group_get(&group_id) {
                     Ok(Some((name, creator))) => match db.group_members(&group_id) {
-                        Ok(members) if members.contains(&from) => (name, creator, members),
+                        Ok(members) if members.contains(&from) => (name, creator),
                         Ok(_) => return FrameOutcome::Reply(err("not_member", "你不是群成员")),
                         Err(e) => return FrameOutcome::Reply(err("internal", e)),
                     },
@@ -686,23 +914,41 @@ pub fn handle_frame(state: &AppState, ctx: &mut ConnCtx, raw: &str, sink: &Sink)
                     Err(e) => return FrameOutcome::Reply(err("internal", e)),
                 }
             };
-            let registered = {
+            let members = {
                 let db = state.0.db.lock().unwrap();
-                db.account_get(&new_member)
-            };
-            match registered {
-                Ok(Some(_)) => {}
-                _ => return FrameOutcome::Reply(err_ctx("target_unknown_account", "对方未在此服务器注册", Some("group_add"), None, Some(&new_member), Some(&group_id))),
-            }
-            {
-                let db = state.0.db.lock().unwrap();
-                if let Err(e) = db.group_member_add(&group_id, &new_member) {
-                    return FrameOutcome::Reply(err("internal", e));
+                match db.account_get(&new_member) {
+                    Ok(Some(_)) => {}
+                    _ => {
+                        return FrameOutcome::Reply(err_ctx(
+                            "target_unknown_account",
+                            "对方未在此服务器注册",
+                            Some("group_add"),
+                            None,
+                            Some(&new_member),
+                            Some(&group_id),
+                        ));
+                    }
                 }
-            }
-            let mut members = members;
-            members.push(new_member.clone());
-            members.sort();
+                match db.group_member_add_bounded(
+                    &group_id,
+                    &new_member,
+                    state.0.config.max_group_members,
+                ) {
+                    Ok(Ok(next)) => next,
+                    Ok(Err("too_many_members")) => {
+                        return FrameOutcome::Reply(err_ctx(
+                            "too_many_members",
+                            "成员数量超出上限",
+                            Some("group_add"),
+                            None,
+                            Some(&new_member),
+                            Some(&group_id),
+                        ));
+                    }
+                    Ok(Err(code)) => return FrameOutcome::Reply(err(code, "无法添加群成员")),
+                    Err(e) => return FrameOutcome::Reply(err("internal", e)),
+                }
+            };
             let frame = ServerFrame::GroupState { group_id, name, creator, members: members.clone() };
             state.broadcast_group(&members, None, frame);
             FrameOutcome::None
@@ -761,6 +1007,141 @@ pub fn handle_frame(state: &AppState, ctx: &mut ConnCtx, raw: &str, sink: &Sink)
                 Ok(None) => FrameOutcome::Reply(ServerFrame::Key { fingerprint: fpr, public_key: None, bundle: None }),
                 Err(e) => FrameOutcome::Reply(err("internal", e)),
             }
+        }
+        ClientFrame::SetDiscoverable { discoverable } => {
+            let Some(from) = ctx.authed_fpr.clone() else {
+                return FrameOutcome::Reply(err("not_authed", "请先认证"));
+            };
+            let updated = {
+                let db = state.0.db.lock().unwrap();
+                db.account_set_discoverable(&from, discoverable)
+            };
+            match updated {
+                Ok(true) => FrameOutcome::Reply(ServerFrame::VisibilityOk { discoverable }),
+                Ok(false) => FrameOutcome::Reply(err_ctx(
+                    "unknown_account",
+                    "账号不存在",
+                    Some("set_discoverable"),
+                    None,
+                    None,
+                    None,
+                )),
+                Err(e) => FrameOutcome::Reply(err("internal", e)),
+            }
+        }
+        ClientFrame::DirectoryList { req_id, query, limit, offset } => {
+            if let Some(ref r) = req_id {
+                if r.chars().count() > 64 {
+                    return FrameOutcome::Reply(err_ctx(
+                        "bad_frame",
+                        "req_id 格式无效",
+                        Some("directory_list"),
+                        None,
+                        None,
+                        None,
+                    ));
+                }
+            }
+            let safe_req_id = req_id.as_deref();
+            let Some(from) = ctx.authed_fpr.clone() else {
+                return FrameOutcome::Reply(err_ctx_req(
+                    "not_authed",
+                    "请先认证",
+                    Some("directory_list"),
+                    safe_req_id,
+                    None,
+                    None,
+                    None,
+                ));
+            };
+            if let Some(ref q) = query {
+                if q.chars().count() > 128 {
+                    return FrameOutcome::Reply(err_ctx_req(
+                        "bad_frame",
+                        "query 格式无效",
+                        Some("directory_list"),
+                        safe_req_id,
+                        None,
+                        None,
+                        None,
+                    ));
+                }
+            }
+            if !state.0.config.allow_directory {
+                return FrameOutcome::Reply(ServerFrame::Directory {
+                    req_id,
+                    enabled: false,
+                    members: Vec::new(),
+                    total: 0,
+                    has_more: false,
+                });
+            }
+            let norm_query = query.as_deref().unwrap_or("").trim().to_lowercase();
+            let cap = limit.unwrap_or(50).clamp(1, 100) as usize;
+            let start = offset.unwrap_or(0).max(0) as usize;
+            let online_set: HashSet<String> = {
+                let sessions = state.0.sessions.lock().unwrap();
+                sessions.keys().cloned().collect()
+            };
+            let rows = {
+                let db = state.0.db.lock().unwrap();
+                match db.account_list_discoverable() {
+                    Ok(r) => r,
+                    Err(e) => {
+                        return FrameOutcome::Reply(err_ctx_req(
+                            "internal",
+                            e,
+                            Some("directory_list"),
+                            safe_req_id,
+                            None,
+                            None,
+                            None,
+                        ));
+                    }
+                }
+            };
+            let mut entries: Vec<DirectoryMember> = rows
+                .into_iter()
+                .filter(|r| r.fingerprint != from)
+                .filter_map(|r| {
+                    if state.0.verifier == Verifier::Pgp {
+                        match auth::validate_public_key_active(&r.public_key) {
+                            Ok(derived_fpr) if derived_fpr == r.fingerprint => {}
+                            _ => return None,
+                        }
+                    }
+                    let display_name = display_name_from_public_key(&r.public_key, &r.fingerprint);
+                    if !norm_query.is_empty()
+                        && !display_name.to_lowercase().contains(&norm_query)
+                        && !r.fingerprint.contains(&norm_query)
+                    {
+                        return None;
+                    }
+                    let online = online_set.contains(&r.fingerprint);
+                    Some(DirectoryMember {
+                        fingerprint: r.fingerprint,
+                        display_name,
+                        has_bundle: r.has_bundle,
+                        online,
+                    })
+                })
+                .collect();
+            entries.sort_by(|a, b| {
+                b.online
+                    .cmp(&a.online)
+                    .then_with(|| a.display_name.to_lowercase().cmp(&b.display_name.to_lowercase()))
+                    .then_with(|| a.fingerprint.cmp(&b.fingerprint))
+            });
+            let total = entries.len();
+            let page: Vec<DirectoryMember> = entries.into_iter().skip(start).take(cap).collect();
+            let has_more = start.saturating_add(page.len()) < total;
+            FrameOutcome::Reply(ServerFrame::Directory {
+                req_id,
+                enabled: true,
+                members: page,
+                total,
+                has_more,
+            })
         }
         ClientFrame::Ack { ids } => {
             let Some(from) = ctx.authed_fpr.clone() else {
@@ -894,7 +1275,12 @@ pub async fn serve(state: AppState, port: u16) -> Result<ServerHandle, String> {
     use axum::Json as AxJson;
 
     async fn health(State(state): State<AppState>) -> AxJson<serde_json::Value> {
-        AxJson(json!({ "ok": true, "server": state.0.config.server_name, "protocol": 1 }))
+        AxJson(json!({
+            "ok": true,
+            "server": state.0.config.server_name,
+            "protocol": 1,
+            "directory_enabled": state.0.config.allow_directory,
+        }))
     }
 
     async fn key_http(State(state): State<AppState>, AxPath(fpr): AxPath<String>) -> AxJson<serde_json::Value> {

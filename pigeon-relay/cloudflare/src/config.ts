@@ -19,6 +19,7 @@ export interface RelayEnvVars {
   RELAY_SECRET?: string;
   ALLOWED_FPRS?: string;
   ALLOW_PUBLIC_RELAY?: string;
+  ALLOW_DIRECTORY?: string;
   QUEUE_TTL_SECS?: string;
   QUEUE_MAX?: string;
   MAX_QUEUE_BYTES_PER_RECIPIENT?: string;
@@ -32,6 +33,7 @@ export interface RelayConfig {
   relaySecret: string | null;
   allowedFprs: Set<string> | null;
   allowPublicRelay: boolean;
+  allowDirectory: boolean;
   queueTtlSecs: number;
   queueMax: number;
   maxQueueBytesPerRecipient: number;
@@ -60,6 +62,14 @@ function parseBoundedInt(val: string | undefined, fallback: number, min: number,
 function parseBoolEnv(val: string | undefined): boolean {
   const raw = (val ?? "").trim().toLowerCase();
   return raw === "true" || raw === "1";
+}
+
+function parseOptionalStrictBoolEnv(val: string | undefined, envName: string): boolean | undefined {
+  if (val === undefined) return undefined;
+  const raw = val.trim().toLowerCase();
+  if (raw === "true" || raw === "1") return true;
+  if (raw === "false" || raw === "0") return false;
+  throw new RelayError("bad_config", `${envName} 配置无效（仅允许 true、false、1 或 0）`, 500);
 }
 
 function parseFprSet(raw: string | undefined, envName: string): Set<string> | null {
@@ -103,11 +113,16 @@ export function parseRelayConfig(env: RelayEnvVars): RelayConfig {
     );
   }
 
+  // 私人中继（配置了口令或白名单）默认开启成员目录；公开开放中继默认关闭，需显式设置 ALLOW_DIRECTORY=true
+  const hasAccessControl = relaySecret !== null || allowedFprs !== null;
+  const allowDirectory = parseOptionalStrictBoolEnv(env.ALLOW_DIRECTORY, "ALLOW_DIRECTORY") ?? hasAccessControl;
+
   return {
     serverName,
     relaySecret,
     allowedFprs,
     allowPublicRelay,
+    allowDirectory,
     queueTtlSecs: parseBoundedInt(env.QUEUE_TTL_SECS, 7 * 24 * 3600, 60, 30 * 24 * 3600),
     queueMax: parseBoundedInt(env.QUEUE_MAX, 500, 10, 5000),
     maxQueueBytesPerRecipient: parseBoundedInt(

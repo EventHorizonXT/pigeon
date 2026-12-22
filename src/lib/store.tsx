@@ -125,7 +125,15 @@ import {
   sealToBytes,
   type BundleLookupEntry,
 } from "./km";
-import { RelayClient, normalizeRelayUrl, probeRelayEndpoint, type RelayHealthInfo, type RelayStatus, type WebSocketLike } from "./relay";
+import {
+  RelayClient,
+  normalizeRelayUrl,
+  probeRelayEndpoint,
+  type RelayDirectoryResult,
+  type RelayHealthInfo,
+  type RelayStatus,
+  type WebSocketLike,
+} from "./relay";
 import { EndpointManager } from "./endpointManager";
 import {
   approvePendingJoin,
@@ -287,6 +295,11 @@ interface StoreValue {
   relayError: string | null;
   relayStatus: RelayStatus;
   relayServerName: string;
+  relayConnGen: number;
+  relayHidden: boolean;
+  relayServerHidden: boolean | null;
+  relayDirectoryEnabled: boolean | null;
+  relayVisibilityBusy: boolean;
   onlineFprs: string[];
 
   /* Serverless 单房间端点（Cloudflare Workers / Vercel，一部署一房间） */
@@ -405,7 +418,10 @@ interface StoreValue {
     name?: string,
     opts?: { expectedFpr?: string; requirePgpSig?: boolean },
   ) => Promise<Contact>;
-  addContactByFingerprint: (fpr: string) => Promise<Contact>;
+  addContactByFingerprint: (
+    fpr: string,
+    opts?: { expectedRelayUrl?: string; expectedConnGen?: number },
+  ) => Promise<Contact>;
   renameContact: (id: number, name: string) => Promise<void>;
   setContactVerified: (id: number, verified: boolean) => Promise<void>;
   deleteContact: (id: number) => Promise<void>;
@@ -416,10 +432,28 @@ interface StoreValue {
   receivePaste: (text: string, contextContactId: number | null) => Promise<ReceiveReport>;
   clearPartial: (msgId: string) => Promise<void>;
 
-  connectRelay: (url: string, secret?: string) => void;
+  connectRelay: (url: string, secret?: string, opts?: { hidden?: boolean }) => void;
   disconnectRelay: () => void;
+  getRelayHiddenForUrl: (url: string) => boolean;
+  setRelayHidden: (hidden: boolean, targetUrl?: string) => Promise<boolean>;
+  listRelayDirectory: (opts?: {
+    query?: string;
+    limit?: number;
+    offset?: number;
+    signal?: AbortSignal;
+    expectedRelayUrl?: string;
+    expectedConnGen?: number;
+  }) => Promise<RelayDirectoryResult>;
+  addContactFromRelayDirectory: (
+    fpr: string,
+    opts?: { expectedRelayUrl?: string; expectedConnGen?: number },
+  ) => Promise<Contact>;
   isOnline: (fpr: string | null | undefined) => boolean;
-  createGroup: (name: string, contactIds: number[]) => Promise<void>;
+  createGroup: (
+    name: string,
+    contactIds: number[],
+    opts?: { expectedRelayUrl?: string; expectedConnGen?: number },
+  ) => Promise<void>;
   addGroupMember: (groupId: string, contactId: number) => Promise<void>;
   leaveGroup: (groupId: string, opts?: RemoveRoomOptions) => Promise<void>;
 
@@ -438,6 +472,7 @@ export function useStore(): StoreValue {
 const RELAY_TOKEN_PREFIX = "pigeon-relay-token:";
 const ROOM_TOKEN_PREFIX = "pigeon-room-token:";
 const ENCRYPTED_TOKENS_KEY = "session_tokens_v1";
+const RELAY_VISIBILITY_SETTING = "relayVisibilityEnc";
 const WORKSPACE_SYNC_CHANNEL = "pigeon-workspace-sync-v1";
 const WORKSPACE_SYNC_LS_KEY = "pigeon-workspace-sync-event";
 const MAX_OOO_TOTAL_BYTES = 16 * 1024 * 1024; // 乱序密文分片全局内存上限 16 MiB（P0-09）
@@ -450,10 +485,51 @@ interface StoredRelaySecretRecord {
   v: 1;
   url: string;
   secret: string;
+  hidden?: boolean;
 }
 
-function encodeRelaySecretRecord(canonicalUrl: string, secret: string): string {
-  return JSON.stringify({ v: 1, url: canonicalUrl, secret } satisfies StoredRelaySecretRecord);
+function encodeRelaySecretRecord(canonicalUrl: string, secret: string, hidden = false): string {
+  return JSON.stringify({
+    v: 1,
+    url: canonicalUrl,
+    secret,
+    hidden: Boolean(hidden),
+  } satisfies StoredRelaySecretRecord);
+}
+
+function encodeRelayVisibilityMap(map: Map<string, boolean>): string {
+  const obj: Record<string, boolean> = {};
+  for (const [rawUrl, hidden] of map.entries()) {
+    if (!rawUrl || typeof hidden !== "boolean") continue;
+    obj[rawUrl] = hidden;
+  }
+  return JSON.stringify(obj);
+}
+
+function parseRelayVisibilityMap(raw: string): Map<string, boolean> {
+  const out = new Map<string, boolean>();
+  try {
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return out;
+    for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+      if (typeof v !== "boolean") continue;
+      try {
+        const canonical = normalizeRelayUrl(k, { allowInsecure: true });
+        out.set(canonical, v);
+      } catch {
+        // 忽略非法 URL 键
+      }
+    }
+  } catch {
+    // 忽略损坏 JSON
+  }
+  return out;
+}
+
+function visibilityMapToRecord(map: Map<string, boolean>): Record<string, boolean> {
+  const out: Record<string, boolean> = {};
+  for (const [k, v] of map.entries()) out[k] = v;
+  return out;
 }
 
 interface SessionWriteGuard {
@@ -475,7 +551,12 @@ function parseRelaySecretRecord(raw: string): StoredRelaySecretRecord | null {
       return null;
     }
     const url = normalizeRelayUrl(parsed.url, { allowInsecure: true });
-    return { v: 1, url, secret: parsed.secret };
+    return {
+      v: 1,
+      url,
+      secret: parsed.secret,
+      ...(typeof parsed.hidden === "boolean" ? { hidden: parsed.hidden } : {}),
+    };
   } catch {
     // 拒绝任何未绑定 URL 的旧版裸口令记录，杜绝跨中继复用口令
     return null;
@@ -587,6 +668,12 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
   const [relayError, setRelayError] = useState<string | null>(null);
   const [relayStatus, setRelayStatus] = useState<RelayStatus>("disconnected");
   const [relayServerName, setRelayServerName] = useState("");
+  const [relayConnGen, setRelayConnGen] = useState(0);
+  const [relayHidden, setRelayHiddenState] = useState(false);
+  const [relayServerHidden, setRelayServerHidden] = useState<boolean | null>(null);
+  const [relayDirectoryEnabled, setRelayDirectoryEnabled] = useState<boolean | null>(null);
+  const [relayVisibilityBusy, setRelayVisibilityBusy] = useState(false);
+  const [relayVisibilityMap, setRelayVisibilityMap] = useState<Record<string, boolean>>({});
   const [onlineFprs, setOnlineFprs] = useState<string[]>([]);
 
   const [roomEndpoints, setRoomEndpoints] = useState<RoomEndpoint[]>([]);
@@ -638,6 +725,17 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
   wipeProtectionRef.current = wipeProtection;
   const fileAbortersRef = useRef<Map<string, AbortController>>(new Map());
   const relayConfigSeqRef = useRef<number>(0);
+  const relayConnGenRef = useRef<number>(0);
+  const relayVisibilitySeqRef = useRef<number>(0);
+  const relayExplicitDiscoverableRef = useRef<{ url: string; discoverable: boolean } | null>(null);
+  const relaySettingsChainRef = useRef<Promise<unknown>>(Promise.resolve());
+  const enqueueRelaySettingsWrite = useCallback((fn: () => Promise<boolean>): Promise<boolean> => {
+    const run = relaySettingsChainRef.current.then(fn, fn);
+    relaySettingsChainRef.current = run.catch(() => false);
+    return run;
+  }, []);
+  const relayVisibilityMapRef = useRef<Map<string, boolean>>(new Map());
+  const relayHiddenRef = useRef<boolean>(false);
   const relayPublishedBundlesRef = useRef<Map<string, { generation: number; hash: string }>>(new Map());
   const relayPendingBundleSyncRef = useRef<{ generation: number; hash: string } | null>(null);
   const statusPollAbortersRef = useRef<Map<string, AbortController>>(new Map());
@@ -3601,6 +3699,11 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       statusPollAbortersRef.current.clear();
       statusPollInFlightRef.current.clear();
       relayConfigSeqRef.current += 1;
+      relayConnGenRef.current += 1;
+      relayVisibilitySeqRef.current += 1;
+      relayExplicitDiscoverableRef.current = null;
+      relayVisibilityMapRef.current.clear();
+      relayHiddenRef.current = false;
       relayPublishedBundlesRef.current.clear();
       relayPendingBundleSyncRef.current = null;
       tombstonedStorageIdsRef.current.clear();
@@ -3650,8 +3753,14 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       setView(null);
       setRelayStatus("disconnected");
       setRelayError(null);
+      setRelayConnGen(relayConnGenRef.current);
       relaySecretRef.current = "";
       setRelaySecret("");
+      setRelayHiddenState(false);
+      setRelayServerHidden(null);
+      setRelayDirectoryEnabled(null);
+      setRelayVisibilityBusy(false);
+      setRelayVisibilityMap({});
       setOnlineFprs([]);
       clearToasts();
       if (broadcastLock) {
@@ -3968,7 +4077,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
   // ---------- 私人中继连接（Cloudflare Workers / 经典 Rust pigeon-relay） ----------
 
   const connectRelay = useCallback(
-    (urlInput: string, secretArg?: string) => {
+    (urlInput: string, secretArg?: string, opts?: { hidden?: boolean }) => {
       if (demoMode) {
         toast("演示模式已隔离真实网络，请关闭 ?demo=1 后创建独立身份", "error");
         return;
@@ -3996,12 +4105,28 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       relayClientRef.current?.disconnect();
 
       const configSeq = ++relayConfigSeqRef.current;
+      const nextConnGen = ++relayConnGenRef.current;
+      setRelayConnGen(nextConnGen);
+      relayVisibilitySeqRef.current += 1;
       const effectiveSecret =
         secretArg !== undefined
           ? secretArg.trim()
           : url === relayUrlRef.current
             ? relaySecretRef.current
             : "";
+      const effectiveHidden =
+        typeof opts?.hidden === "boolean"
+          ? opts.hidden
+          : (relayVisibilityMapRef.current.get(url) ?? false);
+      if (typeof opts?.hidden === "boolean") {
+        const nextVisMap = new Map(relayVisibilityMapRef.current);
+        nextVisMap.set(url, opts.hidden);
+        relayVisibilityMapRef.current = nextVisMap;
+        setRelayVisibilityMap(visibilityMapToRecord(nextVisMap));
+        relayExplicitDiscoverableRef.current = { url, discoverable: !opts.hidden };
+      } else {
+        relayExplicitDiscoverableRef.current = null;
+      }
       const connectEpoch = sessionEpochRef.current;
       const connectWriteToken = activeWriteTokenRef.current;
       const isBoundClientCurrent = () =>
@@ -4012,6 +4137,16 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       const client = new RelayClient({
         secret: effectiveSecret,
         allowInsecure: allowInsecureRoomUrls,
+        // P1-2: 隐藏偏好始终发送 discoverable:false（零暴露窗口）；显式取消隐藏仅在该次手动连接发送 true；
+        // 其余自动恢复/未修改场景一律省略 discoverable，让服务端保持权威可见性，绝不静默重新公开！
+        getDesiredDiscoverable: () => {
+          if (relayVisibilityMapRef.current.get(url) === true) return false;
+          const explicit = relayExplicitDiscoverableRef.current;
+          if (explicit && explicit.url === url && explicit.discoverable === true) {
+            return true;
+          }
+          return undefined;
+        },
         handlers: {
           onStatus: (status, serverName) => {
             if (!isBoundClientCurrent()) return;
@@ -4026,6 +4161,19 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
             } else if (presenceTimerRef.current) {
               clearInterval(presenceTimerRef.current);
               presenceTimerRef.current = null;
+            }
+          },
+          onVisibilityState: (discoverable, directoryEnabled) => {
+            if (!isBoundClientCurrent()) return;
+            if (typeof discoverable === "boolean") {
+              setRelayServerHidden(!discoverable);
+              const explicit = relayExplicitDiscoverableRef.current;
+              if (explicit && explicit.url === url && explicit.discoverable === discoverable) {
+                relayExplicitDiscoverableRef.current = null;
+              }
+            }
+            if (typeof directoryEnabled === "boolean") {
+              setRelayDirectoryEnabled(directoryEnabled);
             }
           },
           onMessage: (from, groupId, msgId, blocks, queueId) => {
@@ -4134,40 +4282,54 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       relayClientRef.current = client;
       relayUrlRef.current = url;
       relaySecretRef.current = effectiveSecret;
+      relayHiddenRef.current = effectiveHidden;
       setRelayUrl(url);
       setRelaySecret(effectiveSecret);
+      setRelayHiddenState(effectiveHidden);
+      setRelayServerHidden(null);
+      setRelayDirectoryEnabled(null);
+      setRelayVisibilityBusy(false);
       setRelayError(null);
       setRelayStatus("connecting");
-      // 单事务原子持久化绑定 URL 与口令的版本化加密记录（无代次时仅写权威单键 relaySecretEnc，绝不拆分写入）
-      void (async () => {
+      // 串行化全部中继配置与可见性持久化：在链内重新读取最新 hidden/visMap 并校验 SessionWriteGuard，杜绝乱序覆盖与拆分写入（DIR-P1-01）
+      void enqueueRelaySettingsWrite(async () => {
+        const guard: SessionWriteGuard = {
+          startEpoch: connectEpoch,
+          writeToken: connectWriteToken,
+        };
         const isConfigCurrent = () =>
           relayConfigSeqRef.current === configSeq &&
-          sessionEpochRef.current === connectEpoch &&
-          activeWriteTokenRef.current === connectWriteToken &&
-          unlockedRef.current &&
+          isWriteGuardActive(guard) &&
           relaySecretRef.current === effectiveSecret &&
           relayUrlRef.current === url;
+        if (!isConfigCurrent()) return false;
         try {
-          const payload = encodeRelaySecretRecord(url, effectiveSecret);
+          const latestHidden = relayHiddenRef.current;
+          const latestVisMap = new Map(relayVisibilityMapRef.current);
+          const payload = encodeRelaySecretRecord(url, effectiveSecret, latestHidden);
           const enc = await pqSession.encryptLocalStringWithSession(null, payload, "relay-secret");
-          if (!isConfigCurrent()) return;
-          const wsEpoch = workspaceEpochRef.current;
-          if (wsEpoch) {
-            await tauri.settingsBatchSetGuarded(
-              [
-                { key: "relaySecretEnc", value: enc },
-                { key: "relayUrl", value: url },
-              ],
-              wsEpoch,
-              false,
-            );
-          } else {
-            await tauri.settingsSet("relaySecretEnc", enc);
+          if (!isConfigCurrent()) return false;
+          const entries: Array<{ key: string; value: string }> = [
+            { key: "relaySecretEnc", value: enc },
+          ];
+          if (workspaceEpochRef.current) {
+            entries.push({ key: "relayUrl", value: url });
+            if (typeof opts?.hidden === "boolean") {
+              const visEnc = await pqSession.encryptLocalStringWithSession(
+                null,
+                encodeRelayVisibilityMap(latestVisMap),
+                "relay-visibility",
+              );
+              if (!isConfigCurrent()) return false;
+              entries.push({ key: RELAY_VISIBILITY_SETTING, value: visEnc });
+            }
           }
+          return await commitSettingsEntriesAtomic(entries, isConfigCurrent);
         } catch {
           // 锁定、存储失败或加密不可用时 fail-closed，保留原有完整配置，绝不拆分写入
+          return false;
         }
-      })();
+      });
       try {
         client.connect(url);
       } catch (err) {
@@ -4181,10 +4343,13 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
     [
       allowInsecureRoomUrls,
       buildMyBundle,
+      commitSettingsEntriesAtomic,
       demoMode,
+      enqueueRelaySettingsWrite,
       handleGroupState,
       handleKeyLookupResult,
       handleNetworkMessage,
+      isWriteGuardActive,
       persistSessionTokens,
       refreshPresence,
       settlePendingAck,
@@ -4194,6 +4359,10 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
 
   const disconnectRelay = useCallback(() => {
     relayConfigSeqRef.current += 1;
+    relayConnGenRef.current += 1;
+    setRelayConnGen(relayConnGenRef.current);
+    relayVisibilitySeqRef.current += 1;
+    relayExplicitDiscoverableRef.current = null;
     relayClientRef.current?.disconnect();
     relayClientRef.current = null;
     if (presenceTimerRef.current) {
@@ -4205,40 +4374,289 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
     setOnlineFprs([]);
     relayUrlRef.current = "";
     relaySecretRef.current = "";
+    relayHiddenRef.current = false;
     relayPendingBundleSyncRef.current = null;
+    setRelayHiddenState(false);
+    setRelayServerHidden(null);
+    setRelayDirectoryEnabled(null);
+    setRelayVisibilityBusy(false);
     const clearSeq = relayConfigSeqRef.current;
     const clearEpoch = sessionEpochRef.current;
     const clearWriteToken = activeWriteTokenRef.current;
     const wsEpoch = workspaceEpochRef.current;
-    void (async () => {
+    void enqueueRelaySettingsWrite(async () => {
+      const isClearCurrent = () =>
+        relayConfigSeqRef.current === clearSeq &&
+        sessionEpochRef.current === clearEpoch &&
+        activeWriteTokenRef.current === clearWriteToken;
+      if (!isClearCurrent()) return false;
       try {
-        if (
-          relayConfigSeqRef.current !== clearSeq ||
-          sessionEpochRef.current !== clearEpoch ||
-          activeWriteTokenRef.current !== clearWriteToken
-        ) {
-          return;
-        }
         if (wsEpoch) {
-          await tauri.settingsBatchSetGuarded(
-            [
-              { key: "relaySecretEnc", value: "" },
-              { key: "relayUrl", value: "" },
-            ],
-            wsEpoch,
-            false,
-          );
-        } else {
-          await tauri.settingsSet("relaySecretEnc", "");
+          const entries: Array<{ key: string; value: string }> = [
+            { key: "relaySecretEnc", value: "" },
+            { key: "relayUrl", value: "" },
+          ];
+          // P1-2: 断开连接清理凭据时同步原子落盘最新的 per-URL 隐藏偏好，绝不因推进 visSeq 而丢弃已确认的隐藏设置
+          const latestVisMap = new Map(relayVisibilityMapRef.current);
+          if (latestVisMap.size > 0 && unlockedRef.current && pgp.isUnlocked()) {
+            const visEnc = await pqSession.encryptLocalStringWithSession(
+              null,
+              encodeRelayVisibilityMap(latestVisMap),
+              "relay-visibility",
+            );
+            if (!isClearCurrent()) return false;
+            entries.push({ key: RELAY_VISIBILITY_SETTING, value: visEnc });
+          }
+          return await commitSettingsEntriesAtomic(entries, isClearCurrent);
         }
+        await tauri.settingsSet("relaySecretEnc", "");
+        return isClearCurrent();
       } catch {
         // 锁定或存储异常时忽略，防止破坏一致状态
+        return false;
       }
-    })();
+    });
     setRelayUrl("");
     setRelaySecret("");
     toast("已断开服务器连接", "info");
-  }, [toast]);
+  }, [commitSettingsEntriesAtomic, enqueueRelaySettingsWrite, toast]);
+
+  const getRelayHiddenForUrl = useCallback(
+    (rawUrl: string): boolean => {
+      const trimmed = rawUrl.trim();
+      if (!trimmed) return false;
+      try {
+        const canonical = normalizeRelayUrl(trimmed, { allowInsecure: true });
+        return relayVisibilityMap[canonical] === true;
+      } catch {
+        return false;
+      }
+    },
+    [relayVisibilityMap],
+  );
+
+  const setRelayHidden = useCallback(
+    async (hidden: boolean, targetUrl?: string): Promise<boolean> => {
+      if (!unlockedRef.current || !identityRef.current || !pgp.isUnlocked()) {
+        toast("请先解锁私钥后再修改中继可见性", "error");
+        return false;
+      }
+      const rawTarget = targetUrl !== undefined ? targetUrl : relayUrlRef.current;
+      let canonical: string;
+      try {
+        canonical = normalizeRelayUrl(rawTarget, { allowInsecure: allowInsecureRoomUrls });
+      } catch (err) {
+        toast(err instanceof Error ? err.message : "请先输入有效的中继地址", "error");
+        return false;
+      }
+
+      const guard: SessionWriteGuard = {
+        startEpoch: sessionEpochRef.current,
+        writeToken: activeWriteTokenRef.current,
+      };
+      const visSeq = ++relayVisibilitySeqRef.current;
+      const isCurrentOp = () => isWriteGuardActive(guard) && relayVisibilitySeqRef.current === visSeq;
+
+      const persistVisibility = async (): Promise<boolean> =>
+        enqueueRelaySettingsWrite(async () => {
+          if (!isCurrentOp()) return false;
+          const latestVisMap = new Map(relayVisibilityMapRef.current);
+          const visEnc = await pqSession.encryptLocalStringWithSession(
+            null,
+            encodeRelayVisibilityMap(latestVisMap),
+            "relay-visibility",
+          );
+          if (!isCurrentOp()) return false;
+          const entries: Array<{ key: string; value: string }> = [
+            { key: RELAY_VISIBILITY_SETTING, value: visEnc },
+          ];
+          if (relayUrlRef.current === canonical) {
+            const latestHidden = relayVisibilityMapRef.current.get(canonical) ?? hidden;
+            const recPayload = encodeRelaySecretRecord(canonical, relaySecretRef.current, latestHidden);
+            const recEnc = await pqSession.encryptLocalStringWithSession(null, recPayload, "relay-secret");
+            if (!isCurrentOp()) return false;
+            if (workspaceEpochRef.current) {
+              entries.push({ key: "relaySecretEnc", value: recEnc });
+              entries.push({ key: "relayUrl", value: canonical });
+            } else {
+              // 无工作区代次时仅写权威单键 relaySecretEnc（内含 hidden），避免非原子多键写入
+              entries.length = 0;
+              entries.push({ key: "relaySecretEnc", value: recEnc });
+            }
+          }
+          return commitSettingsEntriesAtomic(entries, isCurrentOp);
+        });
+
+      const client = relayClientRef.current;
+      const isOnlineActiveTarget = Boolean(client && client.status === "online" && relayUrlRef.current === canonical);
+
+      if (isOnlineActiveTarget && client) {
+        const hadPrev = relayVisibilityMapRef.current.has(canonical);
+        const prevVal = relayVisibilityMapRef.current.get(canonical);
+        const prevActiveHidden = relayHiddenRef.current;
+        const restorePrevMap = () => {
+          const rollback = new Map(relayVisibilityMapRef.current);
+          if (hadPrev && prevVal !== undefined) rollback.set(canonical, prevVal);
+          else rollback.delete(canonical);
+          relayVisibilityMapRef.current = rollback;
+          setRelayVisibilityMap(visibilityMapToRecord(rollback));
+          if (relayUrlRef.current === canonical) {
+            relayHiddenRef.current = prevActiveHidden;
+            setRelayHiddenState(prevActiveHidden);
+          }
+        };
+
+        setRelayVisibilityBusy(true);
+        try {
+          // P1-2: 隐藏操作先持久化本地待生效意图（UI 已确认徽章仍严格等待 visibility_ok），防止确认后落盘失败导致下次解锁静默公开
+          if (hidden) {
+            const intentMap = new Map(relayVisibilityMapRef.current);
+            intentMap.set(canonical, true);
+            relayVisibilityMapRef.current = intentMap;
+            setRelayVisibilityMap(visibilityMapToRecord(intentMap));
+            relayHiddenRef.current = true;
+            setRelayHiddenState(true);
+            try {
+              const preCommitted = await persistVisibility();
+              if (!preCommitted) {
+                if (isCurrentOp()) {
+                  restorePrevMap();
+                }
+                return false;
+              }
+            } catch {
+              if (isCurrentOp()) {
+                restorePrevMap();
+                toast("保存隐藏偏好失败，未向中继提交更改", "error");
+              }
+              return false;
+            }
+          }
+
+          const res = await client.setDiscoverable(!hidden);
+          if (!isWriteGuardActive(guard) || relayClientRef.current !== client || relayUrlRef.current !== canonical) {
+            return false;
+          }
+          if (!res.ok) {
+            if (hidden && isCurrentOp()) {
+              restorePrevMap();
+              await persistVisibility().catch(() => false);
+            }
+            if (res.unsupported) {
+              toast("当前私人中继不支持隐藏开关，请升级服务端；状态未更改", "error");
+            } else {
+              toast(`更新可见性失败：${res.error || "请稍后重试"}`, "error");
+            }
+            return false;
+          }
+          // 仅在收到服务端 visibility_ok 明确确认后才更新 confirmed 徽章
+          const nextMap = new Map(relayVisibilityMapRef.current);
+          nextMap.set(canonical, hidden);
+          relayVisibilityMapRef.current = nextMap;
+          setRelayVisibilityMap(visibilityMapToRecord(nextMap));
+          relayHiddenRef.current = hidden;
+          setRelayHiddenState(hidden);
+          setRelayServerHidden(hidden);
+          if (!hidden) {
+            relayExplicitDiscoverableRef.current = null;
+          }
+          try {
+            const committed = await persistVisibility();
+            if (!committed) return false;
+          } catch {
+            if (isCurrentOp()) {
+              toast("服务端已更新，但本机保存偏好失败，下次重连前请确认", "info");
+            }
+            return true;
+          }
+          if (isCurrentOp()) {
+            toast(hidden ? "已在此中继中隐藏自己" : "已恢复为同中继成员可见", "success");
+          }
+          return true;
+        } finally {
+          if (isWriteGuardActive(guard)) setRelayVisibilityBusy(false);
+        }
+      }
+
+      // 离线/连接前设置：同步写入内存映射（确保紧随其后的首次 handshake 零暴露窗口），并经 SessionWriteGuard 原子加密落盘
+      const hadPrev = relayVisibilityMapRef.current.has(canonical);
+      const prevVal = relayVisibilityMapRef.current.get(canonical);
+      const prevActiveHidden = relayHiddenRef.current;
+      const nextMap = new Map(relayVisibilityMapRef.current);
+      nextMap.set(canonical, hidden);
+      relayVisibilityMapRef.current = nextMap;
+      setRelayVisibilityMap(visibilityMapToRecord(nextMap));
+      if (relayUrlRef.current === canonical) {
+        relayHiddenRef.current = hidden;
+        setRelayHiddenState(hidden);
+      }
+      setRelayVisibilityBusy(true);
+      try {
+        const committed = await persistVisibility();
+        if (!committed) return false;
+        return true;
+      } catch {
+        if (isCurrentOp()) {
+          const rollback = new Map(relayVisibilityMapRef.current);
+          if (hadPrev && prevVal !== undefined) rollback.set(canonical, prevVal);
+          else rollback.delete(canonical);
+          relayVisibilityMapRef.current = rollback;
+          setRelayVisibilityMap(visibilityMapToRecord(rollback));
+          if (relayUrlRef.current === canonical) {
+            relayHiddenRef.current = prevActiveHidden;
+            setRelayHiddenState(prevActiveHidden);
+          }
+          toast("保存隐藏偏好失败，请解锁后重试", "error");
+        }
+        return false;
+      } finally {
+        if (isWriteGuardActive(guard)) setRelayVisibilityBusy(false);
+      }
+    },
+    [allowInsecureRoomUrls, commitSettingsEntriesAtomic, enqueueRelaySettingsWrite, isWriteGuardActive, toast],
+  );
+
+  const listRelayDirectory = useCallback(
+    async (opts?: {
+      query?: string;
+      limit?: number;
+      offset?: number;
+      signal?: AbortSignal;
+      expectedRelayUrl?: string;
+      expectedConnGen?: number;
+    }): Promise<RelayDirectoryResult> => {
+      const client = relayClientRef.current;
+      if (relayStatus !== "online" || !client) {
+        throw new Error("请先连接私人中继");
+      }
+      const assertSameRelay = () => {
+        if (opts?.expectedRelayUrl) {
+          const cur = relayUrlRef.current ? normalizeRelayUrl(relayUrlRef.current, { allowInsecure: true }) : "";
+          const exp = normalizeRelayUrl(opts.expectedRelayUrl, { allowInsecure: true });
+          if (cur !== exp) throw new Error("中继连接已切换，请重新查询");
+        }
+        if (opts?.expectedConnGen !== undefined && relayConnGenRef.current !== opts.expectedConnGen) {
+          throw new Error("中继连接已切换，请重新查询");
+        }
+        if (relayClientRef.current !== client) {
+          throw new Error("中继连接已切换，请重新查询");
+        }
+      };
+      assertSameRelay();
+      const res = await client.listDirectory({
+        query: opts?.query,
+        limit: opts?.limit,
+        offset: opts?.offset,
+        signal: opts?.signal,
+      });
+      assertSameRelay();
+      if (!res.unsupported) {
+        setRelayDirectoryEnabled(res.enabled);
+      }
+      return res;
+    },
+    [relayStatus],
+  );
 
   // ---------- Serverless 单房间多端点管理 ----------
 
@@ -5996,6 +6414,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         ignoredUpdateVersion,
         savedRelayUrl,
         savedRelaySecretEnc,
+        savedRelayVisibilityEnc,
         cs,
         gs,
         certsRaw,
@@ -6010,6 +6429,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         tauri.settingsGet("ignoredUpdateVersion"),
         tauri.settingsGet("relayUrl"),
         tauri.settingsGet("relaySecretEnc"),
+        tauri.settingsGet(RELAY_VISIBILITY_SETTING),
         tauri.contactsList(),
         tauri.groupsList(),
         tauri.settingsGet("myCerts"),
@@ -6020,6 +6440,23 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       ensureStillActive();
       let nextRelay = (savedRelayUrl ?? "").trim();
       let nextRelaySecret = "";
+      let nextRelayVisibilityMap = new Map<string, boolean>();
+      if (savedRelayVisibilityEnc) {
+        try {
+          const plainVis = await pqSession.decryptLocalStringWithSession(
+            pqHandle,
+            savedRelayVisibilityEnc,
+            "relay-visibility",
+            { allowLegacyPlaintext: false },
+          );
+          ensureStillActive();
+          nextRelayVisibilityMap = parseRelayVisibilityMap(plainVis);
+        } catch (err) {
+          if (err instanceof UnlockCancelledError) throw err;
+          nextRelayVisibilityMap = new Map<string, boolean>();
+        }
+      }
+      let nextRelayRecordHidden: boolean | undefined;
       if (savedRelaySecretEnc) {
         try {
           const plain = await pqSession.decryptLocalStringWithSession(
@@ -6034,8 +6471,16 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
             if (!nextRelay) {
               nextRelay = parsedRec.url;
               nextRelaySecret = parsedRec.secret;
+              nextRelayRecordHidden = parsedRec.hidden;
             } else {
               nextRelaySecret = decodeRelaySecretRecord(plain, nextRelay);
+              try {
+                if (parsedRec.url === normalizeRelayUrl(nextRelay, { allowInsecure: true })) {
+                  nextRelayRecordHidden = parsedRec.hidden;
+                }
+              } catch {
+                // 忽略异常 URL
+              }
             }
           } else {
             nextRelaySecret = "";
@@ -6043,6 +6488,21 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         } catch (err) {
           if (err instanceof UnlockCancelledError) throw err;
           nextRelaySecret = "";
+        }
+      }
+      let nextRelayHidden = false;
+      if (nextRelay) {
+        try {
+          const canonicalNext = normalizeRelayUrl(nextRelay, { allowInsecure: true });
+          const fromMap = nextRelayVisibilityMap.get(canonicalNext);
+          if (typeof fromMap === "boolean") {
+            nextRelayHidden = fromMap;
+          } else if (typeof nextRelayRecordHidden === "boolean") {
+            nextRelayHidden = nextRelayRecordHidden;
+            nextRelayVisibilityMap.set(canonicalNext, nextRelayRecordHidden);
+          }
+        } catch {
+          nextRelayHidden = false;
         }
       }
       const nextCompletedChunkKeys = new Set<string>();
@@ -6708,6 +7168,8 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         nextSettings,
         savedRelayUrl: nextRelay,
         savedRelaySecret: nextRelaySecret,
+        savedRelayHidden: nextRelayHidden,
+        savedRelayVisibilityMap: nextRelayVisibilityMap,
         cs,
         gs,
         loadedMessages,
@@ -6741,8 +7203,15 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       setSettingsState(prep.nextSettings);
       relayUrlRef.current = prep.savedRelayUrl;
       relaySecretRef.current = prep.savedRelaySecret;
+      relayVisibilityMapRef.current = new Map(prep.savedRelayVisibilityMap);
+      relayHiddenRef.current = prep.savedRelayHidden;
       setRelayUrl(prep.savedRelayUrl);
       setRelaySecret(prep.savedRelaySecret);
+      setRelayHiddenState(prep.savedRelayHidden);
+      setRelayServerHidden(null);
+      setRelayDirectoryEnabled(null);
+      setRelayVisibilityBusy(false);
+      setRelayVisibilityMap(visibilityMapToRecord(prep.savedRelayVisibilityMap));
       setRelayError(null);
       contactsRef.current = prep.cs;
       setContacts(prep.cs);
@@ -7786,8 +8255,18 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       setSettingsState(DEFAULT_SETTINGS);
       relayUrlRef.current = "";
       relaySecretRef.current = "";
+      relayConnGenRef.current += 1;
+      relayExplicitDiscoverableRef.current = null;
+      relayVisibilityMapRef.current.clear();
+      relayHiddenRef.current = false;
       setRelayUrl("");
       setRelaySecret("");
+      setRelayConnGen(relayConnGenRef.current);
+      setRelayHiddenState(false);
+      setRelayServerHidden(null);
+      setRelayDirectoryEnabled(null);
+      setRelayVisibilityBusy(false);
+      setRelayVisibilityMap({});
       setRelayError(null);
 
       const seed = generateMundaneWorkspaceSeed();
@@ -8693,20 +9172,42 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
   );
 
   const addContactByFingerprint = useCallback(
-    async (fpr: string) => {
+    async (fpr: string, opts?: { expectedRelayUrl?: string; expectedConnGen?: number }) => {
       const norm = normalizeFpr(fpr);
       if (!/^[0-9a-f]{40}$/.test(norm) && !/^[0-9a-f]{64}$/.test(norm)) {
         throw new Error("指纹格式应为 40 或 64 位十六进制");
       }
-      if (relayStatus !== "online") throw new Error("请先连接服务器，才能按指纹查找联系人");
       const client = relayClientRef.current;
-      if (!client) throw new Error("连接不可用");
+      if (relayStatus !== "online" || !client) throw new Error("请先连接服务器，才能按指纹查找联系人");
+      const assertSameRelay = () => {
+        if (opts?.expectedRelayUrl) {
+          const cur = relayUrlRef.current ? normalizeRelayUrl(relayUrlRef.current, { allowInsecure: true }) : "";
+          const exp = normalizeRelayUrl(opts.expectedRelayUrl, { allowInsecure: true });
+          if (cur !== exp) throw new Error("中继连接已切换，请重新查询后再添加");
+        }
+        if (opts?.expectedConnGen !== undefined && relayConnGenRef.current !== opts.expectedConnGen) {
+          throw new Error("中继连接已切换，请重新查询后再添加");
+        }
+        if (relayClientRef.current !== client) {
+          throw new Error("中继连接已切换，请重新查询后再添加");
+        }
+      };
+      assertSameRelay();
       const keyMaterial = await client.keyLookupOnce(norm);
+      assertSameRelay();
       if (!keyMaterial) throw new Error("服务器上没有这个指纹的账号");
       const isBundle = keyMaterial.trim().startsWith("{");
       return addContactFromKey(keyMaterial, undefined, { expectedFpr: norm, requirePgpSig: isBundle });
     },
     [relayStatus, addContactFromKey],
+  );
+
+  const addContactFromRelayDirectory = useCallback(
+    async (fpr: string, opts?: { expectedRelayUrl?: string; expectedConnGen?: number }) => {
+      // 零信任添加：忽略服务端昵称，始终经 key_lookup 拉取公钥材料并在本机派生核验指纹；若含 BundleV2 则额外校验双签名与 PGP 绑定
+      return addContactByFingerprint(fpr, opts);
+    },
+    [addContactByFingerprint],
   );
 
   const renameContact = useCallback(async (id: number, name: string) => {
@@ -9640,14 +10141,27 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
   // ---------- 群组 ----------
 
   const createGroup = useCallback(
-    async (name: string, contactIds: number[]) => {
-      if (relayStatus !== "online") throw new Error("创建群组需要连接服务器");
+    async (
+      name: string,
+      contactIds: number[],
+      opts?: { expectedRelayUrl?: string; expectedConnGen?: number },
+    ) => {
+      const client = relayClientRef.current;
+      if (relayStatus !== "online" || !client) throw new Error("创建群组需要连接服务器");
+      if (opts?.expectedRelayUrl) {
+        const cur = relayUrlRef.current ? normalizeRelayUrl(relayUrlRef.current, { allowInsecure: true }) : "";
+        const exp = normalizeRelayUrl(opts.expectedRelayUrl, { allowInsecure: true });
+        if (cur !== exp) throw new Error("中继连接已切换，请重新确认群成员后再创建");
+      }
+      if (opts?.expectedConnGen !== undefined && relayConnGenRef.current !== opts.expectedConnGen) {
+        throw new Error("中继连接已切换，请重新确认群成员后再创建");
+      }
       const members = contactIds
         .map((id) => contactsRef.current.find((c) => c.id === id))
         .filter((c): c is Contact => !!c && !!c.fingerprint)
         .map((c) => normalizeFpr(c.fingerprint));
       if (members.length === 0) throw new Error("请至少选择一位联系人");
-      const ok = relayClientRef.current?.groupCreate(name.trim(), members) ?? false;
+      const ok = client.groupCreate(name.trim(), members);
       if (!ok) throw new Error("连接不可用");
       toast("已发送建群请求", "info");
     },
@@ -10575,8 +11089,18 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       setSettingsState(DEFAULT_SETTINGS);
       relayUrlRef.current = "";
       relaySecretRef.current = "";
+      relayConnGenRef.current += 1;
+      relayExplicitDiscoverableRef.current = null;
+      relayVisibilityMapRef.current.clear();
+      relayHiddenRef.current = false;
       setRelayUrl("");
       setRelaySecret("");
+      setRelayConnGen(relayConnGenRef.current);
+      setRelayHiddenState(false);
+      setRelayServerHidden(null);
+      setRelayDirectoryEnabled(null);
+      setRelayVisibilityBusy(false);
+      setRelayVisibilityMap({});
       setRelayError(null);
       broadcastWorkspaceEvent("wipe", "");
       toast("已彻底清空全部本地数据、密钥、附件与会话令牌", "success");
@@ -10609,6 +11133,11 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
     relayError,
     relayStatus,
     relayServerName,
+    relayConnGen,
+    relayHidden,
+    relayServerHidden,
+    relayDirectoryEnabled,
+    relayVisibilityBusy,
     onlineFprs,
 
     roomEndpoints,
@@ -10666,6 +11195,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
     loadAttachmentPreviewUrl,
     addContactFromKey,
     addContactByFingerprint,
+    addContactFromRelayDirectory,
     renameContact,
     setContactVerified,
     deleteContact,
@@ -10676,6 +11206,9 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
     clearPartial,
     connectRelay,
     disconnectRelay,
+    getRelayHiddenForUrl,
+    setRelayHidden,
+    listRelayDirectory,
     isOnline,
     createGroup,
     addGroupMember,

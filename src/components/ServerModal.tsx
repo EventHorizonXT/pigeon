@@ -35,6 +35,12 @@ export default function ServerModal({ onClose }: { onClose: () => void }) {
     relayError,
     relayStatus,
     relayServerName,
+    relayHidden = false,
+    relayServerHidden = null,
+    relayDirectoryEnabled = null,
+    relayVisibilityBusy = false,
+    getRelayHiddenForUrl,
+    setRelayHidden,
     probeRelay,
     connectRelay,
     disconnectRelay,
@@ -54,6 +60,9 @@ export default function ServerModal({ onClose }: { onClose: () => void }) {
   const prevRelayUrlRef = useRef(relayUrl);
   const [inviteName, setInviteName] = useState("");
   const [showSecret, setShowSecret] = useState(false);
+  const [hiddenDraft, setHiddenDraft] = useState<{ scope: string; value: boolean; opGen: number } | null>(null);
+  const toggleOpGenRef = useRef(0);
+  const currentScopeRef = useRef(canonicalRelayScope(relayUrl));
   const [busy, setBusy] = useState<"probe" | "connect" | null>(null);
   const [preview, setPreview] = useState<RelayHealthInfo | null>(null);
   const [localError, setLocalError] = useState("");
@@ -64,8 +73,11 @@ export default function ServerModal({ onClose }: { onClose: () => void }) {
     if (prev && !relayUrl) {
       const prevScope = canonicalRelayScope(prev);
       if (!secretScopeUrl || secretScopeUrl === prevScope) {
+        toggleOpGenRef.current += 1;
+        currentScopeRef.current = "";
         setSecret("");
         setSecretScopeUrl("");
+        setHiddenDraft(null);
         setInviteName("");
         setPreview(null);
       }
@@ -120,9 +132,15 @@ export default function ServerModal({ onClose }: { onClose: () => void }) {
     if (/^pigeon:\/\/relay\?/i.test(value.trim())) {
       try {
         const invite = parseRelayInvite(value);
+        const inviteScope = canonicalRelayScope(invite.url);
+        if (inviteScope !== currentScopeRef.current) {
+          toggleOpGenRef.current += 1;
+          currentScopeRef.current = inviteScope;
+          setHiddenDraft(null);
+        }
         setUrl(invite.url);
         setSecret(invite.secret);
-        setSecretScopeUrl(canonicalRelayScope(invite.url));
+        setSecretScopeUrl(inviteScope);
         setInviteName(invite.name);
         return;
       } catch (e) {
@@ -136,13 +154,21 @@ export default function ServerModal({ onClose }: { onClose: () => void }) {
       setSecret("");
       setSecretScopeUrl(nextScope);
     }
+    if (nextScope !== currentScopeRef.current) {
+      toggleOpGenRef.current += 1;
+      currentScopeRef.current = nextScope;
+      setHiddenDraft(null);
+    }
     setUrl(value);
   }
 
   function handleDisconnectOrCancel() {
     disconnectRelay();
+    toggleOpGenRef.current += 1;
+    currentScopeRef.current = "";
     setSecret("");
     setSecretScopeUrl("");
+    setHiddenDraft(null);
     setInviteName("");
     setPreview(null);
     setLocalError("");
@@ -163,6 +189,11 @@ export default function ServerModal({ onClose }: { onClose: () => void }) {
       } else if (nextScope !== secretScopeUrl) {
         setSecret("");
         setSecretScopeUrl(nextScope);
+      }
+      if (nextScope !== currentScopeRef.current) {
+        toggleOpGenRef.current += 1;
+        currentScopeRef.current = nextScope;
+        setHiddenDraft(null);
       }
       setUrl(normalized);
       const info = await probeRelay(normalized);
@@ -194,10 +225,16 @@ export default function ServerModal({ onClose }: { onClose: () => void }) {
         : secretScopeUrl === nextScope
           ? secret.trim()
           : "";
+      const storedHidden = getRelayHiddenForUrl ? getRelayHiddenForUrl(normalized) : false;
+      const effectiveHidden =
+        hiddenDraft && hiddenDraft.scope === nextScope && hiddenDraft.opGen === toggleOpGenRef.current
+          ? hiddenDraft.value
+          : storedHidden;
+      currentScopeRef.current = nextScope;
       setUrl(normalized);
       setSecret(effectiveSecret);
       setSecretScopeUrl(nextScope);
-      connectRelay(normalized, effectiveSecret);
+      connectRelay(normalized, effectiveSecret, { hidden: effectiveHidden });
     } catch (e) {
       const msg = String(e).replace(/^Error:\s*/, "");
       setLocalError(msg);
@@ -225,6 +262,52 @@ export default function ServerModal({ onClose }: { onClose: () => void }) {
       });
     } catch {
       relayInvite = "";
+    }
+  }
+
+  const currentScopeUrl = canonicalRelayScope(url);
+  const effectivePreConnectHidden =
+    hiddenDraft && hiddenDraft.scope === currentScopeUrl
+      ? hiddenDraft.value
+      : currentScopeUrl && getRelayHiddenForUrl
+        ? getRelayHiddenForUrl(currentScopeUrl)
+        : false;
+  const effectiveHiddenChecked = online
+    ? (relayServerHidden ?? relayHidden)
+    : connecting
+      ? relayHidden
+      : effectivePreConnectHidden;
+
+  async function toggleHidden(nextHidden: boolean) {
+    setLocalError("");
+    if (online) {
+      if (!setRelayHidden) return;
+      await setRelayHidden(nextHidden, relayUrl);
+      return;
+    }
+    const targetRaw = url.trim();
+    if (!targetRaw) {
+      setLocalError("请先输入中继地址，再设置此中继的隐藏偏好");
+      return;
+    }
+    let normalized: string;
+    try {
+      const parsed = /^pigeon:\/\/relay\?/i.test(targetRaw) ? parseRelayInvite(targetRaw) : null;
+      normalized = normalizeRelayUrl(parsed ? parsed.url : targetRaw);
+    } catch (e) {
+      setLocalError(String(e).replace(/^Error:\s*/, ""));
+      return;
+    }
+    const opGen = ++toggleOpGenRef.current;
+    currentScopeRef.current = normalized;
+    setHiddenDraft({ scope: normalized, value: nextHidden, opGen });
+    if (setRelayHidden) {
+      await setRelayHidden(nextHidden, normalized);
+      // 仅当操作代次与当前规范化中继地址均未变化时才清理临时草稿，并回到 store 权威状态（P1-1）
+      if (toggleOpGenRef.current !== opGen || currentScopeRef.current !== normalized) {
+        return;
+      }
+      setHiddenDraft((prev) => (prev && prev.opGen === opGen ? null : prev));
     }
   }
 
@@ -352,6 +435,46 @@ export default function ServerModal({ onClose }: { onClose: () => void }) {
             </div>
           </Field>
 
+          <div className="rounded-lg bg-linen/70 px-3.5 py-3 ring-1 ring-line">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <label className="flex cursor-pointer items-center gap-2 text-[13px] font-medium text-ink">
+                <input
+                  type="checkbox"
+                  checked={effectiveHiddenChecked}
+                  disabled={relayVisibilityBusy || connecting || (!online && !url.trim())}
+                  onChange={(e) => void toggleHidden(e.target.checked)}
+                />
+                在此中继中隐藏我（不被同中继成员目录发现）
+              </label>
+              {relayVisibilityBusy ? (
+                <span className="text-[11px] text-clay">等待中继确认…</span>
+              ) : online ? (
+                relayDirectoryEnabled === false ? (
+                  <span className="rounded-full bg-peach px-2 py-0.5 text-[11px] text-clay">
+                    此中继已关闭成员目录
+                  </span>
+                ) : relayServerHidden === true ? (
+                  <span className="rounded-full bg-sage px-2 py-0.5 text-[11px] text-safe">
+                    已在此中继隐藏
+                  </span>
+                ) : relayServerHidden === false ? (
+                  <span className="rounded-full bg-white px-2 py-0.5 text-[11px] text-body ring-1 ring-line">
+                    同中继成员可见
+                  </span>
+                ) : (
+                  <span className="text-[11px] text-muted">服务端未上报可见性</span>
+                )
+              ) : currentScopeUrl && effectiveHiddenChecked ? (
+                <span className="rounded-full bg-sage px-2 py-0.5 text-[11px] text-safe">
+                  连接时即隐藏
+                </span>
+              ) : null}
+            </div>
+            <p className="hint mt-1.5 text-[12px]">
+              开启后不会出现在同中继成员目录中；对方仍可通过你主动分享的完整指纹添加你。
+            </p>
+          </div>
+
           {preview && (
             <div className="room-preview" role="status">
               <div className="flex flex-wrap items-center gap-2">
@@ -361,6 +484,7 @@ export default function ServerModal({ onClose }: { onClose: () => void }) {
               <p>
                 {preview.requiresSecret ? "需要注册口令（RELAY_SECRET）" : "无需口令"}
                 {preview.limits ? ` · 单群上限 ${preview.limits.maxGroupMembers} 人` : ""}
+                {preview.directoryEnabled === false ? " · 已关闭成员目录" : preview.directoryEnabled === true ? " · 已开启成员目录" : ""}
               </p>
             </div>
           )}
@@ -387,7 +511,7 @@ export default function ServerModal({ onClose }: { onClose: () => void }) {
               <button
                 type="submit"
                 className={primaryBtnCls + " justify-center"}
-                disabled={busy !== null || !url.trim()}
+                disabled={busy !== null || relayVisibilityBusy || !url.trim()}
               >
                 <Icon name="link" size={15} />
                 连接私人中继
@@ -397,7 +521,7 @@ export default function ServerModal({ onClose }: { onClose: () => void }) {
 
           <div className="rounded-lg bg-linen px-4 py-3 text-[12px] leading-5 text-body ring-1 ring-line">
             <p className="mb-1 font-medium text-body">为什么推荐 Cloudflare Workers 私人中继？</p>
-            1 个免费 Cloudflare Worker 就能承载你的<strong>全部私聊 + 无限多个群组</strong>，零 VPS 成本，支持离线 7 天暂存与显式 ACK 防丢包。中继只转发端到端密文，永远无法读取消息内容。
+            1 个免费 Cloudflare Worker 就能承载你的<strong>全部私聊与多个群组</strong>（应用层不限群数，受平台配额约束），零 VPS 成本，支持离线 7 天暂存与显式 ACK 防丢包。中继只转发端到端密文，永远无法读取消息内容。
             <div className="mt-2">
               <button
                 type="button"
@@ -414,7 +538,7 @@ export default function ServerModal({ onClose }: { onClose: () => void }) {
       <div role="tabpanel" id={`${id}-deploy`} aria-labelledby={`${id}-deploy-tab`} hidden={tab !== "deploy"}>
         <div className="flex flex-col gap-4">
           <p className="hint text-balance">
-            <strong>1 个免费 Cloudflare Worker = 所有私聊 + 无限多个群聊</strong>，零服务器费用、零外置数据库（内置 SQLite Durable Object）。
+            <strong>1 个免费 Cloudflare Worker = 全部私聊 + 多个群聊</strong>（应用层不限群数，受平台配额约束），零服务器费用、零外置数据库（内置 SQLite Durable Object）。
           </p>
 
           <section className="deploy-step flex flex-col gap-3.5">

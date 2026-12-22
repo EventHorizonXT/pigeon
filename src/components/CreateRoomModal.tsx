@@ -1,6 +1,8 @@
-import React, { useId, useRef, useState } from "react";
+import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { openExternalUrl } from "../lib/platform";
 import { useStore } from "../lib/store";
+import { normalizeFpr } from "../lib/bundle";
+import { normalizeRelayUrl, type RelayDirectoryMember } from "../lib/relay";
 import type { RoomMode } from "../lib/types";
 import {
   PIGEON_GITHUB_OWNER,
@@ -38,9 +40,33 @@ function cloudflareScript(config: DeployConfigInput, name: string) {
   return [...setupLines, ...(secretLine ? [secretLine] : []), publish].join(" &&\n");
 }
 
+function canonicalScope(raw: string): string {
+  const t = raw.trim();
+  if (!t) return "";
+  try {
+    return normalizeRelayUrl(t, { allowInsecure: true });
+  } catch {
+    return t.replace(/\/+$/, "").toLowerCase();
+  }
+}
+
 export default function CreateRoomModal({ onClose, onJoin }: CreateRoomProps) {
-  const { contacts, createGroup, relayStatus } = useStore();
+  const {
+    contacts,
+    identity,
+    createGroup,
+    relayStatus,
+    relayUrl = "",
+    relayConnGen = 0,
+    listRelayDirectory,
+    addContactFromRelayDirectory,
+  } = useStore();
   const online = relayStatus === "online";
+  const scopeUrl = online ? canonicalScope(relayUrl) : "";
+  const relayScopeKey = online ? `${scopeUrl}#${relayConnGen}` : "";
+  const scopeKeyRef = useRef(relayScopeKey);
+  scopeKeyRef.current = relayScopeKey;
+  const hasDirectoryApi = typeof (listRelayDirectory as unknown) === "function";
   const id = useId();
   const relayTab = useRef<HTMLButtonElement>(null);
   const deployTab = useRef<HTMLButtonElement>(null);
@@ -48,12 +74,151 @@ export default function CreateRoomModal({ onClose, onJoin }: CreateRoomProps) {
   const [tab, setTab] = useState<"relay" | "deploy">("relay");
   const [name, setName] = useState("");
   const [selected, setSelected] = useState<Set<number>>(new Set());
+  const [selectedDirFprs, setSelectedDirFprs] = useState<Set<string>>(new Set());
+  const [selectedDirMeta, setSelectedDirMeta] = useState<Map<string, RelayDirectoryMember>>(() => new Map());
+  const [dirOpen, setDirOpen] = useState(true);
+  const [dirQuery, setDirQuery] = useState("");
+  const [loadedQuery, setLoadedQuery] = useState<string | null>(null);
+  const [dirMembers, setDirMembers] = useState<RelayDirectoryMember[]>([]);
+  const [dirEnabled, setDirEnabled] = useState<boolean | null>(null);
+  const [dirUnsupported, setDirUnsupported] = useState(false);
+  const [dirLoading, setDirLoading] = useState(false);
+  const [dirError, setDirError] = useState("");
+  const dirSeqRef = useRef(0);
+  const dirAbortRef = useRef<AbortController | null>(null);
+  const prevScopeRef = useRef(relayScopeKey);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [showServer, setShowServer] = useState(false);
 
   const candidates = tab === "relay" ? contacts.filter((c) => c.fingerprint) : [];
-  const canCreate = tab === "relay" && !busy && online && !!name.trim() && selected.size > 0;
+  const existingFprSet = useMemo(() => {
+    const s = new Set<string>();
+    for (const c of contacts) {
+      const n = normalizeFpr(c.fingerprint);
+      if (n) s.add(n);
+    }
+    const selfFpr = normalizeFpr(identity?.fingerprint);
+    if (selfFpr) s.add(selfFpr);
+    return s;
+  }, [contacts, identity?.fingerprint]);
+
+  // 切换中继或连接代次时立刻清空旧中继目录搜索、结果与未添加选择，避免跨中继携带指纹（P1-3）
+  useEffect(() => {
+    if (prevScopeRef.current === relayScopeKey) return;
+    prevScopeRef.current = relayScopeKey;
+    dirAbortRef.current?.abort();
+    dirSeqRef.current += 1;
+    setDirQuery("");
+    setLoadedQuery(null);
+    setDirMembers([]);
+    setDirEnabled(null);
+    setDirUnsupported(false);
+    setDirLoading(false);
+    setDirError("");
+    setSelectedDirFprs(new Set());
+    setSelectedDirMeta(new Map());
+  }, [relayScopeKey]);
+
+  useEffect(() => {
+    setSelectedDirFprs((prev) => {
+      let changed = false;
+      const next = new Set<string>();
+      for (const fpr of prev) {
+        if (existingFprSet.has(fpr)) changed = true;
+        else next.add(fpr);
+      }
+      return changed ? next : prev;
+    });
+    setSelectedDirMeta((prev) => {
+      let changed = false;
+      const next = new Map(prev);
+      for (const fpr of prev.keys()) {
+        if (existingFprSet.has(fpr)) {
+          next.delete(fpr);
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, [existingFprSet]);
+
+  const discoverableNonContacts = useMemo(
+    () => dirMembers.filter((m) => !existingFprSet.has(normalizeFpr(m.fingerprint))),
+    [dirMembers, existingFprSet],
+  );
+
+  const effectiveSelectedDirFprs = useMemo(
+    () => [...selectedDirFprs].filter((fpr) => !existingFprSet.has(fpr)),
+    [existingFprSet, selectedDirFprs],
+  );
+
+  const fetchDir = useCallback(
+    async (queryText: string, targetScopeKey = scopeKeyRef.current) => {
+      if (!online || !listRelayDirectory || !targetScopeKey || scopeKeyRef.current !== targetScopeKey) return;
+      const trimmed = queryText.trim();
+      const capturedUrl = scopeUrl;
+      const capturedGen = relayConnGen;
+      dirAbortRef.current?.abort();
+      const ctrl = new AbortController();
+      dirAbortRef.current = ctrl;
+      const seq = ++dirSeqRef.current;
+      setDirLoading(true);
+      setDirError("");
+      try {
+        const res = await listRelayDirectory({
+          query: trimmed || undefined,
+          limit: 50,
+          offset: 0,
+          signal: ctrl.signal,
+          ...(capturedUrl ? { expectedRelayUrl: capturedUrl, expectedConnGen: capturedGen } : {}),
+        });
+        if (seq !== dirSeqRef.current || scopeKeyRef.current !== targetScopeKey) return;
+        setDirUnsupported(Boolean(res.unsupported));
+        setDirEnabled(res.unsupported ? false : res.enabled);
+        setLoadedQuery(trimmed);
+        setDirMembers(res.members);
+      } catch (e) {
+        if (seq !== dirSeqRef.current || scopeKeyRef.current !== targetScopeKey || ctrl.signal.aborted) return;
+        setDirError(String(e).replace(/^Error:\s*/, ""));
+      } finally {
+        if (seq === dirSeqRef.current && scopeKeyRef.current === targetScopeKey) setDirLoading(false);
+      }
+    },
+    [listRelayDirectory, online, relayConnGen, scopeUrl],
+  );
+
+  function changeDirQuery(nextQuery: string) {
+    // P2-5: 输入变更立即中止旧请求并清空旧列表
+    dirAbortRef.current?.abort();
+    dirSeqRef.current += 1;
+    setDirQuery(nextQuery);
+    setLoadedQuery(null);
+    setDirMembers([]);
+    setDirError("");
+    if (online && dirOpen && hasDirectoryApi) {
+      setDirLoading(true);
+    }
+  }
+
+  useEffect(() => {
+    if (tab !== "relay" || !online || !listRelayDirectory || !dirOpen || !relayScopeKey) {
+      dirAbortRef.current?.abort();
+      return;
+    }
+    const targetScope = relayScopeKey;
+    const timer = setTimeout(() => {
+      void fetchDir(dirQuery, targetScope);
+    }, dirQuery.trim() ? 200 : 0);
+    return () => clearTimeout(timer);
+  }, [dirOpen, dirQuery, fetchDir, listRelayDirectory, online, relayScopeKey, tab]);
+
+  useEffect(() => {
+    return () => dirAbortRef.current?.abort();
+  }, []);
+
+  const totalSelected = selected.size + effectiveSelectedDirFprs.length;
+  const canCreate = tab === "relay" && !busy && online && !!name.trim() && totalSelected > 0;
 
   function selectTab(next: "relay" | "deploy") {
     if (busy) return;
@@ -79,12 +244,77 @@ export default function CreateRoomModal({ onClose, onJoin }: CreateRoomProps) {
     });
   }
 
+  function toggleDirMember(member: RelayDirectoryMember) {
+    const norm = normalizeFpr(member.fingerprint);
+    setSelectedDirFprs((s) => {
+      const next = new Set(s);
+      if (next.has(norm)) next.delete(norm);
+      else next.add(norm);
+      return next;
+    });
+    setSelectedDirMeta((prev) => {
+      const next = new Map(prev);
+      if (next.has(norm)) next.delete(norm);
+      else next.set(norm, { ...member, fingerprint: norm });
+      return next;
+    });
+  }
+
+  function removeSelectedDirFpr(fpr: string) {
+    const norm = normalizeFpr(fpr);
+    setSelectedDirFprs((prev) => {
+      if (!prev.has(norm)) return prev;
+      const next = new Set(prev);
+      next.delete(norm);
+      return next;
+    });
+    setSelectedDirMeta((prev) => {
+      if (!prev.has(norm)) return prev;
+      const next = new Map(prev);
+      next.delete(norm);
+      return next;
+    });
+  }
+
   async function submit() {
     if (!canCreate) return;
+    const submitScope = scopeKeyRef.current;
+    const capturedUrl = scopeUrl;
+    const capturedGen = relayConnGen;
+    const scopeOpts = capturedUrl ? { expectedRelayUrl: capturedUrl, expectedConnGen: capturedGen } : undefined;
     setError("");
     setBusy(true);
     try {
-      await createGroup(name.trim(), [...selected]);
+      const allIds = new Set<number>(selected);
+      if (effectiveSelectedDirFprs.length > 0) {
+        if (!addContactFromRelayDirectory) {
+          throw new Error("当前环境不支持从同中继目录验证添加成员");
+        }
+        for (const fpr of effectiveSelectedDirFprs) {
+          if (scopeKeyRef.current !== submitScope) {
+            throw new Error("中继连接已切换，请重新确认群成员后再创建");
+          }
+          const added = await addContactFromRelayDirectory(fpr, scopeOpts);
+          if (scopeKeyRef.current !== submitScope) {
+            throw new Error("中继连接已切换，请重新确认群成员后再创建");
+          }
+          allIds.add(added.id);
+          setSelected((prev) => {
+            const next = new Set(prev);
+            next.add(added.id);
+            return next;
+          });
+          removeSelectedDirFpr(fpr);
+        }
+      }
+      if (scopeKeyRef.current !== submitScope) {
+        throw new Error("中继连接已切换，请重新确认群成员后再创建");
+      }
+      if (scopeOpts) {
+        await createGroup(name.trim(), [...allIds], scopeOpts);
+      } else {
+        await createGroup(name.trim(), [...allIds]);
+      }
       onClose();
     } catch (e) {
       setError(String(e).replace(/^Error:\s*/, ""));
@@ -137,11 +367,11 @@ export default function CreateRoomModal({ onClose, onJoin }: CreateRoomProps) {
           }}
         >
           {online ? (
-            <p className="hint">勾选联系人即可建群。同一个私人中继可以创建无限多个群聊。</p>
+            <p className="hint">勾选联系人即可建群。同一个私人中继可创建多个群聊（应用层不限群数，受平台配额约束）。</p>
           ) : (
             <div className="rounded-lg bg-linen px-4 py-3 text-[13px] leading-6 text-body">
               <p>
-                {relayStatus === "connecting" ? "正在连接私人中继。" : "先部署或连上 1 个 Cloudflare Workers 私人中继，就能无限建群与私聊。"}
+                {relayStatus === "connecting" ? "正在连接私人中继。" : "先部署或连上 1 个 Cloudflare Workers 私人中继，即可承载私聊与多个群聊（应用层不限群数，受平台配额约束）。"}
               </p>
               <div className="mt-2 flex flex-wrap items-center gap-2">
                 <button type="button" className="button primary" aria-haspopup="dialog" disabled={busy} onClick={() => setShowServer(true)}>
@@ -164,7 +394,7 @@ export default function CreateRoomModal({ onClose, onJoin }: CreateRoomProps) {
           </Field>
           <div>
             <span id={`${id}-members`} aria-live="polite" className="mb-1.5 block text-[13px] font-medium text-body">
-              选择成员（{selected.size} 人）
+              选择成员（{totalSelected} 人）
             </span>
             {candidates.length === 0 ? (
               <p className="rounded-lg bg-linen px-3 py-4 text-center text-[13px] text-muted">
@@ -196,6 +426,137 @@ export default function CreateRoomModal({ onClose, onJoin }: CreateRoomProps) {
               </div>
             )}
           </div>
+          {online && hasDirectoryApi && (
+            <div className="rounded-lg bg-linen/60 p-3 ring-1 ring-line">
+              <div className="flex items-center justify-between gap-2">
+                <button
+                  type="button"
+                  className="flex items-center gap-1.5 text-left text-[13px] font-medium text-body"
+                  aria-expanded={dirOpen}
+                  disabled={busy}
+                  onClick={() => setDirOpen((v) => !v)}
+                >
+                  <span>同中继可发现成员</span>
+                  {effectiveSelectedDirFprs.length > 0 && (
+                    <span className="rounded-full bg-peach px-2 py-0.5 text-[11px] text-clay">
+                      已选 {effectiveSelectedDirFprs.length}
+                    </span>
+                  )}
+                </button>
+                {dirOpen && (
+                  <button
+                    type="button"
+                    className="quiet-action text-xs"
+                    aria-label="刷新同中继可发现成员"
+                    disabled={busy || dirLoading}
+                    onClick={() => void fetchDir(dirQuery)}
+                  >
+                    <Icon name="refresh" size={14} />刷新
+                  </button>
+                )}
+              </div>
+              {dirOpen && (
+                <div className="mt-2.5 flex flex-col gap-2">
+                  <input
+                    className="input"
+                    aria-label="搜索同中继可发现成员"
+                    value={dirQuery}
+                    disabled={busy}
+                    onChange={(e) => changeDirQuery(e.target.value)}
+                    placeholder="搜索尚未添加的成员昵称或指纹…"
+                  />
+                  {effectiveSelectedDirFprs.length > 0 && (
+                    <div role="list" aria-label="已选同中继成员" className="flex flex-wrap gap-1.5">
+                      {effectiveSelectedDirFprs.map((fpr) => {
+                        const meta = selectedDirMeta.get(fpr);
+                        const label = meta?.displayName || `${fpr.slice(0, 8)}…${fpr.slice(-8)}`;
+                        return (
+                          <span
+                            key={fpr}
+                            role="listitem"
+                            className="inline-flex items-center gap-1 rounded-full bg-peach px-2.5 py-0.5 text-[11px] text-clay"
+                          >
+                            <span className="max-w-[140px] truncate">{label}</span>
+                            <button
+                              type="button"
+                              className="inline-flex h-4 w-4 items-center justify-center rounded-full hover:bg-clay/15"
+                              aria-label={`移除已选成员 ${label}`}
+                              disabled={busy}
+                              onClick={() => removeSelectedDirFpr(fpr)}
+                            >
+                              ×
+                            </button>
+                          </span>
+                        );
+                      })}
+                    </div>
+                  )}
+                  {dirError && <p className="error text-xs" role="alert">{dirError}</p>}
+                  {dirUnsupported ? (
+                    <p className="text-[12px] text-muted">当前中继版本不支持成员目录。</p>
+                  ) : dirEnabled === false ? (
+                    <p className="text-[12px] text-muted">此中继已关闭成员目录。</p>
+                  ) : loadedQuery !== dirQuery.trim() || (dirLoading && discoverableNonContacts.length === 0) ? (
+                    <p className="text-[12px] text-muted">正在获取成员…</p>
+                  ) : discoverableNonContacts.length === 0 ? (
+                    <p className="text-[12px] text-muted">
+                      {dirQuery.trim() ? "没有匹配的未添加成员" : "暂无其他尚未添加的可发现成员"}
+                    </p>
+                  ) : (
+                    <div
+                      role="group"
+                      aria-label="同中继可发现成员列表"
+                      className="max-h-40 overflow-y-auto rounded-lg bg-white ring-1 ring-line"
+                    >
+                      {discoverableNonContacts.map((m) => {
+                        const norm = normalizeFpr(m.fingerprint);
+                        const checked = selectedDirFprs.has(norm);
+                        return (
+                          <button
+                            key={norm}
+                            type="button"
+                            className="flex w-full items-center gap-2.5 px-3 py-2 text-left hover:bg-linen focus-visible:-outline-offset-2"
+                            disabled={busy}
+                            aria-pressed={checked}
+                            onClick={() => toggleDirMember(m)}
+                          >
+                            <Avatar name={m.displayName || "?"} size={28} />
+                            <div className="min-w-0 flex-1">
+                              <div className="flex items-center gap-1.5">
+                                <span className="truncate text-[13px] text-ink">{m.displayName}</span>
+                                <span
+                                  className="dot"
+                                  data-status={m.online ? "online" : "disconnected"}
+                                  aria-hidden="true"
+                                />
+                                {m.hasBundle && (
+                                  <span className="rounded bg-sage px-1 py-0.5 text-[10px] text-safe">含密钥束</span>
+                                )}
+                              </div>
+                              <div className="truncate font-mono text-[11px] text-muted">
+                                {norm.slice(0, 8)}…{norm.slice(-8)}
+                              </div>
+                            </div>
+                            <span
+                              className={
+                                "flex h-4 w-4 shrink-0 items-center justify-center rounded border " +
+                                (checked ? "border-clay bg-clay text-white" : "border-line")
+                              }
+                            >
+                              {checked && <Icon name="check" size={10} />}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+                  <p className="hint text-[11px]">
+                    建群前会自动在本机拉取公钥材料并派生核验 OpenPGP 指纹（忽略服务端昵称）；若附带 BundleV2 密钥束，将额外校验双自签名与 PGP 绑定。
+                  </p>
+                </div>
+              )}
+            </div>
+          )}
           {error && <p className="error" role="alert">{error}</p>}
           <button type="submit" className="button primary" disabled={!canCreate}>
             {busy ? "创建中…" : "创建群组"}

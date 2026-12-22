@@ -188,7 +188,7 @@ describe("Pigeon v26.12.22 audit remediation regressions", () => {
     expect(secretInput.value).toBe("");
 
     fireEvent.click(screen.getByRole("button", { name: "连接私人中继" }));
-    expect(connectRelay).toHaveBeenCalledWith("wss://relay-b.workers.dev", "");
+    expect(connectRelay).toHaveBeenCalledWith("wss://relay-b.workers.dev", "", { hidden: false });
   });
 
   it("P1-01: interrupted relay secret encryption across lock/unlock preserves A and discards mismatched bound records", async () => {

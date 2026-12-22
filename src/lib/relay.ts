@@ -11,6 +11,7 @@ export const TARGET_RELAY_ERROR_CODES = new Set(["target_not_allowed", "target_u
 
 export interface RelayErrorContext {
   op?: string;
+  reqId?: string;
   msgId?: string;
   target?: string;
   groupId?: string;
@@ -62,11 +63,47 @@ export interface RelayHealthInfo {
   protocol: number;
   serverName: string;
   requiresSecret: boolean;
+  directoryEnabled?: boolean;
   limits?: {
     maxBlocks: number;
     maxBlockBytes: number;
     maxGroupMembers: number;
   };
+}
+
+export interface RelayDirectoryMember {
+  fingerprint: string;
+  displayName: string;
+  hasBundle: boolean;
+  online: boolean;
+}
+
+export interface RelayDirectoryResult {
+  enabled: boolean;
+  members: RelayDirectoryMember[];
+  total: number;
+  hasMore: boolean;
+  rawCount?: number;
+  unsupported?: boolean;
+}
+
+function extractRejectedFrameType(message: string): string | null {
+  const m1 = message.match(/unknown variant\s+`([a-z0-9_]+)`/i);
+  if (m1) return m1[1].toLowerCase();
+  const m2 = message.match(/未知帧类型[:：]\s*([a-z0-9_]+)/i);
+  if (m2) return m2[1].toLowerCase();
+  const m3 = message.match(/unknown(?:\s+frame)?(?:\s+type)?[:：]\s*`?([a-z0-9_]+)`?/i);
+  if (m3) return m3[1].toLowerCase();
+  const m4 = message.match(/unsupported(?:\s+frame|\s+type)?[:：]?\s*`?([a-z0-9_]+)`?/i);
+  if (m4) return m4[1].toLowerCase();
+  return null;
+}
+
+export interface RelayVisibilityUpdateResult {
+  ok: boolean;
+  discoverable?: boolean;
+  unsupported?: boolean;
+  error?: string;
 }
 
 export type RelayBundlePublishResult =
@@ -84,6 +121,7 @@ export interface RelayHandlers {
   onKey?: (fingerprint: string, publicKey: string | null, bundle?: string | null) => void;
   onBundlePublished?: (generation: number, hash: string) => void;
   onBundlePublishResult?: (result: RelayBundlePublishResult) => void;
+  onVisibilityState?: (discoverable: boolean | null, directoryEnabled: boolean | null) => void;
 }
 
 export interface RelayIdentitySource {
@@ -213,6 +251,7 @@ export async function probeRelayEndpoint(
       protocol: typeof data.protocol === "number" ? data.protocol : 1,
       serverName: serverName || "密鸽私人中继",
       requiresSecret: data.requires_secret === true,
+      ...(typeof data.directory_enabled === "boolean" ? { directoryEnabled: data.directory_enabled } : {}),
       ...(limits ? { limits } : {}),
     };
   } finally {
@@ -231,6 +270,7 @@ export class RelayClient {
   private setToken: (t: string) => void;
   private getPublishedBundleState?: () => PublishedBundleState | null;
   private setPublishedBundleState?: (state: PublishedBundleState | null) => void;
+  private getDesiredDiscoverable?: () => boolean | undefined;
   private socketFactory: (url: string) => WebSocketLike;
   private allowInsecure: boolean;
   private secret: string;
@@ -239,6 +279,23 @@ export class RelayClient {
   private updateBundleUnsupported = false;
   private inFlightBundlePublish: PublishedBundleState | null = null;
   private lastSentBundleMeta: PublishedBundleState | null = null;
+  private dirReqSeq = 0;
+  private visibilityWaiters: Array<{
+    connGen: number;
+    expected: boolean;
+    resolve: (res: RelayVisibilityUpdateResult) => void;
+    timer: ReturnType<typeof setTimeout>;
+  }> = [];
+  private directoryWaiters = new Map<
+    string,
+    {
+      connGen: number;
+      resolve: (res: RelayDirectoryResult) => void;
+      reject: (err: Error) => void;
+      timer: ReturnType<typeof setTimeout>;
+      cleanup?: () => void;
+    }
+  >();
 
   url = "";
   status: RelayStatus = "disconnected";
@@ -258,6 +315,7 @@ export class RelayClient {
     setToken: (t: string) => void;
     getPublishedBundleState?: () => PublishedBundleState | null;
     setPublishedBundleState?: (state: PublishedBundleState | null) => void;
+    getDesiredDiscoverable?: () => boolean | undefined;
     secret?: string;
     socketFactory?: (url: string) => WebSocketLike;
     allowInsecure?: boolean;
@@ -268,9 +326,14 @@ export class RelayClient {
     this.setToken = opts.setToken;
     this.getPublishedBundleState = opts.getPublishedBundleState;
     this.setPublishedBundleState = opts.setPublishedBundleState;
+    this.getDesiredDiscoverable = opts.getDesiredDiscoverable;
     this.secret = (opts.secret ?? "").trim();
     this.allowInsecure = Boolean(opts.allowInsecure);
     this.socketFactory = opts.socketFactory ?? ((u) => new WebSocket(u) as unknown as WebSocketLike);
+  }
+
+  private desiredDiscoverable(): boolean | undefined {
+    return this.getDesiredDiscoverable ? this.getDesiredDiscoverable() : undefined;
   }
 
   setSecret(secret: string) {
@@ -319,6 +382,8 @@ export class RelayClient {
     ws.onclose = () => {
       if (this.connGen !== gen || this.ws !== ws) return;
       this.ws = null;
+      this.connGen += 1;
+      this.resetTransportWaiters("连接已断开");
       if (this.closedByUser || this.fatalStopped) {
         this.setStatus("disconnected");
       } else {
@@ -350,18 +415,39 @@ export class RelayClient {
     this.disconnectInternal();
   }
 
-  private disconnectInternal() {
-    this.connGen += 1;
+  private resetTransportWaiters(reason: string) {
     this.pendingAuth = "none";
     this.inFlightBundlePublish = null;
     this.lastSentBundleMeta = null;
     this.updateBundleUnsupported = false;
-    this.flushPendingAcks();
     if (this.ackFlushTimer) {
       clearTimeout(this.ackFlushTimer);
       this.ackFlushTimer = null;
     }
     this.pendingAckIds.clear();
+    const pendingVis = this.visibilityWaiters.splice(0);
+    for (const w of pendingVis) {
+      clearTimeout(w.timer);
+      w.resolve({ ok: false, error: reason });
+    }
+    const pendingDirs = [...this.directoryWaiters.values()];
+    this.directoryWaiters.clear();
+    for (const w of pendingDirs) {
+      clearTimeout(w.timer);
+      w.cleanup?.();
+      w.reject(new Error(reason));
+    }
+    const pendingKeys = [...this.keyWaiters.values()];
+    this.keyWaiters.clear();
+    for (const resolveKey of pendingKeys) {
+      resolveKey(null);
+    }
+  }
+
+  private disconnectInternal() {
+    this.connGen += 1;
+    this.flushPendingAcks();
+    this.resetTransportWaiters("连接已断开");
     if (this.ws) {
       const w = this.ws;
       this.ws = null;
@@ -404,6 +490,9 @@ export class RelayClient {
           this.setPublishedBundleState?.({ generation: ackGen, hash: ackHash });
           this.handlers.onBundlePublished?.(ackGen, ackHash);
         }
+        const disc = typeof frame["discoverable"] === "boolean" ? frame["discoverable"] : null;
+        const dirEnabled = typeof frame["directory_enabled"] === "boolean" ? frame["directory_enabled"] : null;
+        this.handlers.onVisibilityState?.(disc, dirEnabled);
         this.setStatus("online", this.serverName);
         this.publishBundleIfNeeded();
         break;
@@ -422,7 +511,74 @@ export class RelayClient {
           this.setPublishedBundleState?.(this.lastSentBundleMeta);
           this.handlers.onBundlePublished?.(this.lastSentBundleMeta.generation, this.lastSentBundleMeta.hash);
         }
+        const disc = typeof frame["discoverable"] === "boolean" ? frame["discoverable"] : null;
+        const dirEnabled = typeof frame["directory_enabled"] === "boolean" ? frame["directory_enabled"] : null;
+        this.handlers.onVisibilityState?.(disc, dirEnabled);
         this.setStatus("online", this.serverName);
+        break;
+      }
+      case "visibility_ok": {
+        const rawDisc = frame["discoverable"];
+        const waiter = this.visibilityWaiters.shift();
+        if (typeof rawDisc !== "boolean") {
+          if (waiter) {
+            clearTimeout(waiter.timer);
+            waiter.resolve({ ok: false, error: "服务端返回的可见性确认无效" });
+          }
+          break;
+        }
+        this.handlers.onVisibilityState?.(rawDisc, null);
+        if (waiter && waiter.connGen === this.connGen) {
+          clearTimeout(waiter.timer);
+          if (rawDisc === waiter.expected) {
+            waiter.resolve({ ok: true, discoverable: rawDisc });
+          } else {
+            waiter.resolve({
+              ok: false,
+              discoverable: rawDisc,
+              error: "服务端返回的可见性状态与请求不一致",
+            });
+          }
+        }
+        break;
+      }
+      case "directory": {
+        // P2-2: 发起请求始终携带显式 req_id，严禁无 req_id 帧误结算其他在途请求
+        const reqId = typeof frame["req_id"] === "string" ? frame["req_id"] : "";
+        if (!reqId) break;
+        const waiter = this.directoryWaiters.get(reqId);
+        if (!waiter || waiter.connGen !== this.connGen) break;
+        this.directoryWaiters.delete(reqId);
+        clearTimeout(waiter.timer);
+        waiter.cleanup?.();
+        const enabled = frame["enabled"] === true;
+        const rawMembers = Array.isArray(frame["members"]) ? frame["members"] : [];
+        const members: RelayDirectoryMember[] = [];
+        for (const item of rawMembers) {
+          if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+          const m = item as Record<string, unknown>;
+          const fpr = String(m.fingerprint ?? "").replace(/[\s:-]+/g, "").toLowerCase();
+          if (!/^[0-9a-f]{40}$/.test(fpr) && !/^[0-9a-f]{64}$/.test(fpr)) continue;
+          const rawName = typeof m.display_name === "string" ? m.display_name.replace(/[\u0000-\u001f\u007f-\u009f]+/g, " ").trim() : "";
+          const displayName = [...rawName].slice(0, 64).join("") || fpr.slice(-16).toUpperCase();
+          members.push({
+            fingerprint: fpr,
+            displayName,
+            hasBundle: m.has_bundle === true,
+            online: m.online === true,
+          });
+        }
+        const total =
+          typeof frame["total"] === "number" && Number.isSafeInteger(frame["total"]) && frame["total"] >= 0
+            ? frame["total"]
+            : members.length;
+        waiter.resolve({
+          enabled,
+          members,
+          total,
+          hasMore: frame["has_more"] === true,
+          rawCount: rawMembers.length,
+        });
         break;
       }
       case "bundle_ok": {
@@ -503,6 +659,7 @@ export class RelayClient {
         const message = (frame["message"] as string) ?? "";
         const ctx: RelayErrorContext = {
           ...(typeof frame["op"] === "string" ? { op: frame["op"] } : {}),
+          ...(typeof frame["req_id"] === "string" ? { reqId: frame["req_id"] } : {}),
           ...(typeof frame["msg_id"] === "string" ? { msgId: frame["msg_id"] } : {}),
           ...(typeof frame["target"] === "string" ? { target: frame["target"] } : {}),
           ...(typeof frame["group_id"] === "string" ? { groupId: frame["group_id"] } : {}),
@@ -515,14 +672,70 @@ export class RelayClient {
           this.handlers.onError?.(code, message, false, hasCtx ? ctx : undefined);
           return;
         }
-        if (code === "bad_frame" && (/update_bundle/i.test(message) || ctx.op === "update_bundle")) {
-          // 兼容尚未支持 update_bundle 的旧中继，记录不支持状态并通知上层，不中断在线连接
+        const settleDirError = (kind: "unsupported" | "error") => {
+          const resolveOne = (id: string) => {
+            const w = this.directoryWaiters.get(id);
+            if (!w || w.connGen !== this.connGen) return;
+            this.directoryWaiters.delete(id);
+            clearTimeout(w.timer);
+            w.cleanup?.();
+            if (kind === "unsupported") {
+              w.resolve({
+                enabled: false,
+                unsupported: true,
+                members: [],
+                total: 0,
+                hasMore: false,
+                rawCount: 0,
+              });
+            } else {
+              w.reject(new Error(message || code));
+            }
+          };
+          if (ctx.reqId) {
+            resolveOne(ctx.reqId);
+            return;
+          }
+          for (const id of [...this.directoryWaiters.keys()]) {
+            resolveOne(id);
+          }
+        };
+        // P1-4: 仅依据结构化 ctx.op 或锚定提取出的被拒帧/变体名路由错误，绝不在 expected one of 列表上做子串匹配
+        const isUnsupportedCode = code === "bad_frame" || code === "unknown_type";
+        const rejectedType = ctx.op ? ctx.op.toLowerCase() : extractRejectedFrameType(message);
+        const messageIndicatesUnsupported = /unknown variant|unknown(?:\s+frame)?(?:\s+type)?|未知帧类型|不支持/i.test(message);
+
+        if (rejectedType === "update_bundle" && isUnsupportedCode && (!ctx.op || messageIndicatesUnsupported)) {
           this.updateBundleUnsupported = true;
           this.inFlightBundlePublish = null;
           this.handlers.onBundlePublishResult?.({
             status: "unsupported",
             message: message || "中继服务端不支持 update_bundle",
           });
+          return;
+        }
+        if (rejectedType === "set_discoverable") {
+          const waiter = this.visibilityWaiters.shift();
+          if (waiter && waiter.connGen === this.connGen) {
+            clearTimeout(waiter.timer);
+            if (isUnsupportedCode && (!ctx.op || messageIndicatesUnsupported)) {
+              waiter.resolve({
+                ok: false,
+                unsupported: true,
+                error: message || "当前中继服务端不支持隐藏开关",
+              });
+            } else {
+              waiter.resolve({ ok: false, error: message || code });
+            }
+          }
+          return;
+        }
+        if (rejectedType === "directory_list") {
+          if (isUnsupportedCode && (!ctx.op || messageIndicatesUnsupported)) {
+            settleDirError("unsupported");
+          } else {
+            settleDirError("error");
+          }
           return;
         }
         if (ctx.op === "update_bundle" || code === "bad_bundle") {
@@ -581,7 +794,14 @@ export class RelayClient {
     const token = this.getToken();
     if (token) {
       this.pendingAuth = "resume";
-      this.ws?.send(JSON.stringify({ type: "resume", token }));
+      const desired = this.desiredDiscoverable();
+      this.ws?.send(
+        JSON.stringify({
+          type: "resume",
+          token,
+          ...(typeof desired === "boolean" ? { discoverable: desired } : {}),
+        }),
+      );
       return;
     }
     // 无令牌：先尝试认证（未注册会被服务端引导到注册）
@@ -609,6 +829,7 @@ export class RelayClient {
         this.lastSentBundleMeta = bundleMeta
           ? { generation: bundleMeta.generation, hash: bundleMeta.hash }
           : null;
+        const desired = this.desiredDiscoverable();
         if (register) {
           const pgpPublicKey = this.identity.getPgpPublicKey();
           if (!pgpPublicKey) {
@@ -622,6 +843,7 @@ export class RelayClient {
               public_key: pgpPublicKey,
               bundle: bundleRaw,
               sig_b64: sig,
+              ...(typeof desired === "boolean" ? { discoverable: desired } : {}),
               ...(this.secret ? { secret: this.secret } : {}),
             }),
           );
@@ -631,6 +853,7 @@ export class RelayClient {
               type: "auth",
               fingerprint: fpr,
               sig_b64: sig,
+              ...(typeof desired === "boolean" ? { discoverable: desired } : {}),
               ...(bundleRaw ? { bundle: bundleRaw } : {}),
             }),
           );
@@ -741,20 +964,114 @@ export class RelayClient {
     return this.sendRaw({ type: "key_lookup", fingerprint });
   }
 
+  /** 动态更新本账号在当前中继成员目录中的可见性，严格等待服务端 visibility_ok 确认 */
+  setDiscoverable(discoverable: boolean, timeoutMs = 8000): Promise<RelayVisibilityUpdateResult> {
+    if (!this.ws || this.status !== "online") {
+      return Promise.resolve({ ok: false, error: "中继未连接" });
+    }
+    const gen = this.connGen;
+    return new Promise((resolve) => {
+      const waiter = {
+        connGen: gen,
+        expected: discoverable,
+        resolve: (res: RelayVisibilityUpdateResult) => resolve(res),
+        timer: setTimeout(() => {
+          const idx = this.visibilityWaiters.indexOf(waiter);
+          if (idx >= 0) this.visibilityWaiters.splice(idx, 1);
+          resolve({ ok: false, error: "等待中继确认超时，请重试" });
+        }, timeoutMs),
+      };
+      this.visibilityWaiters.push(waiter);
+      if (!this.sendRaw({ type: "set_discoverable", discoverable })) {
+        clearTimeout(waiter.timer);
+        const idx = this.visibilityWaiters.indexOf(waiter);
+        if (idx >= 0) this.visibilityWaiters.splice(idx, 1);
+        resolve({ ok: false, error: "发送请求失败，中继未在线" });
+      }
+    });
+  }
+
+  /** 查询当前中继的可发现成员目录（按 req_id 精确关联并支持 AbortSignal 与旧版兼容探测） */
+  listDirectory(opts?: {
+    query?: string;
+    limit?: number;
+    offset?: number;
+    signal?: AbortSignal;
+    timeoutMs?: number;
+  }): Promise<RelayDirectoryResult> {
+    if (!this.ws || this.status !== "online") {
+      return Promise.reject(new Error("请先连接私人中继"));
+    }
+    if (opts?.signal?.aborted) {
+      return Promise.reject(new Error("查询已取消"));
+    }
+    const gen = this.connGen;
+    const reqId = `dir_${Date.now().toString(36)}_${++this.dirReqSeq}`;
+    const query = [...(opts?.query ?? "").trim()].slice(0, 128).join("");
+    const limit = Math.min(100, Math.max(1, Math.floor(opts?.limit ?? 50)));
+    const offset = Math.max(0, Math.floor(opts?.offset ?? 0));
+    const timeoutMs = opts?.timeoutMs ?? 8000;
+
+    return new Promise((resolve, reject) => {
+      const onAbort = () => {
+        const entry = this.directoryWaiters.get(reqId);
+        if (!entry) return;
+        this.directoryWaiters.delete(reqId);
+        clearTimeout(entry.timer);
+        reject(new Error("查询已取消"));
+      };
+      const timer = setTimeout(() => {
+        const entry = this.directoryWaiters.get(reqId);
+        if (!entry) return;
+        this.directoryWaiters.delete(reqId);
+        entry.cleanup?.();
+        reject(new Error("查询同中继成员超时，请重试"));
+      }, timeoutMs);
+      const cleanup = opts?.signal
+        ? () => opts.signal!.removeEventListener("abort", onAbort)
+        : undefined;
+      if (opts?.signal) opts.signal.addEventListener("abort", onAbort, { once: true });
+
+      this.directoryWaiters.set(reqId, { connGen: gen, resolve, reject, timer, cleanup });
+      if (
+        !this.sendRaw({
+          type: "directory_list",
+          req_id: reqId,
+          ...(query ? { query } : {}),
+          limit,
+          offset,
+        })
+      ) {
+        this.directoryWaiters.delete(reqId);
+        clearTimeout(timer);
+        cleanup?.();
+        reject(new Error("请先连接私人中继"));
+      }
+    });
+  }
+
   /** 一次性查询公钥（Promise 化，超时返回 null） */
   keyLookupOnce(fingerprint: string, timeoutMs = 5000): Promise<string | null> {
     return new Promise((resolve) => {
       const norm = fingerprint.trim().toLowerCase();
       let done = false;
+      let timer: ReturnType<typeof setTimeout> | null = null;
       const finish = (pk: string | null) => {
         if (done) return;
         done = true;
+        if (timer) {
+          clearTimeout(timer);
+          timer = null;
+        }
         this.keyWaiters.delete(norm);
         resolve(pk);
       };
       this.keyWaiters.set(norm, finish);
-      if (!this.keyLookup(norm)) finish(null);
-      setTimeout(() => finish(null), timeoutMs);
+      if (!this.keyLookup(norm)) {
+        finish(null);
+        return;
+      }
+      timer = setTimeout(() => finish(null), timeoutMs);
     });
   }
 

@@ -51,7 +51,7 @@ function createSqliteAdapter(): SqlStorageLike {
         return { toArray: () => [], one: () => ({}) as T, *[Symbol.iterator]() {} };
       }
       const stmt = db.prepare(trimmed);
-      if (upper.startsWith("SELECT ")) {
+      if (upper.startsWith("SELECT ") || upper.startsWith("PRAGMA ")) {
         return {
           toArray: () => stmt.all(...(bindings as Array<string | number | null | Uint8Array>)) as T[],
           one: () => {
@@ -385,6 +385,7 @@ describe("Cloudflare Workers Relay (PigeonRelayDO)", () => {
       protocol: 1,
       server_name: "Alice 中继",
       requires_secret: true,
+      directory_enabled: true,
       limits: {
         max_blocks: 512,
         max_block_bytes: 16384,
@@ -1078,5 +1079,439 @@ describe("Cloudflare Workers Relay (PigeonRelayDO)", () => {
       certs: [{ ...validCert, sigs: { ed: bytesToBase64(new Uint8Array(63)), pq: validPqSig } }],
     });
     await expect(validateBundle(badCertSig, alice.fpr)).rejects.toThrow(/sigs\.ed/);
+  });
+
+  it("目录隐私控制：v1->v2 迁移保留全量数据、ALLOW_DIRECTORY 默认策略与非法值拒绝", async () => {
+    // 1) ALLOW_DIRECTORY 默认值策略
+    expect(parseRelayConfig({ RELAY_SECRET: "s1" }).allowDirectory).toBe(true);
+    expect(parseRelayConfig({ ALLOWED_FPRS: alice.fpr }).allowDirectory).toBe(true);
+    expect(parseRelayConfig({ RELAY_SECRET: "s1", ALLOW_DIRECTORY: "false" }).allowDirectory).toBe(false);
+    expect(parseRelayConfig({ RELAY_SECRET: "s1", ALLOW_DIRECTORY: "0" }).allowDirectory).toBe(false);
+    expect(parseRelayConfig({ ALLOW_PUBLIC_RELAY: "true" }).allowDirectory).toBe(false);
+    expect(parseRelayConfig({ ALLOW_PUBLIC_RELAY: "true", ALLOW_DIRECTORY: "true" }).allowDirectory).toBe(true);
+    expect(parseRelayConfig({ ALLOW_PUBLIC_RELAY: "true", ALLOW_DIRECTORY: "1" }).allowDirectory).toBe(true);
+    expect(() => parseRelayConfig({ RELAY_SECRET: "s1", ALLOW_DIRECTORY: "yes-raw-secret-value" })).toThrowError(
+      /ALLOW_DIRECTORY/,
+    );
+    try {
+      parseRelayConfig({ RELAY_SECRET: "s1", ALLOW_DIRECTORY: "yes-raw-secret-value" });
+    } catch (e) {
+      expect(String(e)).not.toContain("yes-raw-secret-value");
+    }
+
+    // 2) v1 -> v2 SQLite 幂等迁移保留 accounts / groups / group_members / queue / sessions / nonces
+    const sql = createSqliteAdapter();
+    sql.exec(`
+      CREATE TABLE _relay_schema_migrations (id INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL);
+      CREATE TABLE accounts (
+        fingerprint TEXT PRIMARY KEY,
+        public_key TEXT NOT NULL,
+        bundle TEXT,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+      CREATE TABLE groups (id TEXT PRIMARY KEY, name TEXT NOT NULL, creator TEXT NOT NULL, created_at INTEGER NOT NULL);
+      CREATE TABLE group_members (group_id TEXT NOT NULL, fingerprint TEXT NOT NULL, PRIMARY KEY (group_id, fingerprint));
+      CREATE TABLE queue (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        to_fpr TEXT NOT NULL,
+        from_fpr TEXT NOT NULL,
+        group_id TEXT,
+        msg_id TEXT NOT NULL,
+        blocks TEXT NOT NULL,
+        byte_size INTEGER NOT NULL DEFAULT 0,
+        created_at INTEGER NOT NULL,
+        expires_at INTEGER NOT NULL
+      );
+      CREATE TABLE sessions (token_hash TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, created_at INTEGER NOT NULL);
+      CREATE TABLE nonces (nonce TEXT PRIMARY KEY, expires_at INTEGER NOT NULL);
+    `);
+    sql.exec("INSERT INTO _relay_schema_migrations (id, applied_at) VALUES (1, 1000)");
+    sql.exec(
+      "INSERT INTO accounts (fingerprint, public_key, bundle, created_at, updated_at) VALUES (?, ?, NULL, 1000, 1000)",
+      alice.fpr,
+      alice.pub,
+    );
+    sql.exec("INSERT INTO groups (id, name, creator, created_at) VALUES ('g_keep', '留存群', ?, 1000)", alice.fpr);
+    sql.exec("INSERT INTO group_members (group_id, fingerprint) VALUES ('g_keep', ?)", alice.fpr);
+    sql.exec(
+      "INSERT INTO queue (to_fpr, from_fpr, group_id, msg_id, blocks, byte_size, created_at, expires_at) VALUES (?, ?, NULL, 'm_keep', '[\"b\"]', 5, 1000, 9999999999999)",
+      alice.fpr,
+      bob.fpr,
+    );
+    sql.exec("INSERT INTO sessions (token_hash, fingerprint, created_at) VALUES ('tokhash', ?, 1000)", alice.fpr);
+    sql.exec("INSERT INTO nonces (nonce, expires_at) VALUES ('n_keep', 9999999999999)");
+
+    migrateRelaySchema(sql);
+    migrateRelaySchema(sql); // 二次执行须完全幂等
+
+    const maxVer = Number(sql.exec<{ v: number }>("SELECT MAX(id) AS v FROM _relay_schema_migrations").one().v);
+    expect(maxVer).toBe(2);
+    const accRow = sql
+      .exec<{ fingerprint: string; discoverable: number }>("SELECT fingerprint, discoverable FROM accounts WHERE fingerprint = ?", alice.fpr)
+      .one();
+    expect(accRow.discoverable).toBe(1);
+    expect(sql.exec<{ id: string }>("SELECT id FROM groups WHERE id = 'g_keep'").toArray()).toHaveLength(1);
+    expect(sql.exec<{ msg_id: string }>("SELECT msg_id FROM queue WHERE msg_id = 'm_keep'").toArray()).toHaveLength(1);
+    expect(sql.exec<{ token_hash: string }>("SELECT token_hash FROM sessions WHERE token_hash = 'tokhash'").toArray()).toHaveLength(1);
+    expect(sql.exec<{ nonce: string }>("SELECT nonce FROM nonces WHERE nonce = 'n_keep'").toArray()).toHaveLength(1);
+  });
+
+  it("同中继成员目录：零窗口隐藏注册、动态切换、搜索分页在线优先排序、白名单剔除与隐藏后仍可精确查找", async () => {
+    const noEmailKey = await openpgp.generateKey({
+      type: "ecc",
+      curve: "curve25519Legacy",
+      userIDs: [{ name: "无邮箱成员\u0007测试" }],
+      format: "armored",
+    });
+    const noEmailPriv = await openpgp.readPrivateKey({ armoredKey: noEmailKey.privateKey });
+    const noEmailPub = await openpgp.readKey({ armoredKey: noEmailKey.publicKey });
+    const zoe: TestUser = { fpr: noEmailPub.getFingerprint().toLowerCase(), pub: noEmailKey.publicKey, priv: noEmailPriv };
+    const excluded = await makeUser("excluded");
+    const bobBundle = await makeSignedBundle(bob);
+
+    // 1) 公开中继默认 directory_enabled=false
+    const pubH = createHarness({ ALLOW_PUBLIC_RELAY: "true" });
+    const pubHealth = (await (await pubH.relay.fetch(new Request("https://pub.example/health"))).json()) as Record<string, unknown>;
+    expect(pubHealth.directory_enabled).toBe(false);
+    const pubAlice = await pubH.openSocket();
+    const pubReg = await pubH.send(pubAlice.ws, {
+      type: "register",
+      fingerprint: alice.fpr,
+      public_key: alice.pub,
+      sig_b64: await signDetachedB64(alice.priv, authPayload("pigeon-register", alice.fpr, String(pubAlice.hello.nonce))),
+    });
+    expect(pubReg[0]).toMatchObject({ type: "register_ok", discoverable: true, directory_enabled: false });
+    const pubDir = await pubH.send(pubAlice.ws, { type: "directory_list", req_id: "r1" });
+    expect(pubDir[0]).toEqual({ type: "directory", req_id: "r1", enabled: false, members: [], total: 0, has_more: false });
+
+    // 2) 私人中继（RELAY_SECRET）默认 directory_enabled=true
+    const privH = createHarness({
+      RELAY_SECRET: "dir-secret",
+      ALLOWED_FPRS: `${alice.fpr},${bob.fpr},${charlie.fpr},${zoe.fpr}`,
+    });
+    const privHealth = (await (await privH.relay.fetch(new Request("https://priv.example/health"))).json()) as Record<string, unknown>;
+    expect(privHealth.directory_enabled).toBe(true);
+    expect(privHealth.accounts).toBeUndefined();
+
+    // 预置一个已被移出白名单的历史可发现账号，确保 directory_list 严格剔除
+    privH.sql.exec(
+      "INSERT INTO accounts (fingerprint, public_key, bundle, discoverable, created_at, updated_at) VALUES (?, ?, NULL, 1, 1000, 1000)",
+      excluded.fpr,
+      excluded.pub,
+    );
+
+    const aConn = await privH.openSocket();
+    const aReg = await privH.send(aConn.ws, {
+      type: "register",
+      secret: "dir-secret",
+      fingerprint: alice.fpr,
+      public_key: alice.pub,
+      sig_b64: await signDetachedB64(alice.priv, authPayload("pigeon-register", alice.fpr, String(aConn.hello.nonce))),
+    });
+    expect(aReg[0]).toMatchObject({ type: "register_ok", discoverable: true, directory_enabled: true });
+
+    // 未授权 / 非法 discoverable 类型校验
+    const badDisc = await privH.send(aConn.ws, { type: "set_discoverable", discoverable: "yes" });
+    expect(badDisc[0]).toMatchObject({ type: "error", code: "bad_frame", op: "set_discoverable" });
+
+    // Bob 注册且携带 BundleV2，默认可见
+    const bConn = await privH.openSocket();
+    await privH.send(bConn.ws, {
+      type: "register",
+      secret: "dir-secret",
+      fingerprint: bob.fpr,
+      public_key: bob.pub,
+      bundle: bobBundle,
+      sig_b64: await signDetachedB64(bob.priv, authPayload("pigeon-register", bob.fpr, String(bConn.hello.nonce))),
+    });
+
+    // Charlie 零窗口隐藏注册（discoverable: false）
+    const cConn = await privH.openSocket();
+    const cReg = await privH.send(cConn.ws, {
+      type: "register",
+      secret: "dir-secret",
+      fingerprint: charlie.fpr,
+      public_key: charlie.pub,
+      discoverable: false,
+      sig_b64: await signDetachedB64(charlie.priv, authPayload("pigeon-register", charlie.fpr, String(cConn.hello.nonce))),
+    });
+    expect(cReg[0]).toMatchObject({ type: "register_ok", discoverable: false, directory_enabled: true });
+    const cToken = String(cReg[0].token);
+
+    // Zoe 注册后下线（用于验证 online 优先排序与无邮箱 User ID 控制字符剥离）
+    const zConn = await privH.openSocket();
+    await privH.send(zConn.ws, {
+      type: "register",
+      secret: "dir-secret",
+      fingerprint: zoe.fpr,
+      public_key: zoe.pub,
+      sig_b64: await signDetachedB64(zoe.priv, authPayload("pigeon-register", zoe.fpr, String(zConn.hello.nonce))),
+    });
+    zConn.ws.close();
+    await privH.relay.webSocketClose(zConn.ws as unknown as WebSocket);
+
+    // Alice 查询目录：应仅见 Bob（在线，has_bundle=true）与 Zoe（离线，display_name 去控制符），排除 Alice 自己、隐藏的 Charlie 和白名单外的 excluded
+    const dirAll = await privH.send(aConn.ws, { type: "directory_list", req_id: "all-1" });
+    expect(dirAll[0]).toMatchObject({
+      type: "directory",
+      req_id: "all-1",
+      enabled: true,
+      total: 2,
+      has_more: false,
+    });
+    const members = dirAll[0].members as Array<Record<string, unknown>>;
+    expect(members[0]).toEqual({
+      fingerprint: bob.fpr,
+      display_name: "bob",
+      has_bundle: true,
+      online: true,
+    });
+    expect(members[1]).toEqual({
+      fingerprint: zoe.fpr,
+      display_name: "无邮箱成员 测试",
+      has_bundle: false,
+      online: false,
+    });
+
+    // 搜索与分页
+    const page1 = await privH.send(aConn.ws, { type: "directory_list", req_id: "p1", limit: 1, offset: 0 });
+    expect(page1[0]).toMatchObject({ total: 2, has_more: true });
+    expect((page1[0].members as Array<Record<string, unknown>>).map((m) => m.fingerprint)).toEqual([bob.fpr]);
+
+    const search = await privH.send(aConn.ws, { type: "directory_list", req_id: "q1", query: zoe.fpr.slice(0, 8) });
+    expect(search[0]).toMatchObject({ total: 1, has_more: false });
+    expect((search[0].members as Array<Record<string, unknown>>)[0].fingerprint).toBe(zoe.fpr);
+
+    // key_lookup 对隐藏但仍在白名单内的 Charlie 依然有效
+    const lookupHidden = await privH.send(aConn.ws, { type: "key_lookup", fingerprint: charlie.fpr });
+    expect(lookupHidden[0]).toMatchObject({ type: "key", fingerprint: charlie.fpr, public_key: charlie.pub.trim() });
+
+    // Charlie resume 时不带 discoverable：保持隐藏！
+    const cRes1 = await privH.openSocket();
+    const cRes1Out = await privH.send(cRes1.ws, { type: "resume", token: cToken });
+    expect(cRes1Out[0]).toMatchObject({ type: "auth_ok", discoverable: false, directory_enabled: true });
+
+    // Charlie 在线动态切换为可见 -> visibility_ok -> 出现在目录
+    const cShow = await privH.send(cRes1.ws, { type: "set_discoverable", discoverable: true });
+    expect(cShow[0]).toEqual({ type: "visibility_ok", discoverable: true });
+    const dirWithCharlie = await privH.send(aConn.ws, { type: "directory_list", query: "charlie" });
+    expect(dirWithCharlie[0]).toMatchObject({ total: 1 });
+
+    // Charlie auth 时传入 discoverable: false -> 立即隐藏（零暴露窗口）
+    const cAuthHide = await privH.openSocket();
+    const cAuthHideOut = await privH.send(cAuthHide.ws, {
+      type: "auth",
+      fingerprint: charlie.fpr,
+      discoverable: false,
+      sig_b64: await signDetachedB64(
+        charlie.priv,
+        authPayload("pigeon-auth", charlie.fpr, String(cAuthHide.hello.nonce)),
+      ),
+    });
+    expect(cAuthHideOut[0]).toMatchObject({ type: "auth_ok", discoverable: false, directory_enabled: true });
+    const dirAfterHide = await privH.send(aConn.ws, { type: "directory_list", query: "charlie" });
+    expect(dirAfterHide[0]).toMatchObject({ total: 0 });
+
+    // DIR-P2-01: directory_list 参数错误必须回显 req_id 以便并发请求精准关联
+    const badQuery = await privH.send(aConn.ws, {
+      type: "directory_list",
+      req_id: "req-bad-q",
+      query: "x".repeat(129),
+    });
+    expect(badQuery[0]).toMatchObject({
+      type: "error",
+      code: "bad_frame",
+      op: "directory_list",
+      req_id: "req-bad-q",
+    });
+
+    // DIR-P1-03: 吊销与过期账号必须从 directory_list 排除（同时验证缓存后时钟越过过期时间立即隐藏）
+    const revokedGen = await openpgp.generateKey({
+      type: "ecc",
+      curve: "curve25519Legacy",
+      userIDs: [{ name: "RevokedUser", email: "revoked@example.com" }],
+      format: "armored",
+    });
+    const revPriv = await openpgp.readPrivateKey({ armoredKey: revokedGen.privateKey });
+    const { publicKey: revokedPubArmor } = await openpgp.revokeKey({
+      key: revPriv,
+      reasonForRevocation: { flag: openpgp.enums.reasonForRevocation.keyCompromised, string: "test" },
+      format: "armored",
+    });
+    const revPubKey = await openpgp.readKey({ armoredKey: revokedPubArmor });
+    const revFpr = revPubKey.getFingerprint().toLowerCase();
+
+    const expGen = await openpgp.generateKey({
+      type: "ecc",
+      curve: "curve25519Legacy",
+      userIDs: [{ name: "ExpiringUser", email: "exp@example.com" }],
+      keyExpirationTime: 60,
+      format: "armored",
+    });
+    const expPubKey = await openpgp.readKey({ armoredKey: expGen.publicKey });
+    const expFpr = expPubKey.getFingerprint().toLowerCase();
+
+    const lifecycleH = createHarness({ RELAY_SECRET: "life-sec" });
+    const lAlice = await lifecycleH.openSocket();
+    await lifecycleH.send(lAlice.ws, {
+      type: "register",
+      secret: "life-sec",
+      fingerprint: alice.fpr,
+      public_key: alice.pub,
+      sig_b64: await signDetachedB64(alice.priv, authPayload("pigeon-register", alice.fpr, String(lAlice.hello.nonce))),
+    });
+    lifecycleH.sql.exec(
+      "INSERT INTO accounts (fingerprint, public_key, bundle, discoverable, created_at, updated_at) VALUES (?, ?, NULL, 1, 1000, 1000)",
+      revFpr,
+      revokedPubArmor.trim(),
+    );
+    lifecycleH.sql.exec(
+      "INSERT INTO accounts (fingerprint, public_key, bundle, discoverable, created_at, updated_at) VALUES (?, ?, NULL, 1, 1000, 1000)",
+      expFpr,
+      expGen.publicKey.trim(),
+    );
+    lifecycleH.sql.exec(
+      "INSERT INTO accounts (fingerprint, public_key, bundle, discoverable, created_at, updated_at) VALUES (?, ?, NULL, 1, 1000, 1000)",
+      bob.fpr,
+      bob.pub.trim(),
+    );
+
+    const beforeExp = await lifecycleH.send(lAlice.ws, { type: "directory_list", req_id: "life-1" });
+    const beforeFprs = (beforeExp[0].members as Array<{ fingerprint: string }>).map((m) => m.fingerprint);
+    expect(beforeFprs).toContain(bob.fpr);
+    expect(beforeFprs).toContain(expFpr);
+    expect(beforeFprs).not.toContain(revFpr);
+
+    // 推进时钟越过 ExpiringUser 过期时间（命中缓存后仍须 O(1) 立即排除）
+    const realNow = Date.now();
+    const clock = vi.spyOn(Date, "now").mockReturnValue(realNow + 120_000);
+    try {
+      const afterExp = await lifecycleH.send(lAlice.ws, { type: "directory_list", req_id: "life-2" });
+      const afterFprs = (afterExp[0].members as Array<{ fingerprint: string }>).map((m) => m.fingerprint);
+      expect(afterFprs).toEqual([bob.fpr]);
+    } finally {
+      clock.mockRestore();
+    }
+
+    // P2-6: 显式传入空白/仅空格 ALLOW_DIRECTORY 必须 fail-closed 报错
+    expect(() => parseRelayConfig({ RELAY_SECRET: "s1", ALLOW_DIRECTORY: "   " })).toThrowError(/ALLOW_DIRECTORY/);
+    expect(() => parseRelayConfig({ RELAY_SECRET: "s1", ALLOW_DIRECTORY: "" })).toThrowError(/ALLOW_DIRECTORY/);
+
+    // P2-4: 拼接双公钥证书的存量异常行必须被严格排除
+    const concatH = createHarness({ RELAY_SECRET: "cat-sec" });
+    const catAlice = await concatH.openSocket();
+    await concatH.send(catAlice.ws, {
+      type: "register",
+      secret: "cat-sec",
+      fingerprint: alice.fpr,
+      public_key: alice.pub,
+      sig_b64: await signDetachedB64(alice.priv, authPayload("pigeon-register", alice.fpr, String(catAlice.hello.nonce))),
+    });
+    concatH.sql.exec(
+      "INSERT INTO accounts (fingerprint, public_key, bundle, discoverable, created_at, updated_at) VALUES (?, ?, NULL, 1, 1000, 1000)",
+      bob.fpr,
+      `${bob.pub.trim()}\n${charlie.pub.trim()}`,
+    );
+    const catDir = await concatH.send(catAlice.ws, { type: "directory_list", req_id: "cat-1" });
+    expect(catDir[0]).toMatchObject({ total: 0, members: [] });
+
+    // P2-2: 显式 null 字段、限速与内部错误均保留 op 与 req_id
+    const nullQuery = await concatH.send(catAlice.ws, { type: "directory_list", req_id: "null-q", query: null });
+    expect(nullQuery[0]).toMatchObject({ type: "error", code: "bad_frame", op: "directory_list", req_id: "null-q" });
+    const nullLimit = await concatH.send(catAlice.ws, { type: "directory_list", req_id: "null-l", limit: null });
+    expect(nullLimit[0]).toMatchObject({ type: "error", code: "bad_frame", op: "directory_list", req_id: "null-l" });
+
+    // 触发限速（每秒 30 帧）
+    const rateH = createHarness({ RELAY_SECRET: "rate-sec" });
+    const rAlice = await rateH.openSocket();
+    await rateH.send(rAlice.ws, {
+      type: "register",
+      secret: "rate-sec",
+      fingerprint: alice.fpr,
+      public_key: alice.pub,
+      sig_b64: await signDetachedB64(alice.priv, authPayload("pigeon-register", alice.fpr, String(rAlice.hello.nonce))),
+    });
+    const fixedClock = vi.spyOn(Date, "now").mockReturnValue(1_800_000_000_000);
+    try {
+      let rateErr: Record<string, unknown> | undefined;
+      for (let i = 0; i < 35; i++) {
+        const res = await rateH.send(rAlice.ws, { type: "directory_list", req_id: `rl-${i}` });
+        if (res[0]?.code === "rate_limited") {
+          rateErr = res[0];
+          break;
+        }
+      }
+      expect(rateErr).toMatchObject({ type: "error", code: "rate_limited", op: "directory_list" });
+      expect(typeof rateErr?.req_id).toBe("string");
+    } finally {
+      fixedClock.mockRestore();
+    }
+
+    // P2-3: 签名子钥过期但主钥仍有效可签名时，热缓存与冷缓存必须一致保留该账号
+    const subBase = await openpgp.generateKey({
+      type: "ecc",
+      curve: "curve25519Legacy",
+      userIDs: [{ name: "SubkeyExpiry", email: "subexp@example.com" }],
+      keyExpirationTime: 0,
+      format: "armored",
+    });
+    const subPriv = await openpgp.readPrivateKey({ armoredKey: subBase.privateKey });
+    const subUpdated = await subPriv.addSubkey({
+      type: "ecc",
+      curve: "curve25519Legacy",
+      sign: true,
+      keyExpirationTime: 60,
+    });
+    const subPubArmor = subUpdated.toPublic().armor().trim();
+    const subFpr = subUpdated.getFingerprint().toLowerCase();
+
+    const subH = createHarness({ RELAY_SECRET: "sub-sec" });
+    const sAlice = await subH.openSocket();
+    await subH.send(sAlice.ws, {
+      type: "register",
+      secret: "sub-sec",
+      fingerprint: alice.fpr,
+      public_key: alice.pub,
+      sig_b64: await signDetachedB64(alice.priv, authPayload("pigeon-register", alice.fpr, String(sAlice.hello.nonce))),
+    });
+    subH.sql.exec(
+      "INSERT INTO accounts (fingerprint, public_key, bundle, discoverable, created_at, updated_at) VALUES (?, ?, NULL, 1, 1000, 1000)",
+      subFpr,
+      subPubArmor,
+    );
+    const t0 = await subH.send(sAlice.ws, { type: "directory_list", req_id: "sub-t0" });
+    expect((t0[0].members as Array<{ fingerprint: string }>).map((m) => m.fingerprint)).toEqual([subFpr]);
+
+    const subNow = Date.now();
+    const subClock = vi.spyOn(Date, "now").mockReturnValue(subNow + 120_000);
+    try {
+      // 热缓存重检
+      const warm = await subH.send(sAlice.ws, { type: "directory_list", req_id: "sub-warm" });
+      expect((warm[0].members as Array<{ fingerprint: string }>).map((m) => m.fingerprint)).toEqual([subFpr]);
+      // 模拟重建 DO（冷缓存）
+      const coldCtx = {
+        storage: {
+          sql: subH.sql,
+          async getAlarm() { return null; },
+          async setAlarm() {},
+        },
+        blockConcurrencyWhile<T>(cb: () => Promise<T>): Promise<T> { return cb(); },
+        acceptWebSocket() {},
+        getWebSockets: () => [...subH.sockets].filter((s) => !s.closed),
+      } as unknown as DurableObjectState;
+      const coldRelay = new PigeonRelayDO(coldCtx, {
+        RELAY: {} as DurableObjectNamespace<PigeonRelayDO>,
+        RELAY_SECRET: "sub-sec",
+      });
+      await coldRelay.webSocketMessage(
+        sAlice.ws as unknown as WebSocket,
+        JSON.stringify({ type: "directory_list", req_id: "sub-cold" }),
+      );
+      const coldOut = sAlice.ws.drain();
+      expect((coldOut[0].members as Array<{ fingerprint: string }>).map((m) => m.fingerprint)).toEqual([subFpr]);
+    } finally {
+      subClock.mockRestore();
+    }
   });
 });

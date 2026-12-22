@@ -20,6 +20,8 @@ export interface AccountRow {
   fingerprint: string;
   publicKey: string;
   bundle: string | null;
+  discoverable: boolean;
+  updatedAt: number;
 }
 
 export interface GroupSnapshot {
@@ -115,6 +117,15 @@ export function migrateRelaySchema(sql: SqlStorageLike): void {
     `);
     sql.exec("INSERT INTO _relay_schema_migrations (id, applied_at) VALUES (1, ?)", Date.now());
   }
+
+  if (currentVersion < 2) {
+    const cols = sql.exec<{ name: string }>("PRAGMA table_info(accounts)").toArray();
+    const hasDiscoverable = cols.some((c) => c.name === "discoverable");
+    if (!hasDiscoverable) {
+      sql.exec("ALTER TABLE accounts ADD COLUMN discoverable INTEGER NOT NULL DEFAULT 1");
+    }
+    sql.exec("INSERT INTO _relay_schema_migrations (id, applied_at) VALUES (2, ?)", Date.now());
+  }
 }
 
 export class RelaySqliteStore {
@@ -154,8 +165,8 @@ export class RelaySqliteStore {
 
   accountGetFull(fpr: string): AccountRow | null {
     const rows = this.sql
-      .exec<{ fingerprint: string; public_key: string; bundle: string | null }>(
-        "SELECT fingerprint, public_key, bundle FROM accounts WHERE fingerprint = ?",
+      .exec<{ fingerprint: string; public_key: string; bundle: string | null; discoverable: number; updated_at: number }>(
+        "SELECT fingerprint, public_key, bundle, discoverable, updated_at FROM accounts WHERE fingerprint = ?",
         fpr,
       )
       .toArray();
@@ -164,24 +175,89 @@ export class RelaySqliteStore {
       fingerprint: rows[0].fingerprint,
       publicKey: rows[0].public_key,
       bundle: rows[0].bundle ?? null,
+      discoverable: Number(rows[0].discoverable ?? 1) !== 0,
+      updatedAt: Number(rows[0].updated_at ?? 0),
     };
   }
 
-  accountUpsert(fpr: string, publicKey: string, bundle: string | null, now: number): void {
-    const existing = this.accountGet(fpr);
+  accountGetDiscoverable(fpr: string): boolean | null {
+    const rows = this.sql
+      .exec<{ discoverable: number }>("SELECT discoverable FROM accounts WHERE fingerprint = ?", fpr)
+      .toArray();
+    if (rows.length === 0) return null;
+    return Number(rows[0].discoverable ?? 1) !== 0;
+  }
+
+  accountSetDiscoverable(fpr: string, discoverable: boolean, now: number): boolean {
+    const exists = this.sql
+      .exec<{ fingerprint: string }>("SELECT fingerprint FROM accounts WHERE fingerprint = ?", fpr)
+      .toArray();
+    if (exists.length === 0) return false;
     this.sql.exec(
-      `INSERT INTO accounts (fingerprint, public_key, bundle, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?)
-       ON CONFLICT(fingerprint) DO UPDATE SET
-         public_key = excluded.public_key,
-         bundle = excluded.bundle,
-         updated_at = excluded.updated_at`,
+      "UPDATE accounts SET discoverable = ?, updated_at = ? WHERE fingerprint = ?",
+      discoverable ? 1 : 0,
+      now,
       fpr,
-      publicKey,
-      bundle,
-      now,
-      now,
     );
+    return true;
+  }
+
+  accountListDiscoverable(): AccountRow[] {
+    return this.sql
+      .exec<{ fingerprint: string; public_key: string; bundle: string | null; discoverable: number; updated_at: number }>(
+        "SELECT fingerprint, public_key, bundle, discoverable, updated_at FROM accounts WHERE discoverable = 1 ORDER BY fingerprint ASC",
+      )
+      .toArray()
+      .map((r) => ({
+        fingerprint: r.fingerprint,
+        publicKey: r.public_key,
+        bundle: r.bundle ?? null,
+        discoverable: Number(r.discoverable ?? 1) !== 0,
+        updatedAt: Number(r.updated_at ?? 0),
+      }));
+  }
+
+  accountUpsert(
+    fpr: string,
+    publicKey: string,
+    bundle: string | null,
+    now: number,
+    discoverable?: boolean,
+  ): void {
+    const existing = this.accountGet(fpr);
+    const insertDiscoverable = discoverable === false ? 0 : 1;
+    if (discoverable !== undefined) {
+      this.sql.exec(
+        `INSERT INTO accounts (fingerprint, public_key, bundle, discoverable, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT(fingerprint) DO UPDATE SET
+           public_key = excluded.public_key,
+           bundle = excluded.bundle,
+           discoverable = excluded.discoverable,
+           updated_at = excluded.updated_at`,
+        fpr,
+        publicKey,
+        bundle,
+        insertDiscoverable,
+        now,
+        now,
+      );
+    } else {
+      this.sql.exec(
+        `INSERT INTO accounts (fingerprint, public_key, bundle, discoverable, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT(fingerprint) DO UPDATE SET
+           public_key = excluded.public_key,
+           bundle = excluded.bundle,
+           updated_at = excluded.updated_at`,
+        fpr,
+        publicKey,
+        bundle,
+        insertDiscoverable,
+        now,
+        now,
+      );
+    }
     if (existing !== null && existing !== publicKey) {
       this.sql.exec("DELETE FROM sessions WHERE fingerprint = ?", fpr);
     }

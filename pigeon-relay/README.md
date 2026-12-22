@@ -48,6 +48,7 @@ location / {
 | `--port` | 7347 | 监听端口 |
 | `--data` | ./pigeon-relay-data | SQLite 数据目录 |
 | `--name` | pigeon-relay | 服务器名称（客户端连接后显示） |
+| `--disable-directory` | 关闭（目录默认开启） | 禁用「同中继成员」目录浏览（也可通过环境变量 `ALLOW_DIRECTORY=false` / `0` 控制） |
 
 环境变量 `RUST_LOG=info` 开启日志。日志不记录任何消息内容。
 
@@ -56,29 +57,33 @@ location / {
 服务端 → 客户端：
 
 ```
-hello        { server_name, nonce }                  连接后立即下发挑战
-register_ok  { token }
-auth_ok      { token, queued }                       随后冲刷离线队列（message 帧）
-message      { from, group_id, msg_id, blocks }      blocks = 密文块文本数组
-sent_ack     { msg_id, to, queued }
-group_state  { group_id, name, creator, members }
-presence     { online }
-key          { fingerprint, public_key }
-error        { code, message }
+hello         { server_name, nonce }                          连接后立即下发挑战
+register_ok   { token, discoverable, directory_enabled }
+auth_ok       { token, queued, discoverable, directory_enabled }  随后冲刷离线队列（message 帧）
+visibility_ok { discoverable }                                确认可见性切换
+directory     { req_id?, enabled, members, total, has_more }  members = [{ fingerprint, display_name, has_bundle, online }]
+message       { from, group_id, msg_id, blocks }              blocks = 密文块文本数组
+sent_ack      { msg_id, to, queued }
+group_state   { group_id, name, creator, members }
+presence      { online }
+key           { fingerprint, public_key, bundle? }
+error         { code, message, op?, req_id? }                 op / req_id 用于关联对应请求（如 directory_list 错误）
 ```
 
 客户端 → 服务端：
 
 ```
-register     { fingerprint, public_key, sig_b64 }    sig = pigeon-register:{fpr}:{nonce} 的分离签名
-auth         { fingerprint, sig_b64 }
-resume       { token }
-send         { to, msg_id, blocks }                  to = 指纹 或 g_ 群 ID
-group_create { name, members }
-group_add    { group_id, fpr }
-group_leave  { group_id }
-presence     { fprs }
-key_lookup   { fingerprint }
+register         { fingerprint, public_key, sig_b64, discoverable? }   sig = pigeon-register:{fpr}:{nonce} 的分离签名
+auth             { fingerprint, sig_b64, discoverable? }
+resume           { token, discoverable? }
+set_discoverable { discoverable }                                      动态切换是否在成员目录中可见
+directory_list   { req_id?, query?, limit?, offset? }                  浏览同中继可发现成员（自动排除自己与已隐藏账号）
+send             { to, msg_id, blocks }                                to = 指纹 或 g_ 群 ID
+group_create     { name, members }
+group_add        { group_id, fpr }
+group_leave      { group_id }
+presence         { fprs }
+key_lookup       { fingerprint }                                       精确指纹查找（对已隐藏账号依然有效）
 ```
 
 签名内容为 ASCII 字符串 `pigeon-register:{指纹}:{nonce}` / `pigeon-auth:{指纹}:{nonce}` 的分离签名（二进制 OpenPGP 签名包的 base64）。

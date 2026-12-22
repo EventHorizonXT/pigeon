@@ -158,7 +158,9 @@ describe("Cloudflare Workers 私人中继前端集成", () => {
     // 键盘切换到部署页
     fireEvent.keyDown(connectTab, { key: "ArrowRight" });
     expect(document.activeElement).toBe(deployTab);
-    expect(screen.getByText(/所有私聊 \+ 无限多个群聊/)).toBeTruthy();
+    const deployPanel = within(screen.getByRole("tabpanel", { name: /1 分钟部署 Workers 中继/ }));
+    expect(deployPanel.getByText(/全部私聊 \+ 多个群聊/)).toBeTruthy();
+    expect(deployPanel.getByText(/应用层不限群数，受平台配额约束/)).toBeTruthy();
 
     fireEvent.change(screen.getByLabelText("中继显示名称 RELAY_NAME"), { target: { value: "家庭中继" } });
     const genSecret = within(screen.getByRole("group", { name: "中继注册口令" })).getByText(/^[\w-]{24}$/).textContent!;

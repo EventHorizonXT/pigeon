@@ -13,11 +13,13 @@ import {
 import {
   authPayload,
   constantTimeSecretEqual,
+  inspectDirectoryKeyMeta,
   parseAndValidatePublicKeyActive,
   randomHex,
   sha256Hex,
   validateBundle,
   verifyDetachedSignature,
+  type DirectoryKeyMeta,
   type ValidatedBundleInfo,
 } from "./auth.js";
 import { RelaySqliteStore, migrateRelaySchema, type GroupSnapshot } from "./sqlite-store.js";
@@ -77,6 +79,7 @@ export class PigeonRelayDO extends DurableObject<CloudflareRelayEnv> {
   private readonly config: RelayConfig | null = null;
   private readonly configError: RelayError | null = null;
   private readonly rateBuckets = new WeakMap<WebSocket, RateBucket>();
+  private readonly displayNameCache = new Map<string, { publicKey: string; meta: DirectoryKeyMeta }>();
 
   constructor(ctx: DurableObjectState, env: CloudflareRelayEnv) {
     super(ctx, env);
@@ -347,6 +350,7 @@ export class PigeonRelayDO extends DurableObject<CloudflareRelayEnv> {
           protocol: 1,
           server_name: config.serverName,
           requires_secret: config.relaySecret !== null,
+          directory_enabled: config.allowDirectory,
           limits: {
             max_blocks: config.maxBlocks,
             max_block_bytes: config.maxBlockBytes,
@@ -430,11 +434,18 @@ export class PigeonRelayDO extends DurableObject<CloudflareRelayEnv> {
 
     const now = Date.now();
     const type = typeof frame.type === "string" ? frame.type : "";
+    const safeOp = type && [...type].length <= 64 ? type : undefined;
+    const safeReqId = typeof frame.req_id === "string" && [...frame.req_id].length <= 64 ? frame.req_id : undefined;
+    const dirEnvelopeExtra: Record<string, unknown> =
+      safeOp === "directory_list"
+        ? { op: "directory_list", ...(safeReqId !== undefined ? { req_id: safeReqId } : {}) }
+        : {};
     if (!this.consumeRateBudget(ws, type === "ack", now)) {
       sendJson(ws, {
         type: "error",
         code: "rate_limited",
         message: type === "ack" ? "确认帧过于频繁" : "发送过于频繁",
+        ...dirEnvelopeExtra,
       });
       return;
     }
@@ -489,17 +500,70 @@ export class PigeonRelayDO extends DurableObject<CloudflareRelayEnv> {
           this.handleKeyLookup(ws, config, frame);
           return;
         }
+        case "set_discoverable": {
+          this.handleSetDiscoverable(ws, config, frame, now);
+          return;
+        }
+        case "directory_list": {
+          await this.handleDirectoryList(ws, config, frame, now);
+          return;
+        }
         default: {
           sendJson(ws, { type: "error", code: "bad_frame", message: `未知帧类型: ${type}` });
         }
       }
     } catch (err) {
       if (err instanceof RelayError) {
-        sendJson(ws, { type: "error", code: err.code, message: err.message, ...(err.extra ?? {}) });
+        sendJson(ws, {
+          type: "error",
+          code: err.code,
+          message: err.message,
+          ...dirEnvelopeExtra,
+          ...(err.extra ?? {}),
+        });
       } else {
-        sendJson(ws, { type: "error", code: "internal", message: "服务内部错误" });
+        sendJson(ws, {
+          type: "error",
+          code: "internal",
+          message: "服务内部错误",
+          ...dirEnvelopeExtra,
+        });
       }
     }
+  }
+
+  private parseOptionalDiscoverable(frame: Record<string, unknown>, op?: string): boolean | undefined {
+    if (frame.discoverable === undefined) return undefined;
+    if (typeof frame.discoverable !== "boolean") {
+      throw new RelayError("bad_frame", "discoverable 字段必须为布尔值", 400, op ? { op } : undefined);
+    }
+    return frame.discoverable;
+  }
+
+  private async resolveActiveDirectoryMeta(
+    fingerprint: string,
+    publicKey: string,
+    now: number,
+  ): Promise<DirectoryKeyMeta | null> {
+    let cached = this.displayNameCache.get(fingerprint);
+    const primaryStillValid =
+      cached &&
+      (cached.meta.primaryExpiresAtMs === null || cached.meta.primaryExpiresAtMs > now);
+    const needsRecheck =
+      !cached ||
+      cached.publicKey !== publicKey ||
+      (primaryStillValid &&
+        cached.meta.recheckAtMs !== null &&
+        cached.meta.recheckAtMs <= now);
+    if (needsRecheck) {
+      const meta = await inspectDirectoryKeyMeta(publicKey, fingerprint, new Date(now));
+      cached = { publicKey, meta };
+      this.displayNameCache.set(fingerprint, cached);
+    }
+    const { meta } = cached!;
+    if (meta.invalid || meta.revoked) return null;
+    if (meta.primaryExpiresAtMs !== null && meta.primaryExpiresAtMs <= now) return null;
+    return meta;
   }
 
   private async handleRegister(
@@ -508,6 +572,7 @@ export class PigeonRelayDO extends DurableObject<CloudflareRelayEnv> {
     frame: Record<string, unknown>,
     now: number,
   ): Promise<void> {
+    const requestedDiscoverable = this.parseOptionalDiscoverable(frame, "register");
     if (config.relaySecret !== null) {
       const provided = typeof frame.secret === "string" ? frame.secret.trim() : "";
       if (!provided || !(await constantTimeSecretEqual(provided, config.relaySecret))) {
@@ -567,12 +632,22 @@ export class PigeonRelayDO extends DurableObject<CloudflareRelayEnv> {
       return;
     }
 
-    this.store.accountUpsert(parsedKey.fingerprint, parsedKey.normalizedKey, bundleRaw, now);
+    this.store.accountUpsert(
+      parsedKey.fingerprint,
+      parsedKey.normalizedKey,
+      bundleRaw,
+      now,
+      requestedDiscoverable,
+    );
+    const effectiveDiscoverable =
+      this.store.accountGetDiscoverable(parsedKey.fingerprint) ?? requestedDiscoverable !== false;
     const token = await this.issueSessionToken(parsedKey.fingerprint, now);
     this.setAttachment(ws, { nonce: "", fpr: parsedKey.fingerprint, inFlight: [], lastFlushedId: 0 });
     sendJson(ws, {
       type: "register_ok",
       token,
+      discoverable: effectiveDiscoverable,
+      directory_enabled: config.allowDirectory,
       ...(bundleInfo ? { bundle_gen: bundleInfo.generation, bundle_hash: bundleInfo.hash } : {}),
     });
 
@@ -586,6 +661,7 @@ export class PigeonRelayDO extends DurableObject<CloudflareRelayEnv> {
     frame: Record<string, unknown>,
     now: number,
   ): Promise<void> {
+    const requestedDiscoverable = this.parseOptionalDiscoverable(frame, "auth");
     const fpr = normalizeFpr(typeof frame.fingerprint === "string" ? frame.fingerprint : "");
     if (!isValidFpr(fpr)) {
       throw new RelayError("bad_key", "指纹格式无效", 400, { op: "auth" });
@@ -647,6 +723,10 @@ export class PigeonRelayDO extends DurableObject<CloudflareRelayEnv> {
     if (bundleRaw !== null) {
       this.store.accountUpdateBundle(fpr, bundleRaw, now);
     }
+    if (requestedDiscoverable !== undefined) {
+      this.store.accountSetDiscoverable(fpr, requestedDiscoverable, now);
+    }
+    const effectiveDiscoverable = this.store.accountGetDiscoverable(fpr) ?? true;
 
     const token = await this.issueSessionToken(fpr, now);
     this.setAttachment(ws, { nonce: "", fpr, inFlight: [], lastFlushedId: 0 });
@@ -655,6 +735,8 @@ export class PigeonRelayDO extends DurableObject<CloudflareRelayEnv> {
       type: "auth_ok",
       token,
       queued,
+      discoverable: effectiveDiscoverable,
+      directory_enabled: config.allowDirectory,
       ...(bundleInfo ? { bundle_gen: bundleInfo.generation, bundle_hash: bundleInfo.hash } : {}),
     });
 
@@ -695,6 +777,7 @@ export class PigeonRelayDO extends DurableObject<CloudflareRelayEnv> {
     frame: Record<string, unknown>,
     now: number,
   ): Promise<void> {
+    const requestedDiscoverable = this.parseOptionalDiscoverable(frame, "resume");
     const token = typeof frame.token === "string" ? frame.token.trim() : "";
     if (!token) {
       this.replyAuthErrorWithFreshNonce(ws, config, "bad_token", "会话已失效，请重新认证", now);
@@ -744,9 +827,20 @@ export class PigeonRelayDO extends DurableObject<CloudflareRelayEnv> {
       return;
     }
 
+    if (requestedDiscoverable !== undefined) {
+      this.store.accountSetDiscoverable(fpr, requestedDiscoverable, now);
+    }
+    const effectiveDiscoverable = this.store.accountGetDiscoverable(fpr) ?? true;
+
     this.setAttachment(ws, { nonce: "", fpr, inFlight: [], lastFlushedId: 0 });
     const queued = this.store.queueCount(fpr, now);
-    sendJson(ws, { type: "auth_ok", token, queued });
+    sendJson(ws, {
+      type: "auth_ok",
+      token,
+      queued,
+      discoverable: effectiveDiscoverable,
+      directory_enabled: config.allowDirectory,
+    });
 
     this.pushGroupStates(ws, fpr);
     this.flushQueue(ws, fpr, now);
@@ -1069,6 +1163,142 @@ export class PigeonRelayDO extends DurableObject<CloudflareRelayEnv> {
         bundle: null,
       });
     }
+  }
+
+  private handleSetDiscoverable(
+    ws: WebSocket,
+    config: RelayConfig,
+    frame: Record<string, unknown>,
+    now: number,
+  ): void {
+    const from = this.requireAuthedAllowed(ws, config);
+    if (typeof frame.discoverable !== "boolean") {
+      throw new RelayError("bad_frame", "discoverable 字段必须为布尔值", 400, { op: "set_discoverable" });
+    }
+    const updated = this.store.accountSetDiscoverable(from, frame.discoverable, now);
+    if (!updated) {
+      throw new RelayError("unknown_account", "账号不存在", 404, { op: "set_discoverable" });
+    }
+    sendJson(ws, { type: "visibility_ok", discoverable: frame.discoverable });
+  }
+
+  private async handleDirectoryList(
+    ws: WebSocket,
+    config: RelayConfig,
+    frame: Record<string, unknown>,
+    now: number,
+  ): Promise<void> {
+    let reqId: string | undefined;
+    if (frame.req_id !== undefined) {
+      if (typeof frame.req_id !== "string" || [...frame.req_id].length > 64) {
+        this.requireAuthedAllowed(ws, config);
+        throw new RelayError("bad_frame", "req_id 格式无效", 400, { op: "directory_list" });
+      }
+      reqId = frame.req_id;
+    }
+    const dirErrExtra = (): Record<string, unknown> => ({
+      op: "directory_list",
+      ...(reqId !== undefined ? { req_id: reqId } : {}),
+    });
+
+    let from: string;
+    try {
+      from = this.requireAuthedAllowed(ws, config);
+    } catch (err) {
+      if (err instanceof RelayError) {
+        throw new RelayError(err.code, err.message, err.httpStatus, { ...(err.extra ?? {}), ...dirErrExtra() });
+      }
+      throw err;
+    }
+
+    let query = "";
+    if (frame.query !== undefined) {
+      if (typeof frame.query !== "string" || [...frame.query].length > 128) {
+        throw new RelayError("bad_frame", "query 格式无效", 400, dirErrExtra());
+      }
+      query = frame.query.trim().toLowerCase();
+    }
+
+    let limit = 50;
+    if (frame.limit !== undefined) {
+      if (typeof frame.limit !== "number" || !Number.isSafeInteger(frame.limit)) {
+        throw new RelayError("bad_frame", "limit 必须为整数", 400, dirErrExtra());
+      }
+      limit = Math.min(100, Math.max(1, frame.limit));
+    }
+
+    let offset = 0;
+    if (frame.offset !== undefined) {
+      if (typeof frame.offset !== "number" || !Number.isSafeInteger(frame.offset)) {
+        throw new RelayError("bad_frame", "offset 必须为整数", 400, dirErrExtra());
+      }
+      offset = Math.max(0, frame.offset);
+    }
+
+    if (!config.allowDirectory) {
+      sendJson(ws, {
+        type: "directory",
+        ...(reqId !== undefined ? { req_id: reqId } : {}),
+        enabled: false,
+        members: [],
+        total: 0,
+        has_more: false,
+      });
+      return;
+    }
+
+    const liveSet = new Set<string>();
+    for (const sock of this.ctx.getWebSockets()) {
+      const att = this.getAttachment(sock);
+      if (att.fpr && this.isFprAllowed(config, att.fpr)) {
+        liveSet.add(att.fpr);
+      }
+    }
+
+    const rows = this.store
+      .accountListDiscoverable()
+      .filter((row) => row.fingerprint !== from && this.isFprAllowed(config, row.fingerprint));
+
+    const entries: Array<{
+      fingerprint: string;
+      display_name: string;
+      has_bundle: boolean;
+      online: boolean;
+    }> = [];
+    for (const row of rows) {
+      const meta = await this.resolveActiveDirectoryMeta(row.fingerprint, row.publicKey, now);
+      if (!meta) continue;
+      const displayName = meta.name;
+      if (query && !displayName.toLowerCase().includes(query) && !row.fingerprint.includes(query)) {
+        continue;
+      }
+      entries.push({
+        fingerprint: row.fingerprint,
+        display_name: displayName,
+        has_bundle: row.bundle !== null && row.bundle.trim().length > 0,
+        online: liveSet.has(row.fingerprint),
+      });
+    }
+
+    entries.sort((a, b) => {
+      if (a.online !== b.online) return a.online ? -1 : 1;
+      const an = a.display_name.toLowerCase();
+      const bn = b.display_name.toLowerCase();
+      if (an < bn) return -1;
+      if (an > bn) return 1;
+      return a.fingerprint < b.fingerprint ? -1 : a.fingerprint > b.fingerprint ? 1 : 0;
+    });
+
+    const total = entries.length;
+    const page = entries.slice(offset, offset + limit);
+    sendJson(ws, {
+      type: "directory",
+      ...(reqId !== undefined ? { req_id: reqId } : {}),
+      enabled: true,
+      members: page,
+      total,
+      has_more: offset + page.length < total,
+    });
   }
 
   override async webSocketClose(ws: WebSocket): Promise<void> {

@@ -9,6 +9,21 @@ fn main() {
         .init();
 
     let mut config = Config::default();
+    match std::env::var("ALLOW_DIRECTORY") {
+        Ok(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+            "true" | "1" => config.allow_directory = true,
+            "false" | "0" => config.allow_directory = false,
+            _ => {
+                eprintln!("环境变量 ALLOW_DIRECTORY 配置无效（仅允许 true、false、1 或 0）");
+                std::process::exit(1);
+            }
+        },
+        Err(std::env::VarError::NotPresent) => {}
+        Err(std::env::VarError::NotUnicode(_)) => {
+            eprintln!("环境变量 ALLOW_DIRECTORY 配置无效（仅允许 true、false、1 或 0）");
+            std::process::exit(1);
+        }
+    }
     let mut port: u16 = 7347;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -25,9 +40,12 @@ fn main() {
             "--name" => {
                 config.server_name = args.next().expect("--name 需要一个名称");
             }
+            "--disable-directory" => {
+                config.allow_directory = false;
+            }
             "--help" | "-h" => {
                 println!("密鸽中继 pigeon-relay — 自部署的端到端加密消息中继");
-                println!("用法: pigeon-relay [--port 7347] [--data ./data] [--name \"我的中继\"]");
+                println!("用法: pigeon-relay [--port 7347] [--data ./data] [--name \"我的中继\"] [--disable-directory]");
                 std::process::exit(0);
             }
             other => {

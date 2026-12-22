@@ -6,6 +6,13 @@ pub struct Store(pub Connection);
 
 pub type QueuedDeliveryRow = (i64, String, Option<String>, String, String);
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiscoverableAccountRow {
+    pub fingerprint: String,
+    pub public_key: String,
+    pub has_bundle: bool,
+}
+
 pub fn open(path: &Path) -> Result<Store, String> {
     let conn = Connection::open(path).map_err(|e| e.to_string())?;
     conn.execute_batch(
@@ -54,6 +61,28 @@ pub fn open(path: &Path) -> Result<Store, String> {
         "#,
     )
     .map_err(|e| e.to_string())?;
+    let has_discoverable: bool = {
+        let mut stmt = conn
+            .prepare("PRAGMA table_info(accounts)")
+            .map_err(|e| e.to_string())?;
+        let mut rows = stmt.query([]).map_err(|e| e.to_string())?;
+        let mut found = false;
+        while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+            let col_name: String = row.get(1).map_err(|e| e.to_string())?;
+            if col_name == "discoverable" {
+                found = true;
+                break;
+            }
+        }
+        found
+    };
+    if !has_discoverable {
+        conn.execute(
+            "ALTER TABLE accounts ADD COLUMN discoverable INTEGER NOT NULL DEFAULT 1",
+            [],
+        )
+        .map_err(|e| e.to_string())?;
+    }
     Ok(Store(conn))
 }
 
@@ -95,7 +124,13 @@ impl Store {
             .map_err(|e| e.to_string())
     }
 
-    pub fn account_upsert(&self, fpr: &str, public_key: &str, bundle: Option<&str>) -> Result<(), String> {
+    pub fn account_upsert(
+        &self,
+        fpr: &str,
+        public_key: &str,
+        bundle: Option<&str>,
+        discoverable: Option<bool>,
+    ) -> Result<(), String> {
         let tx = self.0.unchecked_transaction().map_err(|e| e.to_string())?;
         let existing_key: Option<String> = tx
             .query_row(
@@ -105,17 +140,76 @@ impl Store {
             )
             .optional()
             .map_err(|e| e.to_string())?;
-        tx.execute(
-            "INSERT INTO accounts (fingerprint, public_key, bundle, created_at) VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT(fingerprint) DO UPDATE SET public_key = ?2, bundle = ?3",
-            params![fpr, public_key, bundle, now_ms()],
-        )
-        .map_err(|e| e.to_string())?;
+        let insert_disc: i64 = if discoverable == Some(false) { 0 } else { 1 };
+        if discoverable.is_some() {
+            tx.execute(
+                "INSERT INTO accounts (fingerprint, public_key, bundle, discoverable, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(fingerprint) DO UPDATE SET public_key = ?2, bundle = ?3, discoverable = ?4",
+                params![fpr, public_key, bundle, insert_disc, now_ms()],
+            )
+            .map_err(|e| e.to_string())?;
+        } else {
+            tx.execute(
+                "INSERT INTO accounts (fingerprint, public_key, bundle, discoverable, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(fingerprint) DO UPDATE SET public_key = ?2, bundle = ?3",
+                params![fpr, public_key, bundle, insert_disc, now_ms()],
+            )
+            .map_err(|e| e.to_string())?;
+        }
         if existing_key.as_deref().is_some_and(|prev| prev != public_key) {
             tx.execute("DELETE FROM sessions WHERE fingerprint = ?1", params![fpr])
                 .map_err(|e| e.to_string())?;
         }
         tx.commit().map_err(|e| e.to_string())
+    }
+
+    pub fn account_set_discoverable(&self, fpr: &str, discoverable: bool) -> Result<bool, String> {
+        let changed = self
+            .0
+            .execute(
+                "UPDATE accounts SET discoverable = ?2 WHERE fingerprint = ?1",
+                params![fpr, if discoverable { 1i64 } else { 0i64 }],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(changed > 0)
+    }
+
+    pub fn account_get_discoverable(&self, fpr: &str) -> Result<Option<bool>, String> {
+        self.0
+            .query_row(
+                "SELECT discoverable FROM accounts WHERE fingerprint = ?1",
+                params![fpr],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()
+            .map(|opt| opt.map(|v| v != 0))
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn account_list_discoverable(&self) -> Result<Vec<DiscoverableAccountRow>, String> {
+        let mut stmt = self
+            .0
+            .prepare(
+                "SELECT fingerprint, public_key, bundle FROM accounts WHERE discoverable = 1 ORDER BY fingerprint ASC",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| {
+                let bundle: Option<String> = r.get(2)?;
+                Ok(DiscoverableAccountRow {
+                    fingerprint: r.get(0)?,
+                    public_key: r.get(1)?,
+                    has_bundle: bundle.as_deref().is_some_and(|b| !b.trim().is_empty()),
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| e.to_string())?);
+        }
+        Ok(out)
     }
 
     pub fn account_update_bundle(&self, fpr: &str, bundle: Option<&str>) -> Result<(), String> {
@@ -181,6 +275,47 @@ impl Store {
             )
             .map_err(|e| e.to_string())?;
         Ok(())
+    }
+
+    /// 原子检查去重成员数与群成员上限后添加成员（P2-8）
+    pub fn group_member_add_bounded(
+        &self,
+        id: &str,
+        fpr: &str,
+        max_members: usize,
+    ) -> Result<Result<Vec<String>, &'static str>, String> {
+        let tx = self.0.unchecked_transaction().map_err(|e| e.to_string())?;
+        let existing: Vec<String> = {
+            let mut stmt = tx
+                .prepare("SELECT fingerprint FROM group_members WHERE group_id = ?1 ORDER BY fingerprint ASC")
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(params![id], |r| r.get::<_, String>(0))
+                .map_err(|e| e.to_string())?;
+            let mut out = Vec::new();
+            for r in rows {
+                out.push(r.map_err(|e| e.to_string())?);
+            }
+            out
+        };
+        if existing.iter().any(|m| m == fpr) {
+            tx.commit().map_err(|e| e.to_string())?;
+            return Ok(Ok(existing));
+        }
+        if existing.len() >= max_members {
+            tx.commit().map_err(|e| e.to_string())?;
+            return Ok(Err("too_many_members"));
+        }
+        tx.execute(
+            "INSERT INTO group_members (group_id, fingerprint) VALUES (?1, ?2)",
+            params![id, fpr],
+        )
+        .map_err(|e| e.to_string())?;
+        let mut next = existing;
+        next.push(fpr.to_string());
+        next.sort();
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(Ok(next))
     }
 
     pub fn group_member_remove(&self, id: &str, fpr: &str) -> Result<(), String> {
@@ -341,14 +476,46 @@ mod tests {
     fn account_roundtrip() {
         let s = mem_store();
         assert!(s.account_get("ab").unwrap().is_none());
-        s.account_upsert("ab", "PUB", Some("BUNDLE1")).unwrap();
-        s.account_upsert("ab", "PUB2", None).unwrap(); // 覆盖
+        s.account_upsert("ab", "PUB", Some("BUNDLE1"), None).unwrap();
+        assert_eq!(s.account_get_discoverable("ab").unwrap(), Some(true));
+        assert!(s.account_set_discoverable("ab", false).unwrap());
+        assert_eq!(s.account_get_discoverable("ab").unwrap(), Some(false));
+        // 省略 discoverable 时保留已有设置
+        s.account_upsert("ab", "PUB2", None, None).unwrap();
+        assert_eq!(s.account_get_discoverable("ab").unwrap(), Some(false));
         assert_eq!(s.account_get("ab").unwrap().unwrap(), "PUB2");
         let (pk, bundle) = s.account_get_full("ab").unwrap().unwrap();
         assert_eq!(pk, "PUB2");
         assert_eq!(bundle, None);
-        s.account_upsert("ab", "PUB2", Some("BUNDLE2")).unwrap();
+        s.account_upsert("ab", "PUB2", Some("BUNDLE2"), Some(true)).unwrap();
+        assert_eq!(s.account_get_discoverable("ab").unwrap(), Some(true));
         assert_eq!(s.account_get_full("ab").unwrap().unwrap().1.unwrap(), "BUNDLE2");
+        let list = s.account_list_discoverable().unwrap();
+        assert_eq!(list.len(), 1);
+        assert!(list[0].has_bundle);
+    }
+
+    #[test]
+    fn migrate_legacy_accounts_adds_discoverable_default_true() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("legacy.db");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE accounts (
+                    fingerprint TEXT PRIMARY KEY,
+                    public_key TEXT NOT NULL,
+                    bundle TEXT,
+                    created_at INTEGER NOT NULL
+                );
+                INSERT INTO accounts (fingerprint, public_key, bundle, created_at)
+                VALUES ('aa', 'PUB_AA', NULL, 123);",
+            )
+            .unwrap();
+        }
+        let s = open(&db_path).unwrap();
+        assert_eq!(s.account_get_discoverable("aa").unwrap(), Some(true));
+        assert_eq!(s.account_list_discoverable().unwrap().len(), 1);
     }
 
     #[test]

@@ -676,3 +676,109 @@ export async function validateBundle(
   const hash = await sha256Hex(canonicalJson(parsed));
   return { generation: gen, hash };
 }
+
+function sanitizeDisplayNameText(raw: string, maxChars: number): string {
+  const cleaned = raw.replace(/[\u0000-\u001f\u007f-\u009f]+/g, " ").trim();
+  return [...cleaned].slice(0, maxChars).join("");
+}
+
+/**
+ * 从已存储的 OpenPGP 公钥提取主 User ID 显示名称（与 src/lib/pgp.ts 和 pigeon-room/core/src/auth.ts 对齐）：
+ * 保留不含邮箱的 User ID，剥离控制字符并截断至 64 字符；为空或解析失败时回退为指纹末 16 位大写。
+ */
+export async function extractDisplayNameFromPublicKey(armored: string, fallbackFpr?: string): Promise<string> {
+  const fallback = fallbackFpr ? normalizeFpr(fallbackFpr).slice(-16).toUpperCase() : "";
+  try {
+    const key = await openpgp.readKey({ armoredKey: armored.trim() });
+    const raw = (key.getUserIDs()[0] ?? "").trim();
+    const keyFallback = fallback || normalizeFpr(key.getFingerprint()).slice(-16).toUpperCase();
+    if (!raw) return keyFallback;
+    const lt = raw.indexOf("<");
+    const gt = raw.lastIndexOf(">");
+    let candidate = raw;
+    if (lt >= 0 && gt > lt) {
+      const before = raw.slice(0, lt).trim();
+      const lp = before.indexOf("(");
+      const rp = before.lastIndexOf(")");
+      candidate = lp >= 0 && rp > lp ? before.slice(0, lp).trim() : before;
+      if (!candidate) candidate = raw.slice(lt + 1, gt).trim();
+    } else if (raw.endsWith(")")) {
+      const lp = raw.indexOf("(");
+      if (lp >= 0) {
+        const before = raw.slice(0, lp).trim();
+        if (before) candidate = before;
+      }
+    }
+    const sanitized = sanitizeDisplayNameText(candidate, 64);
+    return sanitized || keyFallback;
+  } catch {
+    return fallback;
+  }
+}
+
+export interface DirectoryKeyMeta {
+  name: string;
+  revoked: boolean;
+  primaryExpiresAtMs: number | null;
+  recheckAtMs: number | null;
+  invalid: boolean;
+}
+
+/**
+ * 解析并校验目录候选账号的 OpenPGP 公钥元数据与活性：
+ * - 复用 parseAndValidatePublicKeyActive 严格执行单证书帧边界、CRC-24、私钥拒绝与活性校验（P2-4）
+ * - 区分主钥硬过期 primaryExpiresAtMs 与最早签名子钥过期重检边界 recheckAtMs（P2-3），
+ *   使签名子钥到期但主钥仍可签名时能自动重检，确保热缓存与冷缓存一致。
+ */
+export async function inspectDirectoryKeyMeta(
+  armored: string,
+  expectedFpr: string,
+  now: Date = new Date(),
+): Promise<DirectoryKeyMeta> {
+  const normExpected = normalizeFpr(expectedFpr);
+  const fallback = normExpected.slice(-16).toUpperCase();
+  try {
+    const parsed = await parseAndValidatePublicKeyActive(armored, now);
+    if (parsed.fingerprint !== normExpected) {
+      return { name: fallback, revoked: false, primaryExpiresAtMs: null, recheckAtMs: null, invalid: true };
+    }
+    const { key } = parsed;
+    const name = await extractDisplayNameFromPublicKey(parsed.normalizedKey, normExpected);
+    let primaryExpiresAtMs: number | null = null;
+    const primaryExp = await key.getExpirationTime(undefined, undefined);
+    if (primaryExp instanceof Date) {
+      primaryExpiresAtMs = primaryExp.getTime();
+    }
+    const nowMs = now.getTime();
+    let recheckAtMs: number | null = null;
+    for (const sub of key.getSubkeys()) {
+      try {
+        const subExp = await sub.getExpirationTime();
+        if (subExp instanceof Date) {
+          const t = subExp.getTime();
+          if (t > nowMs && (recheckAtMs === null || t < recheckAtMs)) {
+            recheckAtMs = t;
+          }
+        }
+      } catch {
+        // 忽略单个异常子钥的到期读取
+      }
+    }
+    return { name, revoked: false, primaryExpiresAtMs, recheckAtMs, invalid: false };
+  } catch (err) {
+    // 尝试区分主钥已吊销/已过期，其余结构错误一律按 invalid 排除
+    const msg = err instanceof Error ? err.message : "";
+    const revoked = /吊销/.test(msg);
+    let primaryExpiresAtMs: number | null = null;
+    if (/已过期/.test(msg)) {
+      primaryExpiresAtMs = now.getTime();
+    }
+    return {
+      name: fallback,
+      revoked,
+      primaryExpiresAtMs,
+      recheckAtMs: null,
+      invalid: !revoked && primaryExpiresAtMs === null,
+    };
+  }
+}

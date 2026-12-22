@@ -462,6 +462,7 @@ async fn pgp_lifecycle_revoked_expired_and_malformed_rejections() {
             &lf.revoked_primary.fingerprint,
             &lf.revoked_primary.public_key,
             None,
+            None,
         )
         .unwrap();
 
@@ -505,6 +506,7 @@ async fn pgp_lifecycle_revoked_expired_and_malformed_rejections() {
         db.account_upsert(
             &lf.expired_primary.fingerprint,
             &lf.expired_primary.public_key,
+            None,
             None,
         )
         .unwrap();
@@ -555,7 +557,7 @@ async fn pgp_lifecycle_revoked_expired_and_malformed_rejections() {
                 "sig_b64": sig_b64,
             })
             .to_string();
-            db.account_upsert(fpr, good_pub, None).unwrap();
+            db.account_upsert(fpr, good_pub, None, None).unwrap();
             let mut ctx_ok = ConnCtx {
                 nonce: lf.nonce.clone(),
                 authed_fpr: None,
@@ -570,7 +572,7 @@ async fn pgp_lifecycle_revoked_expired_and_malformed_rejections() {
                 FrameOutcome::ReplyWithFlush(ServerFrame::AuthOk { .. })
             ));
 
-            db.account_upsert(fpr, bad_pub, None).unwrap();
+            db.account_upsert(fpr, bad_pub, None, None).unwrap();
             let mut ctx_bad = ConnCtx {
                 nonce: lf.nonce.clone(),
                 authed_fpr: None,
@@ -905,6 +907,7 @@ async fn f02_resume_revalidates_key_lifecycle_and_f03_strict_canonical_b64() {
                 &lf.expired_primary.fingerprint,
                 &lf.expired_primary.public_key,
                 None,
+                None,
             )
             .unwrap();
         raw_conn
@@ -1218,4 +1221,263 @@ async fn online_disconnect_redelivery_and_in_flight_window_no_storm() {
     assert_eq!(extra_messages, 1, "65 条消息在途窗口只应额外补发第 65 条");
     b_drain.send_json(json!({ "type": "ack", "ids": [q64_qid.unwrap()] })).await;
     assert_eq!(b_drain.expect_type("ack_ok").await["deleted"], json!(1));
+}
+
+#[cfg(feature = "testing")]
+#[tokio::test(flavor = "multi_thread")]
+async fn directory_visibility_and_key_lookup_while_hidden() {
+    let (port, _dir, _handle) = spawn_server().await;
+    let health = http_get_json(port, "/health").await;
+    assert_eq!(health["directory_enabled"], json!(true));
+
+    let a_fpr = fpr("aaaa");
+    let b_fpr = fpr("bbbb");
+    let c_fpr = fpr("cccc");
+
+    let mut a = TestClient::connect(port).await;
+    a.register(&a_fpr).await;
+
+    // B 零窗口隐藏注册
+    let mut b = TestClient::connect(port).await;
+    b.send_json(json!({
+        "type": "register",
+        "fingerprint": b_fpr,
+        "public_key": format!("TESTKEY-{b_fpr}"),
+        "sig_b64": "dGVzdA==",
+        "discoverable": false,
+    }))
+    .await;
+    let b_reg = b.expect_type("register_ok").await;
+    assert_eq!(b_reg["discoverable"], json!(false));
+    assert_eq!(b_reg["directory_enabled"], json!(true));
+    let b_tok = b_reg["token"].as_str().unwrap().to_string();
+
+    // C 可见注册后下线
+    let mut c = TestClient::connect(port).await;
+    c.send_json(json!({
+        "type": "register",
+        "fingerprint": c_fpr,
+        "public_key": format!("TESTKEY-{c_fpr}"),
+        "bundle": "{\"v\":2}",
+        "sig_b64": "dGVzdA==",
+    }))
+    .await;
+    let c_reg = c.expect_type("register_ok").await;
+    assert_eq!(c_reg["discoverable"], json!(true));
+    c.close().await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    // A 查询目录：仅见 C（不含自己 A，不含隐藏 B）
+    a.send_json(json!({ "type": "directory_list", "req_id": "d1" })).await;
+    let d1 = a.expect_type("directory").await;
+    assert_eq!(d1["req_id"], json!("d1"));
+    assert_eq!(d1["enabled"], json!(true));
+    assert_eq!(d1["total"], json!(1));
+    assert_eq!(d1["has_more"], json!(false));
+    assert_eq!(d1["members"][0]["fingerprint"], json!(c_fpr));
+    assert_eq!(d1["members"][0]["has_bundle"], json!(true));
+    assert_eq!(d1["members"][0]["online"], json!(false));
+
+    // key_lookup 对隐藏用户依然有效
+    a.send_json(json!({ "type": "key_lookup", "fingerprint": b_fpr })).await;
+    let k = a.expect_type("key").await;
+    assert_eq!(k["public_key"], json!(format!("TESTKEY-{b_fpr}")));
+
+    // resume 省略 discoverable 时保留隐藏态
+    b.close().await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let mut b2 = TestClient::connect(port).await;
+    b2.send_json(json!({ "type": "resume", "token": b_tok })).await;
+    let b_res = b2.expect_type("auth_ok").await;
+    assert_eq!(b_res["discoverable"], json!(false));
+
+    // 动态切为可见 -> 在线排在离线 C 之前
+    b2.send_json(json!({ "type": "set_discoverable", "discoverable": true })).await;
+    let vis = b2.expect_type("visibility_ok").await;
+    assert_eq!(vis["discoverable"], json!(true));
+
+    a.send_json(json!({ "type": "directory_list", "req_id": "d2", "limit": 1, "offset": 0 })).await;
+    let d2 = a.expect_type("directory").await;
+    assert_eq!(d2["total"], json!(2));
+    assert_eq!(d2["has_more"], json!(true));
+    assert_eq!(d2["members"][0]["fingerprint"], json!(b_fpr));
+    assert_eq!(d2["members"][0]["online"], json!(true));
+
+    // 测试关闭目录的中继
+    let dir2 = tempfile::tempdir().unwrap();
+    let cfg2 = Config {
+        data_dir: dir2.path().to_path_buf(),
+        server_name: "禁用目录中继".into(),
+        allow_directory: false,
+        ..Config::default()
+    };
+    let state2 = AppState::new(cfg2, Verifier::AcceptAll).unwrap();
+    let handle2 = serve(state2, 0).await.unwrap();
+    assert_eq!(http_get_json(handle2.port, "/health").await["directory_enabled"], json!(false));
+    let mut x = TestClient::connect(handle2.port).await;
+    x.register(&a_fpr).await;
+    x.send_json(json!({ "type": "directory_list", "req_id": "off1" })).await;
+    let off = x.expect_type("directory").await;
+    assert_eq!(off["enabled"], json!(false));
+    assert_eq!(off["members"], json!([]));
+    assert_eq!(off["total"], json!(0));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pgp_directory_derives_name_and_supports_hidden_register() {
+    let (port, _dir, _handle, _state) = spawn_pgp_server().await;
+    let health = http_get_json(port, "/health").await;
+    assert_eq!(health["directory_enabled"], json!(true));
+
+    let alice = pigeon_core::pgp::generate_identity(
+        "Alice",
+        "alice@example.com",
+        None,
+        pigeon_core::pgp::CurveId::Curve25519,
+    )
+    .unwrap();
+    let bob = pigeon_core::pgp::generate_identity(
+        "Bob 无邮箱",
+        "",
+        None,
+        pigeon_core::pgp::CurveId::Curve25519,
+    )
+    .unwrap();
+    let carol = pigeon_core::pgp::generate_identity(
+        "Carol",
+        "carol@example.com",
+        None,
+        pigeon_core::pgp::CurveId::Curve25519,
+    )
+    .unwrap();
+
+    let mut a = TestClient::connect(port).await;
+    a.register_pgp(&alice.fingerprint, &alice.public_key, &alice.private_key, None).await;
+
+    let mut b = TestClient::connect(port).await;
+    b.register_pgp(&bob.fingerprint, &bob.public_key, &bob.private_key, None).await;
+
+    // Carol 隐藏注册
+    let mut c = TestClient::connect(port).await;
+    let payload = format!("pigeon-register:{}:{}", carol.fingerprint, c.nonce);
+    let sig_b64 = pigeon_core::pgp::sign_detached_with_private_key_b64(payload.as_bytes(), &carol.private_key, "").unwrap();
+    c.send_json(json!({
+        "type": "register",
+        "fingerprint": carol.fingerprint,
+        "public_key": carol.public_key,
+        "sig_b64": sig_b64,
+        "discoverable": false,
+    }))
+    .await;
+    assert_eq!(c.expect_type("register_ok").await["discoverable"], json!(false));
+
+    a.send_json(json!({ "type": "directory_list", "req_id": "pgp1" })).await;
+    let d = a.expect_type("directory").await;
+    assert_eq!(d["enabled"], json!(true));
+    assert_eq!(d["total"], json!(1));
+    assert_eq!(d["members"][0]["fingerprint"], json!(bob.fingerprint));
+    assert_eq!(d["members"][0]["display_name"], json!("Bob 无邮箱"));
+    assert_eq!(d["members"][0]["online"], json!(true));
+
+    // key_lookup 仍能拉取隐藏的 Carol 公钥
+    a.send_json(json!({ "type": "key_lookup", "fingerprint": carol.fingerprint })).await;
+    let k = a.expect_type("key").await;
+    assert_eq!(k["public_key"], json!(carol.public_key.trim()));
+
+    // DIR-P2-01: directory_list 参数错误必须回显 req_id
+    a.send_json(json!({
+        "type": "directory_list",
+        "req_id": "req-err-1",
+        "query": "x".repeat(129),
+    }))
+    .await;
+    let dir_err = a.expect_type("error").await;
+    assert_eq!(dir_err["code"], json!("bad_frame"));
+    assert_eq!(dir_err["op"], json!("directory_list"));
+    assert_eq!(dir_err["req_id"], json!("req-err-1"));
+
+    // DIR-P1-03: 已吊销与已过期账号必须被 directory_list 过滤，仅保留有效账号 Bob
+    let lf = lifecycle_fixtures();
+    let db = pigeon_relay::store::open(&_dir.path().join("relay.db")).unwrap();
+    db.account_upsert(&lf.revoked_primary.fingerprint, &lf.revoked_primary.public_key, None, Some(true)).unwrap();
+    db.account_upsert(&lf.expired_primary.fingerprint, &lf.expired_primary.public_key, None, Some(true)).unwrap();
+    // P2-4: 指纹与公钥派生指纹不匹配的异常存量行必须被排除
+    let wrong_fpr = "0".repeat(40);
+    db.account_upsert(&wrong_fpr, &lf.v6.public_key, None, Some(true)).unwrap();
+    a.send_json(json!({ "type": "directory_list", "req_id": "pgp-life" })).await;
+    let d_life = a.expect_type("directory").await;
+    assert_eq!(d_life["total"], json!(1));
+    assert_eq!(d_life["members"][0]["fingerprint"], json!(bob.fingerprint));
+
+    // P2-2: 字符串 limit 与显式 null query 必须返回 bad_frame 且保留 op + req_id
+    a.send_json(json!({ "type": "directory_list", "req_id": "bad-lim", "limit": "50" })).await;
+    let err_lim = a.expect_type("error").await;
+    assert_eq!(err_lim["code"], json!("bad_frame"));
+    assert_eq!(err_lim["op"], json!("directory_list"));
+    assert_eq!(err_lim["req_id"], json!("bad-lim"));
+
+    a.send_json(json!({ "type": "directory_list", "req_id": "null-q", "query": null })).await;
+    let err_null = a.expect_type("error").await;
+    assert_eq!(err_null["code"], json!("bad_frame"));
+    assert_eq!(err_null["op"], json!("directory_list"));
+    assert_eq!(err_null["req_id"], json!("null-q"));
+
+    // P2-2: 限速错误同样保留 op + req_id
+    let (tx, _rx) = tokio::sync::mpsc::channel(8);
+    let mut rctx = ConnCtx {
+        nonce: "n".into(),
+        authed_fpr: Some(alice.fingerprint.clone()),
+        frames_this_sec: 30,
+        acks_this_sec: 0,
+        frames_window_started: Instant::now(),
+        in_flight: HashSet::new(),
+        last_flushed_id: 0,
+    };
+    let rl_raw = json!({ "type": "directory_list", "req_id": "rl-rust" }).to_string();
+    assert!(matches!(
+        handle_frame(&_state, &mut rctx, &rl_raw, &tx),
+        FrameOutcome::Reply(ServerFrame::Error { ref code, ref op, ref req_id, .. })
+            if code == "rate_limited" && op.as_deref() == Some("directory_list") && req_id.as_deref() == Some("rl-rust")
+    ));
+}
+
+#[cfg(feature = "testing")]
+#[tokio::test(flavor = "multi_thread")]
+async fn group_add_enforces_max_group_members_atomically() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = Config {
+        data_dir: dir.path().to_path_buf(),
+        server_name: "人数上限测试".into(),
+        max_group_members: 2,
+        ..Config::default()
+    };
+    let state = AppState::new(cfg, Verifier::AcceptAll).unwrap();
+    let handle = serve(state, 0).await.unwrap();
+
+    let a_fpr = fpr("11");
+    let b_fpr = fpr("22");
+    let c_fpr = fpr("33");
+
+    let mut a = TestClient::connect(handle.port).await;
+    a.register(&a_fpr).await;
+    let mut b = TestClient::connect(handle.port).await;
+    b.register(&b_fpr).await;
+    let mut c = TestClient::connect(handle.port).await;
+    c.register(&c_fpr).await;
+
+    a.send_json(json!({ "type": "group_create", "name": "二人群", "members": [b_fpr] })).await;
+    let g = a.expect_type("group_state").await;
+    let gid = g["group_id"].as_str().unwrap().to_string();
+    assert_eq!(g["members"].as_array().unwrap().len(), 2);
+
+    // 幂等重加已有成员不应触发 too_many_members
+    a.send_json(json!({ "type": "group_add", "group_id": gid, "fpr": b_fpr })).await;
+    let dup = a.expect_type("group_state").await;
+    assert_eq!(dup["members"].as_array().unwrap().len(), 2);
+
+    // 尝试添加第 3 人必须返回 too_many_members 且群成员保持 2 人
+    a.send_json(json!({ "type": "group_add", "group_id": gid, "fpr": c_fpr })).await;
+    let err = a.expect_type("error").await;
+    assert_eq!(err["code"], json!("too_many_members"));
+    assert_eq!(err["op"], json!("group_add"));
 }

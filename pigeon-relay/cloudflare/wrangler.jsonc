@@ -30,5 +30,8 @@
     // npx wrangler secret put RELAY_SECRET
     // 仅在确需无口令且无白名单的公开测试中继时才显式开启：
     // "ALLOW_PUBLIC_RELAY": "true"
+    // 可选：是否允许已认证成员浏览「同中继成员」目录
+    // 默认：配置了 RELAY_SECRET 或 ALLOWED_FPRS 的私人中继为 "true"；公开开放中继为 "false"
+    // "ALLOW_DIRECTORY": "true"
   }
 }

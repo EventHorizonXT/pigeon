@@ -1,19 +1,48 @@
-// 添加联系人：粘贴公钥 或 按指纹向服务器查找 → 解析展示指纹与安全码 → 确认
-import React, { useRef, useState } from "react";
+// 添加联系人：同中继成员（零信任核验一键添加）、按指纹查找 或 粘贴公钥 → 解析展示指纹与安全码 → 确认
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useStore } from "../lib/store";
 import * as pgp from "../lib/pgp";
 import { inspectKeyMaterial } from "../lib/km";
-import { safetyNumberV2, verifyBundleIntegrity } from "../lib/bundle";
+import { normalizeFpr, safetyNumberV2, verifyBundleIntegrity } from "../lib/bundle";
+import { normalizeRelayUrl, type RelayDirectoryMember } from "../lib/relay";
 import { fingerprintGroups, type Contact } from "../lib/types";
-import { Avatar, CopyButton, Field, Icon, Modal, inputCls, primaryBtnCls } from "./common";
+import { Avatar, CopyButton, Field, Icon, Modal, inputCls, primaryBtnCls, secondaryBtnCls } from "./common";
 import { pasteText } from "../lib/platform";
 import ServerModal from "./ServerModal";
 
 const MAX_PUBLIC_KEY_FILE_BYTES = 5 * 1024 * 1024;
+const DIRECTORY_PAGE_SIZE = 50;
+
+function canonicalScope(raw: string): string {
+  const t = raw.trim();
+  if (!t) return "";
+  try {
+    return normalizeRelayUrl(t, { allowInsecure: true });
+  } catch {
+    return t.replace(/\/+$/, "").toLowerCase();
+  }
+}
 
 export default function AddContactModal({ onClose, onAdded }: { onClose: () => void; onAdded: (c: Contact) => void }) {
-  const { addContactFromKey, addContactByFingerprint, identity, pqAnchor, relayStatus } = useStore();
-  const [mode, setMode] = useState<"paste" | "lookup">("paste");
+  const {
+    contacts = [],
+    addContactFromKey,
+    addContactByFingerprint,
+    addContactFromRelayDirectory,
+    listRelayDirectory,
+    identity,
+    pqAnchor,
+    relayStatus,
+    relayUrl = "",
+    relayConnGen = 0,
+  } = useStore();
+  const online = relayStatus === "online";
+  const scopeUrl = online ? canonicalScope(relayUrl) : "";
+  const relayScopeKey = online ? `${scopeUrl}#${relayConnGen}` : "";
+  const scopeKeyRef = useRef(relayScopeKey);
+  scopeKeyRef.current = relayScopeKey;
+
+  const [mode, setMode] = useState<"directory" | "lookup" | "paste">(() => (online ? "directory" : "paste"));
   const [armored, setArmored] = useState("");
   const [lookupFpr, setLookupFpr] = useState("");
   const [info, setInfo] = useState<{ fingerprint: string; name: string; email: string } | null>(null);
@@ -24,6 +53,151 @@ export default function AddContactModal({ onClose, onAdded }: { onClose: () => v
   const [showServer, setShowServer] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const readSeqRef = useRef(0);
+
+  // 同中继成员目录状态（严格绑定 canonicalRelayUrl#relayConnGen，切换中继立即清空并中止）
+  const [dirQuery, setDirQuery] = useState("");
+  const [loadedQuery, setLoadedQuery] = useState<string | null>(null);
+  const [dirMembers, setDirMembers] = useState<RelayDirectoryMember[]>([]);
+  const [dirNextOffset, setDirNextOffset] = useState(0);
+  const [dirTotal, setDirTotal] = useState(0);
+  const [dirHasMore, setDirHasMore] = useState(false);
+  const [dirEnabled, setDirEnabled] = useState<boolean | null>(null);
+  const [dirUnsupported, setDirUnsupported] = useState(false);
+  const [dirLoading, setDirLoading] = useState(false);
+  const [dirError, setDirError] = useState("");
+  const [addingFpr, setAddingFpr] = useState<string | null>(null);
+  const dirSeqRef = useRef(0);
+  const dirAbortRef = useRef<AbortController | null>(null);
+  const prevScopeRef = useRef(relayScopeKey);
+
+  const contactFprSet = useMemo(() => {
+    const s = new Set<string>();
+    for (const c of contacts) {
+      const n = normalizeFpr(c.fingerprint);
+      if (n) s.add(n);
+    }
+    return s;
+  }, [contacts]);
+
+  // 切换中继或连接代次时立刻作废在途请求并清空旧中继全部目录状态（P1-3）
+  useEffect(() => {
+    if (prevScopeRef.current === relayScopeKey) return;
+    prevScopeRef.current = relayScopeKey;
+    dirAbortRef.current?.abort();
+    dirSeqRef.current += 1;
+    setDirQuery("");
+    setLoadedQuery(null);
+    setDirMembers([]);
+    setDirNextOffset(0);
+    setDirTotal(0);
+    setDirHasMore(false);
+    setDirEnabled(null);
+    setDirUnsupported(false);
+    setDirLoading(false);
+    setDirError("");
+    setAddingFpr(null);
+  }, [relayScopeKey]);
+
+  const fetchDirectory = useCallback(
+    async (queryText: string, offset = 0, append = false, targetScopeKey = scopeKeyRef.current) => {
+      if (!online || !listRelayDirectory || !targetScopeKey || scopeKeyRef.current !== targetScopeKey) return;
+      const trimmed = queryText.trim();
+      const capturedUrl = scopeUrl;
+      const capturedGen = relayConnGen;
+      dirAbortRef.current?.abort();
+      const ctrl = new AbortController();
+      dirAbortRef.current = ctrl;
+      const seq = ++dirSeqRef.current;
+      setDirLoading(true);
+      setDirError("");
+      try {
+        const res = await listRelayDirectory({
+          query: trimmed || undefined,
+          limit: DIRECTORY_PAGE_SIZE,
+          offset,
+          signal: ctrl.signal,
+          ...(capturedUrl ? { expectedRelayUrl: capturedUrl, expectedConnGen: capturedGen } : {}),
+        });
+        if (seq !== dirSeqRef.current || scopeKeyRef.current !== targetScopeKey) return;
+        const rawStep = typeof res.rawCount === "number" ? res.rawCount : res.members.length;
+        setDirUnsupported(Boolean(res.unsupported));
+        setDirEnabled(res.unsupported ? false : res.enabled);
+        setDirTotal(res.total);
+        setDirHasMore(res.hasMore);
+        setLoadedQuery(trimmed);
+        setDirNextOffset(append ? offset + rawStep : rawStep);
+        setDirMembers((prev) =>
+          append
+            ? [...prev, ...res.members.filter((m) => !prev.some((p) => p.fingerprint === m.fingerprint))]
+            : res.members,
+        );
+      } catch (e) {
+        if (seq !== dirSeqRef.current || scopeKeyRef.current !== targetScopeKey || ctrl.signal.aborted) return;
+        setDirError(String(e).replace(/^Error:\s*/, ""));
+      } finally {
+        if (seq === dirSeqRef.current && scopeKeyRef.current === targetScopeKey) setDirLoading(false);
+      }
+    },
+    [listRelayDirectory, online, relayConnGen, scopeUrl],
+  );
+
+  function changeDirQuery(nextQuery: string) {
+    // P2-5: 输入变更立即中止旧请求并清空旧查询结果，防抖仅推迟新请求发送
+    dirAbortRef.current?.abort();
+    dirSeqRef.current += 1;
+    setDirQuery(nextQuery);
+    setLoadedQuery(null);
+    setDirMembers([]);
+    setDirNextOffset(0);
+    setDirTotal(0);
+    setDirHasMore(false);
+    setDirError("");
+    if (online && mode === "directory") {
+      setDirLoading(true);
+    }
+  }
+
+  useEffect(() => {
+    if (mode !== "directory" || !online || !relayScopeKey) {
+      dirAbortRef.current?.abort();
+      return;
+    }
+    const targetScope = relayScopeKey;
+    const timer = setTimeout(() => {
+      void fetchDirectory(dirQuery, 0, false, targetScope);
+    }, dirQuery.trim() ? 200 : 0);
+    return () => clearTimeout(timer);
+  }, [dirQuery, fetchDirectory, mode, online, relayScopeKey]);
+
+  useEffect(() => {
+    return () => {
+      dirAbortRef.current?.abort();
+    };
+  }, []);
+
+  async function addFromDirectory(member: RelayDirectoryMember) {
+    if (busy || addingFpr) return;
+    if (loadedQuery !== dirQuery.trim()) return;
+    const startScope = scopeKeyRef.current;
+    const capturedUrl = scopeUrl;
+    const capturedGen = relayConnGen;
+    setDirError("");
+    setAddingFpr(member.fingerprint);
+    try {
+      const adder = addContactFromRelayDirectory ?? addContactByFingerprint;
+      const contact = await adder(
+        member.fingerprint,
+        capturedUrl ? { expectedRelayUrl: capturedUrl, expectedConnGen: capturedGen } : undefined,
+      );
+      if (scopeKeyRef.current !== startScope) return;
+      onAdded(contact);
+    } catch (e) {
+      if (scopeKeyRef.current !== startScope) return;
+      setDirError(String(e).replace(/^Error:\s*/, ""));
+    } finally {
+      if (scopeKeyRef.current === startScope) setAddingFpr(null);
+    }
+  }
 
   async function parse(fromClipboard = false, overrideText?: string) {
     if (busy || !identity) return;
@@ -88,23 +262,28 @@ export default function AddContactModal({ onClose, onAdded }: { onClose: () => v
     }
   }
 
+  const anyBusy = busy || addingFpr !== null;
+
   return (
-    <Modal title="添加联系人" onClose={onClose} dismissible={!busy} width={520}>
+    <Modal title="添加联系人" onClose={onClose} dismissible={!anyBusy} width={540}>
       <div className="flex flex-col gap-4">
         <div className="tabs">
           {(
             [
-              ["paste", "粘贴公钥"],
+              ["directory", "同中继成员"],
               ["lookup", "按指纹查找"],
+              ["paste", "粘贴公钥"],
             ] as const
           ).map(([m, label]) => (
             <button
               key={m}
-              disabled={busy}
+              type="button"
+              disabled={anyBusy}
               aria-pressed={mode === m}
               onClick={() => {
                 setMode(m);
                 setError("");
+                setDirError("");
               }}
             >
               {label}
@@ -112,10 +291,140 @@ export default function AddContactModal({ onClose, onAdded }: { onClose: () => v
           ))}
         </div>
 
-        {mode === "lookup" ? (
+        {mode === "directory" ? (
+          <div className="flex flex-col gap-3">
+            {!online ? (
+              <div className="rounded-lg bg-peach px-3.5 py-3 text-[13px] leading-6 text-clay">
+                浏览同中继成员需要先连接私人中继。
+                <button type="button" className="quiet-action ml-1 underline" onClick={() => setShowServer(true)}>
+                  连接中继
+                </button>
+              </div>
+            ) : (
+              <>
+                <div className="flex items-center gap-2">
+                  <input
+                    className={inputCls + " flex-1"}
+                    aria-label="搜索同中继成员"
+                    value={dirQuery}
+                    onChange={(e) => changeDirQuery(e.target.value)}
+                    placeholder="搜索昵称或指纹…"
+                    disabled={anyBusy}
+                  />
+                  <button
+                    type="button"
+                    className={secondaryBtnCls + " shrink-0 px-3"}
+                    aria-label="刷新成员目录"
+                    title="刷新成员目录"
+                    disabled={dirLoading || anyBusy}
+                    onClick={() => void fetchDirectory(dirQuery, 0, false)}
+                  >
+                    <Icon name="refresh" size={15} />
+                  </button>
+                </div>
+
+                {dirError && (
+                  <div className="error flex items-center justify-between gap-2" role="alert">
+                    <span>{dirError}</span>
+                    <button
+                      type="button"
+                      className="quiet-action shrink-0 underline"
+                      onClick={() => void fetchDirectory(dirQuery, 0, false)}
+                    >
+                      重试
+                    </button>
+                  </div>
+                )}
+
+                {dirUnsupported ? (
+                  <p className="rounded-lg bg-linen px-3.5 py-4 text-center text-[13px] leading-6 text-body ring-1 ring-line">
+                    当前私人中继版本不支持成员目录，请升级服务端，或改用「按指纹查找」。
+                  </p>
+                ) : dirEnabled === false ? (
+                  <p className="rounded-lg bg-linen px-3.5 py-4 text-center text-[13px] leading-6 text-body ring-1 ring-line">
+                    此中继已关闭成员目录（<code>ALLOW_DIRECTORY=false</code>）。你仍可通过对方分享的完整指纹在「按指纹查找」中添加。
+                  </p>
+                ) : loadedQuery !== dirQuery.trim() || (dirLoading && dirMembers.length === 0) ? (
+                  <p className="rounded-lg bg-linen px-3.5 py-5 text-center text-[13px] text-muted">
+                    正在获取同中继成员…
+                  </p>
+                ) : dirMembers.length === 0 ? (
+                  <p className="rounded-lg bg-linen px-3.5 py-5 text-center text-[13px] text-muted">
+                    {dirQuery.trim() ? "没有匹配的同中继成员" : "当前没有其他可发现成员"}
+                  </p>
+                ) : (
+                  <div className="flex max-h-64 flex-col divide-y divide-line overflow-y-auto rounded-lg ring-1 ring-line">
+                    {dirMembers.map((m) => {
+                      const alreadyAdded = contactFprSet.has(normalizeFpr(m.fingerprint));
+                      const isAdding = addingFpr === m.fingerprint;
+                      return (
+                        <div key={m.fingerprint} className="flex items-center gap-3 px-3 py-2.5">
+                          <Avatar name={m.displayName || "?"} size={36} />
+                          <div className="min-w-0 flex-1">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span className="truncate text-[13px] font-medium text-ink">{m.displayName}</span>
+                              <span className="inline-flex items-center gap-1 text-[11px] text-muted">
+                                <span
+                                  className="dot"
+                                  data-status={m.online ? "online" : "disconnected"}
+                                  aria-hidden="true"
+                                />
+                                {m.online ? "在线" : "离线"}
+                              </span>
+                              {m.hasBundle && (
+                                <span className="rounded bg-sage px-1.5 py-0.5 text-[10px] font-medium text-safe">
+                                  含密钥束
+                                </span>
+                              )}
+                            </div>
+                            <div className="truncate font-mono text-[11px] text-muted">
+                              {m.fingerprint.slice(0, 8)}…{m.fingerprint.slice(-8)}
+                            </div>
+                          </div>
+                          {alreadyAdded ? (
+                            <span className="shrink-0 rounded-full bg-linen px-2.5 py-1 text-[12px] text-muted ring-1 ring-line">
+                              已添加
+                            </span>
+                          ) : (
+                            <button
+                              type="button"
+                              className={primaryBtnCls + " shrink-0 px-3 py-1.5 text-[12px]"}
+                              disabled={anyBusy}
+                              onClick={() => void addFromDirectory(m)}
+                            >
+                              {isAdding ? "验证中…" : "添加"}
+                            </button>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+
+                {dirHasMore && loadedQuery === dirQuery.trim() && !dirUnsupported && dirEnabled !== false && (
+                  <div className="flex items-center justify-between gap-2 text-[12px] text-muted">
+                    <span>已显示 {dirMembers.length} / {dirTotal} 位成员</span>
+                    <button
+                      type="button"
+                      className="quiet-action text-clay"
+                      disabled={dirLoading || anyBusy}
+                      onClick={() => void fetchDirectory(dirQuery, dirNextOffset, true)}
+                    >
+                      {dirLoading ? "加载中…" : "加载更多"}
+                    </button>
+                  </div>
+                )}
+
+                <p className="hint">
+                  点击「添加」后会在本机重新拉取公钥材料并派生核验 OpenPGP 指纹（忽略服务端昵称）；若对方附带 BundleV2 密钥束，将额外校验双自签名与 PGP 绑定签名。
+                </p>
+              </>
+            )}
+          </div>
+        ) : mode === "lookup" ? (
           <form className="flex flex-col gap-4" onSubmit={(event) => {
             event.preventDefault();
-            if (!busy && relayStatus === "online" && lookupFpr.trim()) void lookup();
+            if (!busy && online && lookupFpr.trim()) void lookup();
           }}>
             <Field label="对方指纹" hint="40 或 64 位十六进制；对方需已在该服务器注册">
               <input
@@ -123,17 +432,17 @@ export default function AddContactModal({ onClose, onAdded }: { onClose: () => v
                 value={lookupFpr}
                 onChange={(e) => { setLookupFpr(e.target.value); setError(""); }}
                 placeholder="例如 9d870c63ecec…"
-                disabled={busy || relayStatus !== "online"}
+                disabled={busy || !online}
               />
             </Field>
-            {relayStatus !== "online" && (
+            {!online && (
               <p className="rounded-lg bg-peach px-3 py-2 text-[13px] text-clay">
-                按指纹查找需要先连接经典中继。
+                按指纹查找需要先连接私人中继。
                 <button type="button" className="quiet-action underline" onClick={() => setShowServer(true)}>连接中继</button>
               </p>
             )}
             {error && <p className="error" role="alert">{error}</p>}
-            <button type="submit" className={primaryBtnCls} disabled={busy || relayStatus !== "online" || !lookupFpr.trim()}>
+            <button type="submit" className={primaryBtnCls} disabled={busy || !online || !lookupFpr.trim()}>
               {busy ? "查找中…" : "查找并添加"}
             </button>
           </form>
