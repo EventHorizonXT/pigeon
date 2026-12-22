@@ -1,5 +1,5 @@
 // 私人中继中心：Tab 1 连接私人中继（Workers / Rust），Tab 2 1 分钟部署 Cloudflare Workers 中继（推荐默认）
-import React, { useId, useRef, useState } from "react";
+import React, { useEffect, useId, useRef, useState } from "react";
 import { openExternalUrl } from "../lib/platform";
 import { useStore } from "../lib/store";
 import { normalizeRelayUrl, type RelayHealthInfo } from "../lib/relay";
@@ -13,6 +13,19 @@ import {
   sanitizeRelayWorkerName,
 } from "../lib/roomInvite";
 import { CopyButton, Field, Icon, Modal, inputCls, primaryBtnCls, secondaryBtnCls } from "./common";
+
+function canonicalRelayScope(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return "";
+  try {
+    if (/^pigeon:\/\/relay\b/i.test(trimmed)) {
+      return normalizeRelayUrl(parseRelayInvite(trimmed).url, { allowInsecure: true });
+    }
+    return normalizeRelayUrl(trimmed, { allowInsecure: true });
+  } catch {
+    return trimmed.replace(/\/+$/, "").toLowerCase();
+  }
+}
 
 export default function ServerModal({ onClose }: { onClose: () => void }) {
   const {
@@ -34,14 +47,30 @@ export default function ServerModal({ onClose }: { onClose: () => void }) {
 
   const [tab, setTab] = useState<"connect" | "deploy">("connect");
 
-  // Tab 1: 连接草稿
+  // Tab 1: 连接草稿（口令草稿严格绑定当前规范化端点，切换地址或取消连接立即清空）
   const [url, setUrl] = useState(relayUrl);
-  const [secret, setSecret] = useState(relaySecret);
+  const [secretScopeUrl, setSecretScopeUrl] = useState(() => canonicalRelayScope(relayUrl));
+  const [secret, setSecret] = useState(() => (relayUrl ? relaySecret : ""));
+  const prevRelayUrlRef = useRef(relayUrl);
   const [inviteName, setInviteName] = useState("");
   const [showSecret, setShowSecret] = useState(false);
   const [busy, setBusy] = useState<"probe" | "connect" | null>(null);
   const [preview, setPreview] = useState<RelayHealthInfo | null>(null);
   const [localError, setLocalError] = useState("");
+
+  useEffect(() => {
+    const prev = prevRelayUrlRef.current;
+    prevRelayUrlRef.current = relayUrl;
+    if (prev && !relayUrl) {
+      const prevScope = canonicalRelayScope(prev);
+      if (!secretScopeUrl || secretScopeUrl === prevScope) {
+        setSecret("");
+        setSecretScopeUrl("");
+        setInviteName("");
+        setPreview(null);
+      }
+    }
+  }, [relayUrl, secretScopeUrl]);
 
   // Tab 2: Workers 一键部署草稿
   const [relayName, setRelayName] = useState("密鸽私人中继");
@@ -93,6 +122,7 @@ export default function ServerModal({ onClose }: { onClose: () => void }) {
         const invite = parseRelayInvite(value);
         setUrl(invite.url);
         setSecret(invite.secret);
+        setSecretScopeUrl(canonicalRelayScope(invite.url));
         setInviteName(invite.name);
         return;
       } catch (e) {
@@ -101,7 +131,21 @@ export default function ServerModal({ onClose }: { onClose: () => void }) {
     } else {
       setInviteName("");
     }
+    const nextScope = canonicalRelayScope(value);
+    if (nextScope !== secretScopeUrl) {
+      setSecret("");
+      setSecretScopeUrl(nextScope);
+    }
     setUrl(value);
+  }
+
+  function handleDisconnectOrCancel() {
+    disconnectRelay();
+    setSecret("");
+    setSecretScopeUrl("");
+    setInviteName("");
+    setPreview(null);
+    setLocalError("");
   }
 
   async function doProbe() {
@@ -110,7 +154,16 @@ export default function ServerModal({ onClose }: { onClose: () => void }) {
     setLocalError("");
     setPreview(null);
     try {
-      const normalized = parseRelayInvite(url).url;
+      const parsedInvite = /^pigeon:\/\/relay\?/i.test(url.trim()) ? parseRelayInvite(url) : null;
+      const normalized = parsedInvite ? parsedInvite.url : parseRelayInvite(url).url;
+      const nextScope = canonicalRelayScope(normalized);
+      if (parsedInvite) {
+        setSecret(parsedInvite.secret);
+        setSecretScopeUrl(nextScope);
+      } else if (nextScope !== secretScopeUrl) {
+        setSecret("");
+        setSecretScopeUrl(nextScope);
+      }
       setUrl(normalized);
       const info = await probeRelay(normalized);
       setPreview(info);
@@ -135,9 +188,15 @@ export default function ServerModal({ onClose }: { onClose: () => void }) {
       const parsed = /^pigeon:\/\/relay\?/i.test(trimmed) ? parseRelayInvite(trimmed) : null;
       const targetRaw = parsed ? parsed.url : trimmed;
       const normalized = normalizeRelayUrl(targetRaw);
-      const effectiveSecret = parsed && parsed.secret ? parsed.secret : secret.trim();
+      const nextScope = canonicalRelayScope(normalized);
+      const effectiveSecret = parsed
+        ? parsed.secret
+        : secretScopeUrl === nextScope
+          ? secret.trim()
+          : "";
       setUrl(normalized);
-      if (parsed && parsed.secret) setSecret(parsed.secret);
+      setSecret(effectiveSecret);
+      setSecretScopeUrl(nextScope);
       connectRelay(normalized, effectiveSecret);
     } catch (e) {
       const msg = String(e).replace(/^Error:\s*/, "");
@@ -275,6 +334,7 @@ export default function ServerModal({ onClose }: { onClose: () => void }) {
                 value={secret}
                 onChange={(e) => {
                   setSecret(e.target.value);
+                  setSecretScopeUrl(canonicalRelayScope(url));
                   setLocalError("");
                 }}
                 placeholder="留空表示免口令接入"
@@ -309,7 +369,7 @@ export default function ServerModal({ onClose }: { onClose: () => void }) {
             <button
               type="button"
               className={secondaryBtnCls + " justify-center text-danger hover:bg-blush"}
-              onClick={disconnectRelay}
+              onClick={handleDisconnectOrCancel}
             >
               {online ? "断开连接" : "取消连接"}
             </button>

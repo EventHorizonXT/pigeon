@@ -247,6 +247,10 @@ export interface RoomEndpoint {
   approvalStatus?: "pending" | "rejected" | "expired" | null;
   /** 管理员拒绝理由（如有） */
   approvalReason?: string | null;
+  /** 单调递增修订号：每次编辑/重申请/撤回/审批变更递增，防止旧状态轮询覆盖新节点 */
+  revision?: number;
+  /** 本机是否曾作为已批准成员成功加入该房间（冷启动遇到 unknown_member 时拒绝静默重新申请） */
+  wasApproved?: boolean;
   createdAt: number;
 }
 

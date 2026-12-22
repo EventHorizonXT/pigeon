@@ -34,8 +34,8 @@ use crate::pq::{
     aead_decrypt, aead_encrypt, dsa_keygen, dsa_sign, dsa_verify, ed25519_keygen,
     ed25519_keygen_from_seed, ed25519_sign, ed25519_verify, kem_decapsulate, kem_encapsulate,
     kem_keygen, random_array, sha256, sha3_256, x25519_keygen, x25519_keygen_from_seed,
-    AEAD_NONCE_LEN, AEAD_TAG_LEN, ED25519_KEY_LEN, MLDSA65_PK_LEN, MLDSA65_SK_LEN,
-    MLKEM768_PK_LEN, MLKEM768_SK_LEN, X25519_KEY_LEN,
+    AEAD_NONCE_LEN, AEAD_TAG_LEN, ED25519_KEY_LEN, ED25519_SIG_LEN, MLDSA65_PK_LEN,
+    MLDSA65_SIG_LEN, MLDSA65_SK_LEN, MLKEM768_PK_LEN, MLKEM768_SK_LEN, X25519_KEY_LEN,
 };
 use crate::CoreError;
 
@@ -627,6 +627,108 @@ pub fn dual_verify(ed_pk: &[u8], pq_pk: &[u8], message: &[u8], sigs: &SigPair) -
 
 // ---------- BundleV2 ----------
 
+mod opt_vec_no_null {
+    use serde::{de::DeserializeOwned, Deserialize, Deserializer, Serialize, Serializer};
+
+    pub fn serialize<T: Serialize, S: Serializer>(
+        val: &Option<Vec<T>>,
+        s: S,
+    ) -> Result<S::Ok, S::Error> {
+        match val {
+            Some(items) => items.serialize(s),
+            None => s.serialize_none(),
+        }
+    }
+
+    pub fn deserialize<'de, T: DeserializeOwned, D: Deserializer<'de>>(
+        d: D,
+    ) -> Result<Option<Vec<T>>, D::Error> {
+        let raw = serde_json::Value::deserialize(d)?;
+        match raw {
+            serde_json::Value::Array(items) => {
+                let mut out = Vec::with_capacity(items.len());
+                for item in items {
+                    out.push(serde_json::from_value(item).map_err(serde::de::Error::custom)?);
+                }
+                Ok(Some(out))
+            }
+            _ => Err(serde::de::Error::custom("optional collection must be an array, not null")),
+        }
+    }
+}
+
+fn validate_dual_sig_pair_value(val: &serde_json::Value) -> bool {
+    let Some(obj) = val.as_object() else {
+        return false;
+    };
+    let (Some(ed_b64), Some(pq_b64)) = (
+        obj.get("ed").and_then(|v| v.as_str()),
+        obj.get("pq").and_then(|v| v.as_str()),
+    ) else {
+        return false;
+    };
+    matches!(decode_strict_b64(ed_b64, "sigs.ed"), Ok(b) if b.len() == ED25519_SIG_LEN)
+        && matches!(decode_strict_b64(pq_b64, "sigs.pq"), Ok(b) if b.len() == MLDSA65_SIG_LEN)
+}
+
+fn validate_optional_certs_value(val: &serde_json::Value) -> bool {
+    let Some(items) = val.as_array() else {
+        return false;
+    };
+    for c in items {
+        let Some(obj) = c.as_object() else {
+            return false;
+        };
+        if obj.get("v").and_then(json_exact_u32).is_none()
+            || obj.get("org").and_then(|v| v.as_str()).is_none()
+            || obj.get("subject").and_then(|v| v.as_str()).is_none()
+            || obj.get("subjectPq").and_then(|v| v.as_str()).is_none()
+            || !matches!(
+                obj.get("role").and_then(|v| v.as_str()),
+                Some("root" | "admin" | "member")
+            )
+            || obj.get("notBefore").and_then(json_exact_i64).is_none()
+            || obj.get("notAfter").and_then(json_exact_i64).is_none()
+            || obj.get("issuer").and_then(|v| v.as_str()).is_none()
+        {
+            return false;
+        }
+        let Some(sigs) = obj.get("sigs") else {
+            return false;
+        };
+        if !validate_dual_sig_pair_value(sigs) {
+            return false;
+        }
+    }
+    true
+}
+
+fn validate_optional_revocations_value(val: &serde_json::Value) -> bool {
+    let Some(items) = val.as_array() else {
+        return false;
+    };
+    for r in items {
+        let Some(obj) = r.as_object() else {
+            return false;
+        };
+        if obj.get("v").and_then(json_exact_u32).is_none()
+            || obj.get("subject").and_then(|v| v.as_str()).is_none()
+            || obj.get("by").and_then(|v| v.as_str()).is_none()
+            || obj.get("at").and_then(json_exact_i64).is_none()
+            || obj.get("reason").and_then(|v| v.as_str()).is_none()
+        {
+            return false;
+        }
+        let Some(sigs) = obj.get("sigs") else {
+            return false;
+        };
+        if !validate_dual_sig_pair_value(sigs) {
+            return false;
+        }
+    }
+    true
+}
+
 /// Public key bundle v2 matching `BundleV2` in `src/lib/bundle.ts`.
 ///
 /// Preserves explicit `null` vs omitted `kemPrevPk`/`xPrevPk` and any extra JSON fields
@@ -666,9 +768,17 @@ pub struct BundleV2 {
     pub pq_fpr: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pq_anchor: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "opt_vec_no_null"
+    )]
     pub certs: Option<Vec<Cert>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "opt_vec_no_null"
+    )]
     pub revocations: Option<Vec<Revocation>>,
     pub sigs: SigPair,
     #[serde(flatten)]
@@ -805,6 +915,19 @@ pub fn verify_bundle_self_sig_value(val: &serde_json::Value) -> bool {
             _ => return false,
         }
     }
+    if let Some(certs_val) = obj.get("certs") {
+        if !validate_optional_certs_value(certs_val) {
+            return false;
+        }
+    }
+    if let Some(revs_val) = obj.get("revocations") {
+        if !validate_optional_revocations_value(revs_val) {
+            return false;
+        }
+    }
+    if !validate_dual_sig_pair_value(obj.get("sigs").unwrap()) {
+        return false;
+    }
     if pq_fingerprint(ed_pk, mldsa_pk, kem_pk, x_pk) != pq_fpr {
         return false;
     }
@@ -821,6 +944,19 @@ pub fn verify_bundle_self_sig_value(val: &serde_json::Value) -> bool {
     let Ok(mldsa_pk_bytes) = decode_strict_b64(mldsa_pk, "bundle.mldsaPk") else {
         return false;
     };
+    let Ok(kem_pk_bytes) = decode_strict_b64(kem_pk, "bundle.kemPk") else {
+        return false;
+    };
+    let Ok(x_pk_bytes) = decode_strict_b64(x_pk, "bundle.xPk") else {
+        return false;
+    };
+    if ed_pk_bytes.len() != ED25519_KEY_LEN
+        || mldsa_pk_bytes.len() != MLDSA65_PK_LEN
+        || kem_pk_bytes.len() != MLKEM768_PK_LEN
+        || x_pk_bytes.len() != X25519_KEY_LEN
+    {
+        return false;
+    }
     let mut base = val.clone();
     if let Some(m) = base.as_object_mut() {
         m.remove("sigs");
@@ -2081,5 +2217,129 @@ mod tests {
         let dbg_out = format!("{ok_out:?}");
         assert!(!dbg_out.contains(&kr.ed_sk));
         assert!(dbg_out.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn bundle_v2_optional_collections_and_entry_sigs_strict_parity() {
+        let now = 1_734_400_000_000i64;
+        let issuer_kr = create_keyring(now).unwrap();
+        let issuer_keys = keyring_sign_keys(&issuer_kr).unwrap();
+        let issuer_fpr = "a".repeat(40);
+        let subj_fpr = "b".repeat(40);
+        let valid_cert = issue_cert(
+            &SignContext { keys: &issuer_keys, issuer_fpr: &issuer_fpr },
+            &IssueCertOptions {
+                org: "Org",
+                subject: &subj_fpr,
+                subject_pq: &keyring_identity_anchor(&issuer_kr),
+                role: CertRole::Member,
+                days: Some(30),
+            },
+            now,
+        )
+        .unwrap();
+        let valid_rev = issue_revocation(
+            &SignContext { keys: &issuer_keys, issuer_fpr: &issuer_fpr },
+            &subj_fpr,
+            "rotated",
+            now + 1000,
+        )
+        .unwrap();
+        let pgp_pub = "-----BEGIN PGP PUBLIC KEY BLOCK-----\nabc\n-----END PGP PUBLIC KEY BLOCK-----";
+
+        // Valid issued cert & revocation pass structural inspection
+        let ok_bundle = build_bundle(&BundleSource {
+            pgp_public: pgp_pub,
+            pgp_fpr: Some(&issuer_fpr),
+            pgp_sig: None,
+            gen: Some(1),
+            keyring: &issuer_kr,
+            certs: vec![valid_cert.clone()],
+            revocations: vec![valid_rev.clone()],
+        })
+        .unwrap();
+        let ok_json = serde_json::to_string(&ok_bundle).unwrap();
+        assert!(matches!(
+            inspect_key_material_structural(Some(&ok_json)),
+            KeyMaterialInspection::BundleV2(_)
+        ));
+
+        // Explicit null optional collections rejected by both structural inspection and serde Deserialize
+        let make_raw_with_override = |field: &str, val: serde_json::Value| -> String {
+            let mut b = ok_bundle.clone();
+            b.certs = None;
+            b.revocations = None;
+            let mut v = serde_json::to_value(&b).unwrap();
+            let obj = v.as_object_mut().unwrap();
+            obj.insert(field.to_string(), val);
+            obj.remove("sigs");
+            let canonical = canonical_json_value(&v).unwrap();
+            let sigs = dual_sign(&issuer_keys, canonical.as_bytes()).unwrap();
+            v.as_object_mut()
+                .unwrap()
+                .insert("sigs".to_string(), serde_json::to_value(&sigs).unwrap());
+            serde_json::to_string(&v).unwrap()
+        };
+
+        let null_certs = make_raw_with_override("certs", serde_json::Value::Null);
+        assert!(matches!(
+            inspect_key_material_structural(Some(&null_certs)),
+            KeyMaterialInspection::Invalid { .. }
+        ));
+        assert!(serde_json::from_str::<BundleV2>(&null_certs).is_err());
+
+        let null_revs = make_raw_with_override("revocations", serde_json::Value::Null);
+        assert!(matches!(
+            inspect_key_material_structural(Some(&null_revs)),
+            KeyMaterialInspection::Invalid { .. }
+        ));
+        assert!(serde_json::from_str::<BundleV2>(&null_revs).is_err());
+
+        // Object-valued optional collections rejected
+        let obj_certs = make_raw_with_override("certs", serde_json::json!({ "bad": true }));
+        assert!(matches!(
+            inspect_key_material_structural(Some(&obj_certs)),
+            KeyMaterialInspection::Invalid { .. }
+        ));
+        let obj_revs = make_raw_with_override("revocations", serde_json::json!({ "bad": true }));
+        assert!(matches!(
+            inspect_key_material_structural(Some(&obj_revs)),
+            KeyMaterialInspection::Invalid { .. }
+        ));
+
+        // Short optional entry signatures (63B ed / 3308B pq) rejected
+        let mut short_ed_cert = valid_cert.clone();
+        short_ed_cert.sigs.ed = STANDARD.encode(vec![1u8; ED25519_SIG_LEN - 1]);
+        let bad_ed = make_raw_with_override("certs", serde_json::json!([short_ed_cert]));
+        assert!(matches!(
+            inspect_key_material_structural(Some(&bad_ed)),
+            KeyMaterialInspection::Invalid { .. }
+        ));
+
+        let mut short_pq_rev = valid_rev.clone();
+        short_pq_rev.sigs.pq = STANDARD.encode(vec![2u8; MLDSA65_SIG_LEN - 1]);
+        let bad_pq = make_raw_with_override("revocations", serde_json::json!([short_pq_rev]));
+        assert!(matches!(
+            inspect_key_material_structural(Some(&bad_pq)),
+            KeyMaterialInspection::Invalid { .. }
+        ));
+
+        // Absent optional collections remain valid
+        let mut omitted = serde_json::to_value(&ok_bundle).unwrap();
+        let om = omitted.as_object_mut().unwrap();
+        om.remove("certs");
+        om.remove("revocations");
+        om.remove("sigs");
+        let om_canon = canonical_json_value(&omitted).unwrap();
+        let om_sigs = dual_sign(&issuer_keys, om_canon.as_bytes()).unwrap();
+        omitted
+            .as_object_mut()
+            .unwrap()
+            .insert("sigs".to_string(), serde_json::to_value(&om_sigs).unwrap());
+        let omitted_json = serde_json::to_string(&omitted).unwrap();
+        assert!(matches!(
+            inspect_key_material_structural(Some(&omitted_json)),
+            KeyMaterialInspection::BundleV2(_)
+        ));
     }
 }

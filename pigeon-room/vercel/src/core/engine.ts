@@ -37,6 +37,7 @@ import {
   type LeaveResult,
   type LiveDeliveryAdapter,
   type MemberRole,
+  type ModerationPolicy,
   type PendingJoinResponse,
   type PendingJoinSummary,
   type RoomConfig,
@@ -100,9 +101,20 @@ export class RoomEngine {
     return Boolean(this.config.adminFprs?.has(fpr));
   }
 
+  private moderationPolicy(): ModerationPolicy {
+    return {
+      mode: this.config.mode,
+      fixedOwners: this.config.adminFprs && this.config.adminFprs.size > 0 ? [...this.config.adminFprs] : null,
+      allowedFprs: this.config.allowedFprs ? [...this.config.allowedFprs] : null,
+    };
+  }
+
   private effectiveRole(member: StoredMember): MemberRole {
     if (this.config.mode !== "group") return "member";
-    if (this.isEnvOwner(member.fingerprint)) return "owner";
+    if (this.config.adminFprs && this.config.adminFprs.size > 0) {
+      if (this.isEnvOwner(member.fingerprint)) return "owner";
+      return member.role === "admin" ? "admin" : "member";
+    }
     return member.role ?? "member";
   }
 
@@ -110,20 +122,13 @@ export class RoomEngine {
     return role === "owner" || role === "admin";
   }
 
-  private async ensureLegacyGroupOwner(members: StoredMember[]): Promise<StoredMember[]> {
-    if (this.config.mode !== "group" || this.config.adminFprs || members.length === 0) {
-      return members;
-    }
-    if (members.some((m) => m.role === "owner")) {
-      return members;
-    }
-    // 兼容从旧版升级的群聊：若尚无任何 owner，自动提升最早加入的成员避免群聊无管理员可用
-    const earliest = [...members].sort((a, b) => a.joinedAt - b.joinedAt)[0];
-    const upd = await this.store.memberSetRole(earliest.fingerprint, "owner");
-    if (upd.status === "updated" && upd.member) {
-      return members.map((m) => (m.fingerprint === earliest.fingerprint ? upd.member! : m));
-    }
-    return members;
+  async reconcileOwnersOnStart(): Promise<StoredMember[]> {
+    return this.store.reconcileOwners(this.moderationPolicy());
+  }
+
+  private async ensureReconciledOwners(): Promise<StoredMember[]> {
+    await this.listAllowedMembers();
+    return this.store.reconcileOwners(this.moderationPolicy());
   }
 
   private async requireAdmin(actorFpr: string): Promise<{ member: StoredMember; role: MemberRole }> {
@@ -131,7 +136,7 @@ export class RoomEngine {
     if (this.config.mode !== "group") {
       throw new RoomError("forbidden", "仅群聊模式支持管理员操作", 403);
     }
-    const members = await this.ensureLegacyGroupOwner(await this.listAllowedMembers());
+    const members = await this.ensureReconciledOwners();
     const member = members.find((m) => m.fingerprint === actorFpr);
     if (!member) {
       throw new RoomError("not_member", "你不是该房间成员", 403);
@@ -158,7 +163,7 @@ export class RoomEngine {
 
   async listAdminFprs(): Promise<Set<string>> {
     if (this.config.mode !== "group") return new Set();
-    const members = await this.ensureLegacyGroupOwner(await this.listAllowedMembers());
+    const members = await this.ensureReconciledOwners();
     const admins = new Set<string>();
     for (const m of members) {
       if (this.isAdminRole(this.effectiveRole(m))) {
@@ -210,22 +215,23 @@ export class RoomEngine {
     }
   }
 
-  /** 清理已被移出 ALLOWED_FPRS 白名单的存量成员（连同会话、心跳、待收队列与实时 WS） */
+  /** 清理已被移出 ALLOWED_FPRS 白名单的存量成员（连同会话、心跳、待收队列与实时 WS）；删除后重读最新成员表避免重复晋升 */
   private async listAllowedMembers(): Promise<StoredMember[]> {
     const all = await this.store.memberList();
     if (!this.config.allowedFprs) return all;
-    const allowed: StoredMember[] = [];
+    let pruned = false;
+    const fixedOwners = this.config.adminFprs && this.config.adminFprs.size > 0 ? [...this.config.adminFprs] : null;
     for (const m of all) {
-      if (this.isAllowed(m.fingerprint)) {
-        allowed.push(m);
-      } else {
+      if (!this.isAllowed(m.fingerprint)) {
+        pruned = true;
         await this.store.memberDelete(m.fingerprint, {
-          promoteSuccessor: this.config.mode === "group" && !this.config.adminFprs,
+          promoteSuccessor: this.config.mode === "group" && fixedOwners === null,
+          fixedOwners,
         });
         this.live?.disconnectMember?.(m.fingerprint, "not_allowed");
       }
     }
-    return allowed;
+    return pruned ? this.store.memberList() : all;
   }
 
   private async collectOnline(now: number, allowedFprSet: Set<string>): Promise<string[]> {
@@ -244,7 +250,7 @@ export class RoomEngine {
   }
 
   async buildSnapshot(now = this.now()): Promise<{ room: RoomSnapshot; online: string[]; pendingJoinCount?: number }> {
-    const members = await this.ensureLegacyGroupOwner(await this.listAllowedMembers());
+    const members = await this.ensureReconciledOwners();
     const allowedSet = new Set(members.map((m) => m.fingerprint));
     const onlineList = await this.collectOnline(now, allowedSet);
     const onlineSet = new Set(onlineList);
@@ -892,13 +898,28 @@ export class RoomEngine {
     };
   }
 
-  /** 申请人主动撤回待审批申请 */
+  /** 申请人主动撤回待审批申请（原子匹配待审批记录与令牌，保留已批准/已拒绝终态） */
   async cancelJoin(pendingToken: string): Promise<JoinCancelResult> {
+    if (!pendingToken || typeof pendingToken !== "string") {
+      throw new RoomError("bad_token", "缺少待审批令牌", 401);
+    }
     const now = this.now();
-    const fpr = await this.authenticatePendingToken(pendingToken, now);
-    await this.store.pendingCancel(fpr);
+    const tokenHash = await sha256Hex(pendingToken.trim());
+    const res = await this.store.pendingCancelAtomic({ tokenHash, now });
+    if (res.status === "already_approved") {
+      throw new RoomError("already_approved", "入群申请已获批准，你已成为群成员；如需退出请使用退出房间", 409);
+    }
+    if (res.status === "already_rejected") {
+      throw new RoomError("already_rejected", "入群申请已被管理员拒绝，无法撤回", 409);
+    }
+    if (res.status !== "cancelled") {
+      if (res.status === "bad_token") {
+        throw new RoomError("bad_token", "待审批令牌无效或已过期", 401);
+      }
+      throw new RoomError("pending_not_found", "未找到该待审批申请或已过期", 404);
+    }
     await this.broadcastPendingCount(now);
-    return { cancelled: true, fingerprint: fpr };
+    return { cancelled: true, fingerprint: res.fingerprint };
   }
 
   /** 管理员/群主拉取待审批列表（独立接口，绝不内联到 sync 字节预算） */
@@ -919,34 +940,68 @@ export class RoomEngine {
     return { pending, total: pending.length };
   }
 
-  /** 管理员/群主审批通过入群申请 */
-  async approveJoin(actorFpr: string, targetFprRaw: string): Promise<AdminApproveResult> {
+  private requireExpectedRequestedAt(opts?: { expectedRequestedAt?: number }): number {
+    const rev = opts?.expectedRequestedAt;
+    if (typeof rev !== "number" || !Number.isSafeInteger(rev) || rev <= 0) {
+      throw new RoomError("pending_conflict", "缺少有效的申请版本（expected_requested_at），请刷新待审批列表后重试", 409);
+    }
+    return rev;
+  }
+
+  /** 管理员/群主审批通过入群申请（在存储事务/Lua 内原子重验调用方权限与申请版本） */
+  async approveJoin(
+    actorFpr: string,
+    targetFprRaw: string,
+    opts?: { expectedRequestedAt?: number },
+  ): Promise<AdminApproveResult> {
     const now = this.now();
     await this.requireAdmin(actorFpr);
     const targetFpr = normalizeFpr(targetFprRaw ?? "");
     if (!isValidFpr(targetFpr)) {
       throw new RoomError("bad_fpr", "目标指纹格式错误", 400);
     }
+    const expectedRequestedAt = this.requireExpectedRequestedAt(opts);
+    const policy = this.moderationPolicy();
     if (!this.isAllowed(targetFpr)) {
-      await this.store.pendingRejectAtomic({
+      const rej = await this.store.pendingRejectAtomic({
+        actorFpr,
+        policy,
         targetFpr,
+        expectedRequestedAt,
         reason: "指纹不在白名单内",
         now,
         decisionExpiresAt: now + PENDING_DECISION_TTL_MS,
       });
-      await this.broadcastPendingCount(now);
-      this.live?.notifyJoinDecision?.(targetFpr, "rejected", "指纹不在白名单内");
+      if (rej.status === "not_member") throw new RoomError("not_member", "你不是该房间成员", 403);
+      if (rej.status === "forbidden") throw new RoomError("forbidden", "仅群主或管理员可执行此操作", 403);
+      if (rej.status === "conflict") throw new RoomError("pending_conflict", "申请记录已更新，请刷新后重试", 409);
+      if (rej.status === "rejected") {
+        await this.broadcastPendingCount(now);
+        this.live?.notifyJoinDecision?.(targetFpr, "rejected", "指纹不在白名单内");
+      }
       throw new RoomError("not_allowed", "该指纹不在房间白名单内", 403);
     }
 
     const res = await this.store.pendingApproveAtomic({
+      actorFpr,
+      policy,
       targetFpr,
+      expectedRequestedAt,
       maxMembers: this.config.maxMembers,
       now,
       decisionExpiresAt: now + PENDING_DECISION_TTL_MS,
     });
+    if (res.status === "not_member") {
+      throw new RoomError("not_member", "你不是该房间成员", 403);
+    }
+    if (res.status === "forbidden") {
+      throw new RoomError("forbidden", "仅群主或管理员可执行此操作", 403);
+    }
     if (res.status === "not_found") {
       throw new RoomError("pending_not_found", "未找到该待审批申请或已过期", 404);
+    }
+    if (res.status === "conflict") {
+      throw new RoomError("pending_conflict", "申请记录已更新，请刷新后重试", 409);
     }
     if (res.status === "room_full") {
       throw new RoomError("room_full", "群聊成员数量已达上限", 409);
@@ -965,65 +1020,83 @@ export class RoomEngine {
     };
   }
 
-  /** 管理员/群主拒绝入群申请 */
-  async rejectJoin(actorFpr: string, targetFprRaw: string, reasonRaw?: string): Promise<AdminRejectResult> {
+  /** 管理员/群主拒绝入群申请（在存储事务/Lua 内原子重验调用方权限与申请版本） */
+  async rejectJoin(
+    actorFpr: string,
+    targetFprRaw: string,
+    reasonRaw?: string,
+    opts?: { expectedRequestedAt?: number },
+  ): Promise<AdminRejectResult> {
     const now = this.now();
     await this.requireAdmin(actorFpr);
     const targetFpr = normalizeFpr(targetFprRaw ?? "");
     if (!isValidFpr(targetFpr)) {
       throw new RoomError("bad_fpr", "目标指纹格式错误", 400);
     }
+    const expectedRequestedAt = this.requireExpectedRequestedAt(opts);
     const reason = sanitizePlainText(reasonRaw, 120);
-    const ok = await this.store.pendingRejectAtomic({
+    const res = await this.store.pendingRejectAtomic({
+      actorFpr,
+      policy: this.moderationPolicy(),
       targetFpr,
+      expectedRequestedAt,
       reason,
       now,
       decisionExpiresAt: now + PENDING_DECISION_TTL_MS,
     });
-    if (!ok) {
+    if (res.status === "not_member") {
+      throw new RoomError("not_member", "你不是该房间成员", 403);
+    }
+    if (res.status === "forbidden") {
+      throw new RoomError("forbidden", "仅群主或管理员可执行此操作", 403);
+    }
+    if (res.status === "not_found") {
       throw new RoomError("pending_not_found", "未找到该待审批申请或已过期", 404);
+    }
+    if (res.status === "conflict") {
+      throw new RoomError("pending_conflict", "申请记录已更新，请刷新后重试", 409);
     }
     const pendingCount = await this.broadcastPendingCount(now);
     this.live?.notifyJoinDecision?.(targetFpr, "rejected", reason || undefined);
     return { rejected: true, fingerprint: targetFpr, pending_join_count: pendingCount };
   }
 
-  /** 管理员/群主移出成员（严格执行角色权限矩阵） */
+  /** 管理员/群主移出成员（在存储事务/Lua 内原子重验操作者权限与目标约束） */
   async kickMember(actorFpr: string, targetFprRaw: string): Promise<AdminKickResult> {
     const now = this.now();
-    const { role: actorRole } = await this.requireAdmin(actorFpr);
+    await this.requireAdmin(actorFpr);
     const targetFpr = normalizeFpr(targetFprRaw ?? "");
     if (!isValidFpr(targetFpr)) {
       throw new RoomError("bad_fpr", "目标指纹格式错误", 400);
     }
-    if (targetFpr === actorFpr) {
+    const res = await this.store.memberKickAtomic({
+      actorFpr,
+      policy: this.moderationPolicy(),
+      targetFpr,
+      now,
+    });
+    if (res.status === "cannot_kick_self") {
       throw new RoomError("cannot_kick_self", "不能移出自己，请使用退出房间", 400);
     }
-    const target = await this.store.memberGet(targetFpr);
-    if (!target) {
+    if (res.status === "not_member") {
+      throw new RoomError("not_member", "你不是该房间成员", 403);
+    }
+    if (res.status === "unknown_member") {
       throw new RoomError("unknown_member", "目标成员不存在或已离开", 404);
     }
-    if (this.isEnvOwner(targetFpr)) {
+    if (res.status === "cannot_kick_env_owner") {
       throw new RoomError("cannot_kick_env_owner", "不能移出环境变量指定的固定群主", 403);
     }
-    const targetRole = this.effectiveRole(target);
-    if (actorRole === "admin" && targetRole !== "member") {
-      throw new RoomError("forbidden", "管理员仅可移出普通成员", 403);
+    if (res.status === "forbidden") {
+      throw new RoomError("forbidden", "无权移出该成员", 403);
     }
-    if (actorRole === "owner" && targetRole === "owner") {
-      throw new RoomError("forbidden", "不能移出其他群主", 403);
-    }
-
-    await this.store.memberDelete(targetFpr, {
-      promoteSuccessor: this.config.mode === "group" && !this.config.adminFprs,
-    });
     this.live?.disconnectMember?.(targetFpr, "kicked");
     const { room: fullRoom, online, pendingJoinCount } = await this.buildSnapshot(now);
     this.live?.broadcastRoomState?.(fullRoom, online, undefined, pendingJoinCount);
     return { kicked: true, fingerprint: targetFpr };
   }
 
-  /** 群主调整成员角色（设为管理员 / 取消管理员） */
+  /** 群主调整成员角色（在存储事务/Lua 内原子重验操作者权限与目标约束） */
   async setMemberRole(actorFpr: string, targetFprRaw: string, nextRoleRaw: string): Promise<AdminRoleResult> {
     const now = this.now();
     const { role: actorRole } = await this.requireAdmin(actorFpr);
@@ -1038,23 +1111,29 @@ export class RoomEngine {
     if (!isValidFpr(targetFpr)) {
       throw new RoomError("bad_fpr", "目标指纹格式错误", 400);
     }
-    if (targetFpr === actorFpr) {
+    const upd = await this.store.memberSetRoleAtomic({
+      actorFpr,
+      policy: this.moderationPolicy(),
+      targetFpr,
+      nextRole,
+    });
+    if (upd.status === "cannot_change_self_role") {
       throw new RoomError("cannot_change_self_role", "不能更改自己的角色", 400);
     }
-    const target = await this.store.memberGet(targetFpr);
-    if (!target) {
+    if (upd.status === "not_member") {
+      throw new RoomError("not_member", "你不是该房间成员", 403);
+    }
+    if (upd.status === "bad_role") {
+      throw new RoomError("bad_role", "角色仅支持 admin 或 member", 400);
+    }
+    if (upd.status === "unknown_member" || upd.status === "not_found") {
       throw new RoomError("unknown_member", "目标成员不存在或已离开", 404);
     }
-    if (this.isEnvOwner(targetFpr)) {
+    if (upd.status === "cannot_demote_env_owner") {
       throw new RoomError("cannot_demote_env_owner", "不能变更环境变量指定的固定群主角色", 403);
     }
-    if (this.effectiveRole(target) === "owner") {
-      throw new RoomError("forbidden", "不能变更其他群主角色", 403);
-    }
-
-    const upd = await this.store.memberSetRole(targetFpr, nextRole);
-    if (upd.status === "not_found") {
-      throw new RoomError("unknown_member", "目标成员不存在或已离开", 404);
+    if (upd.status === "forbidden") {
+      throw new RoomError("forbidden", "无权变更该成员角色", 403);
     }
     const { room: fullRoom, online, pendingJoinCount } = await this.buildSnapshot(now);
     this.live?.broadcastRoomState?.(fullRoom, online, undefined, pendingJoinCount);

@@ -519,6 +519,7 @@ export async function approvePendingJoin(
   urlInput: string,
   memberToken: string,
   targetFpr: string,
+  expectedRequestedAt: number,
   fetchImpl: typeof fetch = defaultFetch,
   opts?: { allowInsecure?: boolean; signal?: AbortSignal },
 ): Promise<{ approved: true; fingerprint: string; pendingJoinCount: number; roomMemberCount: number }> {
@@ -527,7 +528,14 @@ export async function approvePendingJoin(
     fingerprint: string;
     pending_join_count: number;
     room_member_count: number;
-  }>(urlInput, "/api/admin/approve", { fingerprint: targetFpr }, memberToken, fetchImpl, opts);
+  }>(
+    urlInput,
+    "/api/admin/approve",
+    { fingerprint: targetFpr, expected_requested_at: expectedRequestedAt },
+    memberToken,
+    fetchImpl,
+    opts,
+  );
   return {
     approved: true,
     fingerprint: res.fingerprint,
@@ -540,7 +548,8 @@ export async function rejectPendingJoin(
   urlInput: string,
   memberToken: string,
   targetFpr: string,
-  reason?: string,
+  reason: string | undefined,
+  expectedRequestedAt: number,
   fetchImpl: typeof fetch = defaultFetch,
   opts?: { allowInsecure?: boolean; signal?: AbortSignal },
 ): Promise<{ rejected: true; fingerprint: string; pendingJoinCount: number }> {
@@ -548,7 +557,14 @@ export async function rejectPendingJoin(
     rejected: true;
     fingerprint: string;
     pending_join_count: number;
-  }>(urlInput, "/api/admin/reject", { fingerprint: targetFpr, reason }, memberToken, fetchImpl, opts);
+  }>(
+    urlInput,
+    "/api/admin/reject",
+    { fingerprint: targetFpr, reason, expected_requested_at: expectedRequestedAt },
+    memberToken,
+    fetchImpl,
+    opts,
+  );
   return {
     rejected: true,
     fingerprint: res.fingerprint,
@@ -1315,8 +1331,8 @@ export class RoomClient {
         }
         if (code === "unknown_member") {
           this.setToken("");
-          if (this.mode === "group" && this.joinApproval && this.everOnline) {
-            this.failFatal("kicked", "你已不再是该群聊成员（可能已被管理员移出）");
+          if (this.mode === "group" && this.everOnline) {
+            this.failFatal("kicked", "你已不再是该群聊成员（可能已被管理员移出），如需重新加入请手动重新申请");
             return;
           }
           if (this.wsAuthRetries < 3 && this.nonce) {
@@ -1640,8 +1656,8 @@ export class RoomClient {
           }
           return;
         }
-        if (this.mode === "group" && this.joinApproval && this.everOnline) {
-          this.failFatal("kicked", "你已不再是该群聊成员（可能已被管理员移出）");
+        if (this.mode === "group" && this.everOnline) {
+          this.failFatal("kicked", "你已不再是该群聊成员（可能已被管理员移出），如需重新加入请手动重新申请");
           return;
         }
         // unknown_member → 走下方 join

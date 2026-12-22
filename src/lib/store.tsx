@@ -308,8 +308,8 @@ interface StoreValue {
   checkRoomApprovalStatus: (endpointId: string) => Promise<"pending" | "approved" | "rejected" | "expired">;
   cancelPendingRoomJoin: (endpointId: string) => Promise<void>;
   fetchPendingJoins: (endpointId: string) => Promise<PendingJoinSummary[]>;
-  approveRoomJoin: (endpointId: string, targetFpr: string) => Promise<void>;
-  rejectRoomJoin: (endpointId: string, targetFpr: string, reason?: string) => Promise<void>;
+  approveRoomJoin: (endpointId: string, targetFpr: string, expectedRequestedAt?: number) => Promise<void>;
+  rejectRoomJoin: (endpointId: string, targetFpr: string, reason?: string, expectedRequestedAt?: number) => Promise<void>;
   kickRoomMemberAction: (endpointId: string, targetFpr: string) => Promise<void>;
   setRoomMemberRoleAction: (endpointId: string, targetFpr: string, role: "admin" | "member") => Promise<void>;
   removeRoomEndpoint: (endpointId: string, opts?: boolean | RemoveRoomOptions) => Promise<void>;
@@ -446,6 +446,55 @@ const BACKUP_MAX_ITERS = 1_000_000;
 const tokenKey = (url: string, fpr: string) => `${RELAY_TOKEN_PREFIX}${url}:${fpr}`;
 const roomTokenKey = (url: string, fpr: string) => `${ROOM_TOKEN_PREFIX}${url}:${fpr}`;
 
+interface StoredRelaySecretRecord {
+  v: 1;
+  url: string;
+  secret: string;
+}
+
+function encodeRelaySecretRecord(canonicalUrl: string, secret: string): string {
+  return JSON.stringify({ v: 1, url: canonicalUrl, secret } satisfies StoredRelaySecretRecord);
+}
+
+interface SessionWriteGuard {
+  startEpoch: number;
+  writeToken: number | null;
+  assertActive?: () => void;
+}
+
+function parseRelaySecretRecord(raw: string): StoredRelaySecretRecord | null {
+  try {
+    const parsed = JSON.parse(raw) as Partial<StoredRelaySecretRecord>;
+    if (
+      !parsed ||
+      typeof parsed !== "object" ||
+      parsed.v !== 1 ||
+      typeof parsed.url !== "string" ||
+      typeof parsed.secret !== "string"
+    ) {
+      return null;
+    }
+    const url = normalizeRelayUrl(parsed.url, { allowInsecure: true });
+    return { v: 1, url, secret: parsed.secret };
+  } catch {
+    // 拒绝任何未绑定 URL 的旧版裸口令记录，杜绝跨中继复用口令
+    return null;
+  }
+}
+
+function decodeRelaySecretRecord(raw: string, expectedCanonicalUrl: string): string {
+  if (!expectedCanonicalUrl) return "";
+  const parsed = parseRelaySecretRecord(raw);
+  if (!parsed) return "";
+  try {
+    const targetUrl = normalizeRelayUrl(expectedCanonicalUrl, { allowInsecure: true });
+    if (parsed.url !== targetUrl) return "";
+    return parsed.secret;
+  } catch {
+    return "";
+  }
+}
+
 function clearAllStoredTokens(): { ok: boolean; error?: string } {
   try {
     if (typeof localStorage === "undefined") return { ok: true };
@@ -575,6 +624,8 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
   const workspaceEpochRef = useRef<string>("");
   const instanceIdRef = useRef<string>(`tab-${Math.random().toString(36).slice(2)}-${Date.now()}`);
   const identityMutexRef = useRef<Promise<unknown>>(Promise.resolve());
+  const endpointWriteChainRef = useRef<Promise<unknown>>(Promise.resolve());
+  const endpointManagerSessionRef = useRef<{ startEpoch: number; writeToken: number | null } | null>(null);
   const inFlightAbortersRef = useRef<Set<AbortController>>(new Set());
   const sessionTokensRef = useRef<Map<string, string>>(new Map());
   const outgoingTargetMapRef = useRef<Map<string, { endpointId: string | null; viaRelay: boolean }>>(new Map());
@@ -586,6 +637,13 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
   });
   wipeProtectionRef.current = wipeProtection;
   const fileAbortersRef = useRef<Map<string, AbortController>>(new Map());
+  const relayConfigSeqRef = useRef<number>(0);
+  const relayPublishedBundlesRef = useRef<Map<string, { generation: number; hash: string }>>(new Map());
+  const relayPendingBundleSyncRef = useRef<{ generation: number; hash: string } | null>(null);
+  const statusPollAbortersRef = useRef<Map<string, AbortController>>(new Map());
+  const statusPollInFlightRef = useRef<
+    Map<string, { key: string; promise: Promise<"pending" | "approved" | "rejected" | "expired"> }>
+  >(new Map());
   const sendFileRef = useRef<StoreValue["sendFile"]>(async () => {
     throw new Error("文件发送模块尚未就绪");
   });
@@ -660,6 +718,50 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
     identityMutexRef.current = run.catch(() => {});
     return run;
   }, []);
+
+  /** 串行化全部房间端点配置/审批状态提交，消除并发写覆盖与修订号竞态 */
+  const withEndpointWriteLock = useCallback(<T,>(fn: () => Promise<T>): Promise<T> => {
+    const run = endpointWriteChainRef.current.then(fn, fn);
+    endpointWriteChainRef.current = run.catch(() => {});
+    return run;
+  }, []);
+
+  const isWriteGuardActive = useCallback((guard: SessionWriteGuard): boolean => {
+    if (guard.assertActive) {
+      try {
+        guard.assertActive();
+        return true;
+      } catch {
+        return false;
+      }
+    }
+    return (
+      sessionEpochRef.current === guard.startEpoch &&
+      activeWriteTokenRef.current === guard.writeToken &&
+      unlockedRef.current &&
+      Boolean(identityRef.current) &&
+      pgp.isUnlocked()
+    );
+  }, []);
+
+  const commitSettingsEntriesAtomic = useCallback(
+    async (
+      entries: Array<{ key: string; value: string }>,
+      isAlive: () => boolean,
+    ): Promise<boolean> => {
+      if (!isAlive()) return false;
+      const wsEpoch = workspaceEpochRef.current;
+      if (wsEpoch) {
+        await tauri.settingsBatchSetGuarded(entries, wsEpoch, false);
+      } else if (entries.length === 1) {
+        await tauri.settingsSet(entries[0].key, entries[0].value);
+      } else {
+        throw new Error("工作区代次未就绪，已拒绝非原子多键写入");
+      }
+      return isAlive();
+    },
+    [],
+  );
 
   /** 跨标签页广播身份变更、锁定与抹除事件（P0-08） */
   const broadcastWorkspaceEvent = useCallback((kind: "wipe" | "lock" | "identity-changed", epoch = "") => {
@@ -801,18 +903,23 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
   );
 
   const persistSessionTokens = useCallback(
-    async (pqHandle: pqSession.LocalPqHandle | null = null): Promise<boolean> => {
-      if (!pqHandle && !pqSession.isPqUnlocked()) return false;
+    async (
+      pqHandle: pqSession.LocalPqHandle | null,
+      guard: SessionWriteGuard,
+    ): Promise<boolean> => {
+      if ((!pqHandle && !pqSession.isPqUnlocked()) || !isWriteGuardActive(guard)) return false;
       try {
         const obj = Object.fromEntries(sessionTokensRef.current.entries());
         const enc = await pqSession.encryptLocalStringWithSession(pqHandle, JSON.stringify(obj), "tokens");
-        await tauri.settingsSet(ENCRYPTED_TOKENS_KEY, enc);
-        return true;
+        if (!isWriteGuardActive(guard)) return false;
+        return await commitSettingsEntriesAtomic([{ key: ENCRYPTED_TOKENS_KEY, value: enc }], () =>
+          isWriteGuardActive(guard),
+        );
       } catch {
         return false;
       }
     },
-    [],
+    [commitSettingsEntriesAtomic, isWriteGuardActive],
   );
 
   const hydrateSessionTokens = useCallback(
@@ -860,7 +967,15 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       const canEncrypt = Boolean(pqHandle) || pqSession.isPqUnlocked();
       if (migrated && canEncrypt) {
         assertNotCancelled?.();
-        const saved = await persistSessionTokens(pqHandle);
+        const saved = await persistSessionTokens(pqHandle, {
+          startEpoch: sessionEpochRef.current,
+          writeToken: activeWriteTokenRef.current,
+          assertActive: assertNotCancelled ?? (() => {
+            if (!unlockedRef.current || !identityRef.current || !pgp.isUnlocked()) {
+              throw new UnlockCancelledError();
+            }
+          }),
+        });
         assertNotCancelled?.();
         if (!saved) return;
       }
@@ -3482,6 +3597,12 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       clearPendingAcks();
       for (const ctrl of fileAbortersRef.current.values()) ctrl.abort();
       fileAbortersRef.current.clear();
+      for (const ctrl of statusPollAbortersRef.current.values()) ctrl.abort();
+      statusPollAbortersRef.current.clear();
+      statusPollInFlightRef.current.clear();
+      relayConfigSeqRef.current += 1;
+      relayPublishedBundlesRef.current.clear();
+      relayPendingBundleSyncRef.current = null;
       tombstonedStorageIdsRef.current.clear();
       fileSlotQueueRef.current.clear();
       deletedConvEventsRef.current = [];
@@ -3493,6 +3614,8 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       relayClientRef.current?.disconnect();
       relayClientRef.current = null;
       endpointManagerRef.current?.disconnectAll();
+      endpointManagerRef.current = null;
+      endpointManagerSessionRef.current = null;
       if (presenceTimerRef.current) {
         clearInterval(presenceTimerRef.current);
         presenceTimerRef.current = null;
@@ -3647,13 +3770,29 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         await pqSession.discardPendingPqKey(stagedRot.pqKeysRef).catch(() => {});
       }
       if (sessionEpochRef.current !== startEpoch || !unlockedRef.current) return;
+      const relaySubmit = relayClientRef.current?.publishBundleWithStatus() ?? { status: "offline" as const };
+      if (relaySubmit.status === "sent" && relaySubmit.generation && relaySubmit.hash) {
+        relayPendingBundleSyncRef.current = { generation: relaySubmit.generation, hash: relaySubmit.hash };
+      } else if (relaySubmit.status !== "sent") {
+        relayPendingBundleSyncRef.current = null;
+      }
       const res = await endpointManagerRef.current?.pushBundleToAll();
       if (sessionEpochRef.current !== startEpoch || !unlockedRef.current) return;
+      const syncParts: string[] = [];
+      if (relaySubmit.status === "sent") {
+        syncParts.push("正在向私人中继同步新密钥束（等待服务端确认）");
+      } else if (relaySubmit.status === "up_to_date") {
+        syncParts.push("私人中继已是最新密钥束");
+      } else if (relaySubmit.status === "unsupported") {
+        syncParts.push("当前私人中继不支持在线密钥束刷新（请升级服务端或重新注册）");
+      }
+      if (res && res.total > 0) syncParts.push(`已向 ${res.pushed}/${res.total} 个在线房间同步新密钥束`);
       const syncNote =
-        res && res.total > 0
-          ? `；已向 ${res.pushed}/${res.total} 个在线房间同步新密钥束`
-          : "；将在下次连接房间或发消息时自动同步";
-      toast(`封装钥已滚动（代次 #${stagedRot.meta.gen ?? 1}），旧钥保留 14 天宽限期${syncNote}`, "success");
+        syncParts.length > 0 ? `；${syncParts.join("，")}` : "；将在下次连接房间或发消息时自动同步";
+      toast(
+        `封装钥已滚动（代次 #${stagedRot.meta.gen ?? 1}），旧钥保留 14 天宽限期${syncNote}`,
+        relaySubmit.status === "sent" || relaySubmit.status === "unsupported" ? "info" : "success",
+      );
     });
   }, [broadcastWorkspaceEvent, ensureMyBundlePgpSig, fetchGateStatus, lockInternal, refreshMyBundle, toast, withIdentityLock]);
 
@@ -3856,7 +3995,13 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
 
       relayClientRef.current?.disconnect();
 
-      const effectiveSecret = secretArg !== undefined ? secretArg.trim() : relaySecretRef.current;
+      const configSeq = ++relayConfigSeqRef.current;
+      const effectiveSecret =
+        secretArg !== undefined
+          ? secretArg.trim()
+          : url === relayUrlRef.current
+            ? relaySecretRef.current
+            : "";
       const connectEpoch = sessionEpochRef.current;
       const connectWriteToken = activeWriteTokenRef.current;
       const isBoundClientCurrent = () =>
@@ -3902,20 +4047,50 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
             if (!isBoundClientCurrent()) return;
             settlePendingAck(msgId, queued ? "queued" : "sent");
           },
-          onError: (code, message, fatal) => {
+          onError: (code, message, fatal, ctx) => {
             if (!isBoundClientCurrent()) return;
-            if (code === "bad_token" || code === "unknown_account") return;
+            if (code === "bad_token") return;
+            const isTargetError =
+              code === "target_unknown_account" ||
+              code === "target_not_allowed" ||
+              (code === "unknown_account" &&
+                (client.status === "online" || Boolean(ctx?.op && ctx.op !== "auth")));
+            if (code === "unknown_account" && !isTargetError) return;
             const text = message || code;
+            const opLabel =
+              ctx?.op === "group_create"
+                ? "（建群失败）"
+                : ctx?.op === "group_add"
+                  ? "（拉人失败）"
+                  : ctx?.op === "send"
+                    ? "（发送失败）"
+                    : "";
             if (fatal) {
               setRelayError(text);
               toast(`私人中继：${text}`, "error");
             } else {
-              toast(`服务器：${text}`, code === "locked" ? "error" : "info");
+              toast(`服务器${opLabel}：${text}`, code === "locked" || isTargetError ? "error" : "info");
             }
           },
           onKey: (fpr, publicKey, bundle) => {
             if (!isBoundClientCurrent()) return;
             void handleKeyLookupResult(fpr, publicKey, bundle);
+          },
+          onBundlePublishResult: (result) => {
+            if (!isBoundClientCurrent()) return;
+            const pending = relayPendingBundleSyncRef.current;
+            if (result.status === "confirmed") {
+              if (pending && pending.generation === result.generation && pending.hash === result.hash) {
+                relayPendingBundleSyncRef.current = null;
+                toast(`私人中继已确认同步新密钥束（代次 #${result.generation}）`, "success");
+              }
+            } else if (result.status === "unsupported") {
+              relayPendingBundleSyncRef.current = null;
+              toast("当前私人中继不支持 update_bundle，新密钥束尚未同步到中继，请升级服务端", "error");
+            } else {
+              relayPendingBundleSyncRef.current = null;
+              toast(`私人中继同步新密钥束失败：${result.message}，请稍后重试`, "error");
+            }
           },
         },
         identity: {
@@ -3941,7 +4116,19 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
           const k = tokenKey(url, fpr);
           if (t) sessionTokensRef.current.set(k, t);
           else sessionTokensRef.current.delete(k);
-          void persistSessionTokens();
+          void persistSessionTokens(null, { startEpoch: connectEpoch, writeToken: connectWriteToken });
+        },
+        getPublishedBundleState: () => {
+          const fpr = identityRef.current?.fingerprint;
+          if (!fpr) return null;
+          return relayPublishedBundlesRef.current.get(tokenKey(url, normalizeFpr(fpr))) ?? null;
+        },
+        setPublishedBundleState: (st) => {
+          const fpr = identityRef.current?.fingerprint;
+          if (!fpr) return;
+          const k = tokenKey(url, normalizeFpr(fpr));
+          if (st) relayPublishedBundlesRef.current.set(k, st);
+          else relayPublishedBundlesRef.current.delete(k);
         },
       });
       relayClientRef.current = client;
@@ -3951,28 +4138,36 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       setRelaySecret(effectiveSecret);
       setRelayError(null);
       setRelayStatus("connecting");
-      void tauri.settingsSet("relayUrl", url);
-      if (effectiveSecret) {
-        // 加密持久化中继口令（绝不写明文），且锁定或切换后严禁落盘
-        void (async () => {
-          try {
-            const enc = await pqSession.encryptLocalStringWithSession(null, effectiveSecret, "relay-secret");
-            if (
-              sessionEpochRef.current === connectEpoch &&
-              activeWriteTokenRef.current === connectWriteToken &&
-              unlockedRef.current &&
-              relaySecretRef.current === effectiveSecret &&
-              relayUrlRef.current === url
-            ) {
-              await tauri.settingsSet("relaySecretEnc", enc);
-            }
-          } catch {
-            // 锁定或加密不可用时 fail-closed，绝不回退明文写入
+      // 单事务原子持久化绑定 URL 与口令的版本化加密记录（无代次时仅写权威单键 relaySecretEnc，绝不拆分写入）
+      void (async () => {
+        const isConfigCurrent = () =>
+          relayConfigSeqRef.current === configSeq &&
+          sessionEpochRef.current === connectEpoch &&
+          activeWriteTokenRef.current === connectWriteToken &&
+          unlockedRef.current &&
+          relaySecretRef.current === effectiveSecret &&
+          relayUrlRef.current === url;
+        try {
+          const payload = encodeRelaySecretRecord(url, effectiveSecret);
+          const enc = await pqSession.encryptLocalStringWithSession(null, payload, "relay-secret");
+          if (!isConfigCurrent()) return;
+          const wsEpoch = workspaceEpochRef.current;
+          if (wsEpoch) {
+            await tauri.settingsBatchSetGuarded(
+              [
+                { key: "relaySecretEnc", value: enc },
+                { key: "relayUrl", value: url },
+              ],
+              wsEpoch,
+              false,
+            );
+          } else {
+            await tauri.settingsSet("relaySecretEnc", enc);
           }
-        })();
-      } else if (secretArg !== undefined) {
-        void tauri.settingsSet("relaySecretEnc", "");
-      }
+        } catch {
+          // 锁定、存储失败或加密不可用时 fail-closed，保留原有完整配置，绝不拆分写入
+        }
+      })();
       try {
         client.connect(url);
       } catch (err) {
@@ -3998,6 +4193,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
   );
 
   const disconnectRelay = useCallback(() => {
+    relayConfigSeqRef.current += 1;
     relayClientRef.current?.disconnect();
     relayClientRef.current = null;
     if (presenceTimerRef.current) {
@@ -4009,8 +4205,36 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
     setOnlineFprs([]);
     relayUrlRef.current = "";
     relaySecretRef.current = "";
-    void tauri.settingsSet("relayUrl", "");
-    void tauri.settingsSet("relaySecretEnc", "");
+    relayPendingBundleSyncRef.current = null;
+    const clearSeq = relayConfigSeqRef.current;
+    const clearEpoch = sessionEpochRef.current;
+    const clearWriteToken = activeWriteTokenRef.current;
+    const wsEpoch = workspaceEpochRef.current;
+    void (async () => {
+      try {
+        if (
+          relayConfigSeqRef.current !== clearSeq ||
+          sessionEpochRef.current !== clearEpoch ||
+          activeWriteTokenRef.current !== clearWriteToken
+        ) {
+          return;
+        }
+        if (wsEpoch) {
+          await tauri.settingsBatchSetGuarded(
+            [
+              { key: "relaySecretEnc", value: "" },
+              { key: "relayUrl", value: "" },
+            ],
+            wsEpoch,
+            false,
+          );
+        } else {
+          await tauri.settingsSet("relaySecretEnc", "");
+        }
+      } catch {
+        // 锁定或存储异常时忽略，防止破坏一致状态
+      }
+    })();
     setRelayUrl("");
     setRelaySecret("");
     toast("已断开服务器连接", "info");
@@ -4018,13 +4242,141 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
 
   // ---------- Serverless 单房间多端点管理 ----------
 
-  const persistRoomEndpoints = useCallback(async (next: RoomEndpoint[]) => {
-    roomEndpointsRef.current = next;
-    setRoomEndpoints(next);
-    // P1-05: 房间端点配置（含 secret 口令）落盘前使用本地数据密钥静态加密
-    const enc = await pqSession.encryptLocalStringWithSession(null, JSON.stringify(next), "endpoints");
-    await tauri.settingsSet("roomEndpoints", enc);
+  const abortStatusPoll = useCallback((endpointId: string) => {
+    const prev = statusPollAbortersRef.current.get(endpointId);
+    if (prev) {
+      prev.abort();
+      statusPollAbortersRef.current.delete(endpointId);
+    }
+    statusPollInFlightRef.current.delete(endpointId);
   }, []);
+
+  const persistRoomEndpoints = useCallback(
+    async (
+      next: RoomEndpoint[],
+      guard: SessionWriteGuard,
+      opts?: {
+        expectedEndpoint?: {
+          id: string;
+          url?: string;
+          pendingToken?: string | null;
+          revision?: number;
+        };
+        signal?: AbortSignal;
+        rebuildFromCurrent?: (curList: RoomEndpoint[]) => RoomEndpoint[] | null;
+      },
+    ): Promise<boolean> => {
+      const checkGuardAndPreconds = (): boolean => {
+        if (!isWriteGuardActive(guard) || opts?.signal?.aborted) return false;
+        if (opts?.expectedEndpoint) {
+          const cur = roomEndpointsRef.current.find((e) => e.id === opts.expectedEndpoint!.id);
+          if (!cur) return false;
+          if (opts.expectedEndpoint.url !== undefined && cur.url !== opts.expectedEndpoint.url) return false;
+          if (
+            opts.expectedEndpoint.pendingToken !== undefined &&
+            (cur.pendingToken ?? null) !== opts.expectedEndpoint.pendingToken
+          ) {
+            return false;
+          }
+          if (opts.expectedEndpoint.revision !== undefined && (cur.revision ?? 0) !== opts.expectedEndpoint.revision) {
+            return false;
+          }
+        }
+        return true;
+      };
+      if (!checkGuardAndPreconds()) return false;
+      // 先在锁外完成初始静态加密（避免测试或慢加密阻塞无关并发编辑），再在串行写队列内二次核验并原子提交
+      const baselineJson = JSON.stringify(roomEndpointsRef.current);
+      const initialEnc = await pqSession.encryptLocalStringWithSession(null, JSON.stringify(next), "endpoints");
+      if (!checkGuardAndPreconds()) return false;
+      return withEndpointWriteLock(async () => {
+        if (!checkGuardAndPreconds()) return false;
+        let finalList = next;
+        let finalEnc = initialEnc;
+        if (opts?.rebuildFromCurrent && JSON.stringify(roomEndpointsRef.current) !== baselineJson) {
+          const rebuilt = opts.rebuildFromCurrent(roomEndpointsRef.current);
+          if (!rebuilt) return false;
+          finalList = rebuilt;
+          finalEnc = await pqSession.encryptLocalStringWithSession(null, JSON.stringify(finalList), "endpoints");
+          if (!checkGuardAndPreconds()) return false;
+        }
+        const committed = await commitSettingsEntriesAtomic(
+          [{ key: "roomEndpoints", value: finalEnc }],
+          checkGuardAndPreconds,
+        );
+        if (!committed) return false;
+        roomEndpointsRef.current = finalList;
+        setRoomEndpoints(finalList);
+        return true;
+      });
+    },
+    [commitSettingsEntriesAtomic, isWriteGuardActive, withEndpointWriteLock],
+  );
+
+  const commitEndpointTransition = useCallback(
+    async (opts: {
+      guard: SessionWriteGuard;
+      endpointId: string;
+      expected?: {
+        url?: string;
+        pendingToken?: string | null;
+        revision?: number;
+      };
+      signal?: AbortSignal;
+      buildNext: (cur: RoomEndpoint) => RoomEndpoint | null;
+    }): Promise<{ committed: true; endpoint: RoomEndpoint } | { committed: false }> => {
+      const checkPreconds = (): RoomEndpoint | null => {
+        if (!isWriteGuardActive(opts.guard) || opts.signal?.aborted) return null;
+        const cur = roomEndpointsRef.current.find((e) => e.id === opts.endpointId);
+        if (!cur) return null;
+        if (opts.expected?.url !== undefined && cur.url !== opts.expected.url) return null;
+        if (
+          opts.expected?.pendingToken !== undefined &&
+          (cur.pendingToken ?? null) !== opts.expected.pendingToken
+        ) {
+          return null;
+        }
+        if (opts.expected?.revision !== undefined && (cur.revision ?? 0) !== opts.expected.revision) {
+          return null;
+        }
+        return cur;
+      };
+
+      const preCur = checkPreconds();
+      if (!preCur) return { committed: false };
+      const preUpdated = opts.buildNext(preCur);
+      if (!preUpdated) return { committed: false };
+      const preList = roomEndpointsRef.current.map((e) => (e.id === preUpdated.id ? preUpdated : e));
+      const baselineJson = JSON.stringify(roomEndpointsRef.current);
+      const preEnc = await pqSession.encryptLocalStringWithSession(null, JSON.stringify(preList), "endpoints");
+      if (!checkPreconds()) return { committed: false };
+
+      return withEndpointWriteLock(async () => {
+        const cur = checkPreconds();
+        if (!cur) return { committed: false };
+        let finalUpdated = preUpdated;
+        let finalList = preList;
+        let finalEnc = preEnc;
+        if (JSON.stringify(roomEndpointsRef.current) !== baselineJson) {
+          const rebuilt = opts.buildNext(cur);
+          if (!rebuilt) return { committed: false };
+          finalUpdated = rebuilt;
+          finalList = roomEndpointsRef.current.map((e) => (e.id === finalUpdated.id ? finalUpdated : e));
+          finalEnc = await pqSession.encryptLocalStringWithSession(null, JSON.stringify(finalList), "endpoints");
+          if (!checkPreconds()) return { committed: false };
+        }
+        const committed = await commitSettingsEntriesAtomic(
+          [{ key: "roomEndpoints", value: finalEnc }],
+          () => Boolean(checkPreconds()),
+        );
+        if (!committed) return { committed: false };
+        roomEndpointsRef.current = finalList;
+        setRoomEndpoints(finalList);
+        return { committed: true, endpoint: finalUpdated };
+      });
+    },
+    [commitSettingsEntriesAtomic, isWriteGuardActive, withEndpointWriteLock],
+  );
 
   const handlePendingApprovalRef = useRef<(ep: RoomEndpoint, info: RoomPendingApprovalEvent) => void>(() => {});
   const handleRoomStateRef = useRef<(ep: RoomEndpoint, state: RoomStateEvent) => Promise<void>>(async () => {});
@@ -4033,8 +4385,25 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
   >(async () => {});
 
   const getEndpointManager = useCallback((): EndpointManager => {
+    const curGuard: SessionWriteGuard = {
+      startEpoch: sessionEpochRef.current,
+      writeToken: activeWriteTokenRef.current,
+    };
+    if (
+      endpointManagerRef.current &&
+      endpointManagerSessionRef.current &&
+      (endpointManagerSessionRef.current.startEpoch !== curGuard.startEpoch ||
+        endpointManagerSessionRef.current.writeToken !== curGuard.writeToken)
+    ) {
+      endpointManagerRef.current.disconnectAll();
+      endpointManagerRef.current = null;
+      endpointManagerSessionRef.current = null;
+    }
     if (!endpointManagerRef.current) {
-      endpointManagerRef.current = new EndpointManager({
+      const boundGuard = { ...curGuard };
+      const isMgrActive = () =>
+        endpointManagerRef.current === mgr && isWriteGuardActive(boundGuard);
+      const mgr = new EndpointManager({
         identity: {
           getPgpPublicKey: () => identityRef.current?.publicKey ?? null,
           getBundle: () => {
@@ -4052,31 +4421,37 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         allowInsecure: allowInsecureRoomUrls,
         getToken: (url) => {
           const fpr = identityRef.current?.fingerprint;
-          if (!fpr) return null;
+          if (!fpr || !isWriteGuardActive(boundGuard)) return null;
           return sessionTokensRef.current.get(roomTokenKey(url, fpr)) ?? null;
         },
         setToken: (url, t) => {
+          if (!isMgrActive()) return;
           const fpr = identityRef.current?.fingerprint;
           if (!fpr) return;
           const k = roomTokenKey(url, fpr);
           if (t) sessionTokensRef.current.set(k, t);
           else sessionTokensRef.current.delete(k);
-          void persistSessionTokens();
+          void persistSessionTokens(null, boundGuard);
         },
         handlers: {
           onRuntimeChange: (endpointId, runtime) => {
+            if (!isMgrActive()) return;
             setRoomRuntimes((prev) => ({ ...prev, [endpointId]: runtime }));
           },
           onRoomState: async (ep, state) => {
+            if (!isMgrActive()) return;
             await handleRoomStateRef.current(ep, state);
           },
           onPendingApproval: (ep, info) => {
+            if (!isMgrActive()) return;
             handlePendingApprovalRef.current(ep, info);
           },
           onMessage: async (ep, from, msgId, blocks, createdAt, queueId) => {
+            if (!isMgrActive()) return;
             await handleRoomMessageRef.current(ep, from, msgId, blocks, createdAt, queueId);
           },
           onSentAck: (_endpointId, msgId, delivered, queued, failedRecipients) => {
+            if (!isMgrActive()) return;
             if (delivered === 0 && queued === 0) {
               settlePendingAck(msgId, "failed");
               toast("房间内暂无其他可送达成员，消息未投递", "error");
@@ -4091,17 +4466,21 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
             settlePendingAck(msgId, queued > 0 ? "queued" : "sent");
           },
           onSendError: (_endpointId, msgId, _code, message) => {
+            if (!isMgrActive()) return;
             settlePendingAck(msgId, "failed");
             toast(`消息发送失败：${message}`, "error");
           },
           onError: (ep, _code, message, fatal) => {
+            if (!isMgrActive()) return;
             if (fatal) toast(`房间「${ep.name}」：${message}`, "error");
           },
         },
       });
+      endpointManagerRef.current = mgr;
+      endpointManagerSessionRef.current = boundGuard;
     }
     return endpointManagerRef.current;
-  }, [allowInsecureRoomUrls, buildMyBundle, persistSessionTokens, roomFetch, roomSocketFactory, settlePendingAck, toast]);
+  }, [allowInsecureRoomUrls, buildMyBundle, isWriteGuardActive, persistSessionTokens, roomFetch, roomSocketFactory, settlePendingAck, toast]);
 
   const connectSavedRoomEndpoints = useCallback(
     (list?: RoomEndpoint[]) => {
@@ -4150,25 +4529,41 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
   );
 
   handlePendingApprovalRef.current = (ep: RoomEndpoint, info: RoomPendingApprovalEvent) => {
-    const startEpoch = sessionEpochRef.current;
-    if (!identityRef.current || !pgp.isUnlocked()) return;
+    const guard: SessionWriteGuard = {
+      startEpoch: sessionEpochRef.current,
+      writeToken: activeWriteTokenRef.current,
+    };
+    if (!isWriteGuardActive(guard)) return;
     const latest = roomEndpointsRef.current.find((e) => e.id === ep.id);
     if (!latest) return;
-    const updated: RoomEndpoint = {
-      ...latest,
-      approvalStatus: "pending",
-      approvalReason: null,
-      pendingToken: info.pendingToken,
-      pendingNote: info.note || latest.pendingNote || null,
-    };
-    const nextList = roomEndpointsRef.current.map((e) => (e.id === updated.id ? updated : e));
-    endpointManagerRef.current?.disconnect(updated.id);
-    void persistRoomEndpoints(nextList)
-      .then(() => {
-        if (sessionEpochRef.current !== startEpoch || !identityRef.current || !pgp.isUnlocked()) return;
-        getEndpointManager().connect(updated);
-        setView({ type: "room", endpointId: updated.id });
-        toast(`已向「${updated.name}」提交入群申请，等待管理员审批`, "info");
+    const expected = { id: latest.id, url: latest.url, revision: latest.revision ?? 0 };
+    abortStatusPoll(latest.id);
+    endpointManagerRef.current?.disconnect(latest.id);
+    void commitEndpointTransition({
+      guard,
+      endpointId: latest.id,
+      expected: { url: expected.url, revision: expected.revision },
+      buildNext: (cur) => ({
+        ...cur,
+        approvalStatus: "pending",
+        approvalReason: null,
+        pendingToken: info.pendingToken,
+        pendingNote: info.note || cur.pendingNote || null,
+        revision: (cur.revision ?? 0) + 1,
+        wasApproved: false,
+      }),
+    })
+      .then((res) => {
+        if (
+          !res.committed ||
+          !isWriteGuardActive(guard) ||
+          roomEndpointsRef.current.find((e) => e.id === res.endpoint.id)?.revision !== res.endpoint.revision
+        ) {
+          return;
+        }
+        getEndpointManager().connect(res.endpoint);
+        setView({ type: "room", endpointId: res.endpoint.id });
+        toast(`已向「${res.endpoint.name}」提交入群申请，等待管理员审批`, "info");
       })
       .catch(() => {});
   };
@@ -4290,6 +4685,9 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
             `安全警告：房间「${existing.name}」服务端模式已变为 ${health.mode}，与本机已绑定模式 ${existing.mode} 冲突，已拒绝覆盖`,
           );
         }
+        const guard: SessionWriteGuard = { startEpoch, writeToken: activeWriteTokenRef.current };
+        const expectedExisting = { id: existing.id, url: existing.url, revision: existing.revision ?? 0 };
+        abortStatusPoll(existing.id);
         const nextGroupId =
           pendingJoinOutcome ? existing.groupId : existing.groupId ?? (existing.mode === "group" ? computeGroupId(existing.id) : null);
         if (nextGroupId && !pendingJoinOutcome) {
@@ -4308,15 +4706,53 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
           approvalReason: null,
           pendingToken: pendingJoinOutcome ? pendingJoinOutcome.pendingToken : null,
           pendingNote: pendingJoinOutcome ? pendingJoinOutcome.note || note || null : null,
+          revision: (existing.revision ?? 0) + 1,
+          wasApproved: pendingJoinOutcome ? false : joinedToken ? true : existing.wasApproved,
         };
-        if (joinedToken) {
-          sessionTokensRef.current.set(roomTokenKey(normalizedUrl, myFpr), joinedToken);
-          void persistSessionTokens();
-        }
         const nextList = roomEndpointsRef.current.map((e) => (e.id === updated.id ? updated : e));
-        if (sessionEpochRef.current !== startEpoch) throw new Error("会话已锁定，加入房间操作已中止");
-        await persistRoomEndpoints(nextList);
-        if (sessionEpochRef.current !== startEpoch) throw new Error("会话已锁定，加入房间操作已中止");
+        if (!isWriteGuardActive(guard)) throw new Error("会话已锁定，加入房间操作已中止");
+        if (joinedToken) {
+          const stagedTokens = new Map(sessionTokensRef.current);
+          stagedTokens.set(roomTokenKey(normalizedUrl, myFpr), joinedToken);
+          const encEp = await pqSession.encryptLocalStringWithSession(null, JSON.stringify(nextList), "endpoints");
+          if (!isWriteGuardActive(guard)) throw new Error("会话已锁定，加入房间操作已中止");
+          const encTok = await pqSession.encryptLocalStringWithSession(
+            null,
+            JSON.stringify(Object.fromEntries(stagedTokens.entries())),
+            "tokens",
+          );
+          if (!isWriteGuardActive(guard)) throw new Error("会话已锁定，加入房间操作已中止");
+          const committedJoin = await withEndpointWriteLock(async () => {
+            const cur = roomEndpointsRef.current.find((e) => e.id === expectedExisting.id);
+            if (!isWriteGuardActive(guard) || !cur || (cur.revision ?? 0) !== expectedExisting.revision) {
+              return false;
+            }
+            const ok = await commitSettingsEntriesAtomic(
+              [
+                { key: "roomEndpoints", value: encEp },
+                { key: ENCRYPTED_TOKENS_KEY, value: encTok },
+              ],
+              () => isWriteGuardActive(guard),
+            );
+            if (!ok) return false;
+            roomEndpointsRef.current = nextList;
+            setRoomEndpoints(nextList);
+            sessionTokensRef.current = stagedTokens;
+            return true;
+          });
+          if (!committedJoin) throw new Error("会话状态已变更，加入房间操作已中止");
+        } else {
+          if (
+            !(await persistRoomEndpoints(nextList, guard, {
+              expectedEndpoint: expectedExisting,
+              rebuildFromCurrent: (curList) =>
+                curList.map((e) => (e.id === updated.id ? updated : e)),
+            }))
+          ) {
+            throw new Error("会话已锁定，加入房间操作已中止");
+          }
+        }
+        if (!isWriteGuardActive(guard)) throw new Error("会话已锁定，加入房间操作已中止");
         getEndpointManager().connect(updated);
         if (pendingJoinOutcome) {
           setView({ type: "room", endpointId: updated.id });
@@ -4351,21 +4787,60 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         approvalReason: null,
         pendingToken: pendingJoinOutcome ? pendingJoinOutcome.pendingToken : null,
         pendingNote: pendingJoinOutcome ? pendingJoinOutcome.note || note || null : null,
+        revision: 1,
+        wasApproved: pendingJoinOutcome ? false : Boolean(joinedToken),
         createdAt: Date.now(),
       };
 
+      const guard: SessionWriteGuard = { startEpoch, writeToken: activeWriteTokenRef.current };
       if (groupId) {
         await ensureLocalGroup(groupId, endpoint.createdAt);
       }
-      if (joinedToken) {
-        sessionTokensRef.current.set(roomTokenKey(normalizedUrl, myFpr), joinedToken);
-        void persistSessionTokens();
-      }
 
-      if (sessionEpochRef.current !== startEpoch) throw new Error("会话已锁定，加入房间操作已中止");
+      if (!isWriteGuardActive(guard)) throw new Error("会话已锁定，加入房间操作已中止");
       const nextList = [...roomEndpointsRef.current, endpoint];
-      await persistRoomEndpoints(nextList);
-      if (sessionEpochRef.current !== startEpoch) throw new Error("会话已锁定，加入房间操作已中止");
+      if (joinedToken) {
+        const stagedTokens = new Map(sessionTokensRef.current);
+        stagedTokens.set(roomTokenKey(normalizedUrl, myFpr), joinedToken);
+        const encEp = await pqSession.encryptLocalStringWithSession(null, JSON.stringify(nextList), "endpoints");
+        if (!isWriteGuardActive(guard)) throw new Error("会话已锁定，加入房间操作已中止");
+        const encTok = await pqSession.encryptLocalStringWithSession(
+          null,
+          JSON.stringify(Object.fromEntries(stagedTokens.entries())),
+          "tokens",
+        );
+        if (!isWriteGuardActive(guard)) throw new Error("会话已锁定，加入房间操作已中止");
+        const committedJoin = await withEndpointWriteLock(async () => {
+          if (!isWriteGuardActive(guard)) return false;
+          const latestList = [...roomEndpointsRef.current, endpoint];
+          const finalEncEp =
+            latestList.length === nextList.length
+              ? encEp
+              : await pqSession.encryptLocalStringWithSession(null, JSON.stringify(latestList), "endpoints");
+          const ok = await commitSettingsEntriesAtomic(
+            [
+              { key: "roomEndpoints", value: finalEncEp },
+              { key: ENCRYPTED_TOKENS_KEY, value: encTok },
+            ],
+            () => isWriteGuardActive(guard),
+          );
+          if (!ok) return false;
+          roomEndpointsRef.current = latestList;
+          setRoomEndpoints(latestList);
+          sessionTokensRef.current = stagedTokens;
+          return true;
+        });
+        if (!committedJoin) throw new Error("会话已锁定，加入房间操作已中止");
+      } else {
+        if (
+          !(await persistRoomEndpoints(nextList, guard, {
+            rebuildFromCurrent: (curList) => [...curList.filter((e) => e.id !== endpoint.id), endpoint],
+          }))
+        ) {
+          throw new Error("会话已锁定，加入房间操作已中止");
+        }
+      }
+      if (!isWriteGuardActive(guard)) throw new Error("会话已锁定，加入房间操作已中止");
       getEndpointManager().connect(endpoint);
 
       if (pendingJoinOutcome) {
@@ -4380,7 +4855,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       }
       return endpoint;
     },
-    [allowInsecureRoomUrls, buildMyBundle, decryptMessageRows, demoMode, getEndpointManager, persistRoomEndpoints, persistSessionTokens, roomFetch, toast],
+    [abortStatusPoll, allowInsecureRoomUrls, buildMyBundle, commitSettingsEntriesAtomic, decryptMessageRows, demoMode, getEndpointManager, isWriteGuardActive, persistRoomEndpoints, roomFetch, toast, withEndpointWriteLock],
   );
 
   const updateRoomEndpoint = useCallback(
@@ -4487,6 +4962,14 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         }
       }
 
+      const guard = { startEpoch, writeToken: activeWriteTokenRef.current };
+      const isEditAlive = () =>
+        sessionEpochRef.current === guard.startEpoch &&
+        activeWriteTokenRef.current === guard.writeToken &&
+        unlockedRef.current &&
+        Boolean(identityRef.current) &&
+        pgp.isUnlocked();
+
       const endpointChanged = existing.url !== normalizedUrl || existing.secret !== nextSecret;
       let nextGroupId = existing.groupId;
       if (existing.mode === "group" && !pendingJoinOutcome && !nextGroupId) {
@@ -4498,36 +4981,6 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
           computed = `${computed}_${toHex(nobleSha256(new TextEncoder().encode(`case:${normalizedUrl}`))).slice(0, 8)}`;
         }
         nextGroupId = computed;
-      }
-
-      if (nextGroupId && !pendingJoinOutcome) {
-        const localGroup = groupsRef.current.find((g) => g.id === nextGroupId);
-        if (!localGroup) {
-          const savedGroup = await tauri.groupUpsert({
-            id: nextGroupId,
-            name: nextName,
-            creator: myFpr,
-            members: [myFpr],
-            createdAt: existing.createdAt,
-          });
-          if (sessionEpochRef.current !== startEpoch || !identityRef.current || !pgp.isUnlocked()) {
-            throw new Error("会话已锁定，修改房间节点操作已中止");
-          }
-          groupsRef.current = [...groupsRef.current.filter((g) => g.id !== savedGroup.id), savedGroup];
-          setGroups(groupsRef.current);
-          const prevMsgs = await decryptMessageRows(await tauri.messagesListByGroup(nextGroupId));
-          if (sessionEpochRef.current !== startEpoch || !identityRef.current || !pgp.isUnlocked()) {
-            throw new Error("会话已锁定，修改房间节点操作已中止");
-          }
-          setMessages((m) => ({ ...m, [nextGroupId!]: prevMsgs }));
-        } else if (nextName !== localGroup.name) {
-          const savedGroup = await tauri.groupUpsert({ ...localGroup, name: nextName });
-          if (sessionEpochRef.current !== startEpoch || !identityRef.current || !pgp.isUnlocked()) {
-            throw new Error("会话已锁定，修改房间节点操作已中止");
-          }
-          groupsRef.current = groupsRef.current.map((g) => (g.id === savedGroup.id ? savedGroup : g));
-          setGroups(groupsRef.current);
-        }
       }
 
       const updated: RoomEndpoint = {
@@ -4551,182 +5004,499 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
           : endpointChanged
             ? null
             : existing.pendingNote ?? null,
+        revision: (existing.revision ?? 0) + 1,
+        wasApproved: pendingJoinOutcome
+          ? false
+          : joinedToken
+            ? true
+            : existing.url === normalizedUrl
+              ? existing.wasApproved
+              : false,
       };
 
+      // 先在暂存副本中加密 endpoints 与 session_tokens_v1；再进入串行写队列原子提交并回滚异常群记录
+      const expectedExisting = { id: existing.id, url: existing.url, revision: existing.revision ?? 0 };
+      const baselineJson = JSON.stringify(roomEndpointsRef.current);
       const nextList = roomEndpointsRef.current.map((e) => (e.id === updated.id ? updated : e));
-      if (sessionEpochRef.current !== startEpoch || !identityRef.current || !pgp.isUnlocked()) {
-        throw new Error("会话已锁定，修改房间节点操作已中止");
-      }
-      await persistRoomEndpoints(nextList);
-      if (sessionEpochRef.current !== startEpoch || !identityRef.current || !pgp.isUnlocked()) {
-        throw new Error("会话已锁定，修改房间节点操作已中止");
+      const stagedTokens = new Map(sessionTokensRef.current);
+      stagedTokens.delete(roomTokenKey(existing.url, myFpr));
+      stagedTokens.delete(roomTokenKey(normalizedUrl, myFpr));
+      if (joinedToken) {
+        stagedTokens.set(roomTokenKey(normalizedUrl, myFpr), joinedToken);
       }
 
-      // 仅在端点持久化成功且会话未锁定后才清理旧地址会话令牌并写入新令牌
-      sessionTokensRef.current.delete(roomTokenKey(existing.url, myFpr));
-      sessionTokensRef.current.delete(roomTokenKey(normalizedUrl, myFpr));
-      if (joinedToken) {
-        sessionTokensRef.current.set(roomTokenKey(normalizedUrl, myFpr), joinedToken);
-      }
-      await persistSessionTokens();
-      if (sessionEpochRef.current !== startEpoch || !identityRef.current || !pgp.isUnlocked()) {
-        throw new Error("会话已锁定，修改房间节点操作已中止");
+      if (!isEditAlive()) throw new Error("会话已锁定，修改房间节点操作已中止");
+      const encEndpoints = await pqSession.encryptLocalStringWithSession(
+        null,
+        JSON.stringify(nextList),
+        "endpoints",
+      );
+      if (!isEditAlive()) throw new Error("会话已锁定，修改房间节点操作已中止");
+      const encTokens = await pqSession.encryptLocalStringWithSession(
+        null,
+        JSON.stringify(Object.fromEntries(stagedTokens.entries())),
+        "tokens",
+      );
+      if (!isEditAlive()) throw new Error("会话已锁定，修改房间节点操作已中止");
+
+      const committedEdit = await withEndpointWriteLock(async () => {
+        if (!isEditAlive()) throw new Error("会话已锁定，修改房间节点操作已中止");
+        const cur = roomEndpointsRef.current.find((e) => e.id === expectedExisting.id);
+        if (!cur || cur.url !== expectedExisting.url || (cur.revision ?? 0) !== expectedExisting.revision) {
+          throw new Error("房间节点状态已发生变更，请刷新后重试");
+        }
+        let finalUpdated = updated;
+        let finalList = nextList;
+        let finalEncEndpoints = encEndpoints;
+        let finalTokens = stagedTokens;
+        let finalEncTokens = encTokens;
+        if (JSON.stringify(roomEndpointsRef.current) !== baselineJson) {
+          finalUpdated = { ...updated, revision: (cur.revision ?? 0) + 1 };
+          finalList = roomEndpointsRef.current.map((e) => (e.id === finalUpdated.id ? finalUpdated : e));
+          finalEncEndpoints = await pqSession.encryptLocalStringWithSession(
+            null,
+            JSON.stringify(finalList),
+            "endpoints",
+          );
+          if (!isEditAlive()) throw new Error("会话已锁定，修改房间节点操作已中止");
+          finalTokens = new Map(sessionTokensRef.current);
+          finalTokens.delete(roomTokenKey(existing.url, myFpr));
+          finalTokens.delete(roomTokenKey(normalizedUrl, myFpr));
+          if (joinedToken) {
+            finalTokens.set(roomTokenKey(normalizedUrl, myFpr), joinedToken);
+          }
+          finalEncTokens = await pqSession.encryptLocalStringWithSession(
+            null,
+            JSON.stringify(Object.fromEntries(finalTokens.entries())),
+            "tokens",
+          );
+          if (!isEditAlive()) throw new Error("会话已锁定，修改房间节点操作已中止");
+        }
+
+        let savedGroup: Group | null = null;
+        let prevGroupMsgs: Message[] | null = null;
+        let createdGroupId: string | null = null;
+        let prevLocalGroup: Group | null = null;
+        if (nextGroupId && !pendingJoinOutcome) {
+          const localGroup = groupsRef.current.find((g) => g.id === nextGroupId);
+          if (!localGroup) {
+            savedGroup = await tauri.groupUpsert({
+              id: nextGroupId,
+              name: nextName,
+              creator: myFpr,
+              members: [myFpr],
+              createdAt: existing.createdAt,
+            });
+            createdGroupId = savedGroup.id;
+            if (!isEditAlive()) {
+              await tauri.groupDelete(createdGroupId).catch(() => {});
+              throw new Error("会话已锁定，修改房间节点操作已中止");
+            }
+            prevGroupMsgs = await decryptMessageRows(await tauri.messagesListByGroup(nextGroupId));
+            if (!isEditAlive()) {
+              await tauri.groupDelete(createdGroupId).catch(() => {});
+              throw new Error("会话已锁定，修改房间节点操作已中止");
+            }
+          } else if (nextName !== localGroup.name) {
+            prevLocalGroup = localGroup;
+            savedGroup = await tauri.groupUpsert({ ...localGroup, name: nextName });
+            if (!isEditAlive()) {
+              await tauri.groupUpsert(prevLocalGroup).catch(() => {});
+              throw new Error("会话已锁定，修改房间节点操作已中止");
+            }
+          }
+        }
+
+        try {
+          const ok = await commitSettingsEntriesAtomic(
+            [
+              { key: "roomEndpoints", value: finalEncEndpoints },
+              { key: ENCRYPTED_TOKENS_KEY, value: finalEncTokens },
+            ],
+            isEditAlive,
+          );
+          if (!ok) {
+            if (createdGroupId) await tauri.groupDelete(createdGroupId).catch(() => {});
+            else if (prevLocalGroup) await tauri.groupUpsert(prevLocalGroup).catch(() => {});
+            throw new Error("会话已锁定，修改房间节点操作已中止");
+          }
+        } catch (err) {
+          if (createdGroupId) await tauri.groupDelete(createdGroupId).catch(() => {});
+          else if (prevLocalGroup) await tauri.groupUpsert(prevLocalGroup).catch(() => {});
+          throw err;
+        }
+
+        abortStatusPoll(finalUpdated.id);
+        if (savedGroup) {
+          const existingLocal = groupsRef.current.some((g) => g.id === savedGroup!.id);
+          groupsRef.current = existingLocal
+            ? groupsRef.current.map((g) => (g.id === savedGroup!.id ? savedGroup! : g))
+            : [...groupsRef.current.filter((g) => g.id !== savedGroup!.id), savedGroup];
+          setGroups(groupsRef.current);
+          if (prevGroupMsgs !== null) {
+            setMessages((m) => ({ ...m, [nextGroupId!]: prevGroupMsgs! }));
+          }
+        }
+        roomEndpointsRef.current = finalList;
+        setRoomEndpoints(finalList);
+        sessionTokensRef.current = finalTokens;
+        return finalUpdated;
+      });
+
+      if (
+        !isEditAlive() ||
+        roomEndpointsRef.current.find((e) => e.id === committedEdit.id)?.revision !== committedEdit.revision
+      ) {
+        return committedEdit;
       }
 
       endpointManagerRef.current?.disconnect(endpointId);
-      getEndpointManager().connect(updated);
+      getEndpointManager().connect(committedEdit);
 
       if (pendingJoinOutcome) {
-        setView({ type: "room", endpointId: updated.id });
-        toast(`节点已更新，已向「${updated.name}」提交入群申请`, "info");
-      } else if (updated.mode === "group" && updated.groupId) {
+        setView({ type: "room", endpointId: committedEdit.id });
+        toast(`节点已更新，已向「${committedEdit.name}」提交入群申请`, "info");
+      } else if (committedEdit.mode === "group" && committedEdit.groupId) {
         setView((v) =>
-          v?.type === "room" && v.endpointId === updated.id ? { type: "group", groupId: updated.groupId! } : v,
+          v?.type === "room" && v.endpointId === committedEdit.id ? { type: "group", groupId: committedEdit.groupId! } : v,
         );
-        toast(`已更新房间节点「${updated.name}」并正在重连`, "success");
+        toast(`已更新房间节点「${committedEdit.name}」并正在重连`, "success");
       } else {
-        toast(`已更新房间节点「${updated.name}」并正在重连`, "success");
+        toast(`已更新房间节点「${committedEdit.name}」并正在重连`, "success");
       }
-      return updated;
+      return committedEdit;
     },
     [
+      abortStatusPoll,
       allowInsecureRoomUrls,
       buildMyBundle,
+      commitSettingsEntriesAtomic,
       decryptMessageRows,
       demoMode,
       getEndpointManager,
-      persistRoomEndpoints,
-      persistSessionTokens,
       roomFetch,
       toast,
+      withEndpointWriteLock,
     ],
   );
 
   const checkRoomApprovalStatus = useCallback(
     async (endpointId: string): Promise<"pending" | "approved" | "rejected" | "expired"> => {
-      const startEpoch = sessionEpochRef.current;
-      const isAlive = () =>
-        sessionEpochRef.current === startEpoch && Boolean(identityRef.current) && pgp.isUnlocked();
+      const guard = { startEpoch: sessionEpochRef.current, writeToken: activeWriteTokenRef.current };
       const ep = roomEndpointsRef.current.find((e) => e.id === endpointId);
-      if (!ep || !ep.pendingToken || !isAlive()) return "expired";
-      const markExpired = async (): Promise<"expired"> => {
-        if (!isAlive()) return "expired";
-        const latest = roomEndpointsRef.current.find((e) => e.id === endpointId);
-        if (!latest) return "expired";
-        const updated: RoomEndpoint = {
-          ...latest,
-          approvalStatus: "expired",
-          approvalReason: "入群申请已过期或已失效，请重新申请",
-          pendingToken: null,
-        };
-        await persistRoomEndpoints(roomEndpointsRef.current.map((e) => (e.id === updated.id ? updated : e)));
-        if (!isAlive()) return "expired";
-        getEndpointManager().connect(updated);
+      if (!ep || !ep.pendingToken) return "expired";
+      if (
+        sessionEpochRef.current !== guard.startEpoch ||
+        activeWriteTokenRef.current !== guard.writeToken ||
+        !identityRef.current ||
+        !pgp.isUnlocked()
+      ) {
+        return "pending";
+      }
+
+      const snapshot = {
+        id: ep.id,
+        url: ep.url,
+        pendingToken: ep.pendingToken,
+        revision: ep.revision ?? 0,
+      };
+      const pollKey = `${snapshot.id}|${snapshot.url}|${snapshot.pendingToken}|${snapshot.revision}`;
+      const existingPoll = statusPollInFlightRef.current.get(endpointId);
+      if (existingPoll) {
+        if (existingPoll.key === pollKey) {
+          return existingPoll.promise;
+        }
+        abortStatusPoll(endpointId);
+      }
+
+      const ctrl = new AbortController();
+      statusPollAbortersRef.current.set(endpointId, ctrl);
+      inFlightAbortersRef.current.add(ctrl);
+
+      const isPollCurrent = () => {
+        if (
+          sessionEpochRef.current !== guard.startEpoch ||
+          activeWriteTokenRef.current !== guard.writeToken ||
+          !unlockedRef.current ||
+          !identityRef.current ||
+          !pgp.isUnlocked() ||
+          ctrl.signal.aborted
+        ) {
+          return false;
+        }
+        const cur = roomEndpointsRef.current.find((e) => e.id === snapshot.id);
+        if (!cur) return false;
+        return (
+          cur.url === snapshot.url &&
+          (cur.pendingToken ?? null) === snapshot.pendingToken &&
+          (cur.revision ?? 0) === snapshot.revision
+        );
+      };
+
+      const commitExpired = async (): Promise<"pending" | "expired"> => {
+        const res = await commitEndpointTransition({
+          guard,
+          endpointId: snapshot.id,
+          expected: {
+            url: snapshot.url,
+            pendingToken: snapshot.pendingToken,
+            revision: snapshot.revision,
+          },
+          signal: ctrl.signal,
+          buildNext: (cur) => ({
+            ...cur,
+            approvalStatus: "expired",
+            approvalReason: "入群申请已过期或已失效，请重新申请",
+            pendingToken: null,
+            revision: (cur.revision ?? 0) + 1,
+          }),
+        });
+        if (!res.committed) return "pending";
+        if (
+          !isWriteGuardActive(guard) ||
+          ctrl.signal.aborted ||
+          roomEndpointsRef.current.find((e) => e.id === snapshot.id)?.revision !== res.endpoint.revision
+        ) {
+          return "expired";
+        }
+        getEndpointManager().connect(res.endpoint);
         return "expired";
       };
 
-      const ctrl = new AbortController();
-      inFlightAbortersRef.current.add(ctrl);
-      try {
-        let res: Awaited<ReturnType<typeof checkRoomJoinStatus>>;
+      let run!: Promise<"pending" | "approved" | "rejected" | "expired">;
+      run = (async (): Promise<"pending" | "approved" | "rejected" | "expired"> => {
         try {
-          res = await checkRoomJoinStatus(ep.url, ep.pendingToken, roomFetch, {
-            allowInsecure: allowInsecureRoomUrls,
-            signal: ctrl.signal,
-          });
-        } catch (err) {
-          if (!isAlive()) return "pending";
-          const code = (err as { code?: string }).code ?? "";
-          const status = (err as { status?: number }).status;
-          if (status === 401 || code === "bad_token" || code === "bad_pending_token") {
-            return await markExpired();
+          let res: Awaited<ReturnType<typeof checkRoomJoinStatus>>;
+          try {
+            res = await checkRoomJoinStatus(snapshot.url, snapshot.pendingToken, roomFetch, {
+              allowInsecure: allowInsecureRoomUrls,
+              signal: ctrl.signal,
+            });
+          } catch (err) {
+            if (!isPollCurrent()) return "pending";
+            const code = (err as { code?: string }).code ?? "";
+            const status = (err as { status?: number }).status;
+            if (status === 401 || code === "bad_token" || code === "bad_pending_token") {
+              return await commitExpired();
+            }
+            throw err;
           }
-          throw err;
-        }
-        if (!isAlive()) {
-          return "pending";
-        }
-        const latest = roomEndpointsRef.current.find((e) => e.id === endpointId);
-        if (!latest) return res.status;
-        if (res.status === "approved") {
-          const myFpr = normalizeFpr(identityRef.current!.fingerprint);
-          let groupId = latest.groupId ?? stableGroupIdForRoomUrl(latest.url);
-          const colliding = roomEndpointsRef.current.find(
-            (e) => e.id !== latest.id && e.mode === "group" && e.groupId === groupId && e.url !== latest.url,
-          );
-          if (colliding) {
-            groupId = `${groupId}_${toHex(nobleSha256(new TextEncoder().encode(`case:${latest.url}`))).slice(0, 8)}`;
+          if (!isPollCurrent()) {
+            return "pending";
           }
-          const prevGroup = groupsRef.current.find((g) => g.id === groupId);
-          const savedGroup = await tauri.groupUpsert({
-            id: groupId,
-            name: latest.name || res.roomName || "加密群聊",
-            creator: prevGroup?.creator ?? myFpr,
-            members: prevGroup?.members?.length ? prevGroup.members : [myFpr],
-            createdAt: prevGroup?.createdAt ?? latest.createdAt,
-          });
-          if (!isAlive()) return "pending";
-          groupsRef.current = [...groupsRef.current.filter((x) => x.id !== savedGroup.id), savedGroup];
-          setGroups(groupsRef.current);
-          const prevMsgs = await decryptMessageRows(await tauri.messagesListByGroup(groupId));
-          if (!isAlive()) return "pending";
-          setMessages((m) => ({ ...m, [groupId]: prevMsgs }));
-          const updated: RoomEndpoint = {
-            ...latest,
-            groupId,
-            approvalStatus: null,
-            approvalReason: null,
-            pendingToken: null,
-            pendingNote: null,
-          };
-          await persistRoomEndpoints(roomEndpointsRef.current.map((e) => (e.id === updated.id ? updated : e)));
-          if (!isAlive()) return "pending";
-          getEndpointManager().connect(updated, { preferAuth: true });
-          setView({ type: "group", groupId });
-          toast(`入群申请已通过，欢迎加入「${updated.name}」`, "success");
-        } else if (res.status === "rejected") {
-          const updated: RoomEndpoint = {
-            ...latest,
-            approvalStatus: "rejected",
-            approvalReason: res.reason ?? null,
-          };
-          await persistRoomEndpoints(roomEndpointsRef.current.map((e) => (e.id === updated.id ? updated : e)));
-          if (!isAlive()) return "pending";
-          getEndpointManager().connect(updated);
-        } else if (res.status === "expired") {
-          return await markExpired();
+          const latest = roomEndpointsRef.current.find((e) => e.id === snapshot.id);
+          if (!latest) return "pending";
+          if (res.status === "approved") {
+            const approvedCommit = await withEndpointWriteLock(async () => {
+              if (!isPollCurrent()) return null;
+              const cur = roomEndpointsRef.current.find((e) => e.id === snapshot.id);
+              if (!cur) return null;
+              const myFpr = normalizeFpr(identityRef.current!.fingerprint);
+              let groupId = cur.groupId ?? stableGroupIdForRoomUrl(cur.url);
+              const colliding = roomEndpointsRef.current.find(
+                (e) => e.id !== cur.id && e.mode === "group" && e.groupId === groupId && e.url !== cur.url,
+              );
+              if (colliding) {
+                groupId = `${groupId}_${toHex(nobleSha256(new TextEncoder().encode(`case:${cur.url}`))).slice(0, 8)}`;
+              }
+              const updated: RoomEndpoint = {
+                ...cur,
+                groupId,
+                approvalStatus: null,
+                approvalReason: null,
+                pendingToken: null,
+                pendingNote: null,
+                revision: (cur.revision ?? 0) + 1,
+                wasApproved: true,
+              };
+              const finalList = roomEndpointsRef.current.map((e) => (e.id === updated.id ? updated : e));
+              const finalEnc = await pqSession.encryptLocalStringWithSession(
+                null,
+                JSON.stringify(finalList),
+                "endpoints",
+              );
+              if (!isPollCurrent()) return null;
+
+              const prevLocalGroup = groupsRef.current.find((g) => g.id === groupId) ?? null;
+              const savedGroup = await tauri.groupUpsert({
+                id: groupId,
+                name: cur.name || res.roomName || "加密群聊",
+                creator: prevLocalGroup?.creator ?? myFpr,
+                members: prevLocalGroup?.members?.length ? prevLocalGroup.members : [myFpr],
+                createdAt: prevLocalGroup?.createdAt ?? cur.createdAt,
+              });
+              const rollbackGroup = async () => {
+                if (!prevLocalGroup) {
+                  await tauri.groupDelete(groupId).catch(() => {});
+                } else {
+                  await tauri.groupUpsert(prevLocalGroup).catch(() => {});
+                }
+              };
+              if (!isPollCurrent()) {
+                await rollbackGroup();
+                return null;
+              }
+              let prevMsgs: Message[];
+              try {
+                prevMsgs = await decryptMessageRows(await tauri.messagesListByGroup(groupId));
+              } catch (err) {
+                await rollbackGroup();
+                throw err;
+              }
+              if (!isPollCurrent()) {
+                await rollbackGroup();
+                return null;
+              }
+              let committed = false;
+              try {
+                committed = await commitSettingsEntriesAtomic(
+                  [{ key: "roomEndpoints", value: finalEnc }],
+                  isPollCurrent,
+                );
+              } catch (err) {
+                await rollbackGroup();
+                throw err;
+              }
+              if (!committed) {
+                await rollbackGroup();
+                return null;
+              }
+              roomEndpointsRef.current = finalList;
+              setRoomEndpoints(finalList);
+              groupsRef.current = [...groupsRef.current.filter((x) => x.id !== savedGroup.id), savedGroup];
+              setGroups(groupsRef.current);
+              setMessages((m) => ({ ...m, [groupId]: prevMsgs }));
+              return { endpoint: updated, groupId };
+            });
+            if (!approvedCommit) return "pending";
+            if (
+              !isWriteGuardActive(guard) ||
+              ctrl.signal.aborted ||
+              roomEndpointsRef.current.find((e) => e.id === snapshot.id)?.revision !== approvedCommit.endpoint.revision
+            ) {
+              return "pending";
+            }
+            getEndpointManager().connect(approvedCommit.endpoint, { preferAuth: true });
+            setView({ type: "group", groupId: approvedCommit.groupId });
+            toast(`入群申请已通过，欢迎加入「${approvedCommit.endpoint.name}」`, "success");
+          } else if (res.status === "rejected") {
+            const committedRes = await commitEndpointTransition({
+              guard,
+              endpointId: snapshot.id,
+              expected: {
+                url: snapshot.url,
+                pendingToken: snapshot.pendingToken,
+                revision: snapshot.revision,
+              },
+              signal: ctrl.signal,
+              buildNext: (cur) => ({
+                ...cur,
+                approvalStatus: "rejected",
+                approvalReason: res.reason ?? null,
+                revision: (cur.revision ?? 0) + 1,
+              }),
+            });
+            if (!committedRes.committed) return "pending";
+            if (
+              !isWriteGuardActive(guard) ||
+              ctrl.signal.aborted ||
+              roomEndpointsRef.current.find((e) => e.id === snapshot.id)?.revision !== committedRes.endpoint.revision
+            ) {
+              return "pending";
+            }
+            getEndpointManager().connect(committedRes.endpoint);
+          } else if (res.status === "expired") {
+            return await commitExpired();
+          }
+          return res.status;
+        } finally {
+          inFlightAbortersRef.current.delete(ctrl);
+          if (statusPollAbortersRef.current.get(endpointId) === ctrl) {
+            statusPollAbortersRef.current.delete(endpointId);
+          }
+          if (statusPollInFlightRef.current.get(endpointId)?.promise === run) {
+            statusPollInFlightRef.current.delete(endpointId);
+          }
         }
-        return res.status;
-      } finally {
-        inFlightAbortersRef.current.delete(ctrl);
-      }
+      })();
+
+      statusPollInFlightRef.current.set(endpointId, { key: pollKey, promise: run });
+      return run;
     },
-    [allowInsecureRoomUrls, decryptMessageRows, getEndpointManager, persistRoomEndpoints, roomFetch, toast],
+    [abortStatusPoll, allowInsecureRoomUrls, commitEndpointTransition, commitSettingsEntriesAtomic, decryptMessageRows, getEndpointManager, isWriteGuardActive, roomFetch, toast, withEndpointWriteLock],
   );
 
   const cancelPendingRoomJoin = useCallback(
     async (endpointId: string) => {
-      const startEpoch = sessionEpochRef.current;
-      const isAlive = () =>
-        sessionEpochRef.current === startEpoch && Boolean(identityRef.current) && pgp.isUnlocked();
+      const guard = { startEpoch: sessionEpochRef.current, writeToken: activeWriteTokenRef.current };
       const ep = roomEndpointsRef.current.find((e) => e.id === endpointId);
-      if (!ep || !isAlive()) return;
-      if (ep.pendingToken) {
+      if (!ep) return;
+      const snapshot = {
+        id: ep.id,
+        url: ep.url,
+        pendingToken: ep.pendingToken ?? null,
+        revision: ep.revision ?? 0,
+      };
+      const isCancelCurrent = () => {
+        if (
+          sessionEpochRef.current !== guard.startEpoch ||
+          activeWriteTokenRef.current !== guard.writeToken ||
+          !unlockedRef.current ||
+          !identityRef.current ||
+          !pgp.isUnlocked()
+        ) {
+          return false;
+        }
+        const cur = roomEndpointsRef.current.find((e) => e.id === snapshot.id);
+        return (
+          Boolean(cur) &&
+          cur!.url === snapshot.url &&
+          (cur!.pendingToken ?? null) === snapshot.pendingToken &&
+          (cur!.revision ?? 0) === snapshot.revision
+        );
+      };
+      if (!isCancelCurrent()) return;
+
+      abortStatusPoll(endpointId);
+
+      if (snapshot.pendingToken) {
         const ctrl = new AbortController();
         inFlightAbortersRef.current.add(ctrl);
         try {
-          await cancelRoomJoin(ep.url, ep.pendingToken, roomFetch, {
+          await cancelRoomJoin(snapshot.url, snapshot.pendingToken, roomFetch, {
             allowInsecure: allowInsecureRoomUrls,
             signal: ctrl.signal,
-          }).catch(() => {});
+          });
+        } catch (err) {
+          if (!isCancelCurrent()) return;
+          const code = (err as { code?: string }).code ?? "";
+          if (code === "already_approved") {
+            toast("入群申请已获批准，正在切换为已加入状态；如需离开请使用「退出房间」", "info");
+            await checkRoomApprovalStatus(endpointId).catch(() => {});
+            throw err;
+          }
+          if (code === "already_rejected") {
+            await checkRoomApprovalStatus(endpointId).catch(() => {});
+            throw err;
+          }
+          // 网络或 5xx 失败时严禁吞错删除本地记录与令牌；保留状态供用户重试或显式仅移除本地记录
+          const msg = err instanceof Error ? err.message : String(err);
+          throw new Error(`撤回申请失败（已保留本机记录与申请令牌）：${msg}`);
         } finally {
           inFlightAbortersRef.current.delete(ctrl);
         }
       }
-      if (!isAlive()) return;
+      if (!isCancelCurrent()) return;
       endpointManagerRef.current?.disconnect(endpointId);
-      await persistRoomEndpoints(roomEndpointsRef.current.filter((e) => e.id !== endpointId));
-      if (!isAlive()) return;
+      const committed = await persistRoomEndpoints(
+        roomEndpointsRef.current.filter((e) => e.id !== endpointId),
+        guard,
+        {
+          expectedEndpoint: snapshot,
+          rebuildFromCurrent: (curList) => curList.filter((e) => e.id !== endpointId),
+        },
+      );
+      if (!committed || !isWriteGuardActive(guard)) return;
       setRoomRuntimes((prev) => {
         const { [endpointId]: _removed, ...rest } = prev;
         return rest;
@@ -4734,7 +5504,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       setView((v) => (v?.type === "room" && v.endpointId === endpointId ? null : v));
       toast(`已撤回对「${ep.name}」的入群申请`, "info");
     },
-    [allowInsecureRoomUrls, persistRoomEndpoints, roomFetch, toast],
+    [abortStatusPoll, allowInsecureRoomUrls, checkRoomApprovalStatus, isWriteGuardActive, persistRoomEndpoints, roomFetch, toast],
   );
 
   const tokenForEndpoint = useCallback((endpointId: string): { ep: RoomEndpoint; token: string } => {
@@ -4774,15 +5544,23 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
   );
 
   const approveRoomJoin = useCallback(
-    async (endpointId: string, targetFpr: string) => {
+    async (endpointId: string, targetFpr: string, expectedRequestedAt?: number) => {
       const startEpoch = sessionEpochRef.current;
       const isAlive = () =>
         sessionEpochRef.current === startEpoch && Boolean(identityRef.current) && pgp.isUnlocked();
       const { ep, token } = tokenForEndpoint(endpointId);
+      const resolvedRequestedAt =
+        expectedRequestedAt ??
+        roomRuntimesRef.current[endpointId]?.pendingJoins?.find(
+          (p) => normalizeFpr(p.fingerprint) === normalizeFpr(targetFpr),
+        )?.requestedAt;
+      if (typeof resolvedRequestedAt !== "number" || !Number.isSafeInteger(resolvedRequestedAt) || resolvedRequestedAt <= 0) {
+        throw new Error("缺少有效的申请版本，请刷新待审批列表后重试");
+      }
       const ctrl = new AbortController();
       inFlightAbortersRef.current.add(ctrl);
       try {
-        const res = await approvePendingJoin(ep.url, token, targetFpr, roomFetch, {
+        const res = await approvePendingJoin(ep.url, token, targetFpr, resolvedRequestedAt, roomFetch, {
           allowInsecure: allowInsecureRoomUrls,
           signal: ctrl.signal,
         });
@@ -4808,15 +5586,23 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
   );
 
   const rejectRoomJoin = useCallback(
-    async (endpointId: string, targetFpr: string, reason?: string) => {
+    async (endpointId: string, targetFpr: string, reason?: string, expectedRequestedAt?: number) => {
       const startEpoch = sessionEpochRef.current;
       const isAlive = () =>
         sessionEpochRef.current === startEpoch && Boolean(identityRef.current) && pgp.isUnlocked();
       const { ep, token } = tokenForEndpoint(endpointId);
+      const resolvedRequestedAt =
+        expectedRequestedAt ??
+        roomRuntimesRef.current[endpointId]?.pendingJoins?.find(
+          (p) => normalizeFpr(p.fingerprint) === normalizeFpr(targetFpr),
+        )?.requestedAt;
+      if (typeof resolvedRequestedAt !== "number" || !Number.isSafeInteger(resolvedRequestedAt) || resolvedRequestedAt <= 0) {
+        throw new Error("缺少有效的申请版本，请刷新待审批列表后重试");
+      }
       const ctrl = new AbortController();
       inFlightAbortersRef.current.add(ctrl);
       try {
-        const res = await rejectPendingJoin(ep.url, token, targetFpr, reason, roomFetch, {
+        const res = await rejectPendingJoin(ep.url, token, targetFpr, reason, resolvedRequestedAt, roomFetch, {
           allowInsecure: allowInsecureRoomUrls,
           signal: ctrl.signal,
         });
@@ -4925,8 +5711,15 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
 
   const removeRoomEndpoint = useCallback(
     async (endpointId: string, opts?: boolean | RemoveRoomOptions) => {
+      const guard: SessionWriteGuard = {
+        startEpoch: sessionEpochRef.current,
+        writeToken: activeWriteTokenRef.current,
+      };
+      if (!isWriteGuardActive(guard)) return;
       const ep = roomEndpointsRef.current.find((e) => e.id === endpointId);
       if (!ep) return;
+      const expected = { id: ep.id, url: ep.url, revision: ep.revision ?? 0 };
+      abortStatusPoll(endpointId);
       const leaveServer = typeof opts === "boolean" ? opts : Boolean(opts?.leaveServer);
       const deleteHistory = typeof opts === "boolean" ? false : Boolean(opts?.deleteHistory);
 
@@ -4940,9 +5733,14 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       } else {
         mgr?.disconnect(endpointId);
       }
+      if (!isWriteGuardActive(guard)) return;
 
       const nextList = roomEndpointsRef.current.filter((e) => e.id !== endpointId);
-      await persistRoomEndpoints(nextList);
+      const committed = await persistRoomEndpoints(nextList, guard, {
+        expectedEndpoint: expected,
+        rebuildFromCurrent: (curList) => curList.filter((e) => e.id !== endpointId),
+      });
+      if (!committed || !isWriteGuardActive(guard)) return;
       setRoomRuntimes((prev) => {
         const { [endpointId]: _removed, ...rest } = prev;
         return rest;
@@ -4951,7 +5749,9 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       if (ep.groupId && deleteHistory) {
         const groupMsgs = messagesRef.current[ep.groupId] ?? [];
         await cleanupAttachmentsFromMessages(groupMsgs, { groupId: ep.groupId });
+        if (!isWriteGuardActive(guard)) return;
         await tauri.groupDelete(ep.groupId);
+        if (!isWriteGuardActive(guard)) return;
         groupsRef.current = groupsRef.current.filter((g) => g.id !== ep.groupId);
         setGroups(groupsRef.current);
         setMessages((m) => {
@@ -4976,7 +5776,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         "info",
       );
     },
-    [cleanupAttachmentsFromMessages, persistRoomEndpoints, toast],
+    [abortStatusPoll, cleanupAttachmentsFromMessages, isWriteGuardActive, persistRoomEndpoints, toast],
   );
 
   const reconnectRoomEndpoint = useCallback(
@@ -5218,16 +6018,28 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         tauri.settingsGet(COMPLETED_CHUNK_KEYS_SETTING),
       ]);
       ensureStillActive();
+      let nextRelay = (savedRelayUrl ?? "").trim();
       let nextRelaySecret = "";
       if (savedRelaySecretEnc) {
         try {
-          nextRelaySecret = await pqSession.decryptLocalStringWithSession(
+          const plain = await pqSession.decryptLocalStringWithSession(
             pqHandle,
             savedRelaySecretEnc,
             "relay-secret",
             { allowLegacyPlaintext: false },
           );
           ensureStillActive();
+          const parsedRec = parseRelaySecretRecord(plain);
+          if (parsedRec) {
+            if (!nextRelay) {
+              nextRelay = parsedRec.url;
+              nextRelaySecret = parsedRec.secret;
+            } else {
+              nextRelaySecret = decodeRelaySecretRecord(plain, nextRelay);
+            }
+          } else {
+            nextRelaySecret = "";
+          }
         } catch (err) {
           if (err instanceof UnlockCancelledError) throw err;
           nextRelaySecret = "";
@@ -5261,7 +6073,6 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         ignoredUpdateVersion: ignoredUpdateVersion ?? "",
         lockOnBlur: lockOnBlurRaw === "true" || lockOnBlurRaw === "1",
       };
-      const nextRelay = savedRelayUrl ?? "";
 
       // 1. 先加载全部会话消息并迁移旧明文正文，同时建立跨会话附件槽位所有权索引（NEW-P0-01, NEW9-P1-01）
       const loadedMessages: Record<string, Message[]> = {};
@@ -5593,6 +6404,20 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
             // P1-29 & NEW4-P1-02: 解锁时检测历史同 groupId 不同 URL 冲突，先建好目标群记录再提交端点重映射；
             // 若建群失败保留原冲突待下次离线重启自动重试，并额外校验所有群端点引用的本地群组记录均存在！
             let endpointsMigrated = false;
+            // P2-02: 兼容旧版未持久化 wasApproved 的已加入房间记录，重启恢复后按 auth-only 重连而非静默重新申请
+            for (let i = 0; i < loadedEndpoints.length; i += 1) {
+              const ep = loadedEndpoints[i];
+              if (
+                ep.wasApproved === undefined &&
+                ep.approvalStatus !== "pending" &&
+                ep.approvalStatus !== "rejected" &&
+                ep.approvalStatus !== "expired" &&
+                (ep.mode === "group" ? Boolean(ep.groupId) : ep.contactId !== null)
+              ) {
+                loadedEndpoints[i] = { ...ep, wasApproved: true };
+                endpointsMigrated = true;
+              }
+            }
             const seenGroupUrls = new Map<string, string>();
             for (let i = 0; i < loadedEndpoints.length; i += 1) {
               ensureStillActive();
@@ -8183,15 +9008,42 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       }
     }
 
+    if (!nextEp.wasApproved && state.members.some((m) => normalizeFpr(m.fingerprint) === myFpr)) {
+      nextEp = { ...nextEp, wasApproved: true };
+      epChanged = true;
+    }
+
     if (epChanged) {
       if (!isAlive()) return;
-      const nextList = roomEndpointsRef.current.map((x) => (x.id === nextEp.id ? nextEp : x));
-      endpointManagerRef.current?.updateEndpointMeta(nextEp);
-      await persistRoomEndpoints(nextList);
-      if (!isAlive()) return;
-      if (state.mode === "group" && nextEp.groupId) {
+      const guard: SessionWriteGuard = { startEpoch, writeToken: activeWriteTokenRef.current };
+      const expectedRev = latestEpAfter.revision ?? 0;
+      const expectedUrl = latestEpAfter.url;
+      const patch = nextEp;
+      const committedRes = await commitEndpointTransition({
+        guard,
+        endpointId: latestEpAfter.id,
+        expected: { url: expectedUrl, revision: expectedRev },
+        buildNext: (cur) => ({
+          ...cur,
+          ...(patch.contactId !== undefined ? { contactId: patch.contactId } : {}),
+          ...(patch.expectedPeerFpr !== undefined ? { expectedPeerFpr: patch.expectedPeerFpr } : {}),
+          ...(patch.groupId !== undefined ? { groupId: patch.groupId } : {}),
+          ...(patch.wasApproved !== undefined ? { wasApproved: patch.wasApproved } : {}),
+        }),
+      });
+      if (
+        !committedRes.committed ||
+        !isAlive() ||
+        roomEndpointsRef.current.find((x) => x.id === committedRes.endpoint.id)?.revision !== committedRes.endpoint.revision
+      ) {
+        return;
+      }
+      endpointManagerRef.current?.updateEndpointMeta(committedRes.endpoint);
+      if (state.mode === "group" && committedRes.endpoint.groupId) {
         setView((v) =>
-          v?.type === "room" && v.endpointId === nextEp.id ? { type: "group", groupId: nextEp.groupId! } : v,
+          v?.type === "room" && v.endpointId === committedRes.endpoint.id
+            ? { type: "group", groupId: committedRes.endpoint.groupId! }
+            : v,
         );
       }
     }

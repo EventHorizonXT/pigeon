@@ -77,7 +77,11 @@ export class PigeonRoomDO extends DurableObject<CloudflareRoomEnv> {
 
   constructor(ctx: DurableObjectState, env: CloudflareRoomEnv) {
     super(ctx, env);
-    this.store = new DurableObjectSqliteStore(ctx.storage.sql);
+    const txSync =
+      typeof ctx.storage.transactionSync === "function"
+        ? <T>(fn: () => T): T => ctx.storage.transactionSync(fn)
+        : undefined;
+    this.store = new DurableObjectSqliteStore(ctx.storage.sql, txSync);
     try {
       const config = parseRoomConfig(env);
       this.engine = new RoomEngine({
@@ -101,10 +105,13 @@ export class PigeonRoomDO extends DurableObject<CloudflareRoomEnv> {
       this.configError =
         err instanceof RoomError
           ? err
-          : new RoomError("bad_config", err instanceof Error ? err.message : "房间配置无效", 500);
+          : new RoomError("bad_config", "房间配置无效", 500);
     }
     ctx.blockConcurrencyWhile(async () => {
       migrateRoomSchema(this.ctx.storage.sql);
+      if (this.engine) {
+        await this.engine.reconcileOwnersOnStart();
+      }
     });
   }
 
@@ -373,16 +380,23 @@ export class PigeonRoomDO extends DurableObject<CloudflareRoomEnv> {
 
       if (path === "/api/admin/approve") {
         const fpr = await engine.authenticateToken(extractBearerToken(request));
-        const body = await readJsonBody<{ fingerprint?: string }>(request, maxBodyBytes);
-        const res = await engine.approveJoin(fpr, String(body.fingerprint ?? ""));
+        const body = await readJsonBody<{ fingerprint?: string; expected_requested_at?: number }>(request, maxBodyBytes);
+        const expectedRequestedAt =
+          typeof body.expected_requested_at === "number" ? body.expected_requested_at : undefined;
+        const res = await engine.approveJoin(fpr, String(body.fingerprint ?? ""), { expectedRequestedAt });
         await this.ensureCleanupAlarm();
         return jsonResponse(res);
       }
 
       if (path === "/api/admin/reject") {
         const fpr = await engine.authenticateToken(extractBearerToken(request));
-        const body = await readJsonBody<{ fingerprint?: string; reason?: string }>(request, maxBodyBytes);
-        const res = await engine.rejectJoin(fpr, String(body.fingerprint ?? ""), body.reason);
+        const body = await readJsonBody<{ fingerprint?: string; reason?: string; expected_requested_at?: number }>(
+          request,
+          maxBodyBytes,
+        );
+        const expectedRequestedAt =
+          typeof body.expected_requested_at === "number" ? body.expected_requested_at : undefined;
+        const res = await engine.rejectJoin(fpr, String(body.fingerprint ?? ""), body.reason, { expectedRequestedAt });
         await this.ensureCleanupAlarm();
         return jsonResponse(res);
       }
@@ -742,17 +756,22 @@ export class PigeonRoomDO extends DurableObject<CloudflareRoomEnv> {
         }
         case "admin_approve": {
           if (!att.fpr) throw new RoomError("not_authed", "请先认证");
-          const res = await engine.approveJoin(att.fpr, String(frame.fingerprint ?? ""));
+          const expectedRequestedAt =
+            typeof frame.expected_requested_at === "number" ? frame.expected_requested_at : undefined;
+          const res = await engine.approveJoin(att.fpr, String(frame.fingerprint ?? ""), { expectedRequestedAt });
           await this.ensureCleanupAlarm();
           ws.send(JSON.stringify({ type: "admin_approve_result", ...res }));
           return;
         }
         case "admin_reject": {
           if (!att.fpr) throw new RoomError("not_authed", "请先认证");
+          const expectedRequestedAt =
+            typeof frame.expected_requested_at === "number" ? frame.expected_requested_at : undefined;
           const res = await engine.rejectJoin(
             att.fpr,
             String(frame.fingerprint ?? ""),
             typeof frame.reason === "string" ? frame.reason : undefined,
+            { expectedRequestedAt },
           );
           await this.ensureCleanupAlarm();
           ws.send(JSON.stringify({ type: "admin_reject_result", ...res }));

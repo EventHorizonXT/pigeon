@@ -118,6 +118,16 @@ impl Store {
         tx.commit().map_err(|e| e.to_string())
     }
 
+    pub fn account_update_bundle(&self, fpr: &str, bundle: Option<&str>) -> Result<(), String> {
+        self.0
+            .execute(
+                "UPDATE accounts SET bundle = ?2 WHERE fingerprint = ?1",
+                params![fpr, bundle],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
     // ---------- 群组 ----------
 
     pub fn group_create(&self, id: &str, name: &str, creator: &str, members: &[String]) -> Result<(), String> {

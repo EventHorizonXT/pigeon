@@ -172,10 +172,9 @@ describe("Cloudflare DO SQLite v3 -> v4 migration & approval HTTP/WS", () => {
     migrateRoomSchema(sql); // 幂等
 
     const store = new DurableObjectSqliteStore(sql);
-    const aliceMember = await store.memberGet(alice.fpr);
-    const bobMember = await store.memberGet(bob.fpr);
-    expect(aliceMember?.role).toBe("owner");
-    expect(bobMember?.role).toBe("member");
+    // P1-06: 仅结构化 DDL 迁移，绝不在 SQL 层无条件提升最早成员为永久 owner
+    expect((await store.memberGet(alice.fpr))?.role).toBe("member");
+    expect((await store.memberGet(bob.fpr))?.role).toBe("member");
 
     const engine = new RoomEngine({
       config: parseRoomConfig({
@@ -186,6 +185,9 @@ describe("Cloudflare DO SQLite v3 -> v4 migration & approval HTTP/WS", () => {
       store,
       transports: ["ws", "http"],
     });
+    await engine.reconcileOwnersOnStart();
+    expect((await store.memberGet(alice.fpr))?.role).toBe("owner");
+    expect((await store.memberGet(bob.fpr))?.role).toBe("member");
 
     // Carol 加入进入待审批队列；迁移后的 owner Alice 可直接审批
     const ch = await engine.issueChallenge();
@@ -198,10 +200,85 @@ describe("Cloudflare DO SQLite v3 -> v4 migration & approval HTTP/WS", () => {
       note: "老群新成员",
     });
     expect(isPendingJoinResponse(joinRes)).toBe(true);
+    if (!isPendingJoinResponse(joinRes)) return;
     expect((await engine.listPendingJoins(alice.fpr)).total).toBe(1);
     await expect(engine.listPendingJoins(bob.fpr)).rejects.toMatchObject({ code: "forbidden" });
-    await engine.approveJoin(alice.fpr, carol.fpr);
+    await engine.approveJoin(alice.fpr, carol.fpr, { expectedRequestedAt: joinRes.requested_at });
     expect((await store.memberGet(carol.fpr))?.role).toBe("member");
+
+    // P1-06: ADMIN_FPRS 指定第 2 名成员时，自动将原存储 owner 降级为 member，避免双永久群主
+    const rotatedEngine = new RoomEngine({
+      config: parseRoomConfig({
+        ROOM_MODE: "group",
+        ROOM_SECRET: "mig-sec",
+        ADMIN_FPRS: bob.fpr,
+        JOIN_APPROVAL: "true",
+      }),
+      store,
+      transports: ["ws", "http"],
+    });
+    const rotatedSnap = await rotatedEngine.buildSnapshot();
+    expect(rotatedSnap.room.members.filter((m) => m.role === "owner").map((m) => m.fingerprint)).toEqual([bob.fpr]);
+    await expect(rotatedEngine.listPendingJoins(alice.fpr)).rejects.toMatchObject({ code: "forbidden" });
+
+    // P1-06: DM 模式同样不赋予 owner 角色
+    const dmEngine = new RoomEngine({
+      config: parseRoomConfig({ ROOM_MODE: "dm", ROOM_SECRET: "dm-sec" }),
+      store,
+      transports: ["http"],
+    });
+    await dmEngine.reconcileOwnersOnStart();
+    expect((await store.memberGet(bob.fpr))?.role).toBe("member");
+  });
+
+  it("P1-08/P1-09: SQLite enforces atomic actor authorization and preserves approved state on cancel", async () => {
+    const sql = createSqliteAdapter();
+    migrateRoomSchema(sql);
+    const store = new DurableObjectSqliteStore(sql);
+    const engine = new RoomEngine({
+      config: parseRoomConfig({ ROOM_MODE: "group", ROOM_SECRET: "s", JOIN_APPROVAL: "true" }),
+      store,
+      transports: ["http"],
+    });
+    const chA = await engine.issueChallenge();
+    await engine.join({ fingerprint: alice.fpr, public_key: alice.pub, sig_b64: await sign(alice, "pigeon-room-join", chA.nonce), nonce: chA.nonce, secret: "s" });
+    const chB = await engine.issueChallenge();
+    const pendingB = await engine.join({ fingerprint: bob.fpr, public_key: bob.pub, sig_b64: await sign(bob, "pigeon-room-join", chB.nonce), nonce: chB.nonce, secret: "s" });
+    expect(isPendingJoinResponse(pendingB)).toBe(true);
+    if (!isPendingJoinResponse(pendingB)) return;
+    await engine.approveJoin(alice.fpr, bob.fpr, { expectedRequestedAt: pendingB.requested_at });
+    await engine.setMemberRole(alice.fpr, bob.fpr, "admin");
+
+    const chC = await engine.issueChallenge();
+    const pendingC = await engine.join({ fingerprint: carol.fpr, public_key: carol.pub, sig_b64: await sign(carol, "pigeon-room-join", chC.nonce), nonce: chC.nonce, secret: "s" });
+    expect(isPendingJoinResponse(pendingC)).toBe(true);
+    if (!isPendingJoinResponse(pendingC)) return;
+
+    // Pause Bob's approval right before SQLite write, demote Bob, release -> must reject!
+    let pauseHit!: () => void;
+    let release!: () => void;
+    const hitPromise = new Promise<void>((r) => { pauseHit = r; });
+    const waitRelease = new Promise<void>((r) => { release = r; });
+    const origApprove = store.pendingApproveAtomic.bind(store);
+    store.pendingApproveAtomic = async (params) => {
+      pauseHit();
+      await waitRelease;
+      return origApprove(params);
+    };
+    const delayedApprove = engine.approveJoin(bob.fpr, carol.fpr, { expectedRequestedAt: pendingC.requested_at });
+    await hitPromise;
+    await engine.setMemberRole(alice.fpr, bob.fpr, "member");
+    release();
+    await expect(delayedApprove).rejects.toMatchObject({ code: "forbidden" });
+    expect(await store.memberGet(carol.fpr)).toBeNull();
+
+    // P1-09: cancel after Alice approves Carol returns already_approved and keeps membership
+    store.pendingApproveAtomic = origApprove;
+    await engine.approveJoin(alice.fpr, carol.fpr, { expectedRequestedAt: pendingC.requested_at });
+    await expect(engine.cancelJoin((pendingC as { pending_token: string }).pending_token)).rejects.toMatchObject({
+      code: "already_approved",
+    });
+    expect(await store.memberGet(carol.fpr)).not.toBeNull();
   });
 
   it("handles DO HTTP 202 pending flow, isolated pending_token, WS pending_joins_updated push, and kicked WS close", async () => {
@@ -300,7 +377,16 @@ describe("Cloudflare DO SQLite v3 -> v4 migration & approval HTTP/WS", () => {
     expect((await post("/api/admin/pending", {}, bobPendingToken)).status).toBe(401);
 
     // 3. Alice 通过 HTTP 批准 Bob → Bob 收到 WS join_decision: approved
-    const approveRes = await post("/api/admin/approve", { fingerprint: bob.fpr }, joinA.token);
+    const pendingListBeforeApprove = (await (await post("/api/admin/pending", {}, joinA.token)).json()) as {
+      pending: Array<{ fingerprint: string; requested_at: number }>;
+    };
+    const bobReqAt = pendingListBeforeApprove.pending.find((p) => p.fingerprint === bob.fpr)!.requested_at;
+    expect((await post("/api/admin/approve", { fingerprint: bob.fpr }, joinA.token)).status).toBe(409);
+    const approveRes = await post(
+      "/api/admin/approve",
+      { fingerprint: bob.fpr, expected_requested_at: bobReqAt },
+      joinA.token,
+    );
     expect(approveRes.status).toBe(200);
     await Promise.all(waitUntilPromises);
     expect(wsBob.sent.some((f) => f.type === "join_decision" && f.status === "approved")).toBe(true);
@@ -342,5 +428,65 @@ describe("Cloudflare DO SQLite v3 -> v4 migration & approval HTTP/WS", () => {
     expect(wsBob.closed?.reason).toBe("kicked");
     expect((await post("/api/sync", {}, authB.token)).status).toBe(401);
     expect((await post("/api/join-status", {}, bobPendingToken)).status).toBe(401);
+
+    // 6. P1-08: Cloudflare HTTP & WS stale expected_requested_at returns pending_conflict and leaves resubmission pending
+    const carolList1 = (await (await post("/api/admin/pending", {}, joinA.token)).json()) as {
+      pending: Array<{ fingerprint: string; requested_at: number }>;
+    };
+    const carolReq1 = carolList1.pending.find((p) => p.fingerprint === carol.fpr)!.requested_at;
+    const chC2 = (await (await post("/api/challenge", {})).json()) as { nonce: string };
+    const joinC2Res = await post("/api/join", {
+      fingerprint: carol.fpr,
+      public_key: carol.pub,
+      sig_b64: await sign(carol, "pigeon-room-join", chC2.nonce),
+      nonce: chC2.nonce,
+      secret: "do-secret",
+      note: "Replacement",
+    });
+    expect(joinC2Res.status).toBe(202);
+    const joinC2 = (await joinC2Res.json()) as { requested_at: number; pending_token: string };
+    expect(joinC2.requested_at).toBeGreaterThan(carolReq1);
+    expect(
+      (await post("/api/admin/approve", { fingerprint: carol.fpr, expected_requested_at: carolReq1 }, joinA.token)).status,
+    ).toBe(409);
+    expect(
+      (await post("/api/admin/reject", { fingerprint: carol.fpr, reason: "old", expected_requested_at: carolReq1 }, joinA.token)).status,
+    ).toBe(409);
+    wsAlice.sent = [];
+    await doInstance.webSocketMessage(
+      wsAlice as never,
+      JSON.stringify({ type: "admin_approve", fingerprint: carol.fpr, expected_requested_at: carolReq1 }),
+    );
+    expect(wsAlice.sent.some((f) => f.type === "error" && f.code === "pending_conflict")).toBe(true);
+    await doInstance.webSocketMessage(
+      wsAlice as never,
+      JSON.stringify({ type: "admin_reject", fingerprint: carol.fpr, reason: "old", expected_requested_at: carolReq1 }),
+    );
+    expect(wsAlice.sent.filter((f) => f.type === "error" && f.code === "pending_conflict")).toHaveLength(2);
+    expect(((await (await post("/api/join-status", {}, joinC2.pending_token)).json()) as { status: string }).status).toBe("pending");
+    wsAlice.sent = [];
+    await doInstance.webSocketMessage(
+      wsAlice as never,
+      JSON.stringify({ type: "admin_approve", fingerprint: carol.fpr, expected_requested_at: joinC2.requested_at }),
+    );
+    expect(wsAlice.sent.some((f) => f.type === "admin_approve_result" && f.approved === true)).toBe(true);
+  });
+
+  it("P1-06: SQLite normalizes duplicate stored owners when ADMIN_FPRS is empty", async () => {
+    const sql = createSqliteAdapter();
+    migrateRoomSchema(sql);
+    const store = new DurableObjectSqliteStore(sql);
+    await store.memberJoinAtomic({ fingerprint: bob.fpr, publicKey: bob.pub, bundle: null, joinedAt: 200, updatedAt: 200, role: "owner" }, 10);
+    await store.memberJoinAtomic({ fingerprint: alice.fpr, publicKey: alice.pub, bundle: null, joinedAt: 100, updatedAt: 100, role: "owner" }, 10);
+    await store.memberJoinAtomic({ fingerprint: carol.fpr, publicKey: carol.pub, bundle: null, joinedAt: 300, updatedAt: 300, role: "member" }, 10);
+    const engine = new RoomEngine({
+      config: { ...parseRoomConfig({ ROOM_MODE: "group", ROOM_SECRET: "s" }), adminFprs: new Set() },
+      store,
+      transports: ["http"],
+    });
+    const snap = await engine.buildSnapshot();
+    expect(snap.room.members.find((m) => m.fingerprint === alice.fpr)?.role).toBe("owner");
+    expect(snap.room.members.find((m) => m.fingerprint === bob.fpr)?.role).toBe("admin");
+    expect(snap.room.members.find((m) => m.fingerprint === carol.fpr)?.role).toBe("member");
   });
 });

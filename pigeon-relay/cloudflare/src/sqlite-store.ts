@@ -41,6 +41,10 @@ export type QueuePushResult =
   | { ok: true; id: number; duplicate: boolean }
   | { ok: false; reason: "queue_full" };
 
+export type QueueBatchPushResult =
+  | { ok: true; results: Array<{ toFpr: string; id: number; duplicate: boolean }> }
+  | { ok: false; reason: "queue_full"; fullRecipient: string };
+
 const encoder = new TextEncoder();
 
 /** 幂等 Schema 迁移（v1） */
@@ -114,7 +118,14 @@ export function migrateRelaySchema(sql: SqlStorageLike): void {
 }
 
 export class RelaySqliteStore {
-  constructor(private readonly sql: SqlStorageLike) {}
+  constructor(
+    private readonly sql: SqlStorageLike,
+    private readonly transactionSyncFn?: <T>(fn: () => T) => T,
+  ) {}
+
+  private runTransactionSync<T>(fn: () => T): T {
+    return this.transactionSyncFn ? this.transactionSyncFn(fn) : fn();
+  }
 
   // ---------- 挑战 Nonce ----------
 
@@ -336,6 +347,128 @@ export class RelaySqliteStore {
       )
       .one();
     return { ok: true, id: Number(inserted.id), duplicate: false };
+  }
+
+  /**
+   * 原子批量入队（供群聊投递使用）：
+   * 在单个同步 SQLite 事务内完成全部收件人的过期清理、去重、配额预检与插入；
+   * 若任意一个收件人触发 queue_full 或抛出异常，则零落库、全批原子回滚。
+   */
+  queuePushBatchAtomic(
+    items: Array<{
+      toFpr: string;
+      fromFpr: string;
+      groupId: string | null;
+      msgId: string;
+      blocks: string[];
+      createdAt: number;
+      expiresAt: number;
+    }>,
+    limits: { queueMax: number; maxQueueBytesPerRecipient: number },
+    now: number,
+  ): QueueBatchPushResult {
+    if (items.length === 0) {
+      return { ok: true, results: [] };
+    }
+    const dedupedItems: typeof items = [];
+    const seenRecipients = new Set<string>();
+    for (const item of items) {
+      if (seenRecipients.has(item.toFpr)) continue;
+      seenRecipients.add(item.toFpr);
+      dedupedItems.push(item);
+    }
+
+    return this.runTransactionSync(() => {
+      const plans: Array<
+        | { kind: "duplicate"; toFpr: string; id: number }
+        | { kind: "insert"; item: (typeof dedupedItems)[number]; blocksJson: string; byteSize: number }
+      > = [];
+
+      // 阶段 1：先清理过期并完成所有收件人的去重与配额预检（绝不在预检阶段写入新行）
+      for (const item of dedupedItems) {
+        this.sql.exec("DELETE FROM queue WHERE to_fpr = ? AND expires_at < ?", item.toFpr, now);
+        const existing = this.sql
+          .exec<{ id: number }>(
+            "SELECT id FROM queue WHERE to_fpr = ? AND from_fpr = ? AND msg_id = ?",
+            item.toFpr,
+            item.fromFpr,
+            item.msgId,
+          )
+          .toArray();
+        if (existing.length > 0) {
+          plans.push({ kind: "duplicate", toFpr: item.toFpr, id: Number(existing[0].id) });
+          continue;
+        }
+        const blocksJson = JSON.stringify(item.blocks);
+        const byteSize = encoder.encode(blocksJson).byteLength;
+        const stats = this.sql
+          .exec<{ cnt: number; total_bytes: number }>(
+            "SELECT COUNT(*) AS cnt, COALESCE(SUM(byte_size), 0) AS total_bytes FROM queue WHERE to_fpr = ? AND expires_at >= ?",
+            item.toFpr,
+            now,
+          )
+          .one();
+        const currentCount = Number(stats?.cnt ?? 0);
+        const currentBytes = Number(stats?.total_bytes ?? 0);
+        if (currentCount >= limits.queueMax || currentBytes + byteSize > limits.maxQueueBytesPerRecipient) {
+          return { ok: false, reason: "queue_full", fullRecipient: item.toFpr };
+        }
+        plans.push({ kind: "insert", item, blocksJson, byteSize });
+      }
+
+      // 阶段 2：全员预检通过后在同一事务内一次性插入
+      const results: Array<{ toFpr: string; id: number; duplicate: boolean }> = [];
+      for (const plan of plans) {
+        if (plan.kind === "duplicate") {
+          results.push({ toFpr: plan.toFpr, id: plan.id, duplicate: true });
+          continue;
+        }
+        this.sql.exec(
+          `INSERT INTO queue (to_fpr, from_fpr, group_id, msg_id, blocks, byte_size, created_at, expires_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+          plan.item.toFpr,
+          plan.item.fromFpr,
+          plan.item.groupId,
+          plan.item.msgId,
+          plan.blocksJson,
+          plan.byteSize,
+          plan.item.createdAt,
+          plan.item.expiresAt,
+        );
+        const inserted = this.sql
+          .exec<{ id: number }>(
+            "SELECT id FROM queue WHERE to_fpr = ? AND from_fpr = ? AND msg_id = ?",
+            plan.item.toFpr,
+            plan.item.fromFpr,
+            plan.item.msgId,
+          )
+          .one();
+        results.push({ toFpr: plan.item.toFpr, id: Number(inserted.id), duplicate: false });
+      }
+      return { ok: true, results };
+    });
+  }
+
+  /** 查询给定队列 ID 中当前仍存在且未过期的记录，用于回收在途窗口中已过期的槽位 */
+  queueExistingIds(toFpr: string, ids: number[], now: number): Set<number> {
+    const valid = [...new Set(ids.filter((id) => Number.isSafeInteger(id) && id > 0))];
+    const live = new Set<number>();
+    if (valid.length === 0) return live;
+    const CHUNK = 64;
+    for (let i = 0; i < valid.length; i += CHUNK) {
+      const slice = valid.slice(i, i + CHUNK);
+      const placeholders = slice.map(() => "?").join(", ");
+      const rows = this.sql
+        .exec<{ id: number }>(
+          `SELECT id FROM queue WHERE to_fpr = ? AND expires_at >= ? AND id IN (${placeholders})`,
+          toFpr,
+          now,
+          ...slice,
+        )
+        .toArray();
+      for (const r of rows) live.add(Number(r.id));
+    }
+    return live;
   }
 
   queuePeekAfter(toFpr: string, afterId: number, limit: number, now: number): QueuedRelayRow[] {

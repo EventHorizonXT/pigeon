@@ -1,6 +1,20 @@
 // 密码学鉴权工具：常量时间口令比较、严格规范 Base64、单块 OpenPGP 公钥生命周期校验、分离签名与 BundleV2 交叉验签
 import * as openpgp from "openpgp";
+import { ed25519 } from "@noble/curves/ed25519.js";
+import { sha512 } from "@noble/hashes/sha2.js";
+import { sha3_256 } from "@noble/hashes/sha3.js";
+import { ml_dsa65 } from "@noble/post-quantum/ml-dsa.js";
 import { isValidFpr, normalizeFpr } from "./config.js";
+
+const ED25519_L = 0x1000000000000000000000000000000014def9dea2f79cd65812631a5cf5d3edn;
+const BUNDLE_VERSION = 2;
+const MAX_BUNDLE_GEN = 0xffff_ffff;
+const ED25519_PK_BYTES = 32;
+const X25519_PK_BYTES = 32;
+const ML_KEM_768_PK_BYTES = 1184;
+const ML_DSA_65_PK_BYTES = 1952;
+const ED25519_SIG_BYTES = 64;
+const ML_DSA_65_SIG_BYTES = 3309;
 
 const encoder = new TextEncoder();
 
@@ -366,17 +380,161 @@ function canonicalJson(value: unknown): string {
   if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
   const entries = Object.entries(value as Record<string, unknown>)
     .filter(([, v]) => v !== undefined)
-    .sort(([a], [b]) => (a < b ? -1 : 1))
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
     .map(([k, v]) => `${JSON.stringify(k)}:${canonicalJson(v)}`);
   return `{${entries.join(",")}}`;
 }
 
-/** 严格校验注册/认证携带的 BundleV2（64 KiB 上限、禁私钥、校验 v===2 与 pgpFpr/内嵌公钥指纹，若有 pgpSig 则验绑定签名） */
+function bytesToBigIntLE(bytes: Uint8Array): bigint {
+  let out = 0n;
+  for (let i = bytes.length - 1; i >= 0; i--) {
+    out = (out << 8n) | BigInt(bytes[i]);
+  }
+  return out;
+}
+
+/** 严格无余因子 Ed25519 验签（与 src/lib/pq.ts 及 pigeon-core::pq::ed25519_verify 对齐） */
+function verifyEd25519Strict(publicKey: Uint8Array, message: Uint8Array, signature: Uint8Array): boolean {
+  if (publicKey.byteLength !== ED25519_PK_BYTES || signature.byteLength !== ED25519_SIG_BYTES) {
+    return false;
+  }
+  const rBytes = signature.subarray(0, 32);
+  const s = bytesToBigIntLE(signature.subarray(32, 64));
+  if (s >= ED25519_L) return false;
+  try {
+    const A = ed25519.Point.fromBytes(publicKey, false);
+    const R = ed25519.Point.fromBytes(rBytes, false);
+    if (A.isSmallOrder() || R.isSmallOrder()) return false;
+    const hInput = new Uint8Array(64 + message.byteLength);
+    hInput.set(rBytes, 0);
+    hInput.set(publicKey, 32);
+    hInput.set(message, 64);
+    const k = bytesToBigIntLE(sha512(hInput)) % ED25519_L;
+    const SB = ed25519.Point.BASE.multiplyUnsafe(s);
+    const RkA = R.add(A.multiplyUnsafe(k));
+    return RkA.equals(SB);
+  } catch {
+    return false;
+  }
+}
+
+function verifyMlDsa65(publicKey: Uint8Array, message: Uint8Array, signature: Uint8Array): boolean {
+  if (publicKey.byteLength !== ML_DSA_65_PK_BYTES || signature.byteLength !== ML_DSA_65_SIG_BYTES) {
+    return false;
+  }
+  try {
+    return ml_dsa65.verify(signature, message, publicKey);
+  } catch {
+    return false;
+  }
+}
+
+function isPlainObject(v: unknown): v is Record<string, unknown> {
+  return Boolean(v) && typeof v === "object" && !Array.isArray(v);
+}
+
+function isExactU32(v: unknown): v is number {
+  return typeof v === "number" && Number.isSafeInteger(v) && v >= 0 && v <= MAX_BUNDLE_GEN;
+}
+
+function isExactSafeInt(v: unknown): v is number {
+  return typeof v === "number" && Number.isSafeInteger(v);
+}
+
+function validateDualSigPair(val: unknown, label: string): { edBytes: Uint8Array; pqBytes: Uint8Array } {
+  if (!isPlainObject(val)) {
+    throw new Error(`密钥束缺少有效签名对象 ${label}`);
+  }
+  if (typeof val.ed !== "string" || typeof val.pq !== "string") {
+    throw new Error(`密钥束 ${label} 缺少完整的 Ed25519 与 ML-DSA-65 双签名`);
+  }
+  const edBytes = decodeStrictBase64Bounded(val.ed, ED25519_SIG_BYTES);
+  if (edBytes.byteLength !== ED25519_SIG_BYTES) {
+    throw new Error(`密钥束 ${label}.ed 长度必须为 64 字节`);
+  }
+  const pqBytes = decodeStrictBase64Bounded(val.pq, ML_DSA_65_SIG_BYTES);
+  if (pqBytes.byteLength !== ML_DSA_65_SIG_BYTES) {
+    throw new Error(`密钥束 ${label}.pq 长度必须为 3309 字节`);
+  }
+  return { edBytes, pqBytes };
+}
+
+function validateOptionalCerts(raw: unknown): void {
+  if (raw === undefined) return;
+  if (!Array.isArray(raw)) {
+    throw new Error("密钥束 certs 必须为数组");
+  }
+  for (let i = 0; i < raw.length; i += 1) {
+    const c = raw[i];
+    if (!isPlainObject(c)) {
+      throw new Error(`密钥束 certs[${i}] 必须为对象`);
+    }
+    if (
+      !isExactU32(c.v) ||
+      typeof c.org !== "string" ||
+      typeof c.subject !== "string" ||
+      typeof c.subjectPq !== "string" ||
+      (c.role !== "root" && c.role !== "admin" && c.role !== "member") ||
+      !isExactSafeInt(c.notBefore) ||
+      !isExactSafeInt(c.notAfter) ||
+      typeof c.issuer !== "string"
+    ) {
+      throw new Error(`密钥束 certs[${i}] 字段结构无效`);
+    }
+    validateDualSigPair(c.sigs, `certs[${i}].sigs`);
+  }
+}
+
+function validateOptionalRevocations(raw: unknown): void {
+  if (raw === undefined) return;
+  if (!Array.isArray(raw)) {
+    throw new Error("密钥束 revocations 必须为数组");
+  }
+  for (let i = 0; i < raw.length; i += 1) {
+    const r = raw[i];
+    if (!isPlainObject(r)) {
+      throw new Error(`密钥束 revocations[${i}] 必须为对象`);
+    }
+    if (
+      !isExactU32(r.v) ||
+      typeof r.subject !== "string" ||
+      typeof r.by !== "string" ||
+      !isExactSafeInt(r.at) ||
+      typeof r.reason !== "string"
+    ) {
+      throw new Error(`密钥束 revocations[${i}] 字段结构无效`);
+    }
+    validateDualSigPair(r.sigs, `revocations[${i}].sigs`);
+  }
+}
+
+function pqFingerprint(keys: { edPk: string; mldsaPk: string; kemPk: string; xPk: string }): string {
+  return bytesToHex(sha3_256(encoder.encode(`${keys.edPk}:${keys.mldsaPk}:${keys.kemPk}:${keys.xPk}:${BUNDLE_VERSION}`)));
+}
+
+function pqIdentityAnchor(keys: { edPk: string; mldsaPk: string }): string {
+  return bytesToHex(sha3_256(encoder.encode(`${keys.edPk}:${keys.mldsaPk}:anchor:${BUNDLE_VERSION}`)));
+}
+
+export interface ValidatedBundleInfo {
+  generation: number;
+  hash: string;
+}
+
+/**
+ * 严格校验注册/认证/更新携带的 BundleV2（与 src/lib/bundle.ts 和 pigeon-core/src/bundle.rs 完全对齐）：
+ * - 64 KiB 上限、禁私钥块、v === 2
+ * - 校验 gen ∈ [1, 4294967295]（若提供）、createdAt 为有限数（若提供）
+ * - 严格规范 Base64 并校验精确字节长度：edPk (32B), xPk (32B), kemPk (1184B), mldsaPk (1952B)
+ * - 校验 pqFpr 与可选 pqAnchor SHA3-256 摘要
+ * - 校验 ECMAScript UTF-16 规范 JSON 的 Ed25519 + ML-DSA-65 双自签名
+ * - 校验内嵌 OpenPGP 公钥活性与账号指纹一致，若存在 pgpSig 则验证绑定签名
+ */
 export async function validateBundle(
   rawBundle: string,
   expectedFpr: string,
   now: Date = new Date(),
-): Promise<void> {
+): Promise<ValidatedBundleInfo> {
   if (typeof rawBundle !== "string") {
     throw new Error("密钥束格式无效");
   }
@@ -396,13 +554,94 @@ export async function validateBundle(
     throw new Error("密钥束结构必须为 JSON 对象");
   }
   const obj = parsed as Record<string, unknown>;
-  if (obj.v !== 2) {
+  if (obj.v !== BUNDLE_VERSION) {
     throw new Error("密钥束版本必须为 2");
   }
   if (typeof obj.pgp !== "string" || !obj.pgp.trim()) {
     throw new Error("密钥束缺少内嵌 PGP 公钥");
   }
-  if (obj.pgpFpr !== undefined && obj.pgpFpr !== null) {
+  if (obj.edPk === undefined || typeof obj.edPk !== "string") {
+    throw new Error("密钥束缺少有效 edPk");
+  }
+  if (obj.xPk === undefined || typeof obj.xPk !== "string") {
+    throw new Error("密钥束缺少有效 xPk");
+  }
+  if (obj.kemPk === undefined || typeof obj.kemPk !== "string") {
+    throw new Error("密钥束缺少有效 kemPk");
+  }
+  if (obj.mldsaPk === undefined || typeof obj.mldsaPk !== "string") {
+    throw new Error("密钥束缺少有效 mldsaPk");
+  }
+  if (typeof obj.pqFpr !== "string" || !obj.pqFpr) {
+    throw new Error("密钥束缺少有效 pqFpr");
+  }
+  if (obj.kemPrevPk !== undefined && obj.kemPrevPk !== null && typeof obj.kemPrevPk !== "string") {
+    throw new Error("密钥束 kemPrevPk 格式无效");
+  }
+  if (obj.xPrevPk !== undefined && obj.xPrevPk !== null && typeof obj.xPrevPk !== "string") {
+    throw new Error("密钥束 xPrevPk 格式无效");
+  }
+  if (obj.createdAt !== undefined && (typeof obj.createdAt !== "number" || !Number.isFinite(obj.createdAt))) {
+    throw new Error("密钥束 createdAt 格式无效");
+  }
+  validateOptionalCerts(obj.certs);
+  validateOptionalRevocations(obj.revocations);
+  let gen = 1;
+  if (obj.gen !== undefined) {
+    if (
+      typeof obj.gen !== "number" ||
+      !Number.isSafeInteger(obj.gen) ||
+      obj.gen < 1 ||
+      obj.gen > MAX_BUNDLE_GEN
+    ) {
+      throw new Error("密钥束 gen 代次无效");
+    }
+    gen = obj.gen;
+  }
+
+  const edPkBytes = decodeStrictBase64Bounded(obj.edPk, ED25519_PK_BYTES);
+  if (edPkBytes.byteLength !== ED25519_PK_BYTES) {
+    throw new Error("密钥束 edPk 长度必须为 32 字节");
+  }
+  const xPkBytes = decodeStrictBase64Bounded(obj.xPk, X25519_PK_BYTES);
+  if (xPkBytes.byteLength !== X25519_PK_BYTES) {
+    throw new Error("密钥束 xPk 长度必须为 32 字节");
+  }
+  const kemPkBytes = decodeStrictBase64Bounded(obj.kemPk, ML_KEM_768_PK_BYTES);
+  if (kemPkBytes.byteLength !== ML_KEM_768_PK_BYTES) {
+    throw new Error("密钥束 kemPk 长度必须为 1184 字节");
+  }
+  const mldsaPkBytes = decodeStrictBase64Bounded(obj.mldsaPk, ML_DSA_65_PK_BYTES);
+  if (mldsaPkBytes.byteLength !== ML_DSA_65_PK_BYTES) {
+    throw new Error("密钥束 mldsaPk 长度必须为 1952 字节");
+  }
+
+  const edPk = obj.edPk;
+  const xPk = obj.xPk;
+  const kemPk = obj.kemPk;
+  const mldsaPk = obj.mldsaPk;
+
+  if (pqFingerprint({ edPk, mldsaPk, kemPk, xPk }) !== obj.pqFpr) {
+    throw new Error("密钥束 pqFpr 摘要不匹配");
+  }
+  if (obj.pqAnchor !== undefined) {
+    if (typeof obj.pqAnchor !== "string" || obj.pqAnchor !== pqIdentityAnchor({ edPk, mldsaPk })) {
+      throw new Error("密钥束 pqAnchor 摘要不匹配");
+    }
+  }
+
+  const { edBytes: edSigBytes, pqBytes: pqSigBytes } = validateDualSigPair(obj.sigs, "sigs");
+
+  const { sigs: _omittedSigs, ...base } = obj;
+  const canonicalBaseBytes = encoder.encode(canonicalJson(base));
+  if (!verifyEd25519Strict(edPkBytes, canonicalBaseBytes, edSigBytes)) {
+    throw new Error("密钥束 Ed25519 自签名验证失败");
+  }
+  if (!verifyMlDsa65(mldsaPkBytes, canonicalBaseBytes, pqSigBytes)) {
+    throw new Error("密钥束 ML-DSA-65 自签名验证失败");
+  }
+
+  if (obj.pgpFpr !== undefined) {
     if (typeof obj.pgpFpr !== "string" || normalizeFpr(obj.pgpFpr) !== expectedFpr) {
       throw new Error("密钥束 pgpFpr 与账号指纹不匹配");
     }
@@ -412,30 +651,14 @@ export async function validateBundle(
     throw new Error("密钥束内嵌公钥指纹与账号指纹不匹配");
   }
 
-  if (obj.pgpSig !== undefined && obj.pgpSig !== null && obj.pgpSig !== "") {
+  if (obj.pgpSig !== undefined && obj.pgpSig !== "") {
     if (typeof obj.pgpSig !== "string") {
       throw new Error("密钥束 pgpSig 格式无效");
-    }
-    const edPk = obj.edPk;
-    const mldsaPk = obj.mldsaPk;
-    const kemPk = obj.kemPk;
-    const xPk = obj.xPk;
-    if (
-      typeof edPk !== "string" ||
-      typeof mldsaPk !== "string" ||
-      typeof kemPk !== "string" ||
-      typeof xPk !== "string"
-    ) {
-      throw new Error("密钥束缺少绑定签名所需的抗量子公钥字段");
-    }
-    const gen = obj.gen === undefined ? 1 : obj.gen;
-    if (typeof gen !== "number" || !Number.isSafeInteger(gen) || gen < 1) {
-      throw new Error("密钥束 gen 代次无效");
     }
     const bindingPayload = encoder.encode(
       canonicalJson({
         domain: "pigeon-bundle-pgp-binding-v2",
-        v: 2,
+        v: BUNDLE_VERSION,
         pgpFpr: expectedFpr,
         edPk,
         mldsaPk,
@@ -449,4 +672,7 @@ export async function validateBundle(
       throw new Error("密钥束 PGP 绑定签名验证失败");
     }
   }
+
+  const hash = await sha256Hex(canonicalJson(parsed));
+  return { generation: gen, hash };
 }

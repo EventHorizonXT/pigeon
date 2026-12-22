@@ -2,7 +2,7 @@
 
 <img src="public/icons/pigeon.svg" alt="从信封里探出头的小信鸽" align="right" width="96" />
 
-> 基于 OpenPGP 与抗量子混合密码（X25519 + ML-KEM-768 / Ed25519 + ML-DSA-65）的端到端加密聊天工具 —— **只需 1 个免费 Cloudflare Worker（私人中继），即可承载你的全部私聊与无限多个加密群聊。**
+> 基于 OpenPGP 与抗量子混合密码（X25519 + ML-KEM-768 / Ed25519 + ML-DSA-65）的端到端加密聊天工具 —— **只需 1 个 Cloudflare Worker（私人中继），即可在应用层不限群组数量承载私聊与加密群聊（实际规模受 Cloudflare 平台配额约束）。**
 
 <p align="left">
   <a href="https://deploy.workers.cloudflare.com/?url=https://github.com/EventHorizonXT/pigeon/tree/main/pigeon-relay/cloudflare">
@@ -18,7 +18,7 @@
   </a>
 </p>
 
-**核心原则：加密在本地完成，服务器不可信。** 消息在发送端完成端到端加密与抗量子双签后，可自动切分为带消息 ID 与 CRC32 校验的密文块——推荐默认部署 **1 个免费的 Cloudflare Workers 私人中继**搞定全部私聊与无限群聊；也可按需使用 **独立单房间（`pigeon-room/{cloudflare,vercel}`）** 获得物理级单房间高隔离/管理员审批群，或自建 **Rust/Docker 中继**，甚至零服务器离线复制粘贴密文块。服务器永远看不到明文内容。
+**核心原则：加密在本地完成，服务器不可信。** 消息在发送端完成端到端加密与抗量子双签后，可自动切分为带消息 ID 与 CRC32 校验的密文块——推荐默认部署 **1 个 Cloudflare Workers 私人中继**（免费计划可起步，应用层不限群组数量，实际规模受 Cloudflare 平台配额约束）承载私聊与多个加密群聊；也可按需使用 **独立单房间（`pigeon-room/{cloudflare,vercel}`）** 获得物理级单房间高隔离/管理员审批群，或自建 **Rust/Docker 中继**，甚至零服务器离线复制粘贴密文块。服务器永远看不到明文内容。
 
 ---
 
@@ -28,7 +28,7 @@
 
 | 方案 | 模型与特点 | 适合场景 | 一键部署 |
 | --- | --- | --- | --- |
-| **Cloudflare Workers 私人中继**（推荐默认） | **1 个免费 Worker = 全部私聊 + 无限多个群聊**；内置 Durable Objects SQLite + WebSocket Hibernation；支持 `RELAY_SECRET`、`ALLOWED_FPRS` 与 `pigeon://relay?...` 邀请链接 | 绝大多数个人、家庭、小团队日常主力（零 VPS、零外置数据库） | [![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/EventHorizonXT/pigeon/tree/main/pigeon-relay/cloudflare) |
+| **Cloudflare Workers 私人中继**（推荐默认） | **1 个 Worker = 全部私聊 + 应用层不限群组数**（受 Cloudflare 平台配额约束）；内置 Durable Objects SQLite + WebSocket Hibernation；支持 `RELAY_SECRET`、`ALLOWED_FPRS` 与 `pigeon://relay?...` 邀请链接 | 绝大多数个人、家庭、小团队日常主力（零 VPS、零外置数据库） | [![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/EventHorizonXT/pigeon/tree/main/pigeon-relay/cloudflare) |
 | **独立单房间 · Cloudflare Workers**（进阶高隔离） | **1 个 Worker = 1 个独立私聊（满 2 人锁房）或审批群**（支持 `JOIN_APPROVAL`、`ADMIN_FPRS`、`ALLOWED_FPRS`） | 需要物理级单房间隔离、审批入群或阅后即删项目的场景 | [![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/EventHorizonXT/pigeon/tree/main/pigeon-room/cloudflare) |
 | **独立单房间 · Vercel**（进阶备选） | 单入口 Serverless Function + Upstash Redis / Vercel KV、HTTP 自适应同步（客户端自动识别） | 偏好 Vercel 托管的独立单房间部署 | [![Deploy with Vercel](https://vercel.com/button)](https://vercel.com/new/clone?repository-url=https%3A%2F%2Fgithub.com%2FEventHorizonXT%2Fpigeon%2Ftree%2Fmain%2Fpigeon-room%2Fvercel&project-name=pigeon-room&repository-name=pigeon-room&env=ROOM_MODE,ROOM_NAME,ROOM_SECRET,UPSTASH_REDIS_REST_URL,UPSTASH_REDIS_REST_TOKEN,REDIS_KEY_PREFIX&envDescription=%E9%85%8D%E7%BD%AE%E6%88%BF%E9%97%B4%E7%B1%BB%E5%9E%8B%EF%BC%88dm%20%E6%88%96%20group%EF%BC%89%E3%80%81%E5%90%8D%E7%A7%B0%E3%80%81%E9%AB%98%E7%86%B5%E5%8A%A0%E5%85%A5%E5%8F%A3%E4%BB%A4%E4%BB%A5%E5%8F%8A%20Upstash%20Redis%20REST%20%E5%87%AD%E8%AF%81&envLink=https%3A%2F%2Fgithub.com%2FEventHorizonXT%2Fpigeon%2Fblob%2Fmain%2Fpigeon-room%2Fvercel%2FREADME.md) |
 
@@ -36,7 +36,7 @@
 > 1. 在密鸽 App 侧栏底部点击「**私人中继**」→ 切换到「**1 分钟部署 Workers 中继（推荐）**」，查看自动生成的高熵 `RELAY_SECRET`；
 > 2. 点击上方 **Deploy Workers Relay to Cloudflare**（或 App 内一键部署按钮），部署后在 Worker 的 *Settings → Variables and Secrets* 添加 `RELAY_NAME` 与加密 Secret `RELAY_SECRET`（可选 `ALLOWED_FPRS`）；
 > 3. 回到 App「**连接私人中继**」粘贴域名与口令即可连接；连接成功后一键复制 `pigeon://relay?...` 邀请链接发给好友，对方在「**加入房间**」粘贴即可接入；
-> 4. 点击侧栏「**新建房间**」→「**私人中继群聊（推荐）**」，即可随时创建无限多个加密群组！
+> 4. 点击侧栏「**新建房间**」→「**私人中继群聊（推荐）**」，即可随时创建多个加密群组（应用层不限群组数量，实际规模受平台配额约束）！
 
 详细配置与本地 CLI 部署参见 [pigeon-relay/cloudflare/README.md](pigeon-relay/cloudflare/README.md)、[pigeon-relay/README.md](pigeon-relay/README.md)、[pigeon-room/cloudflare/README.md](pigeon-room/cloudflare/README.md) 与 [pigeon-room/vercel/README.md](pigeon-room/vercel/README.md)。
 
@@ -61,7 +61,7 @@
 
 ```text
 pigeon/                 全平台客户端（Tauri 2 + React + openpgp.js + 抗量子 PigeonSeal v2）
-pigeon-relay/           私人中继服务端（1 实例 = 全部私聊 + 无限多个群聊）
+pigeon-relay/           私人中继服务端（1 实例 = 全部私聊 + 应用层不限群组数，受宿主配额约束）
   ├── cloudflare/       推荐默认：独立可一键部署 Cloudflare Workers + Durable Objects SQLite + WS Hibernation
   └── src/              进阶自建：Rust 单二进制服务端（MIT，Docker / VPS 可部署）
 pigeon-room/            进阶独立单房间中继（一部署 = 一物理隔离私聊或审批群）
@@ -80,7 +80,7 @@ harmony/                鸿蒙 HarmonyOS NEXT（API 12+）ArkTS + ArkWeb 容器�
 - **组织信任链与防中间人**：root → admin → member 证书链、稳定抗量子身份锚 `pqAnchor`（`pqIdentityAnchor`，SHA3-256）、60 位安全码 v2 核验、房间绑定 `room_scope` + `bundleHash` 防重放 v2 挑战签名
 
 **零服务器分块传输 & 端到端加密文件 & Serverless 单房间**
-- **端到端加密文件与图片（PigeonFile v1 / PGA2）**：192 KiB 流式分片 XChaCha20-Poly1305 AEAD 加密 + AAD 防篡改绑定 + 整文件 SHA-256 校验，支持跨重启断点续收与本机 `PGA2` 静态帧加密（单文件上限 1,000,000 分片）；在线经 Cloudflare / Vercel / 经典中继逐片直投（受节点默认队列配额约束：单收件人 500 条 / 16 MiB、单次响应分页硬封顶 `<= 1,500,000 B`（约 `1.43 MiB`）），离线流式导出/导入 `.pigeon-file` 密文文件（原生与 File System Access API 确认落盘并标记「已导出密文文件」，Android `content://` 文档导出在提交前先于应用私有目录暂存并核对完整字节数，预检失败或中途取消不会打开或截断原文档；进入最终系统 DocumentProvider 流式提交写入后如遇外部存储写入故障则受 Android SAF 非事务模型限制无法自动回滚原件；无 File System Access API 的浏览器回退内存导出上限 64 MiB 并明确标记「已触发浏览器下载」，旧版离线 JSON 格式导入上限 32 MiB）
+- **端到端加密文件与图片（PigeonFile v1 / PGA2）**：192 KiB 流式分片 XChaCha20-Poly1305 AEAD 加密 + AAD 防篡改绑定 + 整文件 SHA-256 校验，支持跨重启断点续收与本机 `PGA2` 静态帧加密（单文件上限 1,000,000 分片）；在线经 Cloudflare Workers / Vercel / 经典 Rust 中继逐片直投（默认配额因后端而异：Workers 私人中继与独立单房间为单收件人 500 条 / 16 MiB / 7 天，独立单房间另有 `SYNC_MAX_BYTES <= 1,500,000 B` 单页同步响应预算；经典 Rust `pigeon-relay` 为单收件人 500 条 / 7 天，无 16 MiB 字节上限；均需在接收入队且 TTL 到期前完成检索 ACK），离线流式导出/导入 `.pigeon-file` 密文文件（原生与 File System Access API 确认落盘并标记「已导出密文文件」，Android `content://` 文档导出在提交前先于应用私有目录暂存并核对完整字节数，预检失败或中途取消不会打开或截断原文档；进入最终系统 DocumentProvider 流式提交写入后如遇外部存储写入故障则受 Android SAF 非事务模型限制无法自动回滚原件；无 File System Access API 的浏览器回退内存导出上限 64 MiB 并明确标记「已触发浏览器下载」，旧版离线 JSON 格式导入上限 32 MiB）
 - **无服务器密文块**：自动分块、序号与 CRC32 校验，乱序/重复/缺块可检测与补发
 - **Serverless 单房间**：`ROOM_MODE=dm` 满 2 人自动锁房、`ROOM_MODE=group` 群聊（支持成员目录与消息双重字节预算分页，环境变量 `SYNC_MAX_BYTES` 强制封顶 `1,500,000 B`（约 `1.43 MiB`），入队准入固定按最大成员上限预留 `online` 列表与信封余量、超限返回 `HTTP 413`；仅历史遗留超大行在省略成员与全额 `1,500,000 B` 上限下仍无法装入时才返回紧凑 `oversized` 墓碑防队头阻塞；在队列非空时扩容 `MAX_MEMBERS` 或调低 `SYNC_MAX_BYTES` 会保留待收消息而不会自动删信，建议调小 `SYNC_MAX_BYTES` 前先清空队列）、默认 fail-closed 访问控制（必须配置 `ROOM_SECRET` 或 `ALLOWED_FPRS`）、显式 `ack` 防丢消息
 - **经典多房间中继（`pigeon-relay`）**：Rust 单二进制，支持 WebSocket 实时直投、全路径先持久化再直推防断连丢信、有界在途窗口 + 显式批量 `ack` 与离线 7 天队列

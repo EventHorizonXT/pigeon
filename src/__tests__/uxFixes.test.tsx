@@ -782,8 +782,10 @@ describe("Real-device UX fixes (ImageLightbox, no-email PGP User ID, bubble UI, 
       ep = await latestStore!.joinRoomEndpoint({ url: "https://dm-old.workers.dev", secret: "old-s", alias: "旧房" });
     });
     await waitFor(() => expect(latestStore?.roomRuntimes[ep.id]?.status).toBe("online"));
-    const savedTokensBefore = await mockDb.invoke("settings_get", { key: "roomSessionTokens" });
+    const savedTokensBefore = await mockDb.invoke("settings_get", { key: "session_tokens_v1" });
     const savedEndpointsBefore = await mockDb.invoke("settings_get", { key: "roomEndpoints" });
+    expect(savedTokensBefore).toBeTruthy();
+    expect(savedEndpointsBefore).toBeTruthy();
 
     let editPromise!: Promise<unknown>;
     act(() => {
@@ -799,7 +801,7 @@ describe("Real-device UX fixes (ImageLightbox, no-email PGP User ID, bubble UI, 
     const outcome = await editPromise;
     expect(outcome).toBeInstanceOf(Error);
     expect(await mockDb.invoke("settings_get", { key: "roomEndpoints" })).toBe(savedEndpointsBefore);
-    expect(await mockDb.invoke("settings_get", { key: "roomSessionTokens" })).toBe(savedTokensBefore);
+    expect(await mockDb.invoke("settings_get", { key: "session_tokens_v1" })).toBe(savedTokensBefore);
   });
 
   it("AUDIT-P2-02: expired pending join stops 5s polling and renders terminal UI in RoomWaitingView and Sidebar", async () => {

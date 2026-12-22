@@ -374,11 +374,97 @@ export function verifyBundleSelfSig(bundle: BundleV2): boolean {
   ) {
     return false;
   }
+  if (bundle.certs !== undefined) {
+    if (!Array.isArray(bundle.certs)) return false;
+    for (const c of bundle.certs) {
+      if (
+        !c ||
+        typeof c !== "object" ||
+        Array.isArray(c) ||
+        typeof c.v !== "number" ||
+        !Number.isSafeInteger(c.v) ||
+        c.v < 0 ||
+        c.v > 0xffff_ffff ||
+        typeof c.org !== "string" ||
+        typeof c.subject !== "string" ||
+        typeof c.subjectPq !== "string" ||
+        (c.role !== "root" && c.role !== "admin" && c.role !== "member") ||
+        typeof c.notBefore !== "number" ||
+        !Number.isSafeInteger(c.notBefore) ||
+        typeof c.notAfter !== "number" ||
+        !Number.isSafeInteger(c.notAfter) ||
+        typeof c.issuer !== "string" ||
+        !c.sigs ||
+        typeof c.sigs !== "object" ||
+        Array.isArray(c.sigs) ||
+        typeof c.sigs.ed !== "string" ||
+        typeof c.sigs.pq !== "string"
+      ) {
+        return false;
+      }
+      try {
+        if (decodeStrictB64(c.sigs.ed).byteLength !== 64 || decodeStrictB64(c.sigs.pq).byteLength !== 3309) {
+          return false;
+        }
+      } catch {
+        return false;
+      }
+    }
+  }
+  if (bundle.revocations !== undefined) {
+    if (!Array.isArray(bundle.revocations)) return false;
+    for (const r of bundle.revocations) {
+      if (
+        !r ||
+        typeof r !== "object" ||
+        Array.isArray(r) ||
+        typeof r.v !== "number" ||
+        !Number.isSafeInteger(r.v) ||
+        r.v < 0 ||
+        r.v > 0xffff_ffff ||
+        typeof r.subject !== "string" ||
+        typeof r.by !== "string" ||
+        typeof r.at !== "number" ||
+        !Number.isSafeInteger(r.at) ||
+        typeof r.reason !== "string" ||
+        !r.sigs ||
+        typeof r.sigs !== "object" ||
+        Array.isArray(r.sigs) ||
+        typeof r.sigs.ed !== "string" ||
+        typeof r.sigs.pq !== "string"
+      ) {
+        return false;
+      }
+      try {
+        if (decodeStrictB64(r.sigs.ed).byteLength !== 64 || decodeStrictB64(r.sigs.pq).byteLength !== 3309) {
+          return false;
+        }
+      } catch {
+        return false;
+      }
+    }
+  }
   if (pqFingerprint(bundle) !== bundle.pqFpr) return false;
   if (bundle.pqAnchor !== undefined && bundle.pqAnchor !== pqIdentityAnchor(bundle)) return false;
   const { sigs, ...base } = bundle;
   try {
-    return dualVerify(decodeStrictB64(bundle.edPk), decodeStrictB64(bundle.mldsaPk), utf8(canonicalJson(base)), sigs);
+    const edPkBytes = decodeStrictB64(bundle.edPk);
+    const xPkBytes = decodeStrictB64(bundle.xPk);
+    const kemPkBytes = decodeStrictB64(bundle.kemPk);
+    const mldsaPkBytes = decodeStrictB64(bundle.mldsaPk);
+    const edSigBytes = decodeStrictB64(sigs.ed);
+    const pqSigBytes = decodeStrictB64(sigs.pq);
+    if (
+      edPkBytes.byteLength !== 32 ||
+      xPkBytes.byteLength !== 32 ||
+      kemPkBytes.byteLength !== 1184 ||
+      mldsaPkBytes.byteLength !== 1952 ||
+      edSigBytes.byteLength !== 64 ||
+      pqSigBytes.byteLength !== 3309
+    ) {
+      return false;
+    }
+    return dualVerify(edPkBytes, mldsaPkBytes, utf8(canonicalJson(base)), sigs);
   } catch {
     return false;
   }

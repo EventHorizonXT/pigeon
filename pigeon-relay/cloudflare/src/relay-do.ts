@@ -18,6 +18,7 @@ import {
   sha256Hex,
   validateBundle,
   verifyDetachedSignature,
+  type ValidatedBundleInfo,
 } from "./auth.js";
 import { RelaySqliteStore, migrateRelaySchema, type GroupSnapshot } from "./sqlite-store.js";
 
@@ -79,14 +80,18 @@ export class PigeonRelayDO extends DurableObject<CloudflareRelayEnv> {
 
   constructor(ctx: DurableObjectState, env: CloudflareRelayEnv) {
     super(ctx, env);
-    this.store = new RelaySqliteStore(ctx.storage.sql);
+    const txSync =
+      typeof ctx.storage.transactionSync === "function"
+        ? <T>(fn: () => T): T => ctx.storage.transactionSync(fn)
+        : undefined;
+    this.store = new RelaySqliteStore(ctx.storage.sql, txSync);
     try {
       this.config = parseRelayConfig(env);
     } catch (err) {
       this.configError =
         err instanceof RelayError
           ? err
-          : new RelayError("bad_config", err instanceof Error ? err.message : "中继配置无效", 500);
+          : new RelayError("bad_config", "中继配置无效", 500);
     }
     ctx.blockConcurrencyWhile(async () => {
       migrateRelaySchema(this.ctx.storage.sql);
@@ -203,8 +208,19 @@ export class PigeonRelayDO extends DurableObject<CloudflareRelayEnv> {
     }
   }
 
+  private reconcileInFlight(ws: WebSocket, att: WsAttachment, fpr: string, now: number): WsAttachment {
+    if (att.inFlight.length === 0) return att;
+    const liveIds = this.store.queueExistingIds(fpr, att.inFlight, now);
+    const filtered = att.inFlight.filter((id) => liveIds.has(id));
+    if (filtered.length !== att.inFlight.length) {
+      att.inFlight = filtered;
+      this.setAttachment(ws, att);
+    }
+    return att;
+  }
+
   private flushQueue(ws: WebSocket, fpr: string, now: number): void {
-    const att = this.getAttachment(ws);
+    const att = this.reconcileInFlight(ws, this.getAttachment(ws), fpr, now);
     if (att.fpr !== fpr) return;
     const freeSlots = Math.max(0, QUEUE_PAGE_SIZE - att.inFlight.length);
     if (freeSlots === 0) return;
@@ -249,6 +265,7 @@ export class PigeonRelayDO extends DurableObject<CloudflareRelayEnv> {
         this.disconnectSocketAsNotAllowed(ws);
         continue;
       }
+      this.reconcileInFlight(ws, att, recipientFpr, now);
       // 保留在途窗口上限，避免单连接堆积无限未确认帧；满窗时留在队列等待 ACK 后补发
       if (att.inFlight.length >= QUEUE_PAGE_SIZE || att.inFlight.includes(msg.queueId)) {
         continue;
@@ -440,6 +457,10 @@ export class PigeonRelayDO extends DurableObject<CloudflareRelayEnv> {
           await this.handleResume(ws, config, frame, now);
           return;
         }
+        case "update_bundle": {
+          await this.handleUpdateBundle(ws, config, frame, now);
+          return;
+        }
         case "send": {
           await this.handleSend(ws, config, frame, now);
           return;
@@ -474,7 +495,7 @@ export class PigeonRelayDO extends DurableObject<CloudflareRelayEnv> {
       }
     } catch (err) {
       if (err instanceof RelayError) {
-        sendJson(ws, { type: "error", code: err.code, message: err.message });
+        sendJson(ws, { type: "error", code: err.code, message: err.message, ...(err.extra ?? {}) });
       } else {
         sendJson(ws, { type: "error", code: "internal", message: "服务内部错误" });
       }
@@ -514,9 +535,10 @@ export class PigeonRelayDO extends DurableObject<CloudflareRelayEnv> {
     }
 
     const bundleRaw = typeof frame.bundle === "string" && frame.bundle.trim() ? frame.bundle.trim() : null;
+    let bundleInfo: ValidatedBundleInfo | null = null;
     if (bundleRaw !== null) {
       try {
-        await validateBundle(bundleRaw, parsedKey.fingerprint, new Date(now));
+        bundleInfo = await validateBundle(bundleRaw, parsedKey.fingerprint, new Date(now));
       } catch (err) {
         throw new RelayError("bad_bundle", err instanceof Error ? err.message : "密钥束无效");
       }
@@ -548,7 +570,11 @@ export class PigeonRelayDO extends DurableObject<CloudflareRelayEnv> {
     this.store.accountUpsert(parsedKey.fingerprint, parsedKey.normalizedKey, bundleRaw, now);
     const token = await this.issueSessionToken(parsedKey.fingerprint, now);
     this.setAttachment(ws, { nonce: "", fpr: parsedKey.fingerprint, inFlight: [], lastFlushedId: 0 });
-    sendJson(ws, { type: "register_ok", token });
+    sendJson(ws, {
+      type: "register_ok",
+      token,
+      ...(bundleInfo ? { bundle_gen: bundleInfo.generation, bundle_hash: bundleInfo.hash } : {}),
+    });
 
     this.pushGroupStates(ws, parsedKey.fingerprint);
     this.flushQueue(ws, parsedKey.fingerprint, now);
@@ -562,16 +588,16 @@ export class PigeonRelayDO extends DurableObject<CloudflareRelayEnv> {
   ): Promise<void> {
     const fpr = normalizeFpr(typeof frame.fingerprint === "string" ? frame.fingerprint : "");
     if (!isValidFpr(fpr)) {
-      throw new RelayError("bad_key", "指纹格式无效");
+      throw new RelayError("bad_key", "指纹格式无效", 400, { op: "auth" });
     }
     if (!this.isFprAllowed(config, fpr)) {
-      throw new RelayError("not_allowed", "你的指纹不在该中继白名单内", 403);
+      throw new RelayError("not_allowed", "你的指纹不在该中继白名单内", 403, { op: "auth" });
     }
 
     const storedKey = this.store.accountGet(fpr);
     if (!storedKey) {
       // 关键：不消费 att.nonce，以便 RelayClient 能在单次 WS 往返内直接衔接 register
-      sendJson(ws, { type: "error", code: "unknown_account", message: "账号不存在，请先注册" });
+      sendJson(ws, { type: "error", code: "unknown_account", message: "账号不存在，请先注册", op: "auth" });
       return;
     }
 
@@ -579,10 +605,10 @@ export class PigeonRelayDO extends DurableObject<CloudflareRelayEnv> {
     try {
       parsedStored = await parseAndValidatePublicKeyActive(storedKey, new Date(now));
     } catch (err) {
-      throw new RelayError("bad_key", err instanceof Error ? err.message : "存储公钥已失效");
+      throw new RelayError("bad_key", err instanceof Error ? err.message : "存储公钥已失效", 400, { op: "auth" });
     }
     if (parsedStored.fingerprint !== fpr) {
-      throw new RelayError("bad_key", "存储公钥与指纹不匹配");
+      throw new RelayError("bad_key", "存储公钥与指纹不匹配", 400, { op: "auth" });
     }
 
     const att = this.getAttachment(ws);
@@ -603,28 +629,64 @@ export class PigeonRelayDO extends DurableObject<CloudflareRelayEnv> {
       return;
     }
 
+    const bundleRaw = typeof frame.bundle === "string" && frame.bundle.trim() ? frame.bundle.trim() : null;
+    let bundleInfo: ValidatedBundleInfo | null = null;
+    if (bundleRaw !== null) {
+      try {
+        bundleInfo = await validateBundle(bundleRaw, fpr, new Date(now));
+      } catch (err) {
+        throw new RelayError("bad_bundle", err instanceof Error ? err.message : "密钥束无效", 400, { op: "auth" });
+      }
+    }
+
     if (!this.store.nonceConsume(att.nonce, now)) {
       this.replyAuthErrorWithFreshNonce(ws, config, "bad_nonce", "挑战已过期或已被使用，请重试", now);
       return;
     }
 
-    const bundleRaw = typeof frame.bundle === "string" && frame.bundle.trim() ? frame.bundle.trim() : null;
     if (bundleRaw !== null) {
-      try {
-        await validateBundle(bundleRaw, fpr, new Date(now));
-      } catch (err) {
-        throw new RelayError("bad_bundle", err instanceof Error ? err.message : "密钥束无效");
-      }
       this.store.accountUpdateBundle(fpr, bundleRaw, now);
     }
 
     const token = await this.issueSessionToken(fpr, now);
     this.setAttachment(ws, { nonce: "", fpr, inFlight: [], lastFlushedId: 0 });
     const queued = this.store.queueCount(fpr, now);
-    sendJson(ws, { type: "auth_ok", token, queued });
+    sendJson(ws, {
+      type: "auth_ok",
+      token,
+      queued,
+      ...(bundleInfo ? { bundle_gen: bundleInfo.generation, bundle_hash: bundleInfo.hash } : {}),
+    });
 
     this.pushGroupStates(ws, fpr);
     this.flushQueue(ws, fpr, now);
+  }
+
+  private async handleUpdateBundle(
+    ws: WebSocket,
+    config: RelayConfig,
+    frame: Record<string, unknown>,
+    now: number,
+  ): Promise<void> {
+    const fpr = this.requireAuthedAllowed(ws, config);
+    const bundleRaw = typeof frame.bundle === "string" && frame.bundle.trim() ? frame.bundle.trim() : "";
+    if (!bundleRaw) {
+      throw new RelayError("bad_bundle", "缺少密钥束内容", 400, { op: "update_bundle" });
+    }
+    let bundleInfo: ValidatedBundleInfo;
+    try {
+      bundleInfo = await validateBundle(bundleRaw, fpr, new Date(now));
+    } catch (err) {
+      throw new RelayError("bad_bundle", err instanceof Error ? err.message : "密钥束无效", 400, {
+        op: "update_bundle",
+      });
+    }
+    this.store.accountUpdateBundle(fpr, bundleRaw, now);
+    sendJson(ws, {
+      type: "bundle_ok",
+      generation: bundleInfo.generation,
+      hash: bundleInfo.hash,
+    });
   }
 
   private async handleResume(
@@ -699,17 +761,20 @@ export class PigeonRelayDO extends DurableObject<CloudflareRelayEnv> {
     const from = this.requireAuthedAllowed(ws, config);
     const msgId = typeof frame.msg_id === "string" ? frame.msg_id.trim() : "";
     if (!msgId || msgId.length > MAX_MSG_ID_LEN) {
-      throw new RelayError("bad_msg_id", "消息 ID 格式无效");
+      throw new RelayError("bad_msg_id", "消息 ID 格式无效", 400, { op: "send" });
     }
 
     const rawBlocks = frame.blocks;
     if (!Array.isArray(rawBlocks) || rawBlocks.length === 0 || rawBlocks.length > config.maxBlocks) {
-      throw new RelayError("bad_blocks", `密文块数量须在 1–${config.maxBlocks} 之间`);
+      throw new RelayError("bad_blocks", `密文块数量须在 1–${config.maxBlocks} 之间`, 400, {
+        op: "send",
+        msg_id: msgId,
+      });
     }
     const blocks: string[] = [];
     for (const item of rawBlocks) {
       if (typeof item !== "string" || encoder.encode(item).byteLength > config.maxBlockBytes) {
-        throw new RelayError("bad_blocks", "单个密文块格式无效或过大");
+        throw new RelayError("bad_blocks", "单个密文块格式无效或过大", 400, { op: "send", msg_id: msgId });
       }
       blocks.push(item);
     }
@@ -724,53 +789,69 @@ export class PigeonRelayDO extends DurableObject<CloudflareRelayEnv> {
     if (isGroup) {
       const group = this.store.groupGet(toNorm);
       if (!group) {
-        throw new RelayError("unknown_group", "群组不存在");
+        throw new RelayError("unknown_group", "群组不存在", 400, { op: "send", msg_id: msgId, target: toNorm });
       }
       const members = this.store.groupMembers(toNorm);
       if (!members.includes(from)) {
-        throw new RelayError("not_member", "你不是群成员");
+        throw new RelayError("not_member", "你不是群成员", 400, { op: "send", msg_id: msgId, target: toNorm });
       }
       groupId = toNorm;
       recipients = members.filter((m) => m !== from && this.isFprAllowed(config, m));
     } else {
       if (!isValidFpr(toNorm)) {
-        throw new RelayError("bad_target", "目标指纹格式错误");
+        throw new RelayError("bad_target", "目标指纹格式错误", 400, { op: "send", msg_id: msgId, target: toNorm });
       }
       if (!this.isFprAllowed(config, toNorm)) {
-        throw new RelayError("not_allowed", "对方指纹不在该中继白名单内");
+        throw new RelayError("target_not_allowed", "对方指纹不在该中继白名单内", 403, {
+          op: "send",
+          msg_id: msgId,
+          target: toNorm,
+        });
       }
       if (!this.store.accountGet(toNorm)) {
-        throw new RelayError("unknown_account", "对方未在此中继注册");
+        throw new RelayError("target_unknown_account", "对方未在此中继注册", 404, {
+          op: "send",
+          msg_id: msgId,
+          target: toNorm,
+        });
       }
       recipients = [toNorm];
     }
 
-    // P0-11：所有目标一律先持久化写入 SQLite 队列，再向在线连接直推并计入接收方在途窗口
-    let anyQueued = false;
+    // 原子批量预检与入队：全部收件人在单个同步 SQLite 事务内提交，任意一人满队即整体回滚，杜绝部分送达
     const expiresAt = now + config.queueTtlSecs * 1000;
-    for (const recipient of recipients) {
-      const pushed = this.store.queuePush(
-        {
-          toFpr: recipient,
-          fromFpr: from,
-          groupId,
-          msgId,
-          blocks,
-          createdAt: now,
-          expiresAt,
-        },
-        {
-          queueMax: config.queueMax,
-          maxQueueBytesPerRecipient: config.maxQueueBytesPerRecipient,
-        },
-        now,
-      );
-      if (!pushed.ok) {
-        throw new RelayError("queue_full", "对方离线消息队列已满");
-      }
+    const batch = this.store.queuePushBatchAtomic(
+      recipients.map((recipient) => ({
+        toFpr: recipient,
+        fromFpr: from,
+        groupId,
+        msgId,
+        blocks,
+        createdAt: now,
+        expiresAt,
+      })),
+      {
+        queueMax: config.queueMax,
+        maxQueueBytesPerRecipient: config.maxQueueBytesPerRecipient,
+      },
+      now,
+    );
+    if (!batch.ok) {
+      throw new RelayError("queue_full", "对方离线消息队列已满", 400, {
+        op: "send",
+        msg_id: msgId,
+        target: toNorm,
+        failed_target: batch.fullRecipient,
+      });
+    }
+
+    // 仅在 SQLite 事务成功提交后再调度清理闹钟、推送在线连接并返回 sent_ack
+    await this.ensureCleanupAlarm();
+    let anyQueued = false;
+    for (const pushed of batch.results) {
       const delivered = this.deliverLiveMessage(
         config,
-        recipient,
+        pushed.toFpr,
         {
           queueId: pushed.id,
           from,
@@ -783,7 +864,6 @@ export class PigeonRelayDO extends DurableObject<CloudflareRelayEnv> {
       if (!delivered) anyQueued = true;
     }
 
-    await this.ensureCleanupAlarm();
     sendJson(ws, { type: "sent_ack", msg_id: msgId, to: toNorm, queued: anyQueued });
   }
 
@@ -798,7 +878,7 @@ export class PigeonRelayDO extends DurableObject<CloudflareRelayEnv> {
       ? frame.ids.filter((x): x is number => typeof x === "number" && Number.isSafeInteger(x) && x > 0)
       : [];
 
-    const att = this.getAttachment(ws);
+    const att = this.reconcileInFlight(ws, this.getAttachment(ws), from, now);
     const beforeLen = att.inFlight.length;
     if (ids.length > 0 && beforeLen > 0) {
       const ackedSet = new Set(ids);
@@ -812,7 +892,7 @@ export class PigeonRelayDO extends DurableObject<CloudflareRelayEnv> {
     const deleted = this.store.queueAck(from, ids);
     sendJson(ws, { type: "ack_ok", deleted });
 
-    if ((deleted > 0 || removedFromInFlight > 0) && att.inFlight.length < QUEUE_PAGE_SIZE) {
+    if (att.inFlight.length < QUEUE_PAGE_SIZE && (deleted > 0 || removedFromInFlight > 0 || beforeLen < QUEUE_PAGE_SIZE)) {
       this.flushQueue(ws, from, now);
     }
   }
@@ -827,7 +907,7 @@ export class PigeonRelayDO extends DurableObject<CloudflareRelayEnv> {
     const name = typeof frame.name === "string" ? frame.name.trim() : "";
     const charLen = [...name].length;
     if (charLen === 0 || charLen > MAX_GROUP_NAME_CHARS) {
-      throw new RelayError("bad_name", `群名长度须为 1–${MAX_GROUP_NAME_CHARS}`);
+      throw new RelayError("bad_name", `群名长度须为 1–${MAX_GROUP_NAME_CHARS}`, 400, { op: "group_create" });
     }
 
     const rawMembers = Array.isArray(frame.members) ? frame.members : [];
@@ -836,21 +916,27 @@ export class PigeonRelayDO extends DurableObject<CloudflareRelayEnv> {
       if (typeof raw !== "string") continue;
       const norm = normalizeFpr(raw);
       if (!isValidFpr(norm)) {
-        throw new RelayError("bad_target", "群成员指纹格式错误");
+        throw new RelayError("bad_target", "群成员指纹格式错误", 400, { op: "group_create" });
       }
       memberSet.add(norm);
     }
     const all = [...memberSet].sort();
     if (all.length > config.maxGroupMembers) {
-      throw new RelayError("too_many_members", "成员数量超出上限");
+      throw new RelayError("too_many_members", "成员数量超出上限", 400, { op: "group_create" });
     }
 
     for (const m of all) {
       if (!this.isFprAllowed(config, m)) {
-        throw new RelayError("not_allowed", `${m} 不在该中继白名单内`);
+        throw new RelayError("target_not_allowed", `${m} 不在该中继白名单内`, 403, {
+          op: "group_create",
+          target: m,
+        });
       }
       if (!this.store.accountGet(m)) {
-        throw new RelayError("unknown_account", `${m} 未在此中继注册`);
+        throw new RelayError("target_unknown_account", `${m} 未在此中继注册`, 404, {
+          op: "group_create",
+          target: m,
+        });
       }
     }
 
@@ -868,27 +954,35 @@ export class PigeonRelayDO extends DurableObject<CloudflareRelayEnv> {
     const groupId = typeof frame.group_id === "string" ? frame.group_id.trim().toLowerCase() : "";
     const newMember = normalizeFpr(typeof frame.fpr === "string" ? frame.fpr : "");
     if (!isValidFpr(newMember)) {
-      throw new RelayError("bad_target", "目标指纹格式错误");
+      throw new RelayError("bad_target", "目标指纹格式错误", 400, { op: "group_add", group_id: groupId });
     }
 
     const group = this.store.groupGet(groupId);
     if (!group) {
-      throw new RelayError("unknown_group", "群组不存在");
+      throw new RelayError("unknown_group", "群组不存在", 400, { op: "group_add", group_id: groupId });
     }
     const currentMembers = this.store.groupMembers(groupId);
     if (!currentMembers.includes(from)) {
-      throw new RelayError("not_member", "你不是群成员");
+      throw new RelayError("not_member", "你不是群成员", 403, { op: "group_add", group_id: groupId });
     }
     if (!this.isFprAllowed(config, newMember)) {
-      throw new RelayError("not_allowed", "对方指纹不在该中继白名单内");
+      throw new RelayError("target_not_allowed", "对方指纹不在该中继白名单内", 403, {
+        op: "group_add",
+        group_id: groupId,
+        target: newMember,
+      });
     }
     if (!this.store.accountGet(newMember)) {
-      throw new RelayError("unknown_account", "对方未在此中继注册");
+      throw new RelayError("target_unknown_account", "对方未在此中继注册", 404, {
+        op: "group_add",
+        group_id: groupId,
+        target: newMember,
+      });
     }
 
     if (!currentMembers.includes(newMember)) {
       if (currentMembers.length + 1 > config.maxGroupMembers) {
-        throw new RelayError("too_many_members", "成员数量超出上限");
+        throw new RelayError("too_many_members", "成员数量超出上限", 400, { op: "group_add", group_id: groupId });
       }
       this.store.groupMemberAdd(groupId, newMember);
     }

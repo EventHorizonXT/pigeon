@@ -103,11 +103,21 @@ function createApprovalHttpFetch(engine: RoomEngine): typeof fetch {
       }
       if (path === "/api/admin/approve") {
         const fpr = await engine.authenticateToken(token);
-        return jsonRes(await engine.approveJoin(fpr, String(body.fingerprint ?? "")));
+        return jsonRes(
+          await engine.approveJoin(fpr, String(body.fingerprint ?? ""), {
+            expectedRequestedAt:
+              typeof body.expected_requested_at === "number" ? body.expected_requested_at : undefined,
+          }),
+        );
       }
       if (path === "/api/admin/reject") {
         const fpr = await engine.authenticateToken(token);
-        return jsonRes(await engine.rejectJoin(fpr, String(body.fingerprint ?? ""), body.reason));
+        return jsonRes(
+          await engine.rejectJoin(fpr, String(body.fingerprint ?? ""), body.reason, {
+            expectedRequestedAt:
+              typeof body.expected_requested_at === "number" ? body.expected_requested_at : undefined,
+          }),
+        );
       }
       if (path === "/api/admin/kick") {
         const fpr = await engine.authenticateToken(token);
@@ -241,7 +251,7 @@ describe("Group Admin Join Approval — frontend protocol & UI", () => {
     expect(list.total).toBe(1);
     expect(list.pending[0].note).toBe("我是 Bob");
 
-    const approved = await approvePendingJoin(url, aliceJoin.token, bob.fingerprint, fakeFetch);
+    const approved = await approvePendingJoin(url, aliceJoin.token, bob.fingerprint, list.pending[0].requestedAt, fakeFetch);
     expect(approved.pendingJoinCount).toBe(0);
     expect((await checkRoomJoinStatus(url, bobJoin.pending.pendingToken, fakeFetch)).status).toBe("approved");
 
@@ -263,7 +273,7 @@ describe("Group Admin Join Approval — frontend protocol & UI", () => {
       fetchImpl: fakeFetch,
     });
     if (carolReapply.kind !== "pending") throw new Error("expected pending");
-    await rejectPendingJoin(url, aliceJoin.token, carol.fingerprint, "未核验", fakeFetch);
+    await rejectPendingJoin(url, aliceJoin.token, carol.fingerprint, "未核验", carolReapply.pending.requestedAt, fakeFetch);
     const rej = await checkRoomJoinStatus(url, carolReapply.pending.pendingToken, fakeFetch);
     expect(rej.status).toBe("rejected");
     expect(rej.reason).toBe("未核验");
@@ -519,7 +529,9 @@ describe("Group Admin Join Approval — frontend protocol & UI", () => {
     expect(within(dialog).getByText("新同学")).toBeTruthy();
     expect(within(dialog).getByText(/<script>alert\(1\)<\/script>/)).toBeTruthy();
     fireEvent.click(within(dialog).getByRole("button", { name: "同意" }));
-    await waitFor(() => expect(approveRoomJoin).toHaveBeenCalledWith("ep_active", pendingFpr));
+    await waitFor(() =>
+      expect(approveRoomJoin).toHaveBeenCalledWith("ep_active", pendingFpr, activeRuntime.pendingJoins![0].requestedAt),
+    );
     c.unmount();
 
     // 5. RoomInfo promote/demote + kick confirmation dialog

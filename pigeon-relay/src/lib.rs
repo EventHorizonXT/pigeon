@@ -55,10 +55,12 @@ impl Default for Config {
 pub enum ClientFrame {
     /// 首次注册：证明持有公钥对应私钥
     Register { fingerprint: String, public_key: String, #[serde(default)] bundle: Option<String>, sig_b64: String },
-    /// 已注册用户登录
-    Auth { fingerprint: String, sig_b64: String },
+    /// 已注册用户登录（可选附带更新后的密钥束）
+    Auth { fingerprint: String, sig_b64: String, #[serde(default)] bundle: Option<String> },
     /// 断线重连（令牌会话）
     Resume { token: String },
+    /// 已认证会话刷新密钥束
+    UpdateBundle { bundle: String },
     /// 发送消息（to = 指纹 或 g_ 群 ID）
     Send { to: String, msg_id: String, blocks: Vec<String> },
     /// 建群（members 含创建者，全部必须是已注册账号）
@@ -76,9 +78,34 @@ pub enum ClientFrame {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ServerFrame {
     Hello { server_name: String, nonce: String },
-    RegisterOk { token: String },
-    AuthOk { token: String, queued: usize },
-    Error { code: String, message: String },
+    RegisterOk {
+        token: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        bundle_gen: Option<u32>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        bundle_hash: Option<String>,
+    },
+    AuthOk {
+        token: String,
+        queued: usize,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        bundle_gen: Option<u32>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        bundle_hash: Option<String>,
+    },
+    BundleOk { generation: u32, hash: String },
+    Error {
+        code: String,
+        message: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        op: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        msg_id: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        target: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        group_id: Option<String>,
+    },
     SentAck { msg_id: String, to: String, queued: bool },
     Message {
         from: String,
@@ -173,7 +200,32 @@ impl AppState {
 }
 
 fn err(code: &str, message: impl Into<String>) -> ServerFrame {
-    ServerFrame::Error { code: code.into(), message: message.into() }
+    ServerFrame::Error {
+        code: code.into(),
+        message: message.into(),
+        op: None,
+        msg_id: None,
+        target: None,
+        group_id: None,
+    }
+}
+
+fn err_ctx(
+    code: &str,
+    message: impl Into<String>,
+    op: Option<&str>,
+    msg_id: Option<&str>,
+    target: Option<&str>,
+    group_id: Option<&str>,
+) -> ServerFrame {
+    ServerFrame::Error {
+        code: code.into(),
+        message: message.into(),
+        op: op.map(str::to_string),
+        msg_id: msg_id.map(str::to_string),
+        target: target.map(str::to_string),
+        group_id: group_id.map(str::to_string),
+    }
 }
 
 // ---------- 帧处理 ----------
@@ -202,7 +254,7 @@ const MAX_RELAY_PUBLIC_KEY_BYTES: usize = pigeon_core::pgp::MAX_PGP_ARMOR_BYTES;
 const MAX_RELAY_BUNDLE_BYTES: usize = pigeon_core::pgp::MAX_PGP_ARMOR_BYTES;
 const MAX_RELAY_SIG_BYTES: usize = pigeon_core::pgp::MAX_PGP_SIGNATURE_BYTES;
 
-fn validate_register_bundle(raw_bundle: &str, expected_fpr: &str) -> Result<(), String> {
+fn validate_register_bundle(raw_bundle: &str, expected_fpr: &str) -> Result<(u32, String), String> {
     if raw_bundle.len() > MAX_RELAY_BUNDLE_BYTES {
         return Err("密钥束数据超过长度上限".to_string());
     }
@@ -245,7 +297,9 @@ fn validate_register_bundle(raw_bundle: &str, expected_fpr: &str) -> Result<(), 
                 .map_err(|e| format!("密钥束 PGP 交叉签名无效: {e}"))?;
         }
     }
-    Ok(())
+    let hash = pigeon_core::bundle::bundle_canonical_hash(&parsed_bundle)
+        .map_err(|e| format!("计算密钥束摘要失败: {e}"))?;
+    Ok((parsed_bundle.gen.unwrap_or(1), hash))
 }
 
 /// 处理一个客户端帧（同步、无 IO 阻塞；路由通过 state 完成）
@@ -303,10 +357,12 @@ pub fn handle_frame(state: &AppState, ctx: &mut ConnCtx, raw: &str, sink: &Sink)
             if fpr != store::normalize_fpr(&fingerprint) {
                 return FrameOutcome::Reply(err("fpr_mismatch", "指纹与公钥不符"));
             }
+            let mut bundle_meta: Option<(u32, String)> = None;
             if state.0.verifier == Verifier::Pgp {
                 if let Some(ref raw_bundle) = bundle {
-                    if let Err(e) = validate_register_bundle(raw_bundle, &fpr) {
-                        return FrameOutcome::Reply(err("bad_bundle", e));
+                    match validate_register_bundle(raw_bundle, &fpr) {
+                        Ok(m) => bundle_meta = Some(m),
+                        Err(e) => return FrameOutcome::Reply(err("bad_bundle", e)),
                     }
                 }
             }
@@ -331,9 +387,13 @@ pub fn handle_frame(state: &AppState, ctx: &mut ConnCtx, raw: &str, sink: &Sink)
                 Err(e) => return FrameOutcome::Reply(err("internal", e)),
             };
             mark_authed(state, ctx, &fpr, sink);
-            FrameOutcome::Reply(ServerFrame::RegisterOk { token })
+            FrameOutcome::Reply(ServerFrame::RegisterOk {
+                token,
+                bundle_gen: bundle_meta.as_ref().map(|m| m.0),
+                bundle_hash: bundle_meta.map(|m| m.1),
+            })
         }
-        ClientFrame::Auth { fingerprint, sig_b64 } => {
+        ClientFrame::Auth { fingerprint, sig_b64, bundle } => {
             let fpr = store::normalize_fpr(&fingerprint);
             let stored_key = {
                 let db = state.0.db.lock().unwrap();
@@ -341,7 +401,7 @@ pub fn handle_frame(state: &AppState, ctx: &mut ConnCtx, raw: &str, sink: &Sink)
             };
             let stored_key = match stored_key {
                 Ok(Some(k)) => k,
-                Ok(None) => return FrameOutcome::Reply(err("unknown_account", "账号不存在，请先注册")),
+                Ok(None) => return FrameOutcome::Reply(err_ctx("unknown_account", "账号不存在，请先注册", Some("auth"), None, None, None)),
                 Err(e) => return FrameOutcome::Reply(err("internal", e)),
             };
             let sig = match decode_b64(&sig_b64) {
@@ -354,12 +414,62 @@ pub fn handle_frame(state: &AppState, ctx: &mut ConnCtx, raw: &str, sink: &Sink)
                     return FrameOutcome::Reply(err("bad_sig", e));
                 }
             }
+            let mut bundle_meta: Option<(u32, String)> = None;
+            if let Some(ref raw_bundle) = bundle {
+                let trimmed = raw_bundle.trim();
+                if !trimmed.is_empty() {
+                    if state.0.verifier == Verifier::Pgp {
+                        match validate_register_bundle(trimmed, &fpr) {
+                            Ok(m) => bundle_meta = Some(m),
+                            Err(e) => return FrameOutcome::Reply(err_ctx("bad_bundle", e, Some("auth"), None, None, None)),
+                        }
+                    } else {
+                        bundle_meta = Some((1, sha256_hex(trimmed.as_bytes())));
+                    }
+                    let db = state.0.db.lock().unwrap();
+                    if let Err(e) = db.account_update_bundle(&fpr, Some(trimmed)) {
+                        return FrameOutcome::Reply(err("internal", e));
+                    }
+                }
+            }
             let token = match issue_token(state, &fpr) {
                 Ok(t) => t,
                 Err(e) => return FrameOutcome::Reply(err("internal", e)),
             };
             let queued = mark_authed(state, ctx, &fpr, sink);
-            FrameOutcome::ReplyWithFlush(ServerFrame::AuthOk { token, queued })
+            FrameOutcome::ReplyWithFlush(ServerFrame::AuthOk {
+                token,
+                queued,
+                bundle_gen: bundle_meta.as_ref().map(|m| m.0),
+                bundle_hash: bundle_meta.map(|m| m.1),
+            })
+        }
+        ClientFrame::UpdateBundle { bundle } => {
+            let Some(fpr) = ctx.authed_fpr.clone() else {
+                return FrameOutcome::Reply(err("not_authed", "请先认证"));
+            };
+            let trimmed = bundle.trim();
+            if trimmed.is_empty() {
+                return FrameOutcome::Reply(err_ctx("bad_bundle", "缺少密钥束内容", Some("update_bundle"), None, None, None));
+            }
+            let (generation, hash) = if state.0.verifier == Verifier::Pgp {
+                match validate_register_bundle(trimmed, &fpr) {
+                    Ok(m) => m,
+                    Err(e) => return FrameOutcome::Reply(err_ctx("bad_bundle", e, Some("update_bundle"), None, None, None)),
+                }
+            } else {
+                let gen = serde_json::from_str::<serde_json::Value>(trimmed)
+                    .ok()
+                    .and_then(|v| v.get("gen").and_then(|g| g.as_u64()))
+                    .and_then(|g| u32::try_from(g).ok())
+                    .unwrap_or(1);
+                (gen, sha256_hex(trimmed.as_bytes()))
+            };
+            let db = state.0.db.lock().unwrap();
+            if let Err(e) = db.account_update_bundle(&fpr, Some(trimmed)) {
+                return FrameOutcome::Reply(err("internal", e));
+            }
+            FrameOutcome::Reply(ServerFrame::BundleOk { generation, hash })
         }
         ClientFrame::Resume { token } => {
             let token_hash = sha256_hex(token.as_bytes());
@@ -398,7 +508,12 @@ pub fn handle_frame(state: &AppState, ctx: &mut ConnCtx, raw: &str, sink: &Sink)
                         }
                     }
                     let queued = mark_authed(state, ctx, &fpr, sink);
-                    FrameOutcome::ReplyWithFlush(ServerFrame::AuthOk { token, queued })
+                    FrameOutcome::ReplyWithFlush(ServerFrame::AuthOk {
+                        token,
+                        queued,
+                        bundle_gen: None,
+                        bundle_hash: None,
+                    })
                 }
                 Ok(Some((fpr, None))) => {
                     let db = state.0.db.lock().unwrap();
@@ -454,7 +569,7 @@ pub fn handle_frame(state: &AppState, ctx: &mut ConnCtx, raw: &str, sink: &Sink)
                 };
                 match exists {
                     Ok(Some(_)) => {}
-                    Ok(None) => return FrameOutcome::Reply(err("unknown_account", "对方未在此服务器注册")),
+                    Ok(None) => return FrameOutcome::Reply(err_ctx("target_unknown_account", "对方未在此服务器注册", Some("send"), Some(&msg_id), Some(&to_norm), None)),
                     Err(e) => return FrameOutcome::Reply(err("internal", e)),
                 }
             }
@@ -529,7 +644,7 @@ pub fn handle_frame(state: &AppState, ctx: &mut ConnCtx, raw: &str, sink: &Sink)
                 let db = state.0.db.lock().unwrap();
                 for m in &all {
                     if matches!(db.account_get(m), Ok(None) | Err(_)) {
-                        return FrameOutcome::Reply(err("unknown_account", format!("{m} 未在此服务器注册")));
+                        return FrameOutcome::Reply(err_ctx("target_unknown_account", format!("{m} 未在此服务器注册"), Some("group_create"), None, Some(m), None));
                     }
                 }
             }
@@ -577,7 +692,7 @@ pub fn handle_frame(state: &AppState, ctx: &mut ConnCtx, raw: &str, sink: &Sink)
             };
             match registered {
                 Ok(Some(_)) => {}
-                _ => return FrameOutcome::Reply(err("unknown_account", "对方未在此服务器注册")),
+                _ => return FrameOutcome::Reply(err_ctx("target_unknown_account", "对方未在此服务器注册", Some("group_add"), None, Some(&new_member), Some(&group_id))),
             }
             {
                 let db = state.0.db.lock().unwrap();

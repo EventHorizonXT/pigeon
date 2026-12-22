@@ -354,10 +354,42 @@ export interface MemberJoinOrPendingParams {
   now: number;
 }
 
-export interface ApprovePendingResult {
-  status: "approved" | "not_found" | "room_full";
-  member?: StoredMember;
+export interface ModerationPolicy {
+  mode: RoomMode;
+  fixedOwners: string[] | null;
+  allowedFprs?: string[] | null;
 }
+
+export type ApprovePendingResult =
+  | { status: "approved"; member: StoredMember }
+  | { status: "not_member" | "forbidden" | "not_found" | "conflict" | "room_full" };
+
+export type RejectPendingResult =
+  | { status: "rejected" }
+  | { status: "not_member" | "forbidden" | "not_found" | "conflict" };
+
+export type PendingCancelAtomicResult =
+  | { status: "cancelled"; fingerprint: string }
+  | { status: "already_approved"; fingerprint: string }
+  | { status: "already_rejected"; fingerprint: string; reason?: string }
+  | { status: "bad_token" | "not_found" };
+
+export type MemberKickResult =
+  | { status: "kicked" }
+  | { status: "not_member" | "forbidden" | "cannot_kick_self" | "unknown_member" | "cannot_kick_env_owner" };
+
+export type MemberRoleUpdateResult =
+  | { status: "updated"; member: StoredMember }
+  | {
+      status:
+        | "not_member"
+        | "forbidden"
+        | "bad_role"
+        | "cannot_change_self_role"
+        | "unknown_member"
+        | "cannot_demote_env_owner"
+        | "not_found";
+    };
 
 export interface MemberUpdateResult {
   status: "updated" | "not_found" | "conflict";
@@ -407,8 +439,24 @@ export interface RoomStore {
   ): Promise<MemberUpdateResult>;
   /** 原子更新成员角色（不更改 gen，避免并发 auth/sync 产生伪冲突） */
   memberSetRole(fpr: string, role: MemberRole): Promise<MemberUpdateResult>;
+  /** 在单一原子操作内校验操作者权限、目标约束并调整成员角色 */
+  memberSetRoleAtomic(params: {
+    actorFpr: string;
+    policy: ModerationPolicy;
+    targetFpr: string;
+    nextRole: "admin" | "member";
+  }): Promise<MemberRoleUpdateResult>;
+  /** 在单一原子操作内校验操作者权限、目标约束并移出成员（必要时单次继任群主） */
+  memberKickAtomic(params: {
+    actorFpr: string;
+    policy: ModerationPolicy;
+    targetFpr: string;
+    now: number;
+  }): Promise<MemberKickResult>;
+  /** 根据当前房间策略原子协调群主角色（不创建重复永久群主） */
+  reconcileOwners(policy: ModerationPolicy): Promise<StoredMember[]>;
   /** 移除成员（同时原子清理其会话、在线心跳与待收队列；可选原子执行群主继任） */
-  memberDelete(fpr: string, opts?: { promoteSuccessor?: boolean }): Promise<void>;
+  memberDelete(fpr: string, opts?: { promoteSuccessor?: boolean; fixedOwners?: string[] | null }): Promise<void>;
 
   /** 仅当成员仍存在且代次匹配时签发会话令牌哈希 -> 指纹 */
   sessionPutIfMember(tokenHash: string, fpr: string, expectedGen: number, now: number): Promise<boolean>;
@@ -421,22 +469,28 @@ export interface RoomStore {
   pendingGet(fpr: string, now: number): Promise<PendingJoinRecord | null>;
   pendingTokenGetFpr(tokenHash: string, now: number): Promise<string | null>;
   pendingDecisionGet(fpr: string, now: number): Promise<PendingDecisionRecord | null>;
-  /** 原子审批通过：校验容量、移入成员表（role="member"）、写入 approved 决策并保留 pending_token 至决策过期 */
+  /** 原子审批通过：在同一次原子操作内重验调用方权限、申请版本与容量，写入 approved 决策 */
   pendingApproveAtomic(params: {
+    actorFpr: string;
+    policy: ModerationPolicy;
     targetFpr: string;
+    expectedRequestedAt?: number;
     maxMembers: number;
     now: number;
     decisionExpiresAt: number;
   }): Promise<ApprovePendingResult>;
-  /** 原子拒绝：移除待审批记录、写入 rejected 决策并保留 pending_token 至决策过期 */
+  /** 原子拒绝：在同一次原子操作内重验调用方权限与申请版本，写入 rejected 决策 */
   pendingRejectAtomic(params: {
+    actorFpr: string;
+    policy: ModerationPolicy;
     targetFpr: string;
+    expectedRequestedAt?: number;
     reason: string;
     now: number;
     decisionExpiresAt: number;
-  }): Promise<boolean>;
-  /** 申请人撤回待审批请求，同时失效 pending_token 与旧决策 */
-  pendingCancel(targetFpr: string): Promise<boolean>;
+  }): Promise<RejectPendingResult>;
+  /** 申请人凭待审令牌原子撤回待审批申请；若已批准/已拒绝则保留终态并返回显式状态 */
+  pendingCancelAtomic(params: { tokenHash: string; now: number }): Promise<PendingCancelAtomicResult>;
 
   /** 记录成员心跳在线时间 */
   presenceTouch(fpr: string, expiresAt: number): Promise<void>;

@@ -106,7 +106,13 @@ export class EndpointManager {
       preferredTransport: endpoint.transport,
       expectedMode: endpoint.mode,
       joinNote: endpoint.pendingNote ?? undefined,
-      preferAuth: opts?.preferAuth,
+      preferAuth:
+        opts?.preferAuth ??
+        (endpoint.wasApproved === true ||
+          (endpoint.mode === "group" &&
+            !isTerminalApproval &&
+            endpoint.wasApproved === undefined &&
+            Boolean(endpoint.groupId))),
       allowInsecure: this.opts.allowInsecure ?? false,
       identity: this.opts.identity,
       fetchImpl: this.opts.fetchImpl,

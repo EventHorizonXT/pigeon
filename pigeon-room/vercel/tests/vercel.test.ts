@@ -238,6 +238,17 @@ function createMockUpstashFetch(opts?: {
             return ["pending_full", ""];
           }
 
+          const prevPendingRaw = pendingMap.get(fpr);
+          if (prevPendingRaw) {
+            try {
+              const prevPending = JSON.parse(prevPendingRaw) as { requestedAt?: number };
+              if (typeof prevPending.requestedAt === "number") {
+                pendingObj.requestedAt = Math.max(Number(pendingObj.requestedAt ?? 0), prevPending.requestedAt + 1);
+              }
+            } catch {
+              // ignore malformed previous entry
+            }
+          }
           const encodedPending = JSON.stringify(pendingObj);
           pendingMap.set(fpr, encodedPending);
           decisionsMap.delete(fpr);
@@ -275,7 +286,7 @@ function createMockUpstashFetch(opts?: {
           map.set(fpr, encoded);
           return ["inserted", encoded];
         }
-        if (script.includes("TAG:MEMBER_SET_ROLE")) {
+        if (script.includes("TAG:MEMBER_SET_ROLE\n")) {
           const map = getHash(keys[0]);
           const existingRaw = map.get(argv[0]);
           if (!existingRaw) return ["not_found", ""];
@@ -285,6 +296,197 @@ function createMockUpstashFetch(opts?: {
           map.set(argv[0], encoded);
           return ["updated", encoded];
         }
+        const modEffectiveRole = (
+          m: Record<string, unknown>,
+          policy: { mode: string; fixedOwners: string[] | null },
+        ): string => {
+          if (policy.mode !== "group") return "member";
+          if (policy.fixedOwners !== null && policy.fixedOwners.length > 0) {
+            if (policy.fixedOwners.includes(String(m.fingerprint))) return "owner";
+            return m.role === "admin" ? "admin" : "member";
+          }
+          return m.role === "owner" || m.role === "admin" ? String(m.role) : "member";
+        };
+        const modActorAllowed = (
+          actorFpr: string,
+          policy: { allowedFprs?: string[] | null },
+        ): boolean => !policy.allowedFprs || policy.allowedFprs.includes(actorFpr);
+        const modPickSuccessor = (all: Array<Record<string, unknown>>): Record<string, unknown> | null => {
+          if (all.some((m) => m.role === "owner")) return null;
+          const sorted = [...all].sort((a, b) => {
+            const diff = Number(a.joinedAt ?? 0) - Number(b.joinedAt ?? 0);
+            if (diff !== 0) return diff;
+            const fa = String(a.fingerprint ?? "");
+            const fb = String(b.fingerprint ?? "");
+            return fa < fb ? -1 : fa > fb ? 1 : 0;
+          });
+          return sorted.find((m) => m.role === "admin") ?? sorted[0] ?? null;
+        };
+
+        if (script.includes("TAG:MEMBER_SET_ROLE_ATOMIC")) {
+          const map = getHash(keys[0]);
+          const actorFpr = argv[0];
+          const targetFpr = argv[1];
+          const nextRole = argv[2];
+          const policy = JSON.parse(argv[3]) as {
+            mode: string;
+            fixedOwners: string[] | null;
+            allowedFprs?: string[] | null;
+          };
+          if (policy.mode !== "group" || !modActorAllowed(actorFpr, policy)) return ["forbidden", ""];
+          if (nextRole !== "admin" && nextRole !== "member") return ["bad_role", ""];
+          if (actorFpr === targetFpr) return ["cannot_change_self_role", ""];
+          const actorRaw = map.get(actorFpr);
+          if (!actorRaw) return ["not_member", ""];
+          if (modEffectiveRole(JSON.parse(actorRaw) as Record<string, unknown>, policy) !== "owner") {
+            return ["forbidden", ""];
+          }
+          const targetRaw = map.get(targetFpr);
+          if (!targetRaw) return ["unknown_member", ""];
+          if (policy.fixedOwners !== null && policy.fixedOwners.includes(targetFpr)) {
+            return ["cannot_demote_env_owner", ""];
+          }
+          const target = JSON.parse(targetRaw) as Record<string, unknown>;
+          if (modEffectiveRole(target, policy) === "owner") return ["forbidden", ""];
+          target.role = nextRole;
+          const encoded = JSON.stringify(target);
+          map.set(targetFpr, encoded);
+          return ["updated", encoded];
+        }
+        if (script.includes("TAG:RECONCILE_OWNERS")) {
+          const map = getHash(keys[0]);
+          const policy = JSON.parse(argv[0]) as { mode: string; fixedOwners: string[] | null };
+          const all = [...map.entries()].map(([k, r]) => {
+            const m = JSON.parse(r) as Record<string, unknown>;
+            if (!m.role) m.role = "member";
+            if (!m.fingerprint) m.fingerprint = k;
+            return m;
+          });
+          if (policy.mode !== "group") {
+            for (const m of all) {
+              if (m.role !== "member") {
+                m.role = "member";
+                map.set(String(m.fingerprint), JSON.stringify(m));
+              }
+            }
+          } else if (policy.fixedOwners !== null && policy.fixedOwners.length > 0) {
+            for (const m of all) {
+              const fpr = String(m.fingerprint);
+              if (policy.fixedOwners.includes(fpr)) {
+                if (m.role !== "owner") {
+                  m.role = "owner";
+                  map.set(fpr, JSON.stringify(m));
+                }
+              } else if (m.role === "owner") {
+                m.role = "member";
+                map.set(fpr, JSON.stringify(m));
+              }
+            }
+          } else {
+            const owners = all
+              .filter((m) => m.role === "owner")
+              .sort((a, b) => {
+                const diff = Number(a.joinedAt ?? 0) - Number(b.joinedAt ?? 0);
+                if (diff !== 0) return diff;
+                const fa = String(a.fingerprint ?? "");
+                const fb = String(b.fingerprint ?? "");
+                return fa < fb ? -1 : fa > fb ? 1 : 0;
+              });
+            if (owners.length > 1) {
+              const keepFpr = String(owners[0].fingerprint);
+              for (const extra of owners.slice(1)) {
+                if (String(extra.fingerprint) !== keepFpr) {
+                  extra.role = "admin";
+                  map.set(String(extra.fingerprint), JSON.stringify(extra));
+                }
+              }
+            } else {
+              const pick = modPickSuccessor(all);
+              if (pick) {
+                pick.role = "owner";
+                map.set(String(pick.fingerprint), JSON.stringify(pick));
+              }
+            }
+          }
+          return all.map((m) => JSON.stringify(m));
+        }
+        if (script.includes("TAG:MEMBER_KICK_ATOMIC")) {
+          const membersMap = getHash(keys[0]);
+          const actorFpr = argv[0];
+          const targetFpr = argv[1];
+          const policy = JSON.parse(argv[2]) as {
+            mode: string;
+            fixedOwners: string[] | null;
+            allowedFprs?: string[] | null;
+          };
+          const sessionPrefix = argv[3];
+          const pendingSessionPrefix = argv[4];
+          if (policy.mode !== "group" || !modActorAllowed(actorFpr, policy)) return "forbidden";
+          if (actorFpr === targetFpr) return "cannot_kick_self";
+          const actorRaw = membersMap.get(actorFpr);
+          if (!actorRaw) return "not_member";
+          const actorRole = modEffectiveRole(JSON.parse(actorRaw) as Record<string, unknown>, policy);
+          if (actorRole !== "owner" && actorRole !== "admin") return "forbidden";
+          const targetRaw = membersMap.get(targetFpr);
+          if (!targetRaw) return "unknown_member";
+          if (policy.fixedOwners !== null && policy.fixedOwners.includes(targetFpr)) {
+            return "cannot_kick_env_owner";
+          }
+          const targetRole = modEffectiveRole(JSON.parse(targetRaw) as Record<string, unknown>, policy);
+          if (actorRole === "admin" && targetRole !== "member") return "forbidden";
+          if (actorRole === "owner" && targetRole === "owner") return "forbidden";
+          membersMap.delete(targetFpr);
+          zsets.get(keys[1])?.delete(targetFpr);
+          zsets.delete(keys[2]);
+          hashes.delete(keys[3]);
+          zsets.delete(keys[5]);
+          hashes.delete(keys[6]);
+          hashes.delete(keys[7]);
+          const sess = sets.get(keys[4]);
+          if (sess) {
+            for (const h of sess) strings.delete(`${sessionPrefix}${h}`);
+          }
+          sets.delete(keys[4]);
+          if (keys[8]) hashes.get(keys[8])?.delete(targetFpr);
+          if (keys[9]) hashes.get(keys[9])?.delete(targetFpr);
+          if (keys[10] && pendingSessionPrefix) {
+            const pSess = sets.get(keys[10]);
+            if (pSess) {
+              for (const h of pSess) strings.delete(`${pendingSessionPrefix}${h}`);
+            }
+            sets.delete(keys[10]);
+          }
+          if (policy.mode === "group" && policy.fixedOwners === null) {
+            const all = [...membersMap.values()].map((r) => JSON.parse(r) as Record<string, unknown>);
+            const pick = modPickSuccessor(all);
+            if (pick) {
+              pick.role = "owner";
+              membersMap.set(String(pick.fingerprint), JSON.stringify(pick));
+            }
+          }
+          return "kicked";
+        }
+        if (script.includes("TAG:HASH_DEL_IF_EXPIRED")) {
+          const map = getHash(keys[0]);
+          const now = Number(argv[0]);
+          let removed = 0;
+          for (let i = 1; i + 1 < argv.length; i += 2) {
+            const field = argv[i];
+            const expectedRaw = argv[i + 1];
+            const curRaw = map.get(field);
+            if (curRaw && curRaw === expectedRaw) {
+              let expired = false;
+              try {
+                const dec = JSON.parse(curRaw) as { expiresAt?: number };
+                expired = Number(dec.expiresAt ?? 0) < now;
+              } catch {
+                expired = true;
+              }
+              if (expired && map.delete(field)) removed += 1;
+            }
+          }
+          return removed;
+        }
         if (script.includes("TAG:PENDING_APPROVE")) {
           const membersMap = getHash(keys[0]);
           const pendingMap = getHash(keys[1]);
@@ -293,6 +495,18 @@ function createMockUpstashFetch(opts?: {
           const maxMembers = Number(argv[1]);
           const now = Number(argv[2]);
           const decisionExpiresAt = Number(argv[3]);
+          const actorFpr = argv[5];
+          const policy = JSON.parse(argv[6]) as {
+            mode: string;
+            fixedOwners: string[] | null;
+            allowedFprs?: string[] | null;
+          };
+          const expectedRequestedAt = Number(argv[7]);
+          if (policy.mode !== "group" || !modActorAllowed(actorFpr, policy)) return ["forbidden", ""];
+          const actorRaw = membersMap.get(actorFpr);
+          if (!actorRaw) return ["not_member", ""];
+          const actorRole = modEffectiveRole(JSON.parse(actorRaw) as Record<string, unknown>, policy);
+          if (actorRole !== "owner" && actorRole !== "admin") return ["forbidden", ""];
           for (const [dfpr, dRaw] of [...decisionsMap.entries()]) {
             try {
               const dec = JSON.parse(dRaw) as { expiresAt?: number };
@@ -307,6 +521,9 @@ function createMockUpstashFetch(opts?: {
           if (Number(pending.expiresAt ?? 0) < now) {
             pendingMap.delete(targetFpr);
             return ["not_found", ""];
+          }
+          if (expectedRequestedAt >= 0 && Number(pending.requestedAt ?? 0) !== expectedRequestedAt) {
+            return ["conflict", ""];
           }
           const existingRaw = membersMap.get(targetFpr);
           let encodedMember = "";
@@ -345,12 +562,25 @@ function createMockUpstashFetch(opts?: {
           return ["approved", encodedMember];
         }
         if (script.includes("TAG:PENDING_REJECT")) {
-          const pendingMap = getHash(keys[0]);
-          const decisionsMap = getHash(keys[1]);
+          const membersMap = getHash(keys[0]);
+          const pendingMap = getHash(keys[1]);
+          const decisionsMap = getHash(keys[2]);
           const targetFpr = argv[0];
           const reason = argv[1];
           const now = Number(argv[2]);
           const decisionExpiresAt = Number(argv[3]);
+          const actorFpr = argv[5];
+          const policy = JSON.parse(argv[6]) as {
+            mode: string;
+            fixedOwners: string[] | null;
+            allowedFprs?: string[] | null;
+          };
+          const expectedRequestedAt = Number(argv[7]);
+          if (policy.mode !== "group" || !modActorAllowed(actorFpr, policy)) return "forbidden";
+          const actorRaw = membersMap.get(actorFpr);
+          if (!actorRaw) return "not_member";
+          const actorRole = modEffectiveRole(JSON.parse(actorRaw) as Record<string, unknown>, policy);
+          if (actorRole !== "owner" && actorRole !== "admin") return "forbidden";
           for (const [dfpr, dRaw] of [...decisionsMap.entries()]) {
             try {
               const dec = JSON.parse(dRaw) as { expiresAt?: number };
@@ -360,16 +590,20 @@ function createMockUpstashFetch(opts?: {
             }
           }
           const raw = pendingMap.get(targetFpr);
-          if (!raw) return 0;
+          if (!raw) return "not_found";
+          let pending: { expiresAt?: number; requestedAt?: number };
           try {
-            const pending = JSON.parse(raw) as { expiresAt?: number };
+            pending = JSON.parse(raw) as { expiresAt?: number; requestedAt?: number };
             if (Number(pending.expiresAt ?? 0) < now) {
               pendingMap.delete(targetFpr);
-              return 0;
+              return "not_found";
             }
           } catch {
             pendingMap.delete(targetFpr);
-            return 0;
+            return "not_found";
+          }
+          if (expectedRequestedAt >= 0 && Number(pending.requestedAt ?? 0) !== expectedRequestedAt) {
+            return "conflict";
           }
           pendingMap.delete(targetFpr);
           decisionsMap.set(
@@ -382,22 +616,53 @@ function createMockUpstashFetch(opts?: {
               expiresAt: decisionExpiresAt,
             }),
           );
-          return 1;
+          return "rejected";
         }
         if (script.includes("TAG:PENDING_CANCEL")) {
-          const pendingMap = getHash(keys[0]);
-          const decisionsMap = getHash(keys[1]);
-          const userPendingKey = keys[2];
-          const targetFpr = argv[0];
-          const pendingSessionPrefix = argv[1];
-          const existed = pendingMap.delete(targetFpr) ? 1 : 0;
-          decisionsMap.delete(targetFpr);
-          const oldHashes = sets.get(userPendingKey);
-          if (oldHashes) {
-            for (const h of oldHashes) strings.delete(`${pendingSessionPrefix}${h}`);
+          const pendingTokenKey = keys[0];
+          const membersMap = getHash(keys[1]);
+          const pendingMap = getHash(keys[2]);
+          const decisionsMap = getHash(keys[3]);
+          const pendingSessionPrefix = argv[0];
+          const now = Number(argv[1]);
+          const targetFpr = strings.get(pendingTokenKey);
+          if (!targetFpr) return ["bad_token", "", ""];
+          const raw = pendingMap.get(targetFpr);
+          if (raw) {
+            let validPending = false;
+            try {
+              const pending = JSON.parse(raw) as { expiresAt?: number };
+              validPending = Number(pending.expiresAt ?? 0) >= now;
+            } catch {
+              validPending = false;
+            }
+            if (validPending) {
+              pendingMap.delete(targetFpr);
+              decisionsMap.delete(targetFpr);
+              const userPendingKey = `${pendingSessionPrefix}u:${targetFpr}`;
+              const oldHashes = sets.get(userPendingKey);
+              if (oldHashes) {
+                for (const h of oldHashes) strings.delete(`${pendingSessionPrefix}${h}`);
+              }
+              sets.delete(userPendingKey);
+              return ["cancelled", targetFpr, ""];
+            }
+            pendingMap.delete(targetFpr);
           }
-          sets.delete(userPendingKey);
-          return existed;
+          const decRaw = decisionsMap.get(targetFpr);
+          if (decRaw) {
+            try {
+              const dec = JSON.parse(decRaw) as { status?: string; reason?: string; expiresAt?: number };
+              if (Number(dec.expiresAt ?? 0) >= now) {
+                if (dec.status === "approved") return ["already_approved", targetFpr, ""];
+                return ["already_rejected", targetFpr, String(dec.reason ?? "")];
+              }
+            } catch {
+              // 忽略损坏决策
+            }
+          }
+          if (membersMap.has(targetFpr)) return ["already_approved", targetFpr, ""];
+          return ["not_found", targetFpr, ""];
         }
         if (script.includes("TAG:MEMBER_UPDATE")) {
           const map = getHash(keys[0]);
@@ -451,13 +716,10 @@ function createMockUpstashFetch(opts?: {
           }
           if (promoteSuccessor && membersMap && membersMap.size > 0) {
             const all = [...membersMap.values()].map((r) => JSON.parse(r) as Record<string, unknown>);
-            if (!all.some((m) => m.role === "owner")) {
-              all.sort((a, b) => Number(a.joinedAt ?? 0) - Number(b.joinedAt ?? 0));
-              const pick = all.find((m) => m.role === "admin") ?? all[0];
-              if (pick) {
-                pick.role = "owner";
-                membersMap.set(String(pick.fingerprint), JSON.stringify(pick));
-              }
+            const pick = modPickSuccessor(all);
+            if (pick) {
+              pick.role = "owner";
+              membersMap.set(String(pick.fingerprint), JSON.stringify(pick));
             }
           }
           return 1;
@@ -1514,10 +1776,15 @@ describe("Vercel Serverless Room Handler + UpstashRedisStore", () => {
       "pending",
     );
 
-    // 3. Alice lists pending & approves Bob
-    const listRes = (await (await post("admin/pending", {}, jA.token)).json()) as { total: number };
+    // 3. Alice lists pending & approves Bob (missing expected_requested_at fails closed)
+    const listRes = (await (await post("admin/pending", {}, jA.token)).json()) as {
+      total: number;
+      pending: Array<{ fingerprint: string; requested_at: number }>;
+    };
     expect(listRes.total).toBe(1);
-    expect((await post("admin/approve", { fingerprint: bob.fpr }, jA.token)).status).toBe(200);
+    expect((await post("admin/approve", { fingerprint: bob.fpr }, jA.token)).status).toBe(409);
+    const bobReqAt = listRes.pending.find((p) => p.fingerprint === bob.fpr)!.requested_at;
+    expect((await post("admin/approve", { fingerprint: bob.fpr, expected_requested_at: bobReqAt }, jA.token)).status).toBe(200);
     expect(((await (await post("join-status", {}, bobPendingToken)).json()) as { status: string }).status).toBe(
       "approved",
     );
@@ -1585,20 +1852,71 @@ describe("Vercel Serverless Room Handler + UpstashRedisStore", () => {
         nonce: chC2.nonce,
         secret: "vc-grp-secret",
       })
-    ).json()) as { pending_token: string };
-    expect((await post("admin/approve", { fingerprint: charlie.fpr }, reJoinB.token)).status).toBe(200);
-    expect(((await (await post("join-status", {}, c2Pending.pending_token)).json()) as { status: string }).status).toBe(
+    ).json()) as { pending_token: string; requested_at: number };
+    // P1-08: replacement application advances requested_at; stale approve/reject return 409 pending_conflict
+    const chC3 = (await (await post("challenge", {})).json()) as { nonce: string };
+    const c3Pending = (await (
+      await post("join", {
+        fingerprint: charlie.fpr,
+        public_key: charlie.pub,
+        sig_b64: await sign(charlie, "pigeon-room-join", chC3.nonce),
+        nonce: chC3.nonce,
+        secret: "vc-grp-secret",
+      })
+    ).json()) as { pending_token: string; requested_at: number };
+    expect(c3Pending.requested_at).toBeGreaterThan(c2Pending.requested_at);
+    expect(
+      (await post("admin/approve", { fingerprint: charlie.fpr, expected_requested_at: c2Pending.requested_at }, reJoinB.token)).status,
+    ).toBe(409);
+    expect(
+      (await post("admin/reject", { fingerprint: charlie.fpr, reason: "stale", expected_requested_at: c2Pending.requested_at }, reJoinB.token)).status,
+    ).toBe(409);
+    expect(
+      (await post("admin/approve", { fingerprint: charlie.fpr, expected_requested_at: c3Pending.requested_at }, reJoinB.token)).status,
+    ).toBe(200);
+    expect(((await (await post("join-status", {}, c3Pending.pending_token)).json()) as { status: string }).status).toBe(
       "approved",
     );
     expect((await post("admin/kick", { fingerprint: charlie.fpr }, reJoinB.token)).status).toBe(200);
-    expect((await post("join-status", {}, c2Pending.pending_token)).status).toBe(401);
+    expect((await post("join-status", {}, c3Pending.pending_token)).status).toBe(401);
+
+    // P1-06: Redis normalizes pre-existing duplicate owners when fixedOwners is empty
+    const dupMock = createMockUpstashFetch({
+      seed: ({ hashes }) => {
+        hashes.set(
+          "pigeon:test:dup:members",
+          new Map([
+            [bob.fpr, JSON.stringify({ fingerprint: bob.fpr, publicKey: "pk", bundle: null, joinedAt: 20, updatedAt: 20, gen: 1, role: "owner" })],
+            [alice.fpr, JSON.stringify({ fingerprint: alice.fpr, publicKey: "pk", bundle: null, joinedAt: 10, updatedAt: 10, gen: 1, role: "owner" })],
+            [charlie.fpr, JSON.stringify({ fingerprint: charlie.fpr, publicKey: "pk", bundle: null, joinedAt: 30, updatedAt: 30, gen: 1, role: "member" })],
+          ]),
+        );
+      },
+    });
+    const dupRedis = new UpstashRedisStore({
+      restUrl: "https://mock.upstash.io",
+      restToken: "mock-token",
+      keyPrefix: "pigeon:test:dup:",
+      fetchImpl: dupMock,
+    });
+    const normalized = await dupRedis.reconcileOwners({ mode: "group", fixedOwners: [] });
+    expect(normalized.find((m) => m.fingerprint === alice.fpr)?.role).toBe("owner");
+    expect(normalized.find((m) => m.fingerprint === bob.fpr)?.role).toBe("admin");
+    expect(normalized.find((m) => m.fingerprint === charlie.fpr)?.role).toBe("member");
   });
 
   it("AUDIT-P2-01: UpstashRedisStore rejects expired pending requests and prunes expired pending_decisions on write", async () => {
     let decisionMapRef: Map<string, string> | undefined;
     let pendingMapRef: Map<string, string> | undefined;
+    const ownerFpr = "f".repeat(40);
     const mockFetch = createMockUpstashFetch({
       seed: ({ hashes }) => {
+        hashes.set(
+          "pigeon:test:p2:members",
+          new Map([
+            [ownerFpr, JSON.stringify({ fingerprint: ownerFpr, publicKey: "pk", bundle: null, joinedAt: 1, updatedAt: 1, gen: 1, role: "owner" })],
+          ]),
+        );
         decisionMapRef = new Map([
           ["expired-dec-fpr", JSON.stringify({ fingerprint: "expired-dec-fpr", status: "rejected", reason: "", decidedAt: 1, expiresAt: 100 })],
         ]);
@@ -1615,14 +1933,112 @@ describe("Vercel Serverless Room Handler + UpstashRedisStore", () => {
       keyPrefix: "pigeon:test:p2:",
       fetchImpl: mockFetch,
     });
-    const ok = await store.pendingRejectAtomic({
+    const res = await store.pendingRejectAtomic({
+      actorFpr: ownerFpr,
+      policy: { mode: "group", fixedOwners: null },
       targetFpr: "a".repeat(40),
       reason: "late reject",
       now: 1000,
       decisionExpiresAt: 5000,
     });
-    expect(ok).toBe(false);
+    expect(res).toEqual({ status: "not_found" });
     expect(pendingMapRef?.has("a".repeat(40))).toBe(false);
     expect(decisionMapRef?.has("expired-dec-fpr")).toBe(false);
+  });
+
+  it("P2-01/P1-08/P1-09: conditional Redis expiry cleanup preserves fresh resubmission, and Lua enforces actor role and approved cancel", async () => {
+    const ownerFpr = "1".repeat(40);
+    const adminFpr = "2".repeat(40);
+    const applicantFpr = "3".repeat(40);
+    const expiredRaw = JSON.stringify({
+      fingerprint: applicantFpr,
+      publicKey: "pk-old",
+      bundle: null,
+      displayName: "Old",
+      note: "",
+      requestedAt: 10,
+      expiresAt: 500,
+    });
+    const freshRaw = JSON.stringify({
+      fingerprint: applicantFpr,
+      publicKey: "pk-new",
+      bundle: null,
+      displayName: "New",
+      note: "",
+      requestedAt: 2000,
+      expiresAt: 9000,
+    });
+
+    const baseMock = createMockUpstashFetch({
+      seed: ({ hashes, strings }) => {
+        hashes.set(
+          "pigeon:test:r:members",
+          new Map([
+            [ownerFpr, JSON.stringify({ fingerprint: ownerFpr, publicKey: "pk", bundle: null, joinedAt: 1, updatedAt: 1, gen: 1, role: "owner" })],
+            [adminFpr, JSON.stringify({ fingerprint: adminFpr, publicKey: "pk", bundle: null, joinedAt: 2, updatedAt: 2, gen: 1, role: "admin" })],
+          ]),
+        );
+        hashes.set("pigeon:test:r:pending_joins", new Map([[applicantFpr, expiredRaw]]));
+        strings.set("pigeon:test:r:pending_session:tokhash", applicantFpr);
+      },
+    });
+
+    // Intercept the first HGET to simulate a concurrent resubmission landing before expiry cleanup
+    let injectedFresh = false;
+    const racingFetch: typeof fetch = async (input, init) => {
+      const body = JSON.parse(String(init?.body ?? "[]")) as unknown[];
+      const res = await baseMock(input, init);
+      if (!injectedFresh && body[0] === "HGET" && String(body[1]).endsWith("pending_joins")) {
+        injectedFresh = true;
+        await baseMock(input, {
+          ...init,
+          body: JSON.stringify(["HSET", String(body[1]), applicantFpr, freshRaw]),
+        });
+      }
+      return res;
+    };
+
+    const store = new UpstashRedisStore({
+      restUrl: "https://mock.upstash.io",
+      restToken: "mock-token",
+      keyPrefix: "pigeon:test:r:",
+      fetchImpl: racingFetch,
+    });
+    // pendingGet sees expiredRaw, triggers LUA_HASH_DEL_IF_EXPIRED, MUST NOT delete freshRaw!
+    expect(await store.pendingGet(applicantFpr, 1000)).toBeNull();
+    expect((await store.pendingGet(applicantFpr, 2500))?.displayName).toBe("New");
+
+    // P1-08: demoted admin cannot approve inside Lua
+    await store.memberSetRoleAtomic({
+      actorFpr: ownerFpr,
+      policy: { mode: "group", fixedOwners: null },
+      targetFpr: adminFpr,
+      nextRole: "member",
+    });
+    expect(
+      await store.pendingApproveAtomic({
+        actorFpr: adminFpr,
+        policy: { mode: "group", fixedOwners: null },
+        targetFpr: applicantFpr,
+        maxMembers: 10,
+        now: 2500,
+        decisionExpiresAt: 99999,
+      }),
+    ).toEqual({ status: "forbidden" });
+
+    // Owner approves; cancel with original token MUST return already_approved
+    const approved = await store.pendingApproveAtomic({
+      actorFpr: ownerFpr,
+      policy: { mode: "group", fixedOwners: null },
+      targetFpr: applicantFpr,
+      maxMembers: 10,
+      now: 2500,
+      decisionExpiresAt: 99999,
+    });
+    expect(approved.status).toBe("approved");
+    expect(await store.pendingCancelAtomic({ tokenHash: "tokhash", now: 2600 })).toEqual({
+      status: "already_approved",
+      fingerprint: applicantFpr,
+    });
   });
 });

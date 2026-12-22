@@ -61,6 +61,10 @@ describe("Cloudflare Workers 私人中继前端集成", () => {
     vi.spyOn(mockDb, "invoke").mockImplementation(async (cmd, args) => {
       if (cmd === "settings_set" && args) {
         rawSettings.set(String(args.key), String(args.value));
+      } else if (cmd === "settings_batch_set_guarded" && args && Array.isArray(args.entries)) {
+        for (const e of args.entries as Array<{ key: string; value: string }>) {
+          rawSettings.set(String(e.key), String(e.value));
+        }
       }
       return origInvoke(cmd, args);
     });

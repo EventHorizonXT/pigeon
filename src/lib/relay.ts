@@ -1,11 +1,59 @@
 // 中继客户端：连接自部署的 Cloudflare Workers 私人中继或经典 Rust pigeon-relay 服务端
 // 安全模型：服务端不可信，仅转发已加密的密文块；身份 = PGP 指纹，登录 = PGP 私钥签名挑战
+import { sha256 } from "@noble/hashes/sha2.js";
 import { signDetachedB64 } from "./pgp";
 import { normalizeRoomHttpUrl } from "./roomInvite";
 
 export type RelayStatus = "disconnected" | "connecting" | "online";
 
 export const FATAL_RELAY_ERROR_CODES = new Set(["bad_secret", "not_allowed", "bad_config"]);
+export const TARGET_RELAY_ERROR_CODES = new Set(["target_not_allowed", "target_unknown_account"]);
+
+export interface RelayErrorContext {
+  op?: string;
+  msgId?: string;
+  target?: string;
+  groupId?: string;
+}
+
+export interface PublishedBundleState {
+  generation: number;
+  hash: string;
+}
+
+function canonicalRelayJson(value: unknown): string {
+  if (value === null || typeof value !== "object") return JSON.stringify(value);
+  if (Array.isArray(value)) return `[${value.map(canonicalRelayJson).join(",")}]`;
+  const entries = Object.entries(value as Record<string, unknown>)
+    .filter(([, v]) => v !== undefined)
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+    .map(([k, v]) => `${JSON.stringify(k)}:${canonicalRelayJson(v)}`);
+  return `{${entries.join(",")}}`;
+}
+
+function sha256HexSync(text: string): string {
+  const bytes = sha256(new TextEncoder().encode(text));
+  let out = "";
+  for (let i = 0; i < bytes.length; i++) out += bytes[i].toString(16).padStart(2, "0");
+  return out;
+}
+
+function parseBundleMeta(raw: string | null): { json: string; generation: number; hash: string } | null {
+  if (!raw || !raw.trim()) return null;
+  const trimmed = raw.trim();
+  try {
+    const parsed = JSON.parse(trimmed) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+    const generation =
+      typeof parsed.gen === "number" && Number.isSafeInteger(parsed.gen) && parsed.gen >= 1
+        ? parsed.gen
+        : 1;
+    const hash = sha256HexSync(canonicalRelayJson(parsed));
+    return { json: trimmed, generation, hash };
+  } catch {
+    return null;
+  }
+}
 
 export interface RelayHealthInfo {
   ok: boolean;
@@ -21,14 +69,21 @@ export interface RelayHealthInfo {
   };
 }
 
+export type RelayBundlePublishResult =
+  | { status: "confirmed"; generation: number; hash: string }
+  | { status: "unsupported"; message: string }
+  | { status: "error"; message: string };
+
 export interface RelayHandlers {
   onStatus?: (status: RelayStatus, serverName?: string) => void;
   onMessage?: (from: string, groupId: string | null, msgId: string, blocks: string[], queueId?: number) => void;
   onGroupState?: (g: { groupId: string; name: string; creator: string; members: string[] }) => void;
   onPresence?: (online: string[]) => void;
   onSentAck?: (msgId: string, to: string, queued: boolean) => void;
-  onError?: (code: string, message: string, fatal?: boolean) => void;
+  onError?: (code: string, message: string, fatal?: boolean, ctx?: RelayErrorContext) => void;
   onKey?: (fingerprint: string, publicKey: string | null, bundle?: string | null) => void;
+  onBundlePublished?: (generation: number, hash: string) => void;
+  onBundlePublishResult?: (result: RelayBundlePublishResult) => void;
 }
 
 export interface RelayIdentitySource {
@@ -174,11 +229,16 @@ export class RelayClient {
   private identity: RelayIdentitySource;
   private getToken: () => string | null;
   private setToken: (t: string) => void;
+  private getPublishedBundleState?: () => PublishedBundleState | null;
+  private setPublishedBundleState?: (state: PublishedBundleState | null) => void;
   private socketFactory: (url: string) => WebSocketLike;
   private allowInsecure: boolean;
   private secret: string;
   private pendingAckIds = new Set<number>();
   private ackFlushTimer: ReturnType<typeof setTimeout> | null = null;
+  private updateBundleUnsupported = false;
+  private inFlightBundlePublish: PublishedBundleState | null = null;
+  private lastSentBundleMeta: PublishedBundleState | null = null;
 
   url = "";
   status: RelayStatus = "disconnected";
@@ -196,6 +256,8 @@ export class RelayClient {
     identity: RelayIdentitySource;
     getToken: () => string | null;
     setToken: (t: string) => void;
+    getPublishedBundleState?: () => PublishedBundleState | null;
+    setPublishedBundleState?: (state: PublishedBundleState | null) => void;
     secret?: string;
     socketFactory?: (url: string) => WebSocketLike;
     allowInsecure?: boolean;
@@ -204,6 +266,8 @@ export class RelayClient {
     this.identity = opts.identity;
     this.getToken = opts.getToken;
     this.setToken = opts.setToken;
+    this.getPublishedBundleState = opts.getPublishedBundleState;
+    this.setPublishedBundleState = opts.setPublishedBundleState;
     this.secret = (opts.secret ?? "").trim();
     this.allowInsecure = Boolean(opts.allowInsecure);
     this.socketFactory = opts.socketFactory ?? ((u) => new WebSocket(u) as unknown as WebSocketLike);
@@ -289,6 +353,9 @@ export class RelayClient {
   private disconnectInternal() {
     this.connGen += 1;
     this.pendingAuth = "none";
+    this.inFlightBundlePublish = null;
+    this.lastSentBundleMeta = null;
+    this.updateBundleUnsupported = false;
     this.flushPendingAcks();
     if (this.ackFlushTimer) {
       clearTimeout(this.ackFlushTimer);
@@ -317,23 +384,76 @@ export class RelayClient {
     const type = frame["type"] as string;
     switch (type) {
       case "hello": {
+        this.pendingAuth = "none";
+        this.inFlightBundlePublish = null;
+        this.updateBundleUnsupported = false;
         this.serverName = (frame["server_name"] as string) ?? "";
         this.nonce = (frame["nonce"] as string) ?? "";
         this.tryAuth();
         break;
       }
-      case "auth_ok": {
+      case "auth_ok":
+      case "resume_ok": {
+        this.pendingAuth = "none";
         this.reconnectAttempt = 0;
         const token = frame["token"] as string;
         if (token) this.setToken(token);
+        const ackGen = typeof frame["bundle_gen"] === "number" ? frame["bundle_gen"] : null;
+        const ackHash = typeof frame["bundle_hash"] === "string" && frame["bundle_hash"] ? frame["bundle_hash"] : null;
+        if (ackGen !== null && ackHash) {
+          this.setPublishedBundleState?.({ generation: ackGen, hash: ackHash });
+          this.handlers.onBundlePublished?.(ackGen, ackHash);
+        }
         this.setStatus("online", this.serverName);
+        this.publishBundleIfNeeded();
         break;
       }
       case "register_ok": {
+        this.pendingAuth = "none";
         this.reconnectAttempt = 0;
         const token = frame["token"] as string;
         if (token) this.setToken(token);
+        const ackGen = typeof frame["bundle_gen"] === "number" ? frame["bundle_gen"] : null;
+        const ackHash = typeof frame["bundle_hash"] === "string" && frame["bundle_hash"] ? frame["bundle_hash"] : null;
+        if (ackGen !== null && ackHash) {
+          this.setPublishedBundleState?.({ generation: ackGen, hash: ackHash });
+          this.handlers.onBundlePublished?.(ackGen, ackHash);
+        } else if (this.lastSentBundleMeta) {
+          this.setPublishedBundleState?.(this.lastSentBundleMeta);
+          this.handlers.onBundlePublished?.(this.lastSentBundleMeta.generation, this.lastSentBundleMeta.hash);
+        }
         this.setStatus("online", this.serverName);
+        break;
+      }
+      case "bundle_ok": {
+        const expected = this.inFlightBundlePublish;
+        this.inFlightBundlePublish = null;
+        const rawGen = frame["generation"];
+        const rawHash = frame["hash"];
+        const validGen =
+          typeof rawGen === "number" &&
+          Number.isSafeInteger(rawGen) &&
+          rawGen >= 1 &&
+          rawGen <= 0xffff_ffff;
+        const validHash = typeof rawHash === "string" && rawHash.length > 0;
+        if (!validGen || !validHash || !expected) {
+          this.handlers.onBundlePublishResult?.({
+            status: "error",
+            message: "服务端返回的 bundle_ok 确认不完整，密钥束同步未确认",
+          });
+          break;
+        }
+        const hash = rawHash;
+        if (rawGen !== expected.generation || hash !== expected.hash) {
+          this.handlers.onBundlePublishResult?.({
+            status: "error",
+            message: "服务端返回的密钥束代次或摘要与当前提交不一致，同步未确认",
+          });
+          break;
+        }
+        this.setPublishedBundleState?.({ generation: rawGen, hash });
+        this.handlers.onBundlePublished?.(rawGen, hash);
+        this.handlers.onBundlePublishResult?.({ status: "confirmed", generation: rawGen, hash });
         break;
       }
       case "message": {
@@ -381,8 +501,36 @@ export class RelayClient {
       case "error": {
         const code = String(frame["code"] ?? "");
         const message = (frame["message"] as string) ?? "";
+        const ctx: RelayErrorContext = {
+          ...(typeof frame["op"] === "string" ? { op: frame["op"] } : {}),
+          ...(typeof frame["msg_id"] === "string" ? { msgId: frame["msg_id"] } : {}),
+          ...(typeof frame["target"] === "string" ? { target: frame["target"] } : {}),
+          ...(typeof frame["group_id"] === "string" ? { groupId: frame["group_id"] } : {}),
+        };
+        const hasCtx = Object.keys(ctx).length > 0;
         if (typeof frame["nonce"] === "string" && frame["nonce"]) {
           this.nonce = frame["nonce"];
+        }
+        if (TARGET_RELAY_ERROR_CODES.has(code)) {
+          this.handlers.onError?.(code, message, false, hasCtx ? ctx : undefined);
+          return;
+        }
+        if (code === "bad_frame" && (/update_bundle/i.test(message) || ctx.op === "update_bundle")) {
+          // 兼容尚未支持 update_bundle 的旧中继，记录不支持状态并通知上层，不中断在线连接
+          this.updateBundleUnsupported = true;
+          this.inFlightBundlePublish = null;
+          this.handlers.onBundlePublishResult?.({
+            status: "unsupported",
+            message: message || "中继服务端不支持 update_bundle",
+          });
+          return;
+        }
+        if (ctx.op === "update_bundle" || code === "bad_bundle") {
+          const hadInFlight = Boolean(this.inFlightBundlePublish);
+          this.inFlightBundlePublish = null;
+          if (hadInFlight) {
+            this.handlers.onBundlePublishResult?.({ status: "error", message: message || code });
+          }
         }
         if (FATAL_RELAY_ERROR_CODES.has(code)) {
           this.fatalStopped = true;
@@ -393,25 +541,28 @@ export class RelayClient {
           }
           this.reconnectAttempt = 0;
           this.disconnectInternal();
-          this.handlers.onError?.(code, message, true);
+          this.handlers.onError?.(code, message, true, hasCtx ? ctx : undefined);
           return;
         }
         if (code === "bad_token") {
           // 令牌失效：清掉后走完整注册/认证
+          this.pendingAuth = "none";
           this.setToken("");
           this.tryAuth();
           return;
         }
         if (code === "unknown_account" && this.pendingAuth === "auth") {
-          // 未注册过 → 走注册流程
+          // 仅在主动握手 auth 期间未注册时自动转入 register；绝不把联系人错误误判为自己未注册
+          this.pendingAuth = "none";
           this.sendAuthFrame(true);
           return;
         }
         if (code === "not_authed") {
+          this.pendingAuth = "none";
           this.tryAuth();
           return;
         }
-        this.handlers.onError?.(code, message, false);
+        this.handlers.onError?.(code, message, false, hasCtx ? ctx : undefined);
         break;
       }
       default:
@@ -453,6 +604,11 @@ export class RelayClient {
           return;
         }
         this.pendingAuth = register ? "register" : "auth";
+        const bundleRaw = this.identity.getBundle();
+        const bundleMeta = parseBundleMeta(bundleRaw);
+        this.lastSentBundleMeta = bundleMeta
+          ? { generation: bundleMeta.generation, hash: bundleMeta.hash }
+          : null;
         if (register) {
           const pgpPublicKey = this.identity.getPgpPublicKey();
           if (!pgpPublicKey) {
@@ -464,13 +620,20 @@ export class RelayClient {
               type: "register",
               fingerprint: fpr,
               public_key: pgpPublicKey,
-              bundle: this.identity.getBundle(),
+              bundle: bundleRaw,
               sig_b64: sig,
               ...(this.secret ? { secret: this.secret } : {}),
             }),
           );
         } else {
-          socket.send(JSON.stringify({ type: "auth", fingerprint: fpr, sig_b64: sig }));
+          socket.send(
+            JSON.stringify({
+              type: "auth",
+              fingerprint: fpr,
+              sig_b64: sig,
+              ...(bundleRaw ? { bundle: bundleRaw } : {}),
+            }),
+          );
         }
       } catch (e) {
         if (this.connGen !== gen || this.ws !== socket || this.closedByUser || this.fatalStopped) {
@@ -510,6 +673,47 @@ export class RelayClient {
       }, 25);
     }
     return true;
+  }
+
+  /** 提交密钥束更新并返回精确提交状态（仅收到 bundle_ok 后才视作远端已确认同步） */
+  publishBundleWithStatus(force = false): {
+    status: "sent" | "up_to_date" | "unsupported" | "offline";
+    generation?: number;
+    hash?: string;
+  } {
+    if (!this.ws || this.status !== "online") return { status: "offline" };
+    if (this.updateBundleUnsupported) return { status: "unsupported" };
+    const meta = parseBundleMeta(this.identity.getBundle());
+    if (!meta) return { status: "offline" };
+    const published = this.getPublishedBundleState?.() ?? null;
+    if (
+      !force &&
+      published &&
+      published.generation === meta.generation &&
+      published.hash === meta.hash
+    ) {
+      return { status: "up_to_date", generation: meta.generation, hash: meta.hash };
+    }
+    if (
+      !force &&
+      this.inFlightBundlePublish &&
+      this.inFlightBundlePublish.generation === meta.generation &&
+      this.inFlightBundlePublish.hash === meta.hash
+    ) {
+      return { status: "sent", generation: meta.generation, hash: meta.hash };
+    }
+    this.inFlightBundlePublish = { generation: meta.generation, hash: meta.hash };
+    const sent = this.sendRaw({ type: "update_bundle", bundle: meta.json });
+    if (!sent) {
+      this.inFlightBundlePublish = null;
+      return { status: "offline" };
+    }
+    return { status: "sent", generation: meta.generation, hash: meta.hash };
+  }
+
+  /** 若当前密钥束代次或摘要与该中继最近已确认发布版本不一致，则发送认证后的 update_bundle 刷新 */
+  publishBundleIfNeeded(force = false): boolean {
+    return this.publishBundleWithStatus(force).status === "sent";
   }
 
   /** 发送密文块；返回是否已提交（未在线返回 false） */

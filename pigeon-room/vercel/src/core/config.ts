@@ -42,12 +42,12 @@ function parseFprSet(raw: string | undefined, envName: string): Set<string> | nu
     throw new RoomError("bad_config", `${envName} 配置为空或仅含分隔符，已拒绝开放房间`, 500);
   }
   const parsed = new Set<string>();
-  for (const entry of rawEntries) {
-    const norm = normalizeFpr(entry);
+  for (let i = 0; i < rawEntries.length; i += 1) {
+    const norm = normalizeFpr(rawEntries[i]);
     if (!isValidFpr(norm)) {
       throw new RoomError(
         "bad_config",
-        `${envName} 包含非法指纹条目 "${entry.slice(0, 24)}"（应为 40 或 64 位十六进制，多条请用逗号或换行分隔）`,
+        `${envName} 第 ${i + 1} 条配置无效（应为 40 或 64 位十六进制指纹，多条请用逗号、分号或换行分隔）`,
         500,
       );
     }

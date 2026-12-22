@@ -5,13 +5,18 @@ import type {
   MemberJoinOrPendingParams,
   MemberJoinOrPendingResult,
   MemberJoinResult,
+  MemberKickResult,
   MemberRole,
+  MemberRoleUpdateResult,
   MemberUpdateResult,
+  ModerationPolicy,
+  PendingCancelAtomicResult,
   PendingDecisionRecord,
   PendingJoinRecord,
   QueuedMessage,
   QueuePeekResult,
   QueuePushResult,
+  RejectPendingResult,
   RoomStore,
   StoredMember,
   WireMessage,
@@ -122,16 +127,8 @@ export function migrateRoomSchema(sql: SqlStorageLike): void {
       sql.exec("INSERT INTO _sql_schema_migrations (id, applied_at) VALUES (3, ?)", Date.now());
     }
     if (currentVersion < 4) {
+      // 仅执行结构化 DDL 迁移；群主角色交由 RoomEngine 在有效策略（ADMIN_FPRS / 创始成员）下原子协调
       sql.exec("ALTER TABLE members ADD COLUMN role TEXT NOT NULL DEFAULT 'member'");
-      // 兼容存量 v3 群聊：若尚无任何 owner，自动提升最早加入的成员避免群聊无管理员
-      sql.exec(`
-        UPDATE members
-        SET role = 'owner'
-        WHERE fingerprint = (
-          SELECT fingerprint FROM members ORDER BY joined_at ASC LIMIT 1
-        )
-        AND NOT EXISTS (SELECT 1 FROM members WHERE role = 'owner')
-      `);
       sql.exec(`
         CREATE TABLE IF NOT EXISTS pending_joins (
           fingerprint TEXT PRIMARY KEY,
@@ -165,8 +162,34 @@ function normalizeRole(raw: string | null | undefined): MemberRole {
   return raw === "owner" || raw === "admin" ? raw : "member";
 }
 
+function effectiveRoleForPolicy(member: StoredMember, policy: ModerationPolicy): MemberRole {
+  if (policy.mode !== "group") return "member";
+  if (policy.fixedOwners !== null && policy.fixedOwners.length > 0) {
+    if (policy.fixedOwners.includes(member.fingerprint)) return "owner";
+    return member.role === "admin" ? "admin" : "member";
+  }
+  return member.role;
+}
+
+function isActorAllowed(actorFpr: string, policy: ModerationPolicy): boolean {
+  if (!policy.allowedFprs) return true;
+  return policy.allowedFprs.includes(actorFpr);
+}
+
+function pickSuccessor(members: StoredMember[]): StoredMember | null {
+  if (members.length === 0 || members.some((m) => m.role === "owner")) return null;
+  return members.find((m) => m.role === "admin") ?? members[0];
+}
+
 export class DurableObjectSqliteStore implements RoomStore {
-  constructor(private readonly sql: SqlStorageLike) {}
+  constructor(
+    private readonly sql: SqlStorageLike,
+    private readonly transactionSyncFn?: <T>(fn: () => T) => T,
+  ) {}
+
+  private runTransactionSync<T>(fn: () => T): T {
+    return this.transactionSyncFn ? this.transactionSyncFn(fn) : fn();
+  }
 
   private memberGetSync(fpr: string): StoredMember | null {
     const rows = this.sql
@@ -203,7 +226,7 @@ export class DurableObjectSqliteStore implements RoomStore {
         updated_at: number;
         gen: number;
         role: string;
-      }>("SELECT fingerprint, public_key, bundle, joined_at, updated_at, gen, role FROM members ORDER BY joined_at ASC")
+      }>("SELECT fingerprint, public_key, bundle, joined_at, updated_at, gen, role FROM members ORDER BY joined_at ASC, fingerprint ASC")
       .toArray();
     return rows.map((r) => ({
       fingerprint: r.fingerprint,
@@ -365,7 +388,10 @@ export class DurableObjectSqliteStore implements RoomStore {
     }
 
     const existingPending = this.sql
-      .exec<{ fingerprint: string }>("SELECT fingerprint FROM pending_joins WHERE fingerprint = ?", member.fingerprint)
+      .exec<{ fingerprint: string; requested_at: number }>(
+        "SELECT fingerprint, requested_at FROM pending_joins WHERE fingerprint = ?",
+        member.fingerprint,
+      )
       .toArray();
     if (existingPending.length === 0) {
       const pendingCnt = Number(
@@ -375,6 +401,10 @@ export class DurableObjectSqliteStore implements RoomStore {
         return { status: "pending_full" };
       }
     }
+    const effectiveRequestedAt =
+      existingPending.length > 0
+        ? Math.max(pendingMeta.requestedAt, Number(existingPending[0].requested_at ?? 0) + 1)
+        : pendingMeta.requestedAt;
 
     this.sql.exec(
       "INSERT OR REPLACE INTO pending_joins (fingerprint, public_key, bundle, display_name, note, requested_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
@@ -383,7 +413,7 @@ export class DurableObjectSqliteStore implements RoomStore {
       member.bundle,
       pendingMeta.displayName,
       pendingMeta.note,
-      pendingMeta.requestedAt,
+      effectiveRequestedAt,
       pendingMeta.expiresAt,
     );
     this.sql.exec("DELETE FROM pending_decisions WHERE fingerprint = ?", member.fingerprint);
@@ -402,7 +432,7 @@ export class DurableObjectSqliteStore implements RoomStore {
         bundle: member.bundle,
         displayName: pendingMeta.displayName,
         note: pendingMeta.note,
-        requestedAt: pendingMeta.requestedAt,
+        requestedAt: effectiveRequestedAt,
         expiresAt: pendingMeta.expiresAt,
       },
     };
@@ -448,19 +478,140 @@ export class DurableObjectSqliteStore implements RoomStore {
     return { status: "updated", member: { ...existing, role } };
   }
 
-  async memberDelete(fpr: string, opts?: { promoteSuccessor?: boolean }): Promise<void> {
+  async memberSetRoleAtomic(params: {
+    actorFpr: string;
+    policy: ModerationPolicy;
+    targetFpr: string;
+    nextRole: "admin" | "member";
+  }): Promise<MemberRoleUpdateResult> {
+    return this.runTransactionSync(() => {
+      const { actorFpr, policy, targetFpr, nextRole } = params;
+      if (policy.mode !== "group" || !isActorAllowed(actorFpr, policy)) {
+        return { status: "forbidden" };
+      }
+      if (nextRole !== "admin" && nextRole !== "member") {
+        return { status: "bad_role" };
+      }
+      if (actorFpr === targetFpr) {
+        return { status: "cannot_change_self_role" };
+      }
+      const actor = this.memberGetSync(actorFpr);
+      if (!actor) return { status: "not_member" };
+      if (effectiveRoleForPolicy(actor, policy) !== "owner") {
+        return { status: "forbidden" };
+      }
+      const target = this.memberGetSync(targetFpr);
+      if (!target) return { status: "unknown_member" };
+      if (policy.fixedOwners !== null && policy.fixedOwners.includes(targetFpr)) {
+        return { status: "cannot_demote_env_owner" };
+      }
+      if (effectiveRoleForPolicy(target, policy) === "owner") {
+        return { status: "forbidden" };
+      }
+      this.sql.exec("UPDATE members SET role = ? WHERE fingerprint = ?", nextRole, targetFpr);
+      return { status: "updated", member: { ...target, role: nextRole } };
+    });
+  }
+
+  private memberDeleteSync(fpr: string, opts?: { promoteSuccessor?: boolean; fixedOwners?: string[] | null }): void {
     this.sql.exec("DELETE FROM members WHERE fingerprint = ?", fpr);
     this.sql.exec("DELETE FROM sessions WHERE fingerprint = ?", fpr);
     this.sql.exec("DELETE FROM presence WHERE fingerprint = ?", fpr);
     this.sql.exec("DELETE FROM queue WHERE to_fpr = ?", fpr);
     this.clearPendingForFprSync(fpr);
-    if (opts?.promoteSuccessor) {
-      const remaining = this.memberListSync();
-      if (remaining.length > 0 && !remaining.some((m) => m.role === "owner")) {
-        const successor = remaining.find((m) => m.role === "admin") ?? remaining[0];
+    if (opts?.promoteSuccessor && !opts.fixedOwners) {
+      const successor = pickSuccessor(this.memberListSync());
+      if (successor) {
         this.sql.exec("UPDATE members SET role = 'owner' WHERE fingerprint = ?", successor.fingerprint);
       }
     }
+  }
+
+  async memberKickAtomic(params: {
+    actorFpr: string;
+    policy: ModerationPolicy;
+    targetFpr: string;
+  }): Promise<MemberKickResult> {
+    return this.runTransactionSync(() => {
+      const { actorFpr, policy, targetFpr } = params;
+      if (policy.mode !== "group" || !isActorAllowed(actorFpr, policy)) {
+        return { status: "forbidden" };
+      }
+      if (actorFpr === targetFpr) {
+        return { status: "cannot_kick_self" };
+      }
+      const actor = this.memberGetSync(actorFpr);
+      if (!actor) return { status: "not_member" };
+      const actorRole = effectiveRoleForPolicy(actor, policy);
+      if (actorRole !== "owner" && actorRole !== "admin") {
+        return { status: "forbidden" };
+      }
+      const target = this.memberGetSync(targetFpr);
+      if (!target) return { status: "unknown_member" };
+      if (policy.fixedOwners !== null && policy.fixedOwners.includes(targetFpr)) {
+        return { status: "cannot_kick_env_owner" };
+      }
+      const targetRole = effectiveRoleForPolicy(target, policy);
+      if (actorRole === "admin" && targetRole !== "member") {
+        return { status: "forbidden" };
+      }
+      if (actorRole === "owner" && targetRole === "owner") {
+        return { status: "forbidden" };
+      }
+      this.memberDeleteSync(targetFpr, {
+        promoteSuccessor: policy.mode === "group" && policy.fixedOwners === null,
+        fixedOwners: policy.fixedOwners,
+      });
+      return { status: "kicked" };
+    });
+  }
+
+  async reconcileOwners(policy: ModerationPolicy): Promise<StoredMember[]> {
+    return this.runTransactionSync(() => {
+      const members = this.memberListSync();
+      if (policy.mode !== "group") {
+        for (const m of members) {
+          if (m.role !== "member") {
+            this.sql.exec("UPDATE members SET role = 'member' WHERE fingerprint = ?", m.fingerprint);
+          }
+        }
+        return this.memberListSync();
+      }
+      if (policy.fixedOwners !== null && policy.fixedOwners.length > 0) {
+        const fixedSet = new Set(policy.fixedOwners);
+        for (const m of members) {
+          if (fixedSet.has(m.fingerprint)) {
+            if (m.role !== "owner") {
+              this.sql.exec("UPDATE members SET role = 'owner' WHERE fingerprint = ?", m.fingerprint);
+            }
+          } else if (m.role === "owner") {
+            this.sql.exec("UPDATE members SET role = 'member' WHERE fingerprint = ?", m.fingerprint);
+          }
+        }
+        return this.memberListSync();
+      }
+      const existingOwners = members.filter((m) => m.role === "owner");
+      if (existingOwners.length > 1) {
+        // 无固定群主列表时仅保留唯一最早群主（同时间戳按指纹字典序），其余重复 owner 降为 admin
+        for (const extra of existingOwners.slice(1)) {
+          this.sql.exec("UPDATE members SET role = 'admin' WHERE fingerprint = ?", extra.fingerprint);
+        }
+        return this.memberListSync();
+      }
+      if (existingOwners.length === 0) {
+        const successor = pickSuccessor(members);
+        if (successor) {
+          this.sql.exec("UPDATE members SET role = 'owner' WHERE fingerprint = ?", successor.fingerprint);
+        }
+      }
+      return this.memberListSync();
+    });
+  }
+
+  async memberDelete(fpr: string, opts?: { promoteSuccessor?: boolean; fixedOwners?: string[] | null }): Promise<void> {
+    this.runTransactionSync(() => {
+      this.memberDeleteSync(fpr, opts);
+    });
   }
 
   async sessionPutIfMember(tokenHash: string, fpr: string, expectedGen: number, now: number): Promise<boolean> {
@@ -586,98 +737,185 @@ export class DurableObjectSqliteStore implements RoomStore {
   }
 
   async pendingApproveAtomic(params: {
+    actorFpr: string;
+    policy: ModerationPolicy;
     targetFpr: string;
+    expectedRequestedAt?: number;
     maxMembers: number;
     now: number;
     decisionExpiresAt: number;
   }): Promise<ApprovePendingResult> {
-    this.purgePendingExpiredSync(params.now);
-    const rows = this.sql
-      .exec<{
-        fingerprint: string;
-        public_key: string;
-        bundle: string | null;
-      }>(
-        "SELECT fingerprint, public_key, bundle FROM pending_joins WHERE fingerprint = ? AND expires_at >= ?",
+    return this.runTransactionSync(() => {
+      this.purgePendingExpiredSync(params.now);
+      if (params.policy.mode !== "group" || !isActorAllowed(params.actorFpr, params.policy)) {
+        return { status: "forbidden" };
+      }
+      const actor = this.memberGetSync(params.actorFpr);
+      if (!actor) return { status: "not_member" };
+      const actorRole = effectiveRoleForPolicy(actor, params.policy);
+      if (actorRole !== "owner" && actorRole !== "admin") {
+        return { status: "forbidden" };
+      }
+      const rows = this.sql
+        .exec<{
+          fingerprint: string;
+          public_key: string;
+          bundle: string | null;
+          requested_at: number;
+        }>(
+          "SELECT fingerprint, public_key, bundle, requested_at FROM pending_joins WHERE fingerprint = ? AND expires_at >= ?",
+          params.targetFpr,
+          params.now,
+        )
+        .toArray();
+      if (rows.length === 0) return { status: "not_found" };
+      const p = rows[0];
+      if (
+        params.expectedRequestedAt !== undefined &&
+        Number(p.requested_at) !== params.expectedRequestedAt
+      ) {
+        return { status: "conflict" };
+      }
+      const existing = this.memberGetSync(params.targetFpr);
+      if (!existing) {
+        const cnt = Number(this.sql.exec<{ cnt: number }>("SELECT COUNT(*) AS cnt FROM members").one()?.cnt ?? 0);
+        if (cnt >= params.maxMembers) return { status: "room_full" };
+        this.sql.exec(
+          "INSERT INTO members (fingerprint, public_key, bundle, joined_at, updated_at, gen, role) VALUES (?, ?, ?, ?, ?, 1, 'member')",
+          p.fingerprint,
+          p.public_key,
+          p.bundle,
+          params.now,
+          params.now,
+        );
+      } else {
+        const nextGen = existing.gen + 1;
+        const nextBundle = p.bundle ?? existing.bundle;
+        this.sql.exec(
+          "UPDATE members SET public_key = ?, bundle = ?, updated_at = ?, gen = ? WHERE fingerprint = ?",
+          p.public_key,
+          nextBundle,
+          params.now,
+          nextGen,
+          params.targetFpr,
+        );
+      }
+      this.sql.exec("DELETE FROM pending_joins WHERE fingerprint = ?", params.targetFpr);
+      this.sql.exec(
+        "INSERT OR REPLACE INTO pending_decisions (fingerprint, status, reason, decided_at, expires_at) VALUES (?, 'approved', '', ?, ?)",
         params.targetFpr,
         params.now,
-      )
-      .toArray();
-    if (rows.length === 0) return { status: "not_found" };
-    const p = rows[0];
-    const existing = this.memberGetSync(params.targetFpr);
-    if (!existing) {
-      const cnt = Number(this.sql.exec<{ cnt: number }>("SELECT COUNT(*) AS cnt FROM members").one()?.cnt ?? 0);
-      if (cnt >= params.maxMembers) return { status: "room_full" };
-      this.sql.exec(
-        "INSERT INTO members (fingerprint, public_key, bundle, joined_at, updated_at, gen, role) VALUES (?, ?, ?, ?, ?, 1, 'member')",
-        p.fingerprint,
-        p.public_key,
-        p.bundle,
-        params.now,
-        params.now,
+        params.decisionExpiresAt,
       );
-    } else {
-      const nextGen = existing.gen + 1;
-      const nextBundle = p.bundle ?? existing.bundle;
       this.sql.exec(
-        "UPDATE members SET public_key = ?, bundle = ?, updated_at = ?, gen = ? WHERE fingerprint = ?",
-        p.public_key,
-        nextBundle,
-        params.now,
-        nextGen,
+        "UPDATE pending_sessions SET expires_at = ? WHERE fingerprint = ?",
+        params.decisionExpiresAt,
         params.targetFpr,
       );
-    }
-    this.sql.exec("DELETE FROM pending_joins WHERE fingerprint = ?", params.targetFpr);
-    this.sql.exec(
-      "INSERT OR REPLACE INTO pending_decisions (fingerprint, status, reason, decided_at, expires_at) VALUES (?, 'approved', '', ?, ?)",
-      params.targetFpr,
-      params.now,
-      params.decisionExpiresAt,
-    );
-    this.sql.exec(
-      "UPDATE pending_sessions SET expires_at = ? WHERE fingerprint = ?",
-      params.decisionExpiresAt,
-      params.targetFpr,
-    );
-    const member = this.memberGetSync(params.targetFpr)!;
-    return { status: "approved", member };
+      const member = this.memberGetSync(params.targetFpr)!;
+      return { status: "approved", member };
+    });
   }
 
   async pendingRejectAtomic(params: {
+    actorFpr: string;
+    policy: ModerationPolicy;
     targetFpr: string;
+    expectedRequestedAt?: number;
     reason: string;
     now: number;
     decisionExpiresAt: number;
-  }): Promise<boolean> {
-    this.purgePendingExpiredSync(params.now);
-    const exists = this.sql
-      .exec<{ fingerprint: string }>("SELECT fingerprint FROM pending_joins WHERE fingerprint = ?", params.targetFpr)
-      .toArray();
-    if (exists.length === 0) return false;
-    this.sql.exec("DELETE FROM pending_joins WHERE fingerprint = ?", params.targetFpr);
-    this.sql.exec(
-      "INSERT OR REPLACE INTO pending_decisions (fingerprint, status, reason, decided_at, expires_at) VALUES (?, 'rejected', ?, ?, ?)",
-      params.targetFpr,
-      params.reason,
-      params.now,
-      params.decisionExpiresAt,
-    );
-    this.sql.exec(
-      "UPDATE pending_sessions SET expires_at = ? WHERE fingerprint = ?",
-      params.decisionExpiresAt,
-      params.targetFpr,
-    );
-    return true;
+  }): Promise<RejectPendingResult> {
+    return this.runTransactionSync(() => {
+      this.purgePendingExpiredSync(params.now);
+      if (params.policy.mode !== "group" || !isActorAllowed(params.actorFpr, params.policy)) {
+        return { status: "forbidden" };
+      }
+      const actor = this.memberGetSync(params.actorFpr);
+      if (!actor) return { status: "not_member" };
+      const actorRole = effectiveRoleForPolicy(actor, params.policy);
+      if (actorRole !== "owner" && actorRole !== "admin") {
+        return { status: "forbidden" };
+      }
+      const rows = this.sql
+        .exec<{ fingerprint: string; requested_at: number }>(
+          "SELECT fingerprint, requested_at FROM pending_joins WHERE fingerprint = ? AND expires_at >= ?",
+          params.targetFpr,
+          params.now,
+        )
+        .toArray();
+      if (rows.length === 0) return { status: "not_found" };
+      if (
+        params.expectedRequestedAt !== undefined &&
+        Number(rows[0].requested_at) !== params.expectedRequestedAt
+      ) {
+        return { status: "conflict" };
+      }
+      this.sql.exec("DELETE FROM pending_joins WHERE fingerprint = ?", params.targetFpr);
+      this.sql.exec(
+        "INSERT OR REPLACE INTO pending_decisions (fingerprint, status, reason, decided_at, expires_at) VALUES (?, 'rejected', ?, ?, ?)",
+        params.targetFpr,
+        params.reason,
+        params.now,
+        params.decisionExpiresAt,
+      );
+      this.sql.exec(
+        "UPDATE pending_sessions SET expires_at = ? WHERE fingerprint = ?",
+        params.decisionExpiresAt,
+        params.targetFpr,
+      );
+      return { status: "rejected" };
+    });
   }
 
-  async pendingCancel(targetFpr: string): Promise<boolean> {
-    const exists = this.sql
-      .exec<{ fingerprint: string }>("SELECT fingerprint FROM pending_joins WHERE fingerprint = ?", targetFpr)
-      .toArray();
-    this.clearPendingForFprSync(targetFpr);
-    return exists.length > 0;
+  async pendingCancelAtomic(params: { tokenHash: string; now: number }): Promise<PendingCancelAtomicResult> {
+    return this.runTransactionSync(() => {
+      this.purgePendingExpiredSync(params.now);
+      const tokenRows = this.sql
+        .exec<{ fingerprint: string }>(
+          "SELECT fingerprint FROM pending_sessions WHERE token_hash = ? AND expires_at >= ?",
+          params.tokenHash,
+          params.now,
+        )
+        .toArray();
+      if (tokenRows.length === 0) return { status: "bad_token" };
+      const targetFpr = tokenRows[0].fingerprint;
+
+      const pendingRows = this.sql
+        .exec<{ fingerprint: string }>(
+          "SELECT fingerprint FROM pending_joins WHERE fingerprint = ? AND expires_at >= ?",
+          targetFpr,
+          params.now,
+        )
+        .toArray();
+      if (pendingRows.length > 0) {
+        this.clearPendingForFprSync(targetFpr);
+        return { status: "cancelled", fingerprint: targetFpr };
+      }
+
+      const decRows = this.sql
+        .exec<{ status: string; reason: string }>(
+          "SELECT status, reason FROM pending_decisions WHERE fingerprint = ? AND expires_at >= ?",
+          targetFpr,
+          params.now,
+        )
+        .toArray();
+      if (decRows.length > 0) {
+        if (decRows[0].status === "approved") {
+          return { status: "already_approved", fingerprint: targetFpr };
+        }
+        return {
+          status: "already_rejected",
+          fingerprint: targetFpr,
+          reason: decRows[0].reason || undefined,
+        };
+      }
+
+      if (this.memberGetSync(targetFpr)) {
+        return { status: "already_approved", fingerprint: targetFpr };
+      }
+      return { status: "not_found" };
+    });
   }
 
   async presenceTouch(fpr: string, expiresAt: number): Promise<void> {

@@ -247,7 +247,7 @@ export function buildCloudflareCommands(input: DeployConfigInput): string {
   ];
   if (input.secret.trim()) {
     lines.push(
-      `# 设置房间加入口令（按提示粘贴：${input.secret.trim()}）`,
+      "# 设置房间加入口令（按提示粘贴上方生成的 ROOM_SECRET）",
       `npx wrangler secret put ROOM_SECRET --name ${workerName}`,
     );
   }
@@ -369,7 +369,7 @@ export function buildCloudflareRelayCommands(input: RelayDeployConfigInput): str
   ];
   if (input.secret.trim()) {
     lines.push(
-      `# 设置私人中继注册口令（按提示粘贴：${input.secret.trim()}）`,
+      "# 设置私人中继注册口令（按提示粘贴上方生成的 RELAY_SECRET）",
       `npx wrangler secret put RELAY_SECRET --name ${workerName}`,
     );
   }

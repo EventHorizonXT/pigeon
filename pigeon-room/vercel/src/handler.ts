@@ -235,14 +235,21 @@ export function createVercelRoomHandler(opts: { env?: VercelRoomEnv; store?: Roo
 
       if (route === "admin/approve") {
         const fpr = await engine.authenticateToken(extractBearerToken(request));
-        const body = await readJsonBody<{ fingerprint?: string }>(request, maxBodyBytes);
-        return jsonResponse(await engine.approveJoin(fpr, String(body.fingerprint ?? "")));
+        const body = await readJsonBody<{ fingerprint?: string; expected_requested_at?: number }>(request, maxBodyBytes);
+        const expectedRequestedAt =
+          typeof body.expected_requested_at === "number" ? body.expected_requested_at : undefined;
+        return jsonResponse(await engine.approveJoin(fpr, String(body.fingerprint ?? ""), { expectedRequestedAt }));
       }
 
       if (route === "admin/reject") {
         const fpr = await engine.authenticateToken(extractBearerToken(request));
-        const body = await readJsonBody<{ fingerprint?: string; reason?: string }>(request, maxBodyBytes);
-        return jsonResponse(await engine.rejectJoin(fpr, String(body.fingerprint ?? ""), body.reason));
+        const body = await readJsonBody<{ fingerprint?: string; reason?: string; expected_requested_at?: number }>(
+          request,
+          maxBodyBytes,
+        );
+        const expectedRequestedAt =
+          typeof body.expected_requested_at === "number" ? body.expected_requested_at : undefined;
+        return jsonResponse(await engine.rejectJoin(fpr, String(body.fingerprint ?? ""), body.reason, { expectedRequestedAt }));
       }
 
       if (route === "admin/kick") {

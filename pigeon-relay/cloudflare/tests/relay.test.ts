@@ -1,5 +1,9 @@
 import { createRequire } from "node:module";
 import * as openpgp from "openpgp";
+import { ed25519, x25519 } from "@noble/curves/ed25519.js";
+import { sha3_256 } from "@noble/hashes/sha3.js";
+import { ml_dsa65 } from "@noble/post-quantum/ml-dsa.js";
+import { ml_kem768 } from "@noble/post-quantum/ml-kem.js";
 import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("cloudflare:workers", () => ({
@@ -198,42 +202,83 @@ async function signDetachedB64(priv: openpgp.PrivateKey, data: Uint8Array): Prom
   return bytesToBase64(sig);
 }
 
+function bytesToHex(bytes: Uint8Array): string {
+  return Array.from(bytes).map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
 function canonicalJson(value: unknown): string {
   if (value === null || typeof value !== "object") return JSON.stringify(value);
   if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
   const entries = Object.entries(value as Record<string, unknown>)
     .filter(([, v]) => v !== undefined)
-    .sort(([a], [b]) => (a < b ? -1 : 1))
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
     .map(([k, v]) => `${JSON.stringify(k)}:${canonicalJson(v)}`);
   return `{${entries.join(",")}}`;
 }
 
-async function makeSignedBundle(user: TestUser, overrides?: Record<string, unknown>): Promise<string> {
-  const base = {
+async function makeSignedBundle(
+  user: TestUser,
+  overrides?: Record<string, unknown>,
+  opts?: { gen?: number; omitSigs?: boolean; omitPgpSig?: boolean; createdAt?: number },
+): Promise<string> {
+  const edSk = crypto.getRandomValues(new Uint8Array(32));
+  const edPk = bytesToBase64(ed25519.getPublicKey(edSk));
+  const xSk = crypto.getRandomValues(new Uint8Array(32));
+  const xPk = bytesToBase64(x25519.getPublicKey(xSk));
+  const dsa = ml_dsa65.keygen();
+  const mldsaPk = bytesToBase64(dsa.publicKey);
+  const kem = ml_kem768.keygen();
+  const kemPk = bytesToBase64(kem.publicKey);
+  const gen = (overrides?.gen as number | undefined) ?? opts?.gen ?? 1;
+  const enc = new TextEncoder();
+
+  const pqFpr = bytesToHex(sha3_256(enc.encode(`${edPk}:${mldsaPk}:${kemPk}:${xPk}:2`)));
+  const pqAnchor = bytesToHex(sha3_256(enc.encode(`${edPk}:${mldsaPk}:anchor:2`)));
+
+  const base: Record<string, unknown> = {
     v: 2,
     pgp: user.pub,
     pgpFpr: user.fpr,
-    edPk: "ZWQ=",
-    mldsaPk: "bWxkc2E=",
-    kemPk: "a2Vt",
-    xPk: "eA==",
-    gen: 1,
+    gen,
+    edPk,
+    mldsaPk,
+    kemPk,
+    xPk,
+    kemPrevPk: null,
+    xPrevPk: null,
+    pqFpr,
+    pqAnchor,
+    certs: [],
+    revocations: [],
+    ...(opts?.createdAt !== undefined ? { createdAt: opts.createdAt } : {}),
     ...overrides,
   };
-  const payload = new TextEncoder().encode(
-    canonicalJson({
-      domain: "pigeon-bundle-pgp-binding-v2",
-      v: 2,
-      pgpFpr: user.fpr,
-      edPk: base.edPk,
-      mldsaPk: base.mldsaPk,
-      kemPk: base.kemPk,
-      xPk: base.xPk,
-      gen: base.gen,
-    }),
-  );
-  const pgpSig = await signDetachedB64(user.priv, payload);
-  return JSON.stringify({ ...base, pgpSig, ...(overrides?.pgpSig !== undefined ? { pgpSig: overrides.pgpSig } : {}) });
+
+  if (!opts?.omitPgpSig && overrides?.pgpSig === undefined) {
+    const bindingPayload = enc.encode(
+      canonicalJson({
+        domain: "pigeon-bundle-pgp-binding-v2",
+        v: 2,
+        pgpFpr: user.fpr,
+        edPk: base.edPk,
+        mldsaPk: base.mldsaPk,
+        kemPk: base.kemPk,
+        xPk: base.xPk,
+        gen: base.gen,
+      }),
+    );
+    base.pgpSig = await signDetachedB64(user.priv, bindingPayload);
+  }
+
+  if (opts?.omitSigs) {
+    return JSON.stringify(base);
+  }
+  const msgBytes = enc.encode(canonicalJson(base));
+  const sigs = {
+    ed: bytesToBase64(ed25519.sign(msgBytes, edSk)),
+    pq: bytesToBase64(ml_dsa65.sign(msgBytes, dsa.secretKey)),
+  };
+  return JSON.stringify({ ...base, sigs });
 }
 
 describe("Cloudflare Workers Relay (PigeonRelayDO)", () => {
@@ -289,7 +334,12 @@ describe("Cloudflare Workers Relay (PigeonRelayDO)", () => {
   it("enforces fail-closed config, ALLOWED_FPRS parsing, and numeric bounds", () => {
     expect(() => parseRelayConfig({})).toThrow(/bad_config|访问控制/);
     expect(() => parseRelayConfig({ ALLOWED_FPRS: " , ; \n " })).toThrow(/空或仅含分隔符/);
-    expect(() => parseRelayConfig({ ALLOWED_FPRS: "not-hex" })).toThrow(/非法指纹/);
+    expect(() => parseRelayConfig({ ALLOWED_FPRS: "super-secret-bad-input" })).toThrow(/ALLOWED_FPRS 第 1 条配置无效/);
+    try {
+      parseRelayConfig({ ALLOWED_FPRS: "super-secret-bad-input" });
+    } catch (err) {
+      expect(String(err)).not.toContain("super-secret-bad-input");
+    }
 
     const grouped = `${alice.fpr.toUpperCase().match(/.{1,4}/g)!.join(" ")};\n${bob.fpr}`;
     const cfg = parseRelayConfig({
@@ -361,11 +411,25 @@ describe("Cloudflare Workers Relay (PigeonRelayDO)", () => {
     await expect(parseAndValidatePublicKeyActive(expiredBob.pub)).rejects.toThrow(/过期|校验失败/);
 
     const goodBundle = await makeSignedBundle(alice);
-    await expect(validateBundle(goodBundle, alice.fpr)).resolves.toBeUndefined();
+    const info = await validateBundle(goodBundle, alice.fpr);
+    expect(info.generation).toBe(1);
+    expect(info.hash).toMatch(/^[0-9a-f]{64}$/);
     await expect(validateBundle(goodBundle, bob.fpr)).rejects.toThrow(/不匹配/);
     const tamperedBundle = await makeSignedBundle(alice, { edPk: "dGFtcGVyZWQ=", pgpSig: JSON.parse(goodBundle).pgpSig });
-    await expect(validateBundle(tamperedBundle, alice.fpr)).rejects.toThrow(/签名/);
+    await expect(validateBundle(tamperedBundle, alice.fpr)).rejects.toThrow();
     await expect(validateBundle(JSON.stringify({ v: 1, pgp: alice.pub }), alice.fpr)).rejects.toThrow(/版本/);
+    // P1-03: incomplete two-field bundle, stripped self-sigs, out-of-range gen, non-finite createdAt
+    await expect(validateBundle(JSON.stringify({ v: 2, pgp: alice.pub }), alice.fpr)).rejects.toThrow(/edPk/);
+    const strippedSigs = await makeSignedBundle(alice, undefined, { omitSigs: true });
+    await expect(validateBundle(strippedSigs, alice.fpr)).rejects.toThrow(/sigs/);
+    const genZero = await makeSignedBundle(alice, undefined, { gen: 0 });
+    await expect(validateBundle(genZero, alice.fpr)).rejects.toThrow(/gen/);
+    const genOverflow = await makeSignedBundle(alice, undefined, { gen: 4294967296 });
+    await expect(validateBundle(genOverflow, alice.fpr)).rejects.toThrow(/gen/);
+    const genFloat = await makeSignedBundle(alice, undefined, { gen: 1.5 });
+    await expect(validateBundle(genFloat, alice.fpr)).rejects.toThrow(/gen/);
+    const parsedGood = JSON.parse(goodBundle) as Record<string, unknown>;
+    await expect(validateBundle(JSON.stringify({ ...parsedGood, createdAt: "bad" }), alice.fpr)).rejects.toThrow(/createdAt/);
   });
 
   it("completes hello -> resume(bad_token) -> auth(unknown_account) -> register(secret) without consuming nonce", async () => {
@@ -775,9 +839,16 @@ describe("Cloudflare Workers Relay (PigeonRelayDO)", () => {
     const lookupRes = await sendRestricted(aWs, { type: "key_lookup", fingerprint: bob.fpr });
     expect(lookupRes[0]).toMatchObject({ type: "key", fingerprint: bob.fpr, public_key: null, bundle: null });
 
-    // DM send to removed Bob fails closed and writes 0 rows
+    // DM send to removed Bob fails closed with target_not_allowed, keeps sender alive, and writes 0 rows
     const dmRes = await sendRestricted(aWs, { type: "send", to: bob.fpr, msg_id: "DM_BLOCKED", blocks: ["X"] });
-    expect(dmRes[0]).toMatchObject({ type: "error", code: "not_allowed" });
+    expect(dmRes[0]).toMatchObject({
+      type: "error",
+      code: "target_not_allowed",
+      op: "send",
+      msg_id: "DM_BLOCKED",
+      target: bob.fpr,
+    });
+    expect(aWs.closed).toBe(false);
     expect(
       Number(h.sql.exec<{ cnt: number }>("SELECT COUNT(*) AS cnt FROM queue WHERE to_fpr = ?", bob.fpr).one().cnt),
     ).toBe(0);
@@ -793,5 +864,219 @@ describe("Cloudflare Workers Relay (PigeonRelayDO)", () => {
     ).toBe(1);
     const charlieFrames = cWs.drain();
     expect(charlieFrames.some((f) => f.type === "message" && f.msg_id === "GRP_FILTERED")).toBe(true);
+  });
+
+  it("P1-02/P1-04/P1-05/P2-03: target errors keep sender authed, update_bundle refreshes gen 2, group batch is atomic, and expired inFlight slots recover", async () => {
+    const h = createHarness({ ALLOW_PUBLIC_RELAY: "true", QUEUE_MAX: "10", QUEUE_TTL_SECS: "60" });
+    const aConn = await h.openSocket();
+    const bConn = await h.openSocket();
+    const cConn = await h.openSocket();
+
+    const b1 = await makeSignedBundle(alice, undefined, { gen: 1 });
+    const regA = await h.send(aConn.ws, {
+      type: "register",
+      fingerprint: alice.fpr,
+      public_key: alice.pub,
+      bundle: b1,
+      sig_b64: await signDetachedB64(alice.priv, authPayload("pigeon-register", alice.fpr, String(aConn.hello.nonce))),
+    });
+    expect(regA[0]).toMatchObject({ type: "register_ok", bundle_gen: 1 });
+
+    // P1-02: group_create with unregistered contact emits target_unknown_account and keeps Alice authenticated
+    const badGrp = await h.send(aConn.ws, { type: "group_create", name: "测试", members: [charlie.fpr] });
+    expect(badGrp[0]).toMatchObject({ type: "error", code: "target_unknown_account", op: "group_create", target: charlie.fpr });
+    expect((await h.send(aConn.ws, { type: "ping" }))[0]).toEqual({ type: "pong" });
+    expect((await h.send(aConn.ws, { type: "key_lookup", fingerprint: alice.fpr }))[0]).toMatchObject({
+      type: "key",
+      fingerprint: alice.fpr,
+      bundle: b1,
+    });
+
+    // P1-04: update_bundle upgrades to gen 2 and second client observes gen 2
+    const b2 = await makeSignedBundle(alice, undefined, { gen: 2 });
+    const upd = await h.send(aConn.ws, { type: "update_bundle", bundle: b2 });
+    expect(upd[0]).toMatchObject({ type: "bundle_ok", generation: 2 });
+    await h.send(bConn.ws, {
+      type: "register",
+      fingerprint: bob.fpr,
+      public_key: bob.pub,
+      sig_b64: await signDetachedB64(bob.priv, authPayload("pigeon-register", bob.fpr, String(bConn.hello.nonce))),
+    });
+    const bLookup = await h.send(bConn.ws, { type: "key_lookup", fingerprint: alice.fpr });
+    expect(bLookup[0]).toMatchObject({ type: "key", fingerprint: alice.fpr, bundle: b2 });
+
+    await h.send(cConn.ws, {
+      type: "register",
+      fingerprint: charlie.fpr,
+      public_key: charlie.pub,
+      sig_b64: await signDetachedB64(charlie.priv, authPayload("pigeon-register", charlie.fpr, String(cConn.hello.nonce))),
+    });
+    // Also add 4th user dave so we test FIRST, MIDDLE, LAST full-inbox positions in sorted order
+    const dave = await makeUser("dave");
+    const dConn = await h.openSocket();
+    await h.send(dConn.ws, {
+      type: "register",
+      fingerprint: dave.fpr,
+      public_key: dave.pub,
+      sig_b64: await signDetachedB64(dave.priv, authPayload("pigeon-register", dave.fpr, String(dConn.hello.nonce))),
+    });
+
+    const gCreated = await h.send(aConn.ws, {
+      type: "group_create",
+      name: "原子群",
+      members: [bob.fpr, charlie.fpr, dave.fpr],
+    });
+    const groupId = String(gCreated[0].group_id);
+    const sortedRecipients = [bob.fpr, charlie.fpr, dave.fpr].sort();
+    bConn.ws.drain();
+    cConn.ws.drain();
+    dConn.ws.drain();
+
+    // P1-05: test full inbox at FIRST, MIDDLE, LAST recipient positions
+    const batchBaseNow = Date.now();
+    const batchClock = vi.spyOn(Date, "now").mockReturnValue(batchBaseNow);
+    for (let pos = 0; pos < 3; pos++) {
+      batchClock.mockReturnValue(batchBaseNow + (pos + 1) * 5_000);
+      const fullFpr = sortedRecipients[pos];
+      for (let i = 0; i < 10; i++) {
+        await h.send(aConn.ws, { type: "send", to: fullFpr, msg_id: `FILL_${pos}_${i}`, blocks: ["F"] });
+      }
+      bConn.ws.drain();
+      cConn.ws.drain();
+      dConn.ws.drain();
+      const beforeRows = Number(h.sql.exec<{ cnt: number }>("SELECT COUNT(*) AS cnt FROM queue").one().cnt);
+      const grpAttempt = await h.send(aConn.ws, {
+        type: "send",
+        to: groupId,
+        msg_id: `ATOMIC_FAIL_${pos}`,
+        blocks: ["BLK"],
+      });
+      expect(grpAttempt[0]).toMatchObject({ type: "error", code: "queue_full", op: "send", msg_id: `ATOMIC_FAIL_${pos}` });
+      const afterRows = Number(h.sql.exec<{ cnt: number }>("SELECT COUNT(*) AS cnt FROM queue").one().cnt);
+      expect(afterRows).toBe(beforeRows);
+      expect(bConn.ws.drain()).toEqual([]);
+      expect(cConn.ws.drain()).toEqual([]);
+      expect(dConn.ws.drain()).toEqual([]);
+
+      // Free slots and retry cleanly
+      const ids = h.sql
+        .exec<{ id: number }>("SELECT id FROM queue WHERE to_fpr = ? ORDER BY id ASC", fullFpr)
+        .toArray()
+        .map((r) => Number(r.id));
+      h.sql.exec("DELETE FROM queue WHERE to_fpr = ?", fullFpr);
+      expect(ids.length).toBe(10);
+      const retry = await h.send(aConn.ws, {
+        type: "send",
+        to: groupId,
+        msg_id: `ATOMIC_OK_${pos}`,
+        blocks: ["OK"],
+      });
+      expect(retry[0]).toMatchObject({ type: "sent_ack", msg_id: `ATOMIC_OK_${pos}`, to: groupId });
+      h.sql.exec("DELETE FROM queue");
+      bConn.ws.drain();
+      cConn.ws.drain();
+      dConn.ws.drain();
+    }
+    batchClock.mockRestore();
+
+    // P2-03: fill 64 inFlight slots, expire TTL, reconstruct DO, run alarm, verify next live send delivers
+    const baseNow = Date.now();
+    const hTtl = createHarness({ ALLOW_PUBLIC_RELAY: "true", QUEUE_MAX: "100", QUEUE_TTL_SECS: "60" });
+    const sA = await hTtl.openSocket();
+    const sB = await hTtl.openSocket();
+    await hTtl.send(sA.ws, {
+      type: "register",
+      fingerprint: alice.fpr,
+      public_key: alice.pub,
+      sig_b64: await signDetachedB64(alice.priv, authPayload("pigeon-register", alice.fpr, String(sA.hello.nonce))),
+    });
+    await hTtl.send(sB.ws, {
+      type: "register",
+      fingerprint: bob.fpr,
+      public_key: bob.pub,
+      sig_b64: await signDetachedB64(bob.priv, authPayload("pigeon-register", bob.fpr, String(sB.hello.nonce))),
+    });
+    const nowSpy = vi.spyOn(Date, "now").mockReturnValue(baseNow);
+    for (let i = 0; i < 64; i++) {
+      nowSpy.mockReturnValue(baseNow + Math.floor(i / 20) * 2_000);
+      await hTtl.send(sA.ws, { type: "send", to: bob.fpr, msg_id: `WIN_${i}`, blocks: ["W"] });
+    }
+    expect(sB.ws.drain().filter((f) => f.type === "message").length).toBe(64);
+    expect((sB.ws.attachment as { inFlight: number[] }).inFlight.length).toBe(64);
+
+    // Advance past 60s TTL, reconstruct DO from same sql & sockets, run alarm
+    nowSpy.mockReturnValue(baseNow + 120_000);
+    const reconstructedCtx = {
+      storage: {
+        sql: hTtl.sql,
+        async getAlarm() { return null; },
+        async setAlarm() {},
+      },
+      blockConcurrencyWhile<T>(cb: () => Promise<T>): Promise<T> { return cb(); },
+      acceptWebSocket() {},
+      getWebSockets: () => [...hTtl.sockets].filter((s) => !s.closed),
+    } as unknown as DurableObjectState;
+    const reconstructed = new PigeonRelayDO(reconstructedCtx, {
+      RELAY: {} as DurableObjectNamespace<PigeonRelayDO>,
+      ALLOW_PUBLIC_RELAY: "true",
+      QUEUE_MAX: "100",
+      QUEUE_TTL_SECS: "60",
+    });
+    await reconstructed.alarm();
+    expect(Number(hTtl.sql.exec<{ cnt: number }>("SELECT COUNT(*) AS cnt FROM queue").one().cnt)).toBe(0);
+
+    await reconstructed.webSocketMessage(
+      sA.ws as unknown as WebSocket,
+      JSON.stringify({ type: "send", to: bob.fpr, msg_id: "AFTER_EXPIRE", blocks: ["NEW"] }),
+    );
+    const bAfter = sB.ws.drain();
+    expect(bAfter.some((f) => f.type === "message" && f.msg_id === "AFTER_EXPIRE")).toBe(true);
+    nowSpy.mockRestore();
+  });
+
+  it("P1-03: validateBundle strictly enforces typed array schemas for optional certs and revocations", async () => {
+    const validEdSig = bytesToBase64(new Uint8Array(64).fill(1));
+    const validPqSig = bytesToBase64(new Uint8Array(3309).fill(2));
+    const validCert = {
+      v: 1,
+      org: "acme",
+      subject: bob.fpr,
+      subjectPq: "ab".repeat(32),
+      role: "member",
+      notBefore: 1000,
+      notAfter: 9000,
+      issuer: alice.fpr,
+      sigs: { ed: validEdSig, pq: validPqSig },
+    };
+    const validRev = {
+      v: 1,
+      subject: bob.fpr,
+      by: alice.fpr,
+      at: 2000,
+      reason: "rotated",
+      sigs: { ed: validEdSig, pq: validPqSig },
+    };
+
+    // Valid array entries pass
+    const okBundle = await makeSignedBundle(alice, { certs: [validCert], revocations: [validRev] });
+    await expect(validateBundle(okBundle, alice.fpr)).resolves.toMatchObject({ generation: 1 });
+
+    // Object-valued certs/revocations (rejected by Rust BundleV2) MUST be rejected
+    const objCerts = await makeSignedBundle(alice, { certs: { bad: true } });
+    await expect(validateBundle(objCerts, alice.fpr)).rejects.toThrow(/certs/);
+    const objRevs = await makeSignedBundle(alice, { revocations: { bad: true } });
+    await expect(validateBundle(objRevs, alice.fpr)).rejects.toThrow(/revocations/);
+
+    // Null and malformed entries MUST be rejected
+    const nullCerts = await makeSignedBundle(alice, { certs: null });
+    await expect(validateBundle(nullCerts, alice.fpr)).rejects.toThrow(/certs/);
+    const badRoleCert = await makeSignedBundle(alice, { certs: [{ ...validCert, role: "superadmin" }] });
+    await expect(validateBundle(badRoleCert, alice.fpr)).rejects.toThrow(/certs\[0\]/);
+    const badRevTime = await makeSignedBundle(alice, { revocations: [{ ...validRev, at: "2000" }] });
+    await expect(validateBundle(badRevTime, alice.fpr)).rejects.toThrow(/revocations\[0\]/);
+    const badCertSig = await makeSignedBundle(alice, {
+      certs: [{ ...validCert, sigs: { ed: bytesToBase64(new Uint8Array(63)), pq: validPqSig } }],
+    });
+    await expect(validateBundle(badCertSig, alice.fpr)).rejects.toThrow(/sigs\.ed/);
   });
 });

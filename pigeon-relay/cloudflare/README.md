@@ -2,12 +2,12 @@
 
 [![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/EventHorizonXT/pigeon/tree/main/pigeon-relay/cloudflare)
 
-只需 **1 个免费 Cloudflare Worker**，即可承载你的**全部私聊 + 无限多个加密群组**，零 VPS、零外置数据库、零运维成本。本目录完全自包含，可直接通过按钮一键克隆部署。
+只需 **1 个 Cloudflare Worker**，应用层不限群组数量即可承载你的**全部私聊与多个加密群组**（实际容量受 Cloudflare 免费/付费平台配额约束），零 VPS、零外置数据库、低运维成本。本目录完全自包含，可直接通过按钮一键克隆部署。
 
-- **零外部数据库**：使用 Cloudflare Durable Objects 内置 SQLite 存储账号公钥、群组成员关系与 7 天离线密文队列（支持 Workers 免费计划）。
-- **毫秒级实时推送**：基于 WebSocket Hibernation API，空闲休眠几乎零成本。
-- **默认 Fail-Closed 安全门禁**：必须配置 `RELAY_SECRET` 或 `ALLOWED_FPRS`（除非显式设置 `ALLOW_PUBLIC_RELAY=true`），否则拒绝开放并返回 `500 bad_config`。
-- **服务端不可信**：仅转发客户端加密好的 `PigeonSeal v2` / OpenPGP 密文块；身份指纹从公钥派生；挑战签名校验公钥吊销、过期与签名能力；`key_lookup` 仅限已认证成员调用；会话令牌仅存 SHA-256 哈希；消息先持久化入队再直推，配合显式 `ack` 防丢包。
+- **零外部数据库**：使用 Cloudflare Durable Objects 内置 SQLite 存储账号公钥、群组成员关系与离线密文队列（默认保留 7 天、单收件人 500 条 / 16 MiB，适配 Workers 免费计划起步配额）。
+- **毫秒级实时推送**：基于 WebSocket Hibernation API，空闲休眠成本极低。
+- **默认 Fail-Closed 安全门禁**：必须配置 `RELAY_SECRET` 或 `ALLOWED_FPRS`（仅白名单模式同样有效，除非显式设置 `ALLOW_PUBLIC_RELAY=true`），否则拒绝开放并返回固定安全错误 `500 bad_config`。
+- **服务端不可信**：仅转发客户端加密好的 `PigeonSeal v2` / OpenPGP 密文块；身份指纹从公钥派生；挑战签名校验公钥吊销、过期与签名能力；`key_lookup` 仅限已认证成员调用；会话令牌仅存 SHA-256 哈希；消息先原子持久化入队再直推（群发任一收件人满队则整批回滚返回 `queue_full`），在消息被接收入队且接收方于 TTL 内完成显式 `ack` 的前提下可避免断连丢包。
 
 ## 方式一：浏览器一键部署（推荐，1 分钟）
 
@@ -51,7 +51,7 @@ npx wrangler secret put RELAY_SECRET --name pigeon-relay
 
 ## 与独立单房间模式的区别
 
-- **Cloudflare Workers 私人中继（推荐默认）**：1 个 Worker 管理全部私聊 + 无限多个群聊，联系人连上同一中继即可直接拉群、按指纹查找公钥。
+- **Cloudflare Workers 私人中继（推荐默认）**：1 个 Worker 管理全部私聊与应用层不限数量的群聊（受宿主平台配额约束），联系人连上同一中继即可直接拉群、按指纹查找公钥。
 - **独立单房间（`pigeon-room/{cloudflare,vercel}`）**：1 个部署 = 1 个物理隔离的私聊或审批群（支持 `JOIN_APPROVAL`、`ADMIN_FPRS` 与用完即删），适合更高隔离需求的场景。
 
 ## 本地开发与验证

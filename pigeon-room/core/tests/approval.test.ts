@@ -217,7 +217,9 @@ describe("Group Admin Join Approval + Member Management (core)", () => {
     expect(pendingList.pending[0].fingerprint).toBe(applicantUser.fpr);
 
     // 群主批准 -> 申请人轮询得到 approved，随后走签名 auth 获取正式 token 入群（无需 ROOM_SECRET）
-    const approved = await engine.approveJoin(ownerUser.fpr, applicantUser.fpr);
+    const approved = await engine.approveJoin(ownerUser.fpr, applicantUser.fpr, {
+      expectedRequestedAt: pendingList.pending[0].requested_at,
+    });
     expect(approved.approved).toBe(true);
     expect(approved.pending_join_count).toBe(0);
     expect(approved.room_member_count).toBe(2);
@@ -270,7 +272,9 @@ describe("Group Admin Join Approval + Member Management (core)", () => {
     expect(aliceJoin.pending_join_count).toBe(1);
 
     // 拒绝 Bob（含理由）→ 状态立即变为 rejected，且无泄露
-    await engine.rejectJoin(alice.fpr, bob.fpr, "暂不认识");
+    await engine.rejectJoin(alice.fpr, bob.fpr, "暂不认识", {
+      expectedRequestedAt: bobPending.requested_at,
+    });
     const rejStatus = await engine.getJoinStatus(bobPending.pending_token);
     expect(rejStatus.status).toBe("rejected");
     expect(rejStatus.reason).toBe("暂不认识");
@@ -292,8 +296,11 @@ describe("Group Admin Join Approval + Member Management (core)", () => {
     // Dave 申请；先批准 Bob 使人数达到 MAX_MEMBERS=2，再批准 Dave 应报 room_full 409
     const davePending = await joinUser(engine, dave, { secret: "fixed-sec" });
     expect(isPendingJoinResponse(davePending)).toBe(true);
-    await engine.approveJoin(alice.fpr, bob.fpr);
-    await expect(engine.approveJoin(alice.fpr, dave.fpr)).rejects.toMatchObject({
+    if (!isPendingJoinResponse(davePending)) return;
+    await engine.approveJoin(alice.fpr, bob.fpr, { expectedRequestedAt: bobReapply.requested_at });
+    await expect(
+      engine.approveJoin(alice.fpr, dave.fpr, { expectedRequestedAt: davePending.requested_at }),
+    ).rejects.toMatchObject({
       code: "room_full",
       httpStatus: 409,
     });
@@ -328,7 +335,8 @@ describe("Group Admin Join Approval + Member Management (core)", () => {
     for (const u of [bob, carol, dave]) {
       const p = await joinUser(engine, u, { secret: "mx-sec" });
       expect(isPendingJoinResponse(p)).toBe(true);
-      await engine.approveJoin(alice.fpr, u.fpr);
+      if (!isPendingJoinResponse(p)) return;
+      await engine.approveJoin(alice.fpr, u.fpr, { expectedRequestedAt: p.requested_at });
     }
 
     // 普通成员 Carol 无权访问任何管理接口
@@ -458,7 +466,7 @@ describe("Group Admin Join Approval + Member Management (core)", () => {
     // 1. Bob approved -> kicked -> old pending_token rejected with 401
     const bobPending = await joinUser(engine, bob, { secret: "audit-sec" });
     if (!isPendingJoinResponse(bobPending)) throw new Error("expected pending");
-    await engine.approveJoin(alice.fpr, bob.fpr);
+    await engine.approveJoin(alice.fpr, bob.fpr, { expectedRequestedAt: bobPending.requested_at });
     expect((await engine.getJoinStatus(bobPending.pending_token)).status).toBe("approved");
     await engine.kickMember(alice.fpr, bob.fpr);
     await expect(engine.getJoinStatus(bobPending.pending_token)).rejects.toMatchObject({
@@ -469,7 +477,7 @@ describe("Group Admin Join Approval + Member Management (core)", () => {
     // 2. Carol approved -> leaves -> old pending_token rejected with 401
     const carolPending = await joinUser(engine, carol, { secret: "audit-sec" });
     if (!isPendingJoinResponse(carolPending)) throw new Error("expected pending");
-    await engine.approveJoin(alice.fpr, carol.fpr);
+    await engine.approveJoin(alice.fpr, carol.fpr, { expectedRequestedAt: carolPending.requested_at });
     await engine.leave(carol.fpr);
     await expect(engine.getJoinStatus(carolPending.pending_token)).rejects.toMatchObject({
       code: "bad_token",
@@ -480,8 +488,126 @@ describe("Group Admin Join Approval + Member Management (core)", () => {
     //    missing member row or allowlist removal MUST return "expired", NEVER "approved"
     const bobPending2 = await joinUser(engine, bob, { secret: "audit-sec" });
     if (!isPendingJoinResponse(bobPending2)) throw new Error("expected pending");
-    await engine.approveJoin(alice.fpr, bob.fpr);
+    await engine.approveJoin(alice.fpr, bob.fpr, { expectedRequestedAt: bobPending2.requested_at });
     allowed.delete(bob.fpr);
     expect((await engine.getJoinStatus(bobPending2.pending_token)).status).toBe("expired");
+  });
+
+  it("P1-07/P1-08/P1-09/P2-04: single successor on allowlist pruning, atomic admin check, safe cancel, and zero-disclosure config errors", async () => {
+    // P2-04: malformed config error never discloses input
+    expect(() => parseRoomConfig({ ALLOWED_FPRS: "leak-probe-xyz" })).toThrow(/ALLOWED_FPRS 第 1 条配置无效/);
+    try {
+      parseRoomConfig({ ALLOWED_FPRS: "leak-probe-xyz" });
+    } catch (err) {
+      expect(String(err)).not.toContain("leak-probe-xyz");
+    }
+
+    // P1-07: owner (alice), earlier member (bob), later admin (carol) -> restrict allowlist to [bob, carol]
+    let allowed = new Set<string>([alice.fpr, bob.fpr, carol.fpr]);
+    const store = new MemoryRoomStore();
+    const baseCfg = parseRoomConfig({ ROOM_MODE: "group", ROOM_SECRET: "s", JOIN_APPROVAL: "true" });
+    const engine = new RoomEngine({
+      config: { ...baseCfg, allowedFprs: allowed },
+      store,
+      transports: ["http"],
+    });
+    await joinUser(engine, alice, { secret: "s" });
+    const pBob = await joinUser(engine, bob, { secret: "s" });
+    if (!isPendingJoinResponse(pBob)) throw new Error("expected pending");
+    await engine.approveJoin(alice.fpr, bob.fpr, { expectedRequestedAt: pBob.requested_at });
+    const pCarol = await joinUser(engine, carol, { secret: "s" });
+    if (!isPendingJoinResponse(pCarol)) throw new Error("expected pending");
+    await engine.approveJoin(alice.fpr, carol.fpr, { expectedRequestedAt: pCarol.requested_at });
+    await engine.setMemberRole(alice.fpr, carol.fpr, "admin");
+
+    allowed.delete(alice.fpr);
+    const snap1 = await engine.buildSnapshot();
+    const snap2 = await engine.buildSnapshot();
+    for (const snap of [snap1, snap2]) {
+      const owners = snap.room.members.filter((m) => m.role === "owner").map((m) => m.fingerprint);
+      expect(owners).toEqual([carol.fpr]);
+      expect(snap.room.members.find((m) => m.fingerprint === bob.fpr)?.role).toBe("member");
+    }
+
+    // P1-08: delayed approval across demotion must fail with forbidden and leave pending intact
+    allowed.add(alice.fpr);
+    const store2 = new MemoryRoomStore();
+    const eng2 = new RoomEngine({
+      config: parseRoomConfig({ ROOM_MODE: "group", ROOM_SECRET: "s", JOIN_APPROVAL: "true" }),
+      store: store2,
+      transports: ["http"],
+    });
+    await joinUser(eng2, alice, { secret: "s" });
+    const pb = await joinUser(eng2, bob, { secret: "s" });
+    if (!isPendingJoinResponse(pb)) throw new Error("expected pending");
+    await eng2.approveJoin(alice.fpr, bob.fpr, { expectedRequestedAt: pb.requested_at });
+    await eng2.setMemberRole(alice.fpr, bob.fpr, "admin");
+    const pc = await joinUser(eng2, carol, { secret: "s" });
+    if (!isPendingJoinResponse(pc)) throw new Error("expected pending");
+
+    let hit!: () => void;
+    let release!: () => void;
+    const hitP = new Promise<void>((r) => { hit = r; });
+    const relP = new Promise<void>((r) => { release = r; });
+    const orig = store2.pendingApproveAtomic.bind(store2);
+    store2.pendingApproveAtomic = async (params) => {
+      hit();
+      await relP;
+      return orig(params);
+    };
+    const delayed = eng2.approveJoin(bob.fpr, carol.fpr, { expectedRequestedAt: pc.requested_at });
+    await hitP;
+    await eng2.setMemberRole(alice.fpr, bob.fpr, "member");
+    release();
+    await expect(delayed).rejects.toMatchObject({ code: "forbidden" });
+    expect((await eng2.getJoinStatus(pc.pending_token)).status).toBe("pending");
+    expect(await store2.memberGet(carol.fpr)).toBeNull();
+
+    // P1-09: cancel after approval returns already_approved and keeps decision/membership
+    store2.pendingApproveAtomic = orig;
+    await eng2.approveJoin(alice.fpr, carol.fpr, { expectedRequestedAt: pc.requested_at });
+    await expect(eng2.cancelJoin(pc.pending_token)).rejects.toMatchObject({ code: "already_approved", httpStatus: 409 });
+    expect((await eng2.getJoinStatus(pc.pending_token)).status).toBe("approved");
+    expect(await store2.memberGet(carol.fpr)).not.toBeNull();
+  });
+
+  it("P1-06 & P1-08: normalizes duplicate stored owners when ADMIN_FPRS is empty and fails closed on missing/stale expected_requested_at", async () => {
+    const dupStore = new MemoryRoomStore();
+    await dupStore.memberJoinAtomic({ fingerprint: bob.fpr, publicKey: bob.pub, bundle: null, joinedAt: 20, updatedAt: 20, role: "owner" }, 10);
+    await dupStore.memberJoinAtomic({ fingerprint: alice.fpr, publicKey: alice.pub, bundle: null, joinedAt: 10, updatedAt: 10, role: "owner" }, 10);
+    await dupStore.memberJoinAtomic({ fingerprint: carol.fpr, publicKey: carol.pub, bundle: null, joinedAt: 30, updatedAt: 30, role: "member" }, 10);
+    const dupEngine = new RoomEngine({
+      config: { ...parseRoomConfig({ ROOM_MODE: "group", ROOM_SECRET: "s" }), adminFprs: new Set() },
+      store: dupStore,
+      transports: ["http"],
+    });
+    const dupSnap = await dupEngine.buildSnapshot();
+    expect(dupSnap.room.members.find((m) => m.fingerprint === alice.fpr)?.role).toBe("owner");
+    expect(dupSnap.room.members.find((m) => m.fingerprint === bob.fpr)?.role).toBe("admin");
+    expect(dupSnap.room.members.find((m) => m.fingerprint === carol.fpr)?.role).toBe("member");
+
+    let fixedNow = 1000;
+    const revEngine = new RoomEngine({
+      config: parseRoomConfig({ ROOM_MODE: "group", ROOM_SECRET: "s", JOIN_APPROVAL: "true" }),
+      store: new MemoryRoomStore(),
+      transports: ["http"],
+      now: () => fixedNow,
+    });
+    await joinUser(revEngine, alice, { secret: "s" });
+    const p1 = await joinUser(revEngine, bob, { secret: "s", note: "first" });
+    if (!isPendingJoinResponse(p1)) throw new Error("expected pending");
+    await expect(revEngine.approveJoin(alice.fpr, bob.fpr)).rejects.toMatchObject({ code: "pending_conflict", httpStatus: 409 });
+    await expect(revEngine.rejectJoin(alice.fpr, bob.fpr, "no")).rejects.toMatchObject({ code: "pending_conflict", httpStatus: 409 });
+    const p2 = await joinUser(revEngine, bob, { secret: "s", note: "second" });
+    if (!isPendingJoinResponse(p2)) throw new Error("expected pending");
+    expect(p2.requested_at).toBeGreaterThan(p1.requested_at);
+    await expect(
+      revEngine.approveJoin(alice.fpr, bob.fpr, { expectedRequestedAt: p1.requested_at }),
+    ).rejects.toMatchObject({ code: "pending_conflict", httpStatus: 409 });
+    await expect(
+      revEngine.rejectJoin(alice.fpr, bob.fpr, "stale", { expectedRequestedAt: p1.requested_at }),
+    ).rejects.toMatchObject({ code: "pending_conflict", httpStatus: 409 });
+    const ok = await revEngine.approveJoin(alice.fpr, bob.fpr, { expectedRequestedAt: p2.requested_at });
+    expect(ok.approved).toBe(true);
   });
 });

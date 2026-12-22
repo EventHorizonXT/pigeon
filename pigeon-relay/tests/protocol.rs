@@ -1060,10 +1060,19 @@ async fn full_protocol_flow() {
     assert_eq!(ga2["members"], json!([a_fpr, b_fpr, c_fpr]));
     let _gb2 = b.expect_type("group_state").await;
 
-    // 9. 发给未注册账号 → 报错
+    // 9. 发给未注册账号 → 报错（target_unknown_account，附带操作上下文，不断开调用方）
     b.send_json(json!({ "type": "send", "to": d_fpr, "msg_id": "M2", "blocks": ["x"] })).await;
     let err = b.expect_type("error").await;
-    assert_eq!(err["code"], json!("unknown_account"));
+    assert_eq!(err["code"], json!("target_unknown_account"));
+    assert_eq!(err["op"], json!("send"));
+    assert_eq!(err["msg_id"], json!("M2"));
+    assert_eq!(err["target"], json!(d_fpr));
+
+    // 9b. update_bundle 刷新密钥束并返回 bundle_ok（P1-04）
+    b.send_json(json!({ "type": "update_bundle", "bundle": "{\"v\":2,\"gen\":2}" })).await;
+    let bok = b.expect_type("bundle_ok").await;
+    assert_eq!(bok["generation"], json!(2));
+    assert!(bok["hash"].as_str().unwrap().len() == 64);
 
     // 10. B 离线后 A 发消息 → 入队；B 重连 auth 收到后未 ACK 即断连 → 再次重连仍可收到（P0-11）；显式 ACK 后队列清空
     b.close().await;

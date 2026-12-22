@@ -5,13 +5,18 @@ import type {
   MemberJoinOrPendingParams,
   MemberJoinOrPendingResult,
   MemberJoinResult,
+  MemberKickResult,
   MemberRole,
+  MemberRoleUpdateResult,
   MemberUpdateResult,
+  ModerationPolicy,
+  PendingCancelAtomicResult,
   PendingDecisionRecord,
   PendingJoinRecord,
   QueuedMessage,
   QueuePeekResult,
   QueuePushResult,
+  RejectPendingResult,
   RoomStore,
   StoredMember,
   WireMessage,
@@ -23,10 +28,29 @@ function estimateWireBytes(msg: WireMessage): number {
   return encoder.encode(JSON.stringify(msg)).byteLength;
 }
 
+function compareMemberOrder(a: StoredMember, b: StoredMember): number {
+  if (a.joinedAt !== b.joinedAt) return a.joinedAt - b.joinedAt;
+  return a.fingerprint < b.fingerprint ? -1 : a.fingerprint > b.fingerprint ? 1 : 0;
+}
+
+function effectiveRoleForPolicy(member: StoredMember, policy: ModerationPolicy): MemberRole {
+  if (policy.mode !== "group") return "member";
+  if (policy.fixedOwners !== null && policy.fixedOwners.length > 0) {
+    if (policy.fixedOwners.includes(member.fingerprint)) return "owner";
+    return member.role === "admin" ? "admin" : "member";
+  }
+  return member.role ?? "member";
+}
+
+function isActorAllowed(actorFpr: string, policy: ModerationPolicy): boolean {
+  if (!policy.allowedFprs) return true;
+  return policy.allowedFprs.includes(actorFpr);
+}
+
 function pickSuccessorFpr(members: StoredMember[]): string | null {
   if (members.length === 0) return null;
   if (members.some((m) => m.role === "owner")) return null;
-  const sorted = [...members].sort((a, b) => a.joinedAt - b.joinedAt);
+  const sorted = [...members].sort(compareMemberOrder);
   const admin = sorted.find((m) => m.role === "admin");
   return (admin ?? sorted[0]).fingerprint;
 }
@@ -84,7 +108,7 @@ export class MemoryRoomStore implements RoomStore {
 
   async memberList(): Promise<StoredMember[]> {
     return [...this.members.values()]
-      .sort((a, b) => a.joinedAt - b.joinedAt)
+      .sort(compareMemberOrder)
       .map((m) => ({ ...m, role: m.role ?? "member" }));
   }
 
@@ -161,9 +185,13 @@ export class MemoryRoomStore implements RoomStore {
       return { status: "inserted", member: { ...inserted } };
     }
 
-    if (!this.pendingJoins.has(member.fingerprint) && this.pendingJoins.size >= maxPending) {
+    const prevPending = this.pendingJoins.get(member.fingerprint);
+    if (!prevPending && this.pendingJoins.size >= maxPending) {
       return { status: "pending_full" };
     }
+    const effectiveRequestedAt = prevPending
+      ? Math.max(pendingMeta.requestedAt, prevPending.requestedAt + 1)
+      : pendingMeta.requestedAt;
 
     const pending: PendingJoinRecord = {
       fingerprint: member.fingerprint,
@@ -171,7 +199,7 @@ export class MemoryRoomStore implements RoomStore {
       bundle: member.bundle,
       displayName: pendingMeta.displayName,
       note: pendingMeta.note,
-      requestedAt: pendingMeta.requestedAt,
+      requestedAt: effectiveRequestedAt,
       expiresAt: pendingMeta.expiresAt,
     };
     this.pendingJoins.set(member.fingerprint, pending);
@@ -211,7 +239,115 @@ export class MemoryRoomStore implements RoomStore {
     return { status: "updated", member: { ...updated } };
   }
 
-  async memberDelete(fpr: string, opts?: { promoteSuccessor?: boolean }): Promise<void> {
+  async memberSetRoleAtomic(params: {
+    actorFpr: string;
+    policy: ModerationPolicy;
+    targetFpr: string;
+    nextRole: "admin" | "member";
+  }): Promise<MemberRoleUpdateResult> {
+    const { actorFpr, policy, targetFpr, nextRole } = params;
+    if (policy.mode !== "group" || !isActorAllowed(actorFpr, policy)) {
+      return { status: "forbidden" };
+    }
+    if (nextRole !== "admin" && nextRole !== "member") {
+      return { status: "bad_role" };
+    }
+    if (actorFpr === targetFpr) {
+      return { status: "cannot_change_self_role" };
+    }
+    const actor = this.members.get(actorFpr);
+    if (!actor) return { status: "not_member" };
+    if (effectiveRoleForPolicy(actor, policy) !== "owner") {
+      return { status: "forbidden" };
+    }
+    const target = this.members.get(targetFpr);
+    if (!target) return { status: "unknown_member" };
+    if (policy.fixedOwners !== null && policy.fixedOwners.includes(targetFpr)) {
+      return { status: "cannot_demote_env_owner" };
+    }
+    if (effectiveRoleForPolicy(target, policy) === "owner") {
+      return { status: "forbidden" };
+    }
+    const updated: StoredMember = { ...target, role: nextRole };
+    this.members.set(targetFpr, updated);
+    return { status: "updated", member: { ...updated } };
+  }
+
+  async memberKickAtomic(params: {
+    actorFpr: string;
+    policy: ModerationPolicy;
+    targetFpr: string;
+  }): Promise<MemberKickResult> {
+    const { actorFpr, policy, targetFpr } = params;
+    if (policy.mode !== "group" || !isActorAllowed(actorFpr, policy)) {
+      return { status: "forbidden" };
+    }
+    if (actorFpr === targetFpr) {
+      return { status: "cannot_kick_self" };
+    }
+    const actor = this.members.get(actorFpr);
+    if (!actor) return { status: "not_member" };
+    const actorRole = effectiveRoleForPolicy(actor, policy);
+    if (actorRole !== "owner" && actorRole !== "admin") {
+      return { status: "forbidden" };
+    }
+    const target = this.members.get(targetFpr);
+    if (!target) return { status: "unknown_member" };
+    if (policy.fixedOwners !== null && policy.fixedOwners.includes(targetFpr)) {
+      return { status: "cannot_kick_env_owner" };
+    }
+    const targetRole = effectiveRoleForPolicy(target, policy);
+    if (actorRole === "admin" && targetRole !== "member") {
+      return { status: "forbidden" };
+    }
+    if (actorRole === "owner" && targetRole === "owner") {
+      return { status: "forbidden" };
+    }
+    await this.memberDelete(targetFpr, {
+      promoteSuccessor: policy.mode === "group" && policy.fixedOwners === null,
+      fixedOwners: policy.fixedOwners,
+    });
+    return { status: "kicked" };
+  }
+
+  async reconcileOwners(policy: ModerationPolicy): Promise<StoredMember[]> {
+    if (policy.mode !== "group") {
+      for (const [fpr, m] of this.members.entries()) {
+        if (m.role !== "member") this.members.set(fpr, { ...m, role: "member" });
+      }
+      return this.memberList();
+    }
+    if (policy.fixedOwners !== null && policy.fixedOwners.length > 0) {
+      const fixedSet = new Set(policy.fixedOwners);
+      for (const [fpr, m] of this.members.entries()) {
+        if (fixedSet.has(fpr)) {
+          if (m.role !== "owner") this.members.set(fpr, { ...m, role: "owner" });
+        } else if (m.role === "owner") {
+          this.members.set(fpr, { ...m, role: "member" });
+        }
+      }
+      return this.memberList();
+    }
+    const all = [...this.members.values()].sort(compareMemberOrder);
+    const existingOwners = all.filter((m) => m.role === "owner");
+    if (existingOwners.length > 1) {
+      // 无固定群主列表时仅保留唯一最早群主（同时间戳按指纹字典序），其余重复 owner 降为 admin
+      for (const extra of existingOwners.slice(1)) {
+        this.members.set(extra.fingerprint, { ...extra, role: "admin" });
+      }
+      return this.memberList();
+    }
+    if (existingOwners.length === 0) {
+      const successor = pickSuccessorFpr(all);
+      if (successor) {
+        const target = this.members.get(successor);
+        if (target) this.members.set(successor, { ...target, role: "owner" });
+      }
+    }
+    return this.memberList();
+  }
+
+  async memberDelete(fpr: string, opts?: { promoteSuccessor?: boolean; fixedOwners?: string[] | null }): Promise<void> {
     this.members.delete(fpr);
     this.presence.delete(fpr);
     this.queue = this.queue.filter((m) => m.toFpr !== fpr);
@@ -221,7 +357,7 @@ export class MemoryRoomStore implements RoomStore {
     this.pendingJoins.delete(fpr);
     this.pendingDecisions.delete(fpr);
     this.clearPendingTokensForFpr(fpr);
-    if (opts?.promoteSuccessor) {
+    if (opts?.promoteSuccessor && !opts.fixedOwners) {
       const successor = pickSuccessorFpr([...this.members.values()]);
       if (successor) {
         const target = this.members.get(successor);
@@ -271,14 +407,29 @@ export class MemoryRoomStore implements RoomStore {
   }
 
   async pendingApproveAtomic(params: {
+    actorFpr: string;
+    policy: ModerationPolicy;
     targetFpr: string;
+    expectedRequestedAt?: number;
     maxMembers: number;
     now: number;
     decisionExpiresAt: number;
   }): Promise<ApprovePendingResult> {
     this.purgePendingExpiredSync(params.now);
+    if (params.policy.mode !== "group" || !isActorAllowed(params.actorFpr, params.policy)) {
+      return { status: "forbidden" };
+    }
+    const actor = this.members.get(params.actorFpr);
+    if (!actor) return { status: "not_member" };
+    const actorRole = effectiveRoleForPolicy(actor, params.policy);
+    if (actorRole !== "owner" && actorRole !== "admin") {
+      return { status: "forbidden" };
+    }
     const pending = this.pendingJoins.get(params.targetFpr);
     if (!pending) return { status: "not_found" };
+    if (params.expectedRequestedAt !== undefined && pending.requestedAt !== params.expectedRequestedAt) {
+      return { status: "conflict" };
+    }
     const existing = this.members.get(params.targetFpr);
     if (!existing && this.members.size >= params.maxMembers) {
       return { status: "room_full" };
@@ -314,14 +465,30 @@ export class MemoryRoomStore implements RoomStore {
   }
 
   async pendingRejectAtomic(params: {
+    actorFpr: string;
+    policy: ModerationPolicy;
     targetFpr: string;
+    expectedRequestedAt?: number;
     reason: string;
     now: number;
     decisionExpiresAt: number;
-  }): Promise<boolean> {
+  }): Promise<RejectPendingResult> {
     this.purgePendingExpiredSync(params.now);
-    const existed = this.pendingJoins.delete(params.targetFpr);
-    if (!existed) return false;
+    if (params.policy.mode !== "group" || !isActorAllowed(params.actorFpr, params.policy)) {
+      return { status: "forbidden" };
+    }
+    const actor = this.members.get(params.actorFpr);
+    if (!actor) return { status: "not_member" };
+    const actorRole = effectiveRoleForPolicy(actor, params.policy);
+    if (actorRole !== "owner" && actorRole !== "admin") {
+      return { status: "forbidden" };
+    }
+    const pending = this.pendingJoins.get(params.targetFpr);
+    if (!pending) return { status: "not_found" };
+    if (params.expectedRequestedAt !== undefined && pending.requestedAt !== params.expectedRequestedAt) {
+      return { status: "conflict" };
+    }
+    this.pendingJoins.delete(params.targetFpr);
     this.pendingDecisions.set(params.targetFpr, {
       fingerprint: params.targetFpr,
       status: "rejected",
@@ -330,14 +497,32 @@ export class MemoryRoomStore implements RoomStore {
       expiresAt: params.decisionExpiresAt,
     });
     this.extendPendingTokensForFpr(params.targetFpr, params.decisionExpiresAt);
-    return true;
+    return { status: "rejected" };
   }
 
-  async pendingCancel(targetFpr: string): Promise<boolean> {
-    const existed = this.pendingJoins.delete(targetFpr);
-    this.pendingDecisions.delete(targetFpr);
-    this.clearPendingTokensForFpr(targetFpr);
-    return existed;
+  async pendingCancelAtomic(params: { tokenHash: string; now: number }): Promise<PendingCancelAtomicResult> {
+    this.purgePendingExpiredSync(params.now);
+    const session = this.pendingSessions.get(params.tokenHash);
+    if (!session) return { status: "bad_token" };
+    const targetFpr = session.fpr;
+    const pending = this.pendingJoins.get(targetFpr);
+    if (pending) {
+      this.pendingJoins.delete(targetFpr);
+      this.pendingDecisions.delete(targetFpr);
+      this.clearPendingTokensForFpr(targetFpr);
+      return { status: "cancelled", fingerprint: targetFpr };
+    }
+    const decision = this.pendingDecisions.get(targetFpr);
+    if (decision?.status === "approved") {
+      return { status: "already_approved", fingerprint: targetFpr };
+    }
+    if (decision?.status === "rejected") {
+      return { status: "already_rejected", fingerprint: targetFpr, reason: decision.reason || undefined };
+    }
+    if (this.members.has(targetFpr)) {
+      return { status: "already_approved", fingerprint: targetFpr };
+    }
+    return { status: "not_found" };
   }
 
   async presenceTouch(fpr: string, expiresAt: number): Promise<void> {

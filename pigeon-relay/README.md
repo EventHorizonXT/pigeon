@@ -1,6 +1,6 @@
 # pigeon-relay 密鸽私人中继
 
-端到端加密消息中继服务端，为密鸽 Pigeon 客户端提供**实时私聊、无限多个群组与 7 天离线消息保管**。
+端到端加密消息中继服务端，为密鸽 Pigeon 客户端提供**实时私聊、应用层不限群组数量（受宿主平台配额与资源约束）与离线消息暂存（默认 7 天）**。
 
 - **推荐默认：Cloudflare Workers 一键部署（[`cloudflare/`](cloudflare/README.md)）** — 只需 **1 个免费 Worker**（内置 Durable Objects SQLite + WebSocket Hibernation），零 VPS、零外置数据库，支持 `RELAY_SECRET`、`ALLOWED_FPRS` 与 `pigeon://relay?...` 邀请链接！
   [![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/EventHorizonXT/pigeon/tree/main/pigeon-relay/cloudflare)
@@ -26,11 +26,11 @@ docker run -p 7347:7347 -v pigeon-data:/data pigeon-relay
 ```
 
 客户端（密鸽 Pigeon）中点击左侧栏底部「**私人中继**」：
-- 在「**1 分钟部署 Workers 中继（推荐）**」可一键免费部署到 Cloudflare Workers；
-- 或在「**连接私人中继**」输入 `pigeon://relay?...` 邀请链接、`https://你的中继.workers.dev`（需填 `RELAY_SECRET`）或自建 Rust 地址 `ws://你的地址:7347`（口令留空）；
-- 连接后即可在「**新建房间**」→「**私人中继群聊（推荐）**」创建无限多个加密群组。
+- 在「**1 分钟部署 Workers 中继（推荐）**」可一键部署到 Cloudflare Workers；
+- 或在「**连接私人中继**」输入 `pigeon://relay?...` 邀请链接、`https://你的中继.workers.dev`（若部署时设置了 `RELAY_SECRET` 需填入；仅配置 `ALLOWED_FPRS` 白名单的 Workers 中继可留空口令，只要本机指纹在白名单内即可接入）、远端自建 Rust 中继的 TLS 地址 `wss://你的域名`（口令留空），或仅限本机回环调试的 `ws://127.0.0.1:7347`；
+- 连接后即可在「**新建房间**」→「**私人中继群聊（推荐）**」创建多个加密群组（应用层不限群组数量）。
 
-生产环境建议在前面挂一层 Nginx/Caddy 做 TLS（客户端填 `wss://`）：
+> 客户端默认拒绝向非回环地址使用明文 `ws://` 传输凭据。生产环境请在 Rust 中继前部署 Nginx/Caddy 做 TLS 终结（客户端填 `wss://你的域名`）：
 
 ```nginx
 location / {
@@ -85,9 +85,10 @@ key_lookup   { fingerprint }
 
 ## 限制（内置防护）
 
-- 单条消息最多 128 个密文块，单块 ≤ 8KB
-- 单用户离线队列上限 500 条，保留 7 天
-- 群成员上限 128，单连接每秒最多 30 帧
+- 单条消息最多 128 个密文块，单块 ≤ 8 KiB
+- 单用户离线队列上限 **500 条**，保留 **7 天**（Rust 服务端无内置 16 MiB 单收件人字节上限，请按磁盘与内存容量规划；Workers 私人中继与独立单房间另有 16 MiB 默认字节上限）
+- 群成员上限 128，单连接每秒最多 30 帧（ACK 独立预算每秒 300 帧）
+- 离线消息需在发送方获 `sent_ack` 接收入队、未触达上限且接收方在 7 天到期前完成 `ack` 时方能送达
 
 ## 测试
 

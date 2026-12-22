@@ -253,31 +253,37 @@ export function RoomInfo({ endpoint, onRemoved }: { endpoint: RoomEndpoint; onRe
     };
   }, [endpoint.id, fetchPendingJoins, isAdmin, status, runtime?.pendingJoinCount]);
 
-  async function handleApprove(fpr: string) {
+  async function handleApprove(fpr: string, requestedAt: number) {
     setPendingBusyFpr(fpr);
     setPendingError("");
     try {
-      await approveRoomJoin(endpoint.id, fpr);
+      await approveRoomJoin(endpoint.id, fpr, requestedAt);
       setLocalPending((prev) => prev.filter((p) => p.fingerprint !== fpr));
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       setPendingError(msg);
       toast(msg, "error");
+      if (/pending_conflict|刷新|版本/i.test(msg)) {
+        void fetchPendingJoins(endpoint.id).then(setLocalPending).catch(() => {});
+      }
     } finally {
       setPendingBusyFpr(null);
     }
   }
 
-  async function handleReject(fpr: string) {
+  async function handleReject(fpr: string, requestedAt: number) {
     setPendingBusyFpr(fpr);
     setPendingError("");
     try {
-      await rejectRoomJoin(endpoint.id, fpr);
+      await rejectRoomJoin(endpoint.id, fpr, undefined, requestedAt);
       setLocalPending((prev) => prev.filter((p) => p.fingerprint !== fpr));
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       setPendingError(msg);
       toast(msg, "error");
+      if (/pending_conflict|刷新|版本/i.test(msg)) {
+        void fetchPendingJoins(endpoint.id).then(setLocalPending).catch(() => {});
+      }
     } finally {
       setPendingBusyFpr(null);
     }
@@ -395,7 +401,7 @@ export function RoomInfo({ endpoint, onRemoved }: { endpoint: RoomEndpoint; onRe
                         type="button"
                         className="button secondary text-xs"
                         disabled={actionBusy}
-                        onClick={() => void handleReject(item.fingerprint)}
+                        onClick={() => void handleReject(item.fingerprint, item.requestedAt)}
                       >
                         拒绝
                       </button>
@@ -403,7 +409,7 @@ export function RoomInfo({ endpoint, onRemoved }: { endpoint: RoomEndpoint; onRe
                         type="button"
                         className="button primary text-xs"
                         disabled={actionBusy}
-                        onClick={() => void handleApprove(item.fingerprint)}
+                        onClick={() => void handleApprove(item.fingerprint, item.requestedAt)}
                       >
                         {actionBusy ? "处理中…" : "同意"}
                       </button>
@@ -546,14 +552,19 @@ export default function RoomWaitingView({ endpoint }: { endpoint: RoomEndpoint }
   useEffect(() => {
     if (!isGroupApproval || isTerminalApproval || !unlocked || !endpoint.pendingToken) return;
     let disposed = false;
+    let inFlight = false;
     const poll = () => {
-      if (disposed) return;
+      if (disposed || inFlight) return;
+      inFlight = true;
       void checkRoomApprovalStatus(endpoint.id)
         .then((st) => {
           if (st !== "pending") disposed = true;
         })
         .catch((err) => {
           if (!disposed) setStatusError(err instanceof Error ? err.message : String(err));
+        })
+        .finally(() => {
+          inFlight = false;
         });
     };
     const timer = window.setInterval(poll, 5000);
@@ -561,7 +572,16 @@ export default function RoomWaitingView({ endpoint }: { endpoint: RoomEndpoint }
       disposed = true;
       window.clearInterval(timer);
     };
-  }, [checkRoomApprovalStatus, endpoint.id, endpoint.pendingToken, isGroupApproval, isTerminalApproval, unlocked]);
+  }, [
+    checkRoomApprovalStatus,
+    endpoint.id,
+    endpoint.pendingToken,
+    endpoint.revision,
+    endpoint.url,
+    isGroupApproval,
+    isTerminalApproval,
+    unlocked,
+  ]);
 
   async function manualRefresh() {
     if (checking) return;
@@ -663,10 +683,17 @@ export default function RoomWaitingView({ endpoint }: { endpoint: RoomEndpoint }
                     <button
                       type="button"
                       className="button secondary"
+                      onClick={() => void removeRoomEndpoint(endpoint.id, { leaveServer: false })}
+                    >
+                      仅移除本地记录
+                    </button>
+                    <button
+                      type="button"
+                      className="button secondary"
                       disabled={cancelling}
                       onClick={() => void handleCancel()}
                     >
-                      {cancelling ? "撤回中…" : "撤回申请"}
+                      {cancelling ? "撤回中…" : statusError ? "重试撤回申请" : "撤回申请"}
                     </button>
                     <button
                       type="button"
