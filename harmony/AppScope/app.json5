@@ -2,8 +2,8 @@
   "app": {
     "bundleName": "app.pigeon.harmony",
     "vendor": "pigeon",
-    "versionCode": 26122200,
-    "versionName": "26.12.22",
+    "versionCode": 26122300,
+    "versionName": "26.12.23",
     "icon": "$media:app_icon",
     "label": "$string:app_name"
   }
