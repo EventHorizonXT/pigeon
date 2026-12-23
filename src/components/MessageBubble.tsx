@@ -8,9 +8,11 @@ import {
   type AttachmentDescriptor,
 } from "../lib/fileTransfer";
 import { tauri } from "../lib/db";
-import { revokeTrackedPreviewUrl, type AttachmentVerifyExpectation } from "../lib/platform";
-import { Avatar, CopyButton, Icon } from "./common";
+import { copyText, revokeTrackedPreviewUrl, type AttachmentVerifyExpectation } from "../lib/platform";
+import { Avatar, ContextMenu, CopyButton, Icon, type ContextMenuItem } from "./common";
 import ImageLightbox from "./ImageLightbox";
+
+export type MessageGroupPosition = "single" | "first" | "middle" | "last";
 
 function CiphertextPanel({ blocks, quickCopy }: { blocks: string[]; quickCopy: boolean }) {
   const [open, setOpen] = useState(false);
@@ -22,7 +24,7 @@ function CiphertextPanel({ blocks, quickCopy }: { blocks: string[]; quickCopy: b
     <div className="cipher-panel" ref={panel}>
       <div className="flex flex-wrap items-center justify-end gap-2">
         {quickCopy && <CopyButton text={() => blocks.join("\n\n")} label="复制密文" className="quick-copy" />}
-        <button className="cipher-toggle" aria-expanded={open} onClick={() => setOpen(!open)}>
+        <button type="button" className="cipher-toggle" aria-expanded={open} onClick={() => setOpen(!open)}>
           <Icon name="key" size={14} />
           密文块（{blocks.length}）
           <Icon name="chevronDown" size={13} className={open ? "rotate-180" : ""} />
@@ -38,7 +40,7 @@ function CiphertextPanel({ blocks, quickCopy }: { blocks: string[]; quickCopy: b
             {blocks.map((block, index) => (
               <div key={index} className="cipher-block">
                 <div className="flex items-center justify-between">
-                  <span className="font-mono text-xs text-body">{index + 1} / {blocks.length}</span>
+                  <span className="font-mono text-xs text-body tabular-nums">{index + 1} / {blocks.length}</span>
                   <CopyButton text={block} label={`复制块 ${index + 1}`} />
                 </div>
                 <pre>{block}</pre>
@@ -88,7 +90,6 @@ function AttachmentCard({
   const failed = transfer?.status === "error" || transfer?.status === "cancelled";
   const ready = transfer?.status === "ready" || (!transfer && diskReady);
 
-  // P2-03: 视口懒加载图片缩略图，避免长会话一次性解码全部附件
   useEffect(() => {
     if (!isImage || inView || typeof IntersectionObserver === "undefined") return;
     const node = cardRef.current;
@@ -112,7 +113,6 @@ function AttachmentCard({
     tauri
       .attachmentInfo(storageId)
       .then((info) => {
-        // P1-10: 仅允许已通过整文件 SHA-256 校验的附件显示为可预览/可保存
         if (alive && info.exists && info.verified !== false) setDiskReady(true);
       })
       .catch(() => {});
@@ -159,7 +159,6 @@ function AttachmentCard({
 
   const completed = transfer?.completedChunks ?? 0;
   const total = Math.max(1, transfer?.totalChunks ?? att.totalChunks);
-  // P2-02: 整文件组装与 SHA-256 校验通过前上限显示 99%，仅 ready 后才为 100%
   const rawPct = Math.round((completed / total) * 100);
   const pct = transfer?.status === "ready" ? 100 : Math.min(99, Math.max(0, rawPct));
   const stageLabel =
@@ -232,7 +231,7 @@ function AttachmentCard({
           >
             <div className="attachment-progress-bar" style={{ width: `${pct}%` }} />
           </div>
-          <div className="mt-1 flex items-center justify-between text-[11px] text-muted">
+          <div className="mt-1 flex items-center justify-between text-[0.75rem] text-muted tabular-nums">
             <span>{stageLabel}</span>
             <span className="font-mono">{completed}/{total} · {pct}%</span>
           </div>
@@ -274,7 +273,7 @@ const delivery: Record<Message["status"], { label: string; title: string; icon: 
   sending: { label: "发送中…", title: "正在等待房间节点确认", icon: "refresh" },
   sent: { label: "已发送", title: "密文已由节点确认并投递", icon: "check" },
   queued: { label: "排队中", title: "节点已确认暂存密文，等待对方上线", icon: "inbox" },
-  partial: { label: "部分送达", title: "部分成员队列已满，可点击重试", icon: "alert", tone: "text-clay" },
+  partial: { label: "部分送达", title: "部分成员队列已满，可选择重试", icon: "alert", tone: "text-clay" },
   failed: { label: "发送失败", title: "节点未确认或网络错误，可重试或复制密文块", icon: "alert", tone: "text-danger" },
   local: { label: "已加密，未发送", title: "请复制密文发给对方", icon: "lock" },
 };
@@ -323,13 +322,32 @@ function VerifiedShieldBadge() {
   );
 }
 
-export default function MessageBubble({ message, sender }: { message: Message; sender?: string | null }) {
+export default function MessageBubble({
+  message,
+  sender,
+  groupPosition = "single",
+  isDirectChat = false,
+}: {
+  message: Message;
+  sender?: string | null;
+  groupPosition?: MessageGroupPosition;
+  isDirectChat?: boolean;
+}) {
   const { retryMessage, toast, fileTransfers, cancelFileTransfer, saveAttachmentFile, loadAttachmentPreviewUrl, identity } = useStore();
   const [retrying, setRetrying] = useState(false);
+  const [copiedBody, setCopiedBody] = useState(false);
+  const [menuPos, setMenuPos] = useState<{ x: number; y: number } | null>(null);
+  const longPressTimer = useRef<number>();
+  const copyResetTimer = useRef<number>();
+
+  useEffect(() => () => {
+    window.clearTimeout(longPressTimer.current);
+    window.clearTimeout(copyResetTimer.current);
+  }, []);
+
   const outgoing = message.direction === "out";
   const displaySender = (sender?.trim() || (outgoing ? identity?.name?.trim() || "我" : "对方"));
   const att = parseAttachmentMessage(message.body);
-  // P1-10: 有隔离 storageId 时严格按 storageId 索引传输状态，杜绝不同发送者/会话复用同一 fileId 串扰
   const transfer = att ? (att.storageId ? fileTransfers?.[att.storageId] : fileTransfers?.[att.fileId]) : undefined;
   const status = att && message.status === "local"
     ? transfer?.status === "sending"
@@ -357,6 +375,21 @@ export default function MessageBubble({ message, sender }: { message: Message; s
     (message.status === "failed" || message.status === "partial") &&
     (Boolean(att) || message.blocks.length > 0);
 
+  const isClusterHead = groupPosition === "single" || groupPosition === "first";
+  const isClusterTail = groupPosition === "single" || groupPosition === "last";
+  const showAvatarColumn = !isDirectChat;
+  const showAvatar = showAvatarColumn && isClusterHead;
+  const showSenderName = !isDirectChat && isClusterHead;
+  const forceMeta =
+    !isClusterTail && (
+      canRetry ||
+      message.status === "local" ||
+      (!outgoing && !message.signatureOk) ||
+      Boolean(att) ||
+      (outgoing && message.blocks.length > 0)
+    );
+  const showMeta = isClusterTail || forceMeta;
+
   async function doRetry() {
     if (retrying) return;
     setRetrying(true);
@@ -369,54 +402,189 @@ export default function MessageBubble({ message, sender }: { message: Message; s
     }
   }
 
+  async function copyPlainBody() {
+    const text = att ? (att.caption || att.name) : message.body;
+    try {
+      await copyText(text);
+      setCopiedBody(true);
+      window.clearTimeout(copyResetTimer.current);
+      copyResetTimer.current = window.setTimeout(() => setCopiedBody(false), 1500);
+      toast?.("已复制消息内容", "success");
+    } catch {
+      toast?.("复制失败，请检查剪贴板权限后重试", "error");
+    }
+  }
+
+  function openSecuritySummary() {
+    const sigText = outgoing
+      ? `发送状态：${status.label}`
+      : message.signatureOk
+        ? "发送者端到端签名已通过本机验证"
+        : "警告：未能验证发送者签名";
+    const blockText = message.blocks.length > 0 ? ` · ${message.blocks.length} 个密文块` : "";
+    toast?.(`${sigText} · ${formatTime(message.createdAt)}${blockText}`, !outgoing && !message.signatureOk ? "error" : "info");
+  }
+
+  const menuItems: ContextMenuItem[] = [
+    ...(!att || att.caption
+      ? [{
+          id: "copy-body",
+          label: "复制正文",
+          icon: "copy",
+          onSelect: () => void copyPlainBody(),
+        }]
+      : []),
+    ...(outgoing && message.blocks.length > 0
+      ? [{
+          id: "copy-blocks",
+          label: "复制密文块",
+          icon: "key",
+          onSelect: async () => {
+            try {
+              await copyText(message.blocks.join("\n\n"));
+              toast?.("已复制全部密文块", "success");
+            } catch {
+              toast?.("复制失败，请检查剪贴板权限后重试", "error");
+            }
+          },
+        }]
+      : []),
+    {
+      id: "security-info",
+      label: "查看加密与签名状态",
+      icon: "shield",
+      onSelect: openSecuritySummary,
+    },
+    ...(canRetry
+      ? [{
+          id: "retry",
+          label: "重试发送",
+          icon: "refresh",
+          separatorBefore: true,
+          onSelect: () => void doRetry(),
+        }]
+      : []),
+  ];
+
+  function onContextMenu(event: React.MouseEvent) {
+    // 若用户已划选文本，保留浏览器原生复制右键菜单
+    if (window.getSelection?.()?.toString().trim()) return;
+    event.preventDefault();
+    setMenuPos({ x: event.clientX, y: event.clientY });
+  }
+
+  function onTouchStart(event: React.TouchEvent) {
+    if (event.touches.length !== 1) return;
+    const touch = event.touches[0];
+    window.clearTimeout(longPressTimer.current);
+    longPressTimer.current = window.setTimeout(() => {
+      setMenuPos({ x: touch.clientX, y: touch.clientY });
+    }, 500);
+  }
+
+  function cancelLongPress() {
+    window.clearTimeout(longPressTimer.current);
+  }
+
   return (
-    <article className="message" data-direction={message.direction}>
+    <article
+      className="message"
+      data-direction={message.direction}
+      data-grouped={groupPosition}
+      onContextMenu={onContextMenu}
+      onTouchStart={onTouchStart}
+      onTouchMove={cancelLongPress}
+      onTouchEnd={cancelLongPress}
+      onTouchCancel={cancelLongPress}
+    >
       <div className="message-row">
-        <Avatar name={displaySender} size={32} />
+        {showAvatarColumn && (
+          showAvatar
+            ? <Avatar name={displaySender} size={32} />
+            : <span className="message-avatar-slot" aria-hidden="true" />
+        )}
         <div className="message-body">
-          <div className="message-sender">{displaySender}</div>
-          {att ? (
-            <AttachmentCard
-              att={att}
-              transfer={transfer}
-              onCancel={cancelFileTransfer}
-              onSaveFile={saveAttachmentFile}
-              onLoadPreview={loadAttachmentPreviewUrl}
-              toast={toast}
-            />
-          ) : (
-            <p className="letter" dir="auto">{message.body}</p>
-          )}
-          <div className="message-meta">
-            <time dateTime={new Date(message.createdAt).toISOString()}>{formatTime(message.createdAt)}</time>
-            {outgoing ? (
-              <>
-                <span className={status.tone} title={status.title}>
-                  <Icon name={status.icon} size={13} />
-                  {status.label}
-                </span>
-                {canRetry && (
-                  <button
-                    type="button"
-                    className="quiet-action ml-1 px-1.5 py-0 text-xs text-clay"
-                    disabled={retrying}
-                    onClick={doRetry}
-                  >
-                    {retrying ? "重试中…" : "重试"}
-                  </button>
-                )}
-              </>
-            ) : message.signatureOk ? (
-              <VerifiedShieldBadge />
+          {showSenderName && <div className="message-sender">{displaySender}</div>}
+          <div className="message-bubble-wrap">
+            {att ? (
+              <AttachmentCard
+                att={att}
+                transfer={transfer}
+                onCancel={cancelFileTransfer}
+                onSaveFile={saveAttachmentFile}
+                onLoadPreview={loadAttachmentPreviewUrl}
+                toast={toast}
+              />
             ) : (
-              <span className="text-clay" title="无法验证发送者签名"><Icon name="alert" size={14} />未验签</span>
+              <p className="letter" dir="auto">{message.body}</p>
             )}
+            <div className="message-hover-actions">
+              {!att && (
+                <button
+                  type="button"
+                  className="message-micro-btn"
+                  aria-label="复制正文"
+                  title="复制正文"
+                  onClick={() => void copyPlainBody()}
+                >
+                  <Icon name={copiedBody ? "check" : "copy"} size={14} />
+                </button>
+              )}
+              <button
+                type="button"
+                className="message-micro-btn"
+                aria-label="更多消息操作"
+                title="更多操作"
+                onClick={(event) => {
+                  const rect = event.currentTarget.getBoundingClientRect();
+                  setMenuPos({ x: rect.left, y: rect.bottom + 4 });
+                }}
+              >
+                <Icon name="more" size={14} />
+              </button>
+            </div>
           </div>
+          {showMeta && (
+            <div className="message-meta">
+              <time dateTime={new Date(message.createdAt).toISOString()}>{formatTime(message.createdAt)}</time>
+              {outgoing ? (
+                <>
+                  <span className={status.tone} title={status.title}>
+                    <Icon name={status.icon} size={13} />
+                    {status.label}
+                  </span>
+                  {canRetry && (
+                    <button
+                      type="button"
+                      className="quiet-action ml-1 px-1.5 py-0 text-xs text-clay"
+                      disabled={retrying}
+                      onClick={doRetry}
+                    >
+                      {retrying ? "重试中…" : "重试"}
+                    </button>
+                  )}
+                </>
+              ) : message.signatureOk ? (
+                <VerifiedShieldBadge />
+              ) : (
+                <span className="text-clay" title="无法验证发送者签名"><Icon name="alert" size={14} />未验签</span>
+              )}
+            </div>
+          )}
           {!att && outgoing && message.blocks.length > 0 && (
             <CiphertextPanel blocks={message.blocks} quickCopy={message.status === "local" || canRetry} />
           )}
         </div>
       </div>
+      {menuPos && (
+        <ContextMenu
+          x={menuPos.x}
+          y={menuPos.y}
+          items={menuItems}
+          label="消息操作"
+          onClose={() => setMenuPos(null)}
+        />
+      )}
     </article>
   );
 }

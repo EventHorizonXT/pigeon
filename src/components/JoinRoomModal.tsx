@@ -3,7 +3,7 @@ import { useStore } from "../lib/store";
 import { normalizeRelayUrl, type RelayHealthInfo } from "../lib/relay";
 import { parseRelayInvite, parseRoomInvite, type ParsedRoomInvite } from "../lib/roomInvite";
 import type { RoomHealthInfo } from "../lib/types";
-import { Field, Icon, Modal, transportLabel } from "./common";
+import { Field, Icon, Modal, Spinner, transportLabel } from "./common";
 
 interface JoinRoomProps {
   initial?: Partial<ParsedRoomInvite> & { note?: string };
@@ -132,8 +132,13 @@ export default function JoinRoomModal({ initial = {}, onClose }: JoinRoomProps) 
 
   const transport = preview?.transports.includes("ws") ? "ws" : "http";
   const showNote = !isRelayInvite && (!preview || preview.mode === "group");
+  const isDirty = Boolean(
+    (address.trim() && address.trim() !== (initial.url ?? "").trim()) ||
+    (secret.trim() && secret.trim() !== (initial.secret ?? "").trim()) ||
+    (note.trim() && note.trim() !== (initial.note ?? "").trim()),
+  );
   return (
-    <Modal title={isRelayInvite ? "连接私人中继" : "加入加密房间"} onClose={onClose} dismissible={busy !== "join"} width={500}>
+    <Modal title={isRelayInvite ? "连接私人中继" : "加入加密房间"} onClose={onClose} dismissible={busy !== "join"} dirty={isDirty} width={500}>
       <form className="flex flex-col gap-4" onSubmit={(event) => { event.preventDefault(); void connect("join"); }}>
         <Field
           label={isRelayInvite ? "邀请链接或中继地址" : "邀请链接或房间地址"}
@@ -220,7 +225,8 @@ export default function JoinRoomModal({ initial = {}, onClose }: JoinRoomProps) 
         {error && <p className="error" role="alert">{error}</p>}
         <div className="button-row">
           <button type="button" className="button secondary" onClick={() => connect("probe")} disabled={!address.trim() || !!busy}>
-            <Icon name="globe" size={16} />{busy === "probe" ? "探测中…" : isRelayInvite ? "探测中继" : "探测房间"}
+            {busy === "probe" ? <Spinner /> : <Icon name="globe" size={16} />}
+            {busy === "probe" ? "探测中…" : isRelayInvite ? "探测中继" : "探测房间"}
           </button>
           <button
             className="button primary"
@@ -230,7 +236,7 @@ export default function JoinRoomModal({ initial = {}, onClose }: JoinRoomProps) 
               (isRelayInvite ? Boolean(relayPreview?.requiresSecret && !secret.trim()) : Boolean(preview?.requiresSecret && !secret.trim()))
             }
           >
-            <Icon name={isRelayInvite ? "link" : "key"} size={16} />
+            {busy === "join" ? <Spinner /> : <Icon name={isRelayInvite ? "link" : "key"} size={16} />}
             {busy === "join"
               ? isRelayInvite
                 ? "正在连接…"

@@ -1,12 +1,12 @@
 // 添加联系人：同中继成员（零信任核验一键添加）、按指纹查找 或 粘贴公钥 → 解析展示指纹与安全码 → 确认
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { useStore } from "../lib/store";
 import * as pgp from "../lib/pgp";
 import { inspectKeyMaterial } from "../lib/km";
 import { normalizeFpr, safetyNumberV2, verifyBundleIntegrity } from "../lib/bundle";
 import { normalizeRelayUrl, type RelayDirectoryMember } from "../lib/relay";
 import { fingerprintGroups, type Contact } from "../lib/types";
-import { Avatar, CopyButton, Field, Icon, Modal, inputCls, primaryBtnCls, secondaryBtnCls } from "./common";
+import { Avatar, CopyButton, Field, Icon, Modal, Spinner, inputCls, primaryBtnCls, secondaryBtnCls } from "./common";
 import { pasteText } from "../lib/platform";
 import ServerModal from "./ServerModal";
 
@@ -23,7 +23,17 @@ function canonicalScope(raw: string): string {
   }
 }
 
-export default function AddContactModal({ onClose, onAdded }: { onClose: () => void; onAdded: (c: Contact) => void }) {
+export default function AddContactModal({
+  onClose,
+  onAdded,
+  onOpenServerSettings,
+  suspended = false,
+}: {
+  onClose: () => void;
+  onAdded: (c: Contact) => void;
+  onOpenServerSettings?: () => void;
+  suspended?: boolean;
+}) {
   const {
     contacts = [],
     addContactFromKey,
@@ -43,6 +53,10 @@ export default function AddContactModal({ onClose, onAdded }: { onClose: () => v
   scopeKeyRef.current = relayScopeKey;
 
   const [mode, setMode] = useState<"directory" | "lookup" | "paste">(() => (online ? "directory" : "paste"));
+  const tabId = useId();
+  const dirTabRef = useRef<HTMLButtonElement>(null);
+  const lookupTabRef = useRef<HTMLButtonElement>(null);
+  const pasteTabRef = useRef<HTMLButtonElement>(null);
   const [armored, setArmored] = useState("");
   const [lookupFpr, setLookupFpr] = useState("");
   const [info, setInfo] = useState<{ fingerprint: string; name: string; email: string } | null>(null);
@@ -263,11 +277,38 @@ export default function AddContactModal({ onClose, onAdded }: { onClose: () => v
   }
 
   const anyBusy = busy || addingFpr !== null;
+  const tabOrder = ["directory", "lookup", "paste"] as const;
+  const tabRefs = { directory: dirTabRef, lookup: lookupTabRef, paste: pasteTabRef };
+
+  function selectMode(next: "directory" | "lookup" | "paste") {
+    if (anyBusy) return;
+    setMode(next);
+    setError("");
+    setDirError("");
+    tabRefs[next].current?.focus();
+  }
+
+  function handleTabKey(event: React.KeyboardEvent) {
+    const idx = tabOrder.indexOf(mode);
+    if (event.key === "ArrowRight") selectMode(tabOrder[(idx + 1) % tabOrder.length]);
+    else if (event.key === "ArrowLeft") selectMode(tabOrder[(idx - 1 + tabOrder.length) % tabOrder.length]);
+    else if (event.key === "Home") selectMode(tabOrder[0]);
+    else if (event.key === "End") selectMode(tabOrder[tabOrder.length - 1]);
+    else return;
+    event.preventDefault();
+  }
+
+  function openServer() {
+    if (onOpenServerSettings) onOpenServerSettings();
+    else setShowServer(true);
+  }
+
+  const isDirty = Boolean(armored.trim() || lookupFpr.trim());
 
   return (
-    <Modal title="添加联系人" onClose={onClose} dismissible={!anyBusy} width={540}>
+    <Modal title="添加联系人" onClose={onClose} dismissible={!anyBusy} dirty={isDirty} suspended={suspended} width={540}>
       <div className="flex flex-col gap-4">
-        <div className="tabs">
+        <div className="tabs tabs-3" role="tablist" aria-label="添加方式" onKeyDown={handleTabKey}>
           {(
             [
               ["directory", "同中继成员"],
@@ -277,14 +318,15 @@ export default function AddContactModal({ onClose, onAdded }: { onClose: () => v
           ).map(([m, label]) => (
             <button
               key={m}
+              ref={tabRefs[m]}
               type="button"
+              role="tab"
+              id={`${tabId}-${m}-tab`}
+              aria-controls={`${tabId}-${m}`}
+              aria-selected={mode === m}
+              tabIndex={mode === m ? 0 : -1}
               disabled={anyBusy}
-              aria-pressed={mode === m}
-              onClick={() => {
-                setMode(m);
-                setError("");
-                setDirError("");
-              }}
+              onClick={() => selectMode(m)}
             >
               {label}
             </button>
@@ -292,11 +334,11 @@ export default function AddContactModal({ onClose, onAdded }: { onClose: () => v
         </div>
 
         {mode === "directory" ? (
-          <div className="flex flex-col gap-3">
+          <div className="flex flex-col gap-3" role="tabpanel" id={`${tabId}-directory`} aria-labelledby={`${tabId}-directory-tab`}>
             {!online ? (
-              <div className="rounded-lg bg-peach px-3.5 py-3 text-[13px] leading-6 text-clay">
+              <div className="rounded-xl bg-peach px-3.5 py-3 text-[0.8125rem] leading-6 text-clay">
                 浏览同中继成员需要先连接私人中继。
-                <button type="button" className="quiet-action ml-1 underline" onClick={() => setShowServer(true)}>
+                <button type="button" className="quiet-action ml-1 underline" onClick={openServer}>
                   连接中继
                 </button>
               </div>
@@ -319,7 +361,7 @@ export default function AddContactModal({ onClose, onAdded }: { onClose: () => v
                     disabled={dirLoading || anyBusy}
                     onClick={() => void fetchDirectory(dirQuery, 0, false)}
                   >
-                    <Icon name="refresh" size={15} />
+                    {dirLoading ? <Spinner /> : <Icon name="refresh" size={15} />}
                   </button>
                 </div>
 
@@ -337,23 +379,23 @@ export default function AddContactModal({ onClose, onAdded }: { onClose: () => v
                 )}
 
                 {dirUnsupported ? (
-                  <p className="rounded-lg bg-linen px-3.5 py-4 text-center text-[13px] leading-6 text-body ring-1 ring-line">
+                  <p className="rounded-xl bg-linen px-3.5 py-4 text-center text-[0.8125rem] leading-6 text-body ring-1 ring-line">
                     当前私人中继版本不支持成员目录，请升级服务端，或改用「按指纹查找」。
                   </p>
                 ) : dirEnabled === false ? (
-                  <p className="rounded-lg bg-linen px-3.5 py-4 text-center text-[13px] leading-6 text-body ring-1 ring-line">
-                    此中继已关闭成员目录（<code>ALLOW_DIRECTORY=false</code>）。你仍可通过对方分享的完整指纹在「按指纹查找」中添加。
+                  <p className="rounded-xl bg-linen px-3.5 py-4 text-center text-[0.8125rem] leading-6 text-body ring-1 ring-line">
+                    此中继已关闭成员目录。你仍可通过对方分享的完整指纹在「按指纹查找」中添加。
                   </p>
                 ) : loadedQuery !== dirQuery.trim() || (dirLoading && dirMembers.length === 0) ? (
-                  <p className="rounded-lg bg-linen px-3.5 py-5 text-center text-[13px] text-muted">
-                    正在获取同中继成员…
+                  <p className="flex items-center justify-center gap-2 rounded-xl bg-linen px-3.5 py-5 text-center text-[0.8125rem] text-muted">
+                    <Spinner />正在获取同中继成员…
                   </p>
                 ) : dirMembers.length === 0 ? (
-                  <p className="rounded-lg bg-linen px-3.5 py-5 text-center text-[13px] text-muted">
+                  <p className="rounded-xl bg-linen px-3.5 py-5 text-center text-[0.8125rem] text-muted">
                     {dirQuery.trim() ? "没有匹配的同中继成员" : "当前没有其他可发现成员"}
                   </p>
                 ) : (
-                  <div className="flex max-h-64 flex-col divide-y divide-line overflow-y-auto rounded-lg ring-1 ring-line">
+                  <div className="flex max-h-64 flex-col divide-y divide-line overflow-y-auto rounded-xl bg-surface ring-1 ring-line">
                     {dirMembers.map((m) => {
                       const alreadyAdded = contactFprSet.has(normalizeFpr(m.fingerprint));
                       const isAdding = addingFpr === m.fingerprint;
@@ -362,8 +404,8 @@ export default function AddContactModal({ onClose, onAdded }: { onClose: () => v
                           <Avatar name={m.displayName || "?"} size={36} />
                           <div className="min-w-0 flex-1">
                             <div className="flex flex-wrap items-center gap-1.5">
-                              <span className="truncate text-[13px] font-medium text-ink">{m.displayName}</span>
-                              <span className="inline-flex items-center gap-1 text-[11px] text-muted">
+                              <span className="truncate text-[0.8125rem] font-medium text-ink">{m.displayName}</span>
+                              <span className="inline-flex items-center gap-1 text-[0.75rem] text-muted">
                                 <span
                                   className="dot"
                                   data-status={m.online ? "online" : "disconnected"}
@@ -372,26 +414,27 @@ export default function AddContactModal({ onClose, onAdded }: { onClose: () => v
                                 {m.online ? "在线" : "离线"}
                               </span>
                               {m.hasBundle && (
-                                <span className="rounded bg-sage px-1.5 py-0.5 text-[10px] font-medium text-safe">
-                                  含密钥束
+                                <span className="rounded bg-sage px-1.5 py-0.5 text-[0.75rem] font-medium text-safe">
+                                  抗量子
                                 </span>
                               )}
                             </div>
-                            <div className="truncate font-mono text-[11px] text-muted">
+                            <div className="truncate font-mono text-[0.75rem] text-muted">
                               {m.fingerprint.slice(0, 8)}…{m.fingerprint.slice(-8)}
                             </div>
                           </div>
                           {alreadyAdded ? (
-                            <span className="shrink-0 rounded-full bg-linen px-2.5 py-1 text-[12px] text-muted ring-1 ring-line">
+                            <span className="shrink-0 rounded-full bg-linen px-2.5 py-1 text-[0.75rem] text-muted ring-1 ring-line">
                               已添加
                             </span>
                           ) : (
                             <button
                               type="button"
-                              className={primaryBtnCls + " shrink-0 px-3 py-1.5 text-[12px]"}
+                              className={primaryBtnCls + " min-h-8 shrink-0 px-3 py-1 text-[0.75rem]"}
                               disabled={anyBusy}
                               onClick={() => void addFromDirectory(m)}
                             >
+                              {isAdding && <Spinner />}
                               {isAdding ? "验证中…" : "添加"}
                             </button>
                           )}
@@ -402,7 +445,7 @@ export default function AddContactModal({ onClose, onAdded }: { onClose: () => v
                 )}
 
                 {dirHasMore && loadedQuery === dirQuery.trim() && !dirUnsupported && dirEnabled !== false && (
-                  <div className="flex items-center justify-between gap-2 text-[12px] text-muted">
+                  <div className="flex items-center justify-between gap-2 text-[0.75rem] text-muted tabular-nums">
                     <span>已显示 {dirMembers.length} / {dirTotal} 位成员</span>
                     <button
                       type="button"
@@ -416,17 +459,23 @@ export default function AddContactModal({ onClose, onAdded }: { onClose: () => v
                 )}
 
                 <p className="hint">
-                  点击「添加」后会在本机重新拉取公钥材料并派生核验 OpenPGP 指纹（忽略服务端昵称）；若对方附带 BundleV2 密钥束，将额外校验双自签名与 PGP 绑定签名。
+                  添加时会在本机重新拉取并核验对方公钥指纹与抗量子签名（不信任中继返回的昵称）。
                 </p>
               </>
             )}
           </div>
         ) : mode === "lookup" ? (
-          <form className="flex flex-col gap-4" onSubmit={(event) => {
-            event.preventDefault();
-            if (!busy && online && lookupFpr.trim()) void lookup();
-          }}>
-            <Field label="对方指纹" hint="40 或 64 位十六进制；对方需已在该服务器注册">
+          <form
+            role="tabpanel"
+            id={`${tabId}-lookup`}
+            aria-labelledby={`${tabId}-lookup-tab`}
+            className="flex flex-col gap-4"
+            onSubmit={(event) => {
+              event.preventDefault();
+              if (!busy && online && lookupFpr.trim()) void lookup();
+            }}
+          >
+            <Field label="对方指纹" hint="40 或 64 位十六进制；对方需已在该私人中继注册">
               <input
                 className={inputCls + " font-mono text-xs"}
                 value={lookupFpr}
@@ -436,18 +485,19 @@ export default function AddContactModal({ onClose, onAdded }: { onClose: () => v
               />
             </Field>
             {!online && (
-              <p className="rounded-lg bg-peach px-3 py-2 text-[13px] text-clay">
+              <p className="rounded-xl bg-peach px-3 py-2 text-[0.8125rem] text-clay">
                 按指纹查找需要先连接私人中继。
-                <button type="button" className="quiet-action underline" onClick={() => setShowServer(true)}>连接中继</button>
+                <button type="button" className="quiet-action underline" onClick={openServer}>连接中继</button>
               </p>
             )}
             {error && <p className="error" role="alert">{error}</p>}
             <button type="submit" className={primaryBtnCls} disabled={busy || !online || !lookupFpr.trim()}>
+              {busy && <Spinner />}
               {busy ? "查找中…" : "查找并添加"}
             </button>
           </form>
         ) : (
-          <>
+          <div className="flex flex-col gap-4" role="tabpanel" id={`${tabId}-paste`} aria-labelledby={`${tabId}-paste-tab`}>
             <div>
               <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2">
                 <label className="field-label mb-0" htmlFor="contact-public-key">对方的公钥或密钥束</label>
@@ -469,7 +519,6 @@ export default function AddContactModal({ onClose, onAdded }: { onClose: () => v
                     const f = e.target.files?.[0];
                     e.target.value = "";
                     if (!f) return;
-                    // P2-05: 选超大文件前同样先递增序号，避免先前慢读覆盖错误提示或手动输入
                     const seq = ++readSeqRef.current;
                     if (f.size > MAX_PUBLIC_KEY_FILE_BYTES) {
                       setError("所选公钥文件超过 5 MiB 上限，请确认选择了正确的文件");
@@ -505,7 +554,7 @@ export default function AddContactModal({ onClose, onAdded }: { onClose: () => v
                 />
                 <button
                   type="button"
-                  className="shrink-0 rounded-lg border border-line px-2.5 text-body hover:bg-linen"
+                  className="shrink-0 rounded-lg border border-line bg-surface px-2.5 text-body hover:bg-fold"
                   title="从剪贴板粘贴"
                   aria-label="从剪贴板粘贴"
                   disabled={busy}
@@ -518,7 +567,7 @@ export default function AddContactModal({ onClose, onAdded }: { onClose: () => v
             </div>
 
             {info && (
-              <div className="flex flex-col gap-4 rounded-lg bg-linen p-4 ring-1 ring-line">
+              <div className="flex flex-col gap-4 rounded-xl bg-linen p-4 ring-1 ring-line">
                 <div className="flex items-center gap-3">
                   <Avatar name={info.name || "?"} size={44} />
                   <div className="min-w-0 flex-1">
@@ -530,19 +579,19 @@ export default function AddContactModal({ onClose, onAdded }: { onClose: () => v
                       onChange={(e) => setName(e.target.value)}
                       placeholder="备注名"
                     />
-                    {info.email && <div className="mt-0.5 text-[12px] text-muted">{info.email}</div>}
+                    {info.email && <div className="mt-0.5 text-[0.75rem] text-muted">{info.email}</div>}
                   </div>
                 </div>
                 <div>
                   <div className="mb-1 flex items-center justify-between">
-                    <span className="text-[12px] font-medium text-body">指纹</span>
+                    <span className="text-[0.75rem] font-medium text-body">指纹</span>
                     <CopyButton text={info.fingerprint} label="复制" />
                   </div>
-                  <div className="font-mono text-[12px] leading-5 text-body">{fingerprintGroups(info.fingerprint)}</div>
+                  <div className="font-mono text-[0.75rem] leading-5 text-body">{fingerprintGroups(info.fingerprint)}</div>
                 </div>
                 {safety && (
                   <div>
-                    <span className="mb-1 block text-[12px] font-medium text-body">
+                    <span className="mb-1 block text-[0.75rem] font-medium text-body">
                       与对方当面比对安全码，确认密钥一致
                     </span>
                     <div className="safety-grid">
@@ -558,17 +607,18 @@ export default function AddContactModal({ onClose, onAdded }: { onClose: () => v
             {error && <p className="error" role="alert">{error}</p>}
 
             <div className="flex justify-end gap-2">
-              <button className="button secondary" disabled={busy} onClick={onClose}>
+              <button type="button" className="button secondary" disabled={busy} onClick={onClose}>
                 取消
               </button>
-              <button className={primaryBtnCls} disabled={!armored.trim() || busy} onClick={() => info ? confirm() : parse()}>
+              <button type="button" className={primaryBtnCls} disabled={!armored.trim() || busy} onClick={() => info ? confirm() : parse()}>
+                {busy && <Spinner />}
                 {info ? (busy ? "添加中…" : "添加联系人") : (busy ? "解析中…" : "解析公钥")}
               </button>
             </div>
-          </>
+          </div>
         )}
       </div>
-      {showServer && <ServerModal onClose={() => setShowServer(false)} />}
+      {showServer && !onOpenServerSettings && <ServerModal onClose={() => setShowServer(false)} />}
     </Modal>
   );
 }

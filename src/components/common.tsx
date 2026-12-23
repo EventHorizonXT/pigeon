@@ -1,9 +1,10 @@
-// 通用小组件：图标、头像、复制按钮、弹窗、吐司
+// 通用小组件：图标、头像、复制按钮、开关、加载器、弹窗、确认框、上下文菜单、吐司
 import React, { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { mountPigeon } from "../icons/pigeon";
 import type { RoomTransport } from "../lib/types";
 import { copyText } from "../lib/platform";
-import { useStore } from "../lib/store";
+import { useStore, type Toast } from "../lib/store";
 import { BACK_PRIORITY, useBackHandler, type BackPriority } from "../lib/backNavigation";
 
 // ---------- 图标（内联 SVG，线性风格） ----------
@@ -46,6 +47,12 @@ const paths: Record<string, React.ReactNode> = {
       <path d="M2 21c0-4 3-6 7-6s7 2 7 6M19 8v6M16 11h6" />
     </>
   ),
+  user: (
+    <>
+      <circle cx="12" cy="8" r="4" />
+      <path d="M4 21c0-4 3.6-6.5 8-6.5s8 2.5 8 6.5" />
+    </>
+  ),
   lock: (
     <>
       <rect x="5" y="11" width="14" height="9" rx="2" />
@@ -63,6 +70,7 @@ const paths: Record<string, React.ReactNode> = {
   chevronDown: <path d="m6 9 6 6 6-6" />,
   trash: <path d="M4 7h16M9 7V4h6v3m-9 0 1 13h10l1-13M10 11v5M14 11v5" />,
   x: <path d="M6 6l12 12M18 6 6 18" />,
+  plus: <path d="M12 5v14M5 12h14" />,
   key: (
     <>
       <circle cx="8" cy="15" r="4" />
@@ -86,6 +94,12 @@ const paths: Record<string, React.ReactNode> = {
     <>
       <circle cx="12" cy="12" r="9" />
       <path d="M12 8v4M12 16h.01" />
+    </>
+  ),
+  info: (
+    <>
+      <circle cx="12" cy="12" r="9" />
+      <path d="M12 16v-4M12 8h.01" />
     </>
   ),
   star: <path d="m12 3 2.8 5.7 6.2.9-4.5 4.4 1.1 6.2L12 17.3 6.4 20.2l1.1-6.2L3 9.6l6.2-.9z" />,
@@ -117,6 +131,26 @@ const paths: Record<string, React.ReactNode> = {
       <path d="M3 3l18 18" />
     </>
   ),
+  sidebar: (
+    <>
+      <rect x="3" y="4" width="18" height="16" rx="2.5" />
+      <path d="M9 4v16" />
+    </>
+  ),
+  devices: (
+    <>
+      <rect x="3" y="5" width="13" height="10" rx="2" />
+      <path d="M6 19h7" />
+      <rect x="15" y="10" width="6" height="10" rx="1.5" />
+    </>
+  ),
+  sliders: (
+    <>
+      <path d="M4 7h16M4 17h16" />
+      <circle cx="9" cy="7" r="2.2" />
+      <circle cx="15" cy="17" r="2.2" />
+    </>
+  ),
 };
 
 export function Icon({ name, size = 18, className = "" }: { name: keyof typeof paths | string; size?: number; className?: string }) {
@@ -138,6 +172,10 @@ export function Icon({ name, size = 18, className = "" }: { name: keyof typeof p
   );
 }
 
+export function Spinner({ className = "" }: { className?: string }) {
+  return <span className={`spinner ${className}`.trim()} aria-hidden="true" />;
+}
+
 // 装饰图标随指针探头，不占用键盘焦点。
 export function PigeonIcon({ className = "" }: { className?: string }) {
   const host = useRef<HTMLSpanElement>(null);
@@ -146,7 +184,14 @@ export function PigeonIcon({ className = "" }: { className?: string }) {
   return <span className={`pigeon-icon ${className}`} ref={host} aria-hidden="true" />;
 }
 
-const avatarTones = ["#eedacb", "#e7dce6", "#dce6d2", "#e8dfc8", "#dbe4ed", "#f1d8d3"];
+const avatarVars = [
+  "var(--avatar-1)",
+  "var(--avatar-2)",
+  "var(--avatar-3)",
+  "var(--avatar-4)",
+  "var(--avatar-5)",
+  "var(--avatar-6)",
+];
 
 export function Avatar({ name, size = 40, group = false }: { name: string; size?: number; group?: boolean }) {
   let hash = 0;
@@ -155,17 +200,85 @@ export function Avatar({ name, size = 40, group = false }: { name: string; size?
     <span
       className="avatar"
       aria-hidden="true"
-      style={{ width: size, height: size, backgroundColor: avatarTones[hash % avatarTones.length], fontSize: size * 0.43 }}
+      style={{ width: size, height: size, backgroundColor: avatarVars[hash % avatarVars.length], fontSize: size * 0.43 }}
     >
       {group ? <Icon name="users" size={Math.round(size * 0.53)} /> : [...name.trim()][0] ?? "?"}
     </span>
   );
 }
 
+export function useMediaQuery(query: string): boolean {
+  const [matches, setMatches] = useState(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") return false;
+    return window.matchMedia(query).matches;
+  });
+  useEffect(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
+    const mql = window.matchMedia(query);
+    setMatches(mql.matches);
+    const onChange = (e: MediaQueryListEvent) => setMatches(e.matches);
+    mql.addEventListener?.("change", onChange);
+    return () => mql.removeEventListener?.("change", onChange);
+  }, [query]);
+  return matches;
+}
+
+export function Switch({
+  label,
+  description,
+  checked,
+  disabled = false,
+  onChange,
+  className = "",
+}: {
+  label: React.ReactNode;
+  description?: React.ReactNode;
+  checked: boolean;
+  disabled?: boolean;
+  onChange: (checked: boolean) => void;
+  className?: string;
+}) {
+  const id = useId();
+  const descId = `${id}-desc`;
+  return (
+    <div className={`switch-row ${className}`.trim()} data-disabled={disabled}>
+      <div className="min-w-0 flex-1">
+        <label htmlFor={id} className="block cursor-pointer text-[0.875rem] font-medium text-ink">
+          {label}
+        </label>
+        {description && (
+          <p id={descId} className="mt-0.5 text-[0.75rem] leading-5 text-muted">
+            {description}
+          </p>
+        )}
+      </div>
+      <span className="switch-wrap">
+        <input
+          id={id}
+          type="checkbox"
+          className="switch-input"
+          aria-describedby={description ? descId : undefined}
+          checked={checked}
+          disabled={disabled}
+          onChange={(e) => onChange(e.target.checked)}
+        />
+        <span className="switch-track" aria-hidden="true">
+          <span className="switch-thumb" />
+        </span>
+      </span>
+    </div>
+  );
+}
+
 export function BackButton({ always = false }: { always?: boolean }) {
   const { setView } = useStore();
   return (
-    <button className={"icon-button " + (always ? "" : "mobile-back")} aria-label="返回会话列表" onClick={() => setView(null)}>
+    <button
+      type="button"
+      className={"icon-button " + (always ? "" : "mobile-back")}
+      aria-label="返回会话列表"
+      onClick={() => setView(null)}
+    >
       <Icon name="arrowLeft" size={20} />
     </button>
   );
@@ -226,28 +339,68 @@ interface ModalProps {
   title: string;
   onClose: () => void;
   children: React.ReactNode;
+  footer?: React.ReactNode;
   width?: number;
   drawer?: boolean;
   dismissible?: boolean;
+  dirty?: boolean;
+  suspended?: boolean;
   backPriority?: BackPriority;
 }
 
-export function Modal({ title, onClose, children, width = 480, drawer = false, dismissible = true, backPriority }: ModalProps) {
+export function Modal({
+  title,
+  onClose,
+  children,
+  footer,
+  width = 480,
+  drawer = false,
+  dismissible = true,
+  dirty = false,
+  suspended = false,
+  backPriority,
+}: ModalProps) {
   const ref = useRef<HTMLDialogElement>(null);
+  const sheetRef = useRef<HTMLDivElement>(null);
   const backdropPress = useRef(false);
+  const swipeStartY = useRef<number | null>(null);
+  const [dragOffset, setDragOffset] = useState(0);
+  const [confirmDiscard, setConfirmDiscard] = useState(false);
   const titleId = useId();
-  useBackHandler(true, () => {
-    if (dismissible) onClose();
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+
+  function requestClose() {
+    if (!dismissible) return;
+    if (dirty && !confirmDiscard) {
+      setConfirmDiscard(true);
+      return;
+    }
+    onCloseRef.current();
+  }
+
+  useBackHandler(!suspended, () => {
+    if (confirmDiscard) setConfirmDiscard(false);
+    else requestClose();
   }, {
     priority: backPriority ?? (drawer ? BACK_PRIORITY.DRAWER : BACK_PRIORITY.MODAL),
     dismissible,
   });
-  // 只在挂载时打开并定位焦点。输入和连接状态更新都可能重新创建 onClose。
+
+  // 根据 suspended 切换单栈打开/挂起态，保留组件草稿同时确保顶层仅存在一个打开的模态对话框。
   useLayoutEffect(() => {
     const dialog = ref.current;
     if (!dialog) return;
-    const trigger = document.activeElement;
     const hasNativeModal = typeof dialog.showModal === "function";
+    if (suspended) {
+      if (hasNativeModal && typeof dialog.close === "function" && dialog.open) {
+        dialog.close();
+      } else {
+        dialog.removeAttribute("open");
+      }
+      return;
+    }
+    const trigger = document.activeElement;
     if (hasNativeModal) {
       if (!dialog.open) dialog.showModal();
     } else {
@@ -265,41 +418,101 @@ export function Modal({ title, onClose, children, width = 480, drawer = false, d
         dialog.close();
       } else {
         dialog.removeAttribute("open");
-        if (trigger instanceof HTMLElement) trigger.focus({ preventScroll: true });
+        if (trigger instanceof HTMLElement && !suspended) trigger.focus({ preventScroll: true });
       }
     };
-  }, []);
+  }, [suspended]);
+
+  function onHeaderTouchStart(event: React.TouchEvent) {
+    if (drawer || !dismissible || event.touches.length !== 1) return;
+    swipeStartY.current = event.touches[0].clientY;
+  }
+  function onHeaderTouchMove(event: React.TouchEvent) {
+    if (swipeStartY.current === null || event.touches.length !== 1) return;
+    const dy = Math.max(0, event.touches[0].clientY - swipeStartY.current);
+    setDragOffset(dy);
+  }
+  function onHeaderTouchEnd() {
+    if (swipeStartY.current === null) return;
+    const dy = dragOffset;
+    swipeStartY.current = null;
+    setDragOffset(0);
+    if (dy > 92) requestClose();
+  }
 
   return (
     <dialog
       className={drawer ? "overlay drawer" : "overlay"}
       ref={ref}
+      hidden={suspended}
       aria-labelledby={titleId}
       onCancel={(event) => {
         event.preventDefault();
         event.stopPropagation();
-        if (dismissible) onClose();
+        requestClose();
       }}
       onKeyDown={(event) => {
+        const isCmdDot = (event.metaKey || event.ctrlKey) && event.key === ".";
+        if (isCmdDot) {
+          event.preventDefault();
+          event.stopPropagation();
+          requestClose();
+          return;
+        }
         if (event.key !== "Escape" || typeof event.currentTarget.showModal === "function") return;
         event.preventDefault();
         event.stopPropagation();
-        if (dismissible) onClose();
+        requestClose();
       }}
       onPointerDown={(event) => { backdropPress.current = event.target === event.currentTarget; }}
       onClick={(event) => {
-        if (backdropPress.current && dismissible && event.target === event.currentTarget) onClose();
+        if (backdropPress.current && dismissible && event.target === event.currentTarget) requestClose();
         backdropPress.current = false;
       }}
     >
-      <div className="sheet" style={{ maxWidth: width }}>
-        <header className="sheet-heading">
+      <div
+        ref={sheetRef}
+        className="sheet"
+        style={{
+          maxWidth: width,
+          ...(dragOffset > 0 ? { transform: `translateY(${dragOffset}px)`, transition: "none" } : undefined),
+        }}
+      >
+        {!drawer && (
+          <div
+            className="sheet-grabber"
+            aria-hidden="true"
+            onTouchStart={onHeaderTouchStart}
+            onTouchMove={onHeaderTouchMove}
+            onTouchEnd={onHeaderTouchEnd}
+          />
+        )}
+        <header
+          className="sheet-heading"
+          onTouchStart={onHeaderTouchStart}
+          onTouchMove={onHeaderTouchMove}
+          onTouchEnd={onHeaderTouchEnd}
+        >
           <h2 id={titleId}>{title}</h2>
-          <button type="button" className="icon-button" aria-label="关闭" disabled={!dismissible} onClick={onClose}>
+          <button type="button" className="icon-button" aria-label="关闭" disabled={!dismissible} onClick={requestClose}>
             <Icon name="x" />
           </button>
         </header>
+        {confirmDiscard && (
+          <div className="notice mx-5 mt-3 flex flex-wrap items-center justify-between gap-2" role="alert">
+            <span>有未保存的输入，确定放弃并关闭吗？</span>
+            <div className="flex gap-2">
+              <button type="button" className="button secondary min-h-8 px-3 py-1 text-xs" onClick={() => setConfirmDiscard(false)}>
+                继续编辑
+              </button>
+              <button type="button" className="button destructive min-h-8 px-3 py-1 text-xs" onClick={() => onCloseRef.current()}>
+                放弃并关闭
+              </button>
+            </div>
+          </div>
+        )}
         {drawer ? children : <div className="sheet-body">{children}</div>}
+        {!drawer && footer && <footer className="sheet-footer">{footer}</footer>}
       </div>
       <Toasts inDialog />
     </dialog>
@@ -328,38 +541,250 @@ export function ConfirmDialog({ title, description, action, onConfirm, onClose }
     }
   }
   return (
-    <Modal title={title} onClose={onClose} dismissible={!busy} width={408}>
-      <p className="text-sm leading-6 text-body">{description}</p>
+    <Modal title={title} onClose={onClose} dismissible={!busy} width={412}>
+      <p className="text-[0.875rem] leading-6 text-body">{description}</p>
       {error && <p className="error mt-3" role="alert">{error}</p>}
       <div className="button-row mt-5">
-        <button className="button secondary" onClick={onClose} disabled={busy}>取消</button>
-        <button className="button destructive" onClick={confirm} disabled={busy}>{busy ? "处理中…" : action}</button>
+        <button type="button" className="button secondary" onClick={onClose} disabled={busy}>取消</button>
+        <button type="button" className="button destructive" onClick={confirm} disabled={busy}>
+          {busy && <Spinner />}
+          {busy ? "处理中…" : action}
+        </button>
       </div>
     </Modal>
   );
 }
 
+export interface ContextMenuItem {
+  id: string;
+  label: string;
+  icon?: string;
+  destructive?: boolean;
+  disabled?: boolean;
+  separatorBefore?: boolean;
+  onSelect: () => void;
+}
+
+export function ContextMenu({
+  x,
+  y,
+  items,
+  label,
+  onClose,
+}: {
+  x: number;
+  y: number;
+  items: ContextMenuItem[];
+  label: string;
+  onClose: () => void;
+}) {
+  const menuRef = useRef<HTMLDivElement>(null);
+  const [pos, setPos] = useState({ left: x, top: y });
+
+  useLayoutEffect(() => {
+    const el = menuRef.current;
+    if (!el) return;
+    const rect = el.getBoundingClientRect();
+    const vw = window.innerWidth || 1024;
+    const vh = window.innerHeight || 768;
+    setPos({
+      left: Math.max(8, Math.min(x, vw - rect.width - 8)),
+      top: Math.max(8, Math.min(y, vh - rect.height - 8)),
+    });
+    el.querySelector<HTMLButtonElement>("button:not(:disabled)")?.focus();
+  }, [x, y]);
+
+  useEffect(() => {
+    const onPointerDown = (event: PointerEvent) => {
+      if (menuRef.current && !menuRef.current.contains(event.target as Node)) onClose();
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape" || ((event.metaKey || event.ctrlKey) && event.key === ".")) {
+        event.preventDefault();
+        event.stopPropagation();
+        onClose();
+        return;
+      }
+      if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+        event.preventDefault();
+        const buttons = Array.from(menuRef.current?.querySelectorAll<HTMLButtonElement>("button:not(:disabled)") ?? []);
+        if (!buttons.length) return;
+        const idx = buttons.indexOf(document.activeElement as HTMLButtonElement);
+        const next = event.key === "ArrowDown"
+          ? buttons[(idx + 1) % buttons.length]
+          : buttons[(idx - 1 + buttons.length) % buttons.length];
+        next?.focus();
+      }
+    };
+    document.addEventListener("pointerdown", onPointerDown);
+    window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("scroll", onClose, true);
+    window.addEventListener("resize", onClose);
+    return () => {
+      document.removeEventListener("pointerdown", onPointerDown);
+      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("scroll", onClose, true);
+      window.removeEventListener("resize", onClose);
+    };
+  }, [onClose]);
+
+  const menu = (
+    <div
+      ref={menuRef}
+      className="context-menu"
+      role="menu"
+      aria-label={label}
+      style={{ left: pos.left, top: pos.top }}
+    >
+      {items.map((item) => (
+        <React.Fragment key={item.id}>
+          {item.separatorBefore && <div className="context-menu-sep" role="separator" />}
+          <button
+            type="button"
+            role="menuitem"
+            className="context-menu-item"
+            data-destructive={item.destructive ? "true" : undefined}
+            disabled={item.disabled}
+            onClick={() => {
+              onClose();
+              item.onSelect();
+            }}
+          >
+            {item.icon && <Icon name={item.icon} size={15} />}
+            <span>{item.label}</span>
+          </button>
+        </React.Fragment>
+      ))}
+    </div>
+  );
+
+  return typeof document !== "undefined" ? createPortal(menu, document.body) : menu;
+}
+
 export function Toasts({ inDialog = false }: { inDialog?: boolean }) {
-  const { toasts } = useStore();
+  const store = useStore();
+  const toasts = store?.toasts ?? [];
+  const unlocked = store?.unlocked;
   const initialId = useRef(inDialog ? toasts[toasts.length - 1]?.id ?? 0 : 0);
-  const latest = toasts[toasts.length - 1];
+  const [dismissedIds, setDismissedIds] = useState<Set<number>>(() => new Set());
+  const [retainedErrors, setRetainedErrors] = useState<Toast[]>([]);
+  const pausedErrorRef = useRef<Set<number>>(new Set());
+  const errorTimersRef = useRef<Map<number, number>>(new Map());
+  const prevUnlockedRef = useRef(unlocked);
+
+  // 锁定时（unlocked 从 true -> false）立刻清零所有残留报错 Toast，避免锁屏泄露任何前态文案
+  useEffect(() => {
+    if (prevUnlockedRef.current === true && unlocked === false) {
+      for (const t of errorTimersRef.current.values()) window.clearTimeout(t);
+      errorTimersRef.current.clear();
+      setRetainedErrors([]);
+      setDismissedIds(new Set());
+    }
+    prevUnlockedRef.current = unlocked;
+  }, [unlocked]);
+
+  useEffect(() => {
+    const newErrors = toasts.filter((t) => t.kind === "error" && t.id > initialId.current);
+    if (!newErrors.length) return;
+    setRetainedErrors((prev) => {
+      const existing = new Set(prev.map((x) => x.id));
+      const merged = [...prev];
+      for (const err of newErrors) {
+        if (!existing.has(err.id)) merged.push(err);
+      }
+      return merged.slice(-4);
+    });
+    for (const err of newErrors) {
+      if (errorTimersRef.current.has(err.id)) continue;
+      const timer = window.setTimeout(() => {
+        errorTimersRef.current.delete(err.id);
+        if (!pausedErrorRef.current.has(err.id)) {
+          setRetainedErrors((prev) => prev.filter((x) => x.id !== err.id));
+        }
+      }, 6000);
+      errorTimersRef.current.set(err.id, timer);
+    }
+  }, [toasts]);
+
+  useEffect(() => {
+    return () => {
+      for (const t of errorTimersRef.current.values()) window.clearTimeout(t);
+      errorTimersRef.current.clear();
+    };
+  }, []);
+
+  const combined = new Map<number, Toast>();
+  for (const t of retainedErrors) {
+    if (t.id > initialId.current && !dismissedIds.has(t.id)) combined.set(t.id, t);
+  }
+  for (const t of toasts) {
+    if (t.id > initialId.current && !dismissedIds.has(t.id)) combined.set(t.id, t);
+  }
+  const visible = [...combined.values()].sort((a, b) => a.id - b.id).slice(-2);
+
+  function dismissToast(id: number) {
+    const timer = errorTimersRef.current.get(id);
+    if (timer) {
+      window.clearTimeout(timer);
+      errorTimersRef.current.delete(id);
+    }
+    pausedErrorRef.current.delete(id);
+    setRetainedErrors((prev) => prev.filter((x) => x.id !== id));
+    setDismissedIds((prev) => new Set(prev).add(id));
+  }
+
   return (
     <div className="toasts" role="status" aria-live="polite">
-      {latest && latest.id > initialId.current && (
-        <div key={latest.id} data-kind={latest.kind}>
-          <Icon name={latest.kind === "error" ? "alert" : latest.kind === "success" ? "check" : "mail"} size={16} />
-          {latest.text}
+      {visible.map((item) => (
+        <div
+          key={item.id}
+          className="toast-item"
+          data-kind={item.kind}
+          onMouseEnter={() => {
+            if (item.kind === "error") pausedErrorRef.current.add(item.id);
+          }}
+          onMouseLeave={() => {
+            if (item.kind === "error") {
+              pausedErrorRef.current.delete(item.id);
+              if (!errorTimersRef.current.has(item.id)) {
+                const t = window.setTimeout(() => {
+                  errorTimersRef.current.delete(item.id);
+                  setRetainedErrors((prev) => prev.filter((x) => x.id !== item.id));
+                }, 2200);
+                errorTimersRef.current.set(item.id, t);
+              }
+            }
+          }}
+        >
+          <Icon name={item.kind === "error" ? "alert" : item.kind === "success" ? "check" : "mail"} size={16} />
+          <span className="min-w-0 flex-1">{item.text}</span>
+          {item.kind === "error" && (
+            <button
+              type="button"
+              className="toast-close"
+              aria-label="关闭提示"
+              onClick={() => dismissToast(item.id)}
+            >
+              <Icon name="x" size={14} />
+            </button>
+          )}
         </div>
-      )}
+      ))}
     </div>
   );
 }
 
-export function Field({ label, children, hint }: { label: string; children: React.ReactNode; hint?: string }) {
+export function Field({ label, children, hint, error }: {
+  label: string;
+  children: React.ReactNode;
+  hint?: string;
+  error?: string;
+}) {
   return (
     <label className="field">
       <span>{label}</span>
       {children}
+      {error && <span className="error mt-1.5" role="alert">{error}</span>}
       {hint && <span className="hint">{hint}</span>}
     </label>
   );

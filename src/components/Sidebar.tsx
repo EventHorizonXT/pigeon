@@ -1,9 +1,26 @@
-import React, { useRef, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { useStore, type View } from "../lib/store";
-import { Avatar, Icon, PigeonIcon, roomStatusLabel } from "./common";
+import { Avatar, ContextMenu, Icon, PigeonIcon, roomStatusLabel, type ContextMenuItem } from "./common";
 import { shortTime, type RoomEndpoint } from "../lib/types";
 import { isImageMime, parseAttachmentMessage } from "../lib/fileTransfer";
+import { buildRoomInvite } from "../lib/roomInvite";
+import { copyText } from "../lib/platform";
 import { BACK_PRIORITY, useBackHandler } from "../lib/backNavigation";
+
+const SIDEBAR_WIDTH_KEY = "pigeon.sidebarWidth";
+const DEFAULT_SIDEBAR_WIDTH = 304;
+const MIN_SIDEBAR_WIDTH = 260;
+const MAX_SIDEBAR_WIDTH = 380;
+
+function loadSidebarWidth(): number {
+  try {
+    const raw = Number(localStorage.getItem(SIDEBAR_WIDTH_KEY));
+    if (Number.isFinite(raw) && raw >= MIN_SIDEBAR_WIDTH && raw <= MAX_SIDEBAR_WIDTH) return raw;
+  } catch {
+    // 忽略无 localStorage 环境
+  }
+  return DEFAULT_SIDEBAR_WIDTH;
+}
 
 function formatPreviewBody(body: string): string {
   const att = parseAttachmentMessage(body);
@@ -17,9 +34,15 @@ interface SidebarProps {
   onCreateRoom: () => void;
   onServerSettings: () => void;
   onJoin: () => void;
+  searchInputRef?: React.RefObject<HTMLInputElement>;
+  collapsed?: boolean;
+  onToggleCollapse?: () => void;
+  unreadCounts?: Record<string, number>;
+  onMarkRead?: (convKey: string) => void;
 }
 
 interface Conversation {
+  convKey: string;
   title: string;
   target: Extract<View, { type: "chat" | "group" | "room" }>;
   active: boolean;
@@ -29,16 +52,36 @@ interface Conversation {
   verified?: boolean;
   online?: boolean;
   relay?: boolean;
+  unread: number;
 }
 
-export default function Sidebar({ onAddContact, onCreateRoom, onServerSettings, onJoin }: SidebarProps) {
+export default function Sidebar({
+  onAddContact,
+  onCreateRoom,
+  onServerSettings,
+  onJoin,
+  searchInputRef,
+  collapsed = false,
+  onToggleCollapse,
+  unreadCounts = {},
+  onMarkRead,
+}: SidebarProps) {
   const {
     updates, unlocked, demoMode, identity, contacts, groups, messages, view, setView, lock, partials, relayStatus, relayServerName,
-    roomEndpoints, roomRuntimes, endpointForContact, endpointsForContact, endpointForGroup, onlineFprs,
+    roomEndpoints, roomRuntimes, endpointForContact, endpointsForContact, endpointForGroup, onlineFprs, reconnectRoomEndpoint, toast,
   } = useStore();
   const [query, setQuery] = useState("");
-  const searchRef = useRef<HTMLInputElement>(null);
+  const [width, setWidth] = useState(loadSidebarWidth);
+  const [resizing, setResizing] = useState(false);
+  const [ctxMenu, setCtxMenu] = useState<{ x: number; y: number; conv: Conversation } | null>(null);
+  const internalSearchRef = useRef<HTMLInputElement>(null);
+  const searchRef = searchInputRef ?? internalSearchRef;
+  const listRef = useRef<HTMLElement>(null);
+  const longPressTimer = useRef<number>();
   useBackHandler(query.length > 0, () => setQuery(""), { priority: BACK_PRIORITY.SEARCH });
+
+  useEffect(() => () => window.clearTimeout(longPressTimer.current), []);
+
   const search = query.trim().toLowerCase();
   const unknownCount = (messages.unknown ?? []).length;
   const showUnknown = unknownCount > 0 && "未识别的密文".includes(search);
@@ -55,6 +98,7 @@ export default function Sidebar({ onAddContact, onCreateRoom, onServerSettings, 
     if (!isWaitingDm && !isPendingGroup) continue;
     const status = roomRuntimes[endpoint.id]?.status ?? "disconnected";
     conversations.push({
+      convKey: `room:${endpoint.id}`,
       title: endpoint.name,
       target: { type: "room", endpointId: endpoint.id },
       active: view?.type === "room" && view.endpointId === endpoint.id,
@@ -67,13 +111,16 @@ export default function Sidebar({ onAddContact, onCreateRoom, onServerSettings, 
             : "等待管理员审批入群"
         : roomRuntimes[endpoint.id]?.lastError ?? (status === "online" ? "等待另一位成员加入" : "双人私聊"),
       endpoint,
+      unread: 0,
     });
   }
   for (const group of groups) {
     const history = messages[group.id] ?? [];
     const last = history[history.length - 1];
     const sender = last?.direction === "out" ? "你" : contacts.find((c) => c.fingerprint === last?.senderFpr)?.name;
+    const convKey = `group:${group.id}`;
     conversations.push({
+      convKey,
       title: group.name,
       target: { type: "group", groupId: group.id },
       active: view?.type === "group" && view.groupId === group.id,
@@ -81,6 +128,7 @@ export default function Sidebar({ onAddContact, onCreateRoom, onServerSettings, 
       preview: last ? (sender ? sender + "：" : "") + formatPreviewBody(last.body) : `${group.members.length} 位成员`,
       endpoint: endpointForGroup(group.id),
       relay: !group.id.startsWith("sr_"),
+      unread: unreadCounts[convKey] ?? 0,
     });
   }
   for (const contact of contacts) {
@@ -94,7 +142,9 @@ export default function Sidebar({ onAddContact, onCreateRoom, onServerSettings, 
     const endpoint = matching ?? endpointForContact(contact.id, activeEndpointId);
     const runtime = endpoint && roomRuntimes[endpoint.id];
     const presence = runtime?.status === "online" ? runtime.onlineFprs : onlineFprs;
+    const convKey = `chat:${contact.id}`;
     conversations.push({
+      convKey,
       title: contact.name,
       target: { type: "chat", contactId: contact.id, endpointId: endpoint?.id },
       active: view?.type === "chat" && view.contactId === contact.id,
@@ -108,128 +158,313 @@ export default function Sidebar({ onAddContact, onCreateRoom, onServerSettings, 
       online: !!contact.fingerprint && presence.includes(contact.fingerprint),
       endpoint,
       relay: relayStatus === "online" && !!contact.fingerprint,
+      unread: unreadCounts[convKey] ?? 0,
     });
   }
   const visible = conversations
     .filter(({ title, endpoint }) => [title, endpoint?.name, endpoint?.url].some((value) => value?.toLowerCase().includes(search)))
     .sort((a, b) => b.createdAt - a.createdAt);
 
-  return (
-    <aside className="sidebar" aria-label="会话列表">
-      <header className="identity-row">
-        <Avatar name={identity?.name ?? ""} size={42} />
-        <div className="min-w-0 flex-1">
-          <h1 className="truncate font-semibold">{identity?.name}</h1>
-          <div className="mt-0.5 flex flex-wrap items-center gap-1 text-xs text-muted">
-            <span className="flex items-center gap-1 whitespace-nowrap"><Icon name="unlock" size={12} />已解锁</span>
-            {demoMode && <span className="ml-1 whitespace-nowrap text-clay">演示模式（离线隔离）</span>}
-          </div>
-        </div>
-        <button className="icon-button" title="锁定私钥" aria-label="锁定私钥" onClick={lock}>
-          <Icon name="lock" />
-        </button>
-        <button className="icon-button relative" title="设置" aria-label="设置" aria-pressed={view?.type === "settings"} onClick={() => setView(view?.type === "settings" ? null : { type: "settings" })}>
-          <Icon name="settings" size={20} />
-          {unlocked && updates?.badge && <span className="update-dot" role="img" aria-label="有新版本" />}
-        </button>
-      </header>
+  function startResize(event: React.PointerEvent<HTMLDivElement>) {
+    event.preventDefault();
+    const startX = event.clientX;
+    const startW = width;
+    setResizing(true);
+    const onMove = (e: PointerEvent) => {
+      const next = Math.min(MAX_SIDEBAR_WIDTH, Math.max(MIN_SIDEBAR_WIDTH, Math.round(startW + (e.clientX - startX))));
+      setWidth(next);
+    };
+    const onUp = (e: PointerEvent) => {
+      const finalW = Math.min(MAX_SIDEBAR_WIDTH, Math.max(MIN_SIDEBAR_WIDTH, Math.round(startW + (e.clientX - startX))));
+      setResizing(false);
+      try {
+        localStorage.setItem(SIDEBAR_WIDTH_KEY, String(finalW));
+      } catch {
+        // 忽略
+      }
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+    };
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+  }
 
-      <div className="search-field">
-        <Icon name="search" size={16} />
-        <input ref={searchRef} type="search" aria-label="搜索会话或房间" placeholder="搜索会话或房间"
-          value={query} onChange={(e) => setQuery(e.target.value)}
-          onKeyDown={(e) => {
-            if (e.nativeEvent.isComposing || e.keyCode === 229) return;
-            if (e.key === "Escape") setQuery("");
-            if (e.key === "Enter" && search) {
-              if (visible.length) setView(visible[0].target);
-              else if (showUnknown) setView({ type: "unknown" });
+  function handleListKeyDown(event: React.KeyboardEvent<HTMLElement>) {
+    if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
+    const buttons = Array.from(listRef.current?.querySelectorAll<HTMLButtonElement>("button.conversation") ?? []);
+    if (!buttons.length) return;
+    const idx = buttons.indexOf(document.activeElement as HTMLButtonElement);
+    if (idx === -1) return;
+    event.preventDefault();
+    const nextIdx = event.key === "ArrowDown"
+      ? (idx + 1) % buttons.length
+      : (idx - 1 + buttons.length) % buttons.length;
+    buttons[nextIdx]?.focus();
+  }
+
+  function buildContextMenuItems(conv: Conversation): ContextMenuItem[] {
+    const items: ContextMenuItem[] = [
+      {
+        id: "open",
+        label: "打开会话",
+        icon: "mail",
+        onSelect: () => setView(conv.target),
+      },
+    ];
+    if (conv.unread > 0 && onMarkRead) {
+      items.push({
+        id: "mark-read",
+        label: "标为已读",
+        icon: "check",
+        onSelect: () => onMarkRead(conv.convKey),
+      });
+    }
+    if (conv.endpoint) {
+      const ep = conv.endpoint;
+      items.push(
+        {
+          id: "copy-invite",
+          label: "复制邀请链接",
+          icon: "link",
+          separatorBefore: true,
+          onSelect: async () => {
+            try {
+              const link = buildRoomInvite({
+                url: ep.url,
+                secret: ep.secret,
+                name: ep.name,
+                peer: ep.mode === "dm" ? identity?.fingerprint : undefined,
+              });
+              await copyText(link);
+              toast?.("已复制房间邀请链接", "success");
+            } catch {
+              toast?.("复制失败，请检查剪贴板权限后重试", "error");
             }
-          }}
-        />
-        {query && (
-          <button className="icon-button" aria-label="清空搜索" onClick={() => { setQuery(""); searchRef.current?.focus(); }}>
-            <Icon name="x" size={16} />
-          </button>
-        )}
-      </div>
-      <h2 className="px-5 pb-1 pt-3 text-sm font-semibold">会话</h2>
-      <nav className="conversation-list">
-        {visible.length === 0 && !showUnknown && (
-          <div className="sidebar-empty" role="status">
-            {search ? "没有找到匹配的会话" : (
-              <>
-                <PigeonIcon />
-                <p>还没有会话</p>
-                <p>在下方部署或连接「私人中继」（推荐 Workers）即可无限私聊建群，也支持独立单房间或离线密文。</p>
-              </>
-            )}
-          </div>
-        )}
-        {visible.map(({ target, title, active, endpoint, preview, createdAt, verified, online, relay }) => {
-          const runtime = endpoint && roomRuntimes[endpoint.id];
-          const transport = runtime?.transport ?? endpoint?.transport;
-          const status = endpoint ? runtime?.status ?? "disconnected" : relay ? relayStatus : "disconnected";
-          const label = transport === "ws" ? "CF 实时" : transport === "http" ? "Vercel 同步" : relay ? "私人中继" : "离线密文";
-          const group = target.type === "group";
-          const myRole =
-            group && runtime
-              ? runtime.myRole ?? runtime.members.find((m) => m.fingerprint === identity?.fingerprint)?.role
-              : undefined;
-          const pendingCount =
-            group && (myRole === "owner" || myRole === "admin") ? (runtime?.pendingJoinCount ?? 0) : 0;
-          const key = group ? target.groupId : target.type === "chat" ? target.contactId : target.endpointId;
-          return (
-            <button
-              key={target.type + key}
-              className="conversation"
-              aria-current={active ? "page" : undefined}
-              onClick={() => setView(target)}
-            >
-              <span className="relative">
-                {target.type === "room" ? <span className="waiting-avatar"><Icon name="mail" size={20} /></span> : <Avatar name={title} group={group} size={42} />}
-                {online && <span className="presence" title="对方在线" />}
-              </span>
-              <span className="min-w-0 flex-1">
-                <span className="flex items-center gap-1.5">
-                  <span className="truncate text-[15px] font-medium">{title}</span>
-                  {verified && <span className="text-safe" title="已验证身份"><Icon name="verified" size={15} /></span>}
-                  <time className="ml-auto shrink-0 text-xs text-muted">{shortTime(createdAt)}</time>
-                </span>
-                <span className="my-0.5 block truncate text-[13px] text-body">{preview}</span>
-                <span className="channel" data-transport={transport} title={endpoint?.name}>
-                  <span className="dot" data-status={status} />{label}
-                  {endpoint && status !== "online" && <span> · {roomStatusLabel[status]}</span>}
-                  {pendingCount > 0 && <span className="pending-badge">{pendingCount} 条待审批</span>}
-                </span>
-              </span>
-            </button>
-          );
-        })}
-        {showUnknown && (
-          <button className="conversation" aria-current={view?.type === "unknown" ? "page" : undefined} onClick={() => setView({ type: "unknown" })}>
-            <Icon name="inbox" className="text-clay" size={20} />
-            <span>未识别的密文（{unknownCount}）</span>
-          </button>
-        )}
-      </nav>
+          },
+        },
+        {
+          id: "reconnect",
+          label: "重连节点",
+          icon: "refresh",
+          onSelect: () => reconnectRoomEndpoint?.(ep.id),
+        },
+      );
+    }
+    return items;
+  }
 
-      <footer className="sidebar-footer">
-        {partials.length > 0 && <p className="pb-2 text-center text-xs text-clay">{partials.length} 条消息在等待剩余密文块</p>}
-        <div className="sidebar-actions">
-          <button onClick={onJoin}><Icon name="link" size={19} />加入房间</button>
-          <button onClick={onCreateRoom} title="在私人中继无限建群，或部署进阶独立单房间" aria-haspopup="dialog">
-            <Icon name="edit" size={19} />新建房间
+  if (collapsed) return null;
+
+  return (
+    <div className="sidebar-shell">
+      <aside className="sidebar" aria-label="会话列表" style={{ width }}>
+        <header className="identity-row">
+          <Avatar name={identity?.name ?? ""} size={40} />
+          <div className="min-w-0 flex-1">
+            <h1 className="truncate text-[0.9375rem] font-semibold">{identity?.name}</h1>
+            <div className="mt-0.5 flex flex-wrap items-center gap-1 text-xs text-muted">
+              <span className="flex items-center gap-1 whitespace-nowrap"><Icon name="unlock" size={12} />已解锁</span>
+              {demoMode && <span className="ml-1 whitespace-nowrap text-clay">演示模式（离线隔离）</span>}
+            </div>
+          </div>
+          {onToggleCollapse && (
+            <button
+              type="button"
+              className="icon-button sidebar-collapse-btn"
+              title="隐藏边栏 (⌃⌘S)"
+              aria-label="隐藏边栏"
+              onClick={onToggleCollapse}
+            >
+              <Icon name="sidebar" size={18} />
+            </button>
+          )}
+          <button type="button" className="icon-button" title="锁定私钥 (⇧⌘L)" aria-label="锁定私钥" onClick={lock}>
+            <Icon name="lock" size={18} />
           </button>
-          <button onClick={onAddContact}><Icon name="userPlus" size={19} />添加联系人</button>
+          <button
+            type="button"
+            className="icon-button relative"
+            title="设置 (⌘,)"
+            aria-label="设置"
+            aria-pressed={view?.type === "settings"}
+            onClick={() => setView(view?.type === "settings" ? null : { type: "settings" })}
+          >
+            <Icon name="settings" size={19} />
+            {unlocked && updates?.badge && <span className="update-dot" role="img" aria-label="有新版本" />}
+          </button>
+        </header>
+
+        {/* 桌面端位于边栏顶部，移动端通过 CSS order 移至底部拇指区 */}
+        <div className="sidebar-actions-bar">
+          <div className="sidebar-actions">
+            <button type="button" onClick={onJoin}><Icon name="link" size={17} />加入房间</button>
+            <button type="button" onClick={onCreateRoom} title="在私人中继无限建群，或部署进阶独立单房间 (⌘N)" aria-haspopup="dialog">
+              <Icon name="edit" size={17} />新建房间
+            </button>
+            <button type="button" onClick={onAddContact}><Icon name="userPlus" size={17} />添加联系人</button>
+          </div>
         </div>
-        <button className="relay-action" onClick={onServerSettings} title="私人中继设置（推荐 Cloudflare Workers）">
-          <Icon name="globe" size={16} />私人中继
-          <span className="dot ml-auto" data-status={relayStatus} />
-          <span className="min-w-0 truncate">{relayStatus === "online" && relayServerName ? relayServerName : roomStatusLabel[relayStatus]}</span>
-          <Icon name="chevronDown" className="-rotate-90" size={14} />
-        </button>
-      </footer>
-    </aside>
+
+        <div className="search-field">
+          <Icon name="search" size={15} />
+          <input
+            ref={searchRef}
+            type="search"
+            aria-label="搜索会话或房间"
+            placeholder="搜索会话或房间"
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+              if (e.key === "Escape") setQuery("");
+              if (e.key === "ArrowDown") {
+                const firstBtn = listRef.current?.querySelector<HTMLButtonElement>("button.conversation");
+                if (firstBtn) {
+                  e.preventDefault();
+                  firstBtn.focus();
+                }
+              }
+              if (e.key === "Enter" && search) {
+                if (visible.length) setView(visible[0].target);
+                else if (showUnknown) setView({ type: "unknown" });
+              }
+            }}
+          />
+          {query && (
+            <button type="button" className="icon-button" aria-label="清空搜索" onClick={() => { setQuery(""); searchRef.current?.focus(); }}>
+              <Icon name="x" size={15} />
+            </button>
+          )}
+        </div>
+
+        <h2 className="px-4 pb-1 pt-3 text-xs font-semibold tracking-wide text-muted">会话</h2>
+        <nav className="conversation-list" ref={listRef} onKeyDown={handleListKeyDown}>
+          {visible.length === 0 && !showUnknown && (
+            <div className="sidebar-empty" role="status">
+              {search ? "没有找到匹配的会话" : (
+                <>
+                  <PigeonIcon />
+                  <p>还没有会话</p>
+                  <p>连接「私人中继」（推荐 Workers）即可无限私聊建群，也支持独立单房间或离线密文。</p>
+                </>
+              )}
+            </div>
+          )}
+          {visible.map((conv) => {
+            const { convKey, target, title, active, endpoint, preview, createdAt, verified, online, relay, unread } = conv;
+            const runtime = endpoint && roomRuntimes[endpoint.id];
+            const transport = runtime?.transport ?? endpoint?.transport;
+            const status = endpoint ? runtime?.status ?? "disconnected" : relay ? relayStatus : "disconnected";
+            const label = transport === "ws" ? "CF 实时" : transport === "http" ? "Vercel 同步" : relay ? "私人中继" : "离线密文";
+            const group = target.type === "group";
+            const myRole =
+              group && runtime
+                ? runtime.myRole ?? runtime.members.find((m) => m.fingerprint === identity?.fingerprint)?.role
+                : undefined;
+            const pendingCount =
+              group && (myRole === "owner" || myRole === "admin") ? (runtime?.pendingJoinCount ?? 0) : 0;
+            // 视觉降噪：常规在线的默认私人中继会话使用极轻状态文案，仅独立节点/离线/异常/待审批使用彩色徽章
+            const isCalmRelay = !endpoint && relay && status === "online" && pendingCount === 0;
+            return (
+              <button
+                type="button"
+                key={convKey}
+                className="conversation"
+                aria-current={active ? "page" : undefined}
+                onClick={() => setView(target)}
+                onContextMenu={(event) => {
+                  event.preventDefault();
+                  setCtxMenu({ x: event.clientX, y: event.clientY, conv });
+                }}
+                onTouchStart={(event) => {
+                  if (event.touches.length !== 1) return;
+                  const t = event.touches[0];
+                  window.clearTimeout(longPressTimer.current);
+                  longPressTimer.current = window.setTimeout(() => {
+                    setCtxMenu({ x: t.clientX, y: t.clientY, conv });
+                  }, 520);
+                }}
+                onTouchMove={() => window.clearTimeout(longPressTimer.current)}
+                onTouchEnd={() => window.clearTimeout(longPressTimer.current)}
+                onTouchCancel={() => window.clearTimeout(longPressTimer.current)}
+              >
+                <span className="relative">
+                  {target.type === "room" ? <span className="waiting-avatar"><Icon name="mail" size={19} /></span> : <Avatar name={title} group={group} size={40} />}
+                  {online && <span className="presence" title="对方在线" />}
+                </span>
+                <span className="min-w-0 flex-1">
+                  <span className="flex items-center gap-1.5">
+                    <span className={`truncate text-[0.9375rem] ${unread > 0 ? "font-semibold text-ink" : "font-medium text-ink"}`}>{title}</span>
+                    {verified && <span className="text-safe" title="已验证身份"><Icon name="verified" size={14} /></span>}
+                    <time className="ml-auto shrink-0 text-xs text-muted">{shortTime(createdAt)}</time>
+                  </span>
+                  <span className="my-0.5 flex items-center gap-2">
+                    <span className={`min-w-0 flex-1 truncate text-[0.8125rem] ${unread > 0 ? "font-medium text-ink" : "text-body"}`}>{preview}</span>
+                    {unread > 0 && (
+                      <span className="unread-badge" aria-label={`${unread} 条未读消息`}>
+                        {unread > 99 ? "99+" : unread}
+                      </span>
+                    )}
+                  </span>
+                  {isCalmRelay ? (
+                    <span className="channel-quiet">
+                      <span className="dot" data-status="online" />
+                      <span>{label}</span>
+                    </span>
+                  ) : (
+                    <span className="channel" data-transport={transport} title={endpoint?.name}>
+                      <span className="dot" data-status={status} />{label}
+                      {endpoint && status !== "online" && <span> · {roomStatusLabel[status]}</span>}
+                      {pendingCount > 0 && <span className="pending-badge">{pendingCount} 条待审批</span>}
+                    </span>
+                  )}
+                </span>
+              </button>
+            );
+          })}
+          {showUnknown && (
+            <button type="button" className="conversation" aria-current={view?.type === "unknown" ? "page" : undefined} onClick={() => setView({ type: "unknown" })}>
+              <Icon name="inbox" className="text-clay" size={20} />
+              <span>未识别的密文（{unknownCount}）</span>
+            </button>
+          )}
+        </nav>
+
+        <footer className="sidebar-footer">
+          {partials.length > 0 && <p className="pb-2 text-center text-xs text-clay tabular-nums">{partials.length} 条消息在等待剩余密文块</p>}
+          <button type="button" className="relay-action" onClick={onServerSettings} title="私人中继设置（推荐 Cloudflare Workers）">
+            <Icon name="globe" size={15} />私人中继
+            <span className="dot ml-auto" data-status={relayStatus} />
+            <span className="min-w-0 truncate">{relayStatus === "online" && relayServerName ? relayServerName : roomStatusLabel[relayStatus]}</span>
+            <Icon name="chevronDown" className="-rotate-90" size={14} />
+          </button>
+        </footer>
+      </aside>
+      <div
+        className="sidebar-resizer"
+        role="separator"
+        aria-orientation="vertical"
+        aria-label="拖动调整边栏宽度"
+        data-dragging={resizing ? "true" : undefined}
+        onPointerDown={startResize}
+        onDoubleClick={() => {
+          setWidth(DEFAULT_SIDEBAR_WIDTH);
+          try {
+            localStorage.removeItem(SIDEBAR_WIDTH_KEY);
+          } catch {
+            // 忽略
+          }
+        }}
+      />
+      {ctxMenu && (
+        <ContextMenu
+          x={ctxMenu.x}
+          y={ctxMenu.y}
+          items={buildContextMenuItems(ctxMenu.conv)}
+          label="会话操作"
+          onClose={() => setCtxMenu(null)}
+        />
+      )}
+    </div>
   );
 }

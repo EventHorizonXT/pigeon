@@ -5,9 +5,6 @@ import { normalizeFpr } from "../lib/bundle";
 import { normalizeRelayUrl, type RelayDirectoryMember } from "../lib/relay";
 import type { RoomMode } from "../lib/types";
 import {
-  PIGEON_GITHUB_OWNER,
-  PIGEON_GITHUB_REPO,
-  PIGEON_GITHUB_REPO_NAME,
   buildCloudflareCommands,
   buildCloudflareDeployUrl,
   buildRoomEnvPairs,
@@ -18,12 +15,14 @@ import {
   type DeployConfigInput,
   type ParsedRoomInvite,
 } from "../lib/roomInvite";
-import { Avatar, CopyButton, Field, Icon, Modal } from "./common";
+import { Avatar, CopyButton, Field, Icon, Modal, Spinner } from "./common";
 import ServerModal from "./ServerModal";
 
 interface CreateRoomProps {
   onClose: () => void;
   onJoin: (invite: ParsedRoomInvite) => void;
+  onOpenServerSettings?: () => void;
+  suspended?: boolean;
 }
 
 function cloudflareScript(config: DeployConfigInput, name: string) {
@@ -50,7 +49,7 @@ function canonicalScope(raw: string): string {
   }
 }
 
-export default function CreateRoomModal({ onClose, onJoin }: CreateRoomProps) {
+export default function CreateRoomModal({ onClose, onJoin, onOpenServerSettings, suspended = false }: CreateRoomProps) {
   const {
     contacts,
     identity,
@@ -324,7 +323,7 @@ export default function CreateRoomModal({ onClose, onJoin }: CreateRoomProps) {
   }
 
   return (
-    <Modal title="新建房间" onClose={onClose} dismissible={!busy} width={620}>
+    <Modal title="新建房间" onClose={onClose} dismissible={!busy} suspended={suspended} width={620}>
       <div className="tabs mb-4" role="tablist" aria-label="创建方式" onKeyDown={handleTabKey}>
         <button
           ref={relayTab}
@@ -374,7 +373,13 @@ export default function CreateRoomModal({ onClose, onJoin }: CreateRoomProps) {
                 {relayStatus === "connecting" ? "正在连接私人中继。" : "先部署或连上 1 个 Cloudflare Workers 私人中继，即可承载私聊与多个群聊（应用层不限群数，受平台配额约束）。"}
               </p>
               <div className="mt-2 flex flex-wrap items-center gap-2">
-                <button type="button" className="button primary" aria-haspopup="dialog" disabled={busy} onClick={() => setShowServer(true)}>
+                <button
+                  type="button"
+                  className="button secondary"
+                  aria-haspopup="dialog"
+                  disabled={busy}
+                  onClick={() => (onOpenServerSettings ? onOpenServerSettings() : setShowServer(true))}
+                >
                   <Icon name="cloud" size={16} />部署 / 连接私人中继（推荐）
                 </button>
                 <button type="button" className="quiet-action text-clay" disabled={busy} onClick={() => selectTab("deploy")}>
@@ -416,7 +421,7 @@ export default function CreateRoomModal({ onClose, onJoin }: CreateRoomProps) {
                     <span
                       className={
                         "flex h-4 w-4 items-center justify-center rounded border " +
-                        (selected.has(c.id) ? "border-clay bg-clay text-white" : "border-line")
+                        (selected.has(c.id) ? "border-clay bg-clay text-[var(--color-on-clay)]" : "border-line")
                       }
                     >
                       {selected.has(c.id) && <Icon name="check" size={10} />}
@@ -479,7 +484,7 @@ export default function CreateRoomModal({ onClose, onJoin }: CreateRoomProps) {
                             <span className="max-w-[140px] truncate">{label}</span>
                             <button
                               type="button"
-                              className="inline-flex h-4 w-4 items-center justify-center rounded-full hover:bg-clay/15"
+                              className="tag-remove-btn"
                               aria-label={`移除已选成员 ${label}`}
                               disabled={busy}
                               onClick={() => removeSelectedDirFpr(fpr)}
@@ -506,7 +511,7 @@ export default function CreateRoomModal({ onClose, onJoin }: CreateRoomProps) {
                     <div
                       role="group"
                       aria-label="同中继可发现成员列表"
-                      className="max-h-40 overflow-y-auto rounded-lg bg-white ring-1 ring-line"
+                      className="max-h-40 overflow-y-auto rounded-lg bg-surface ring-1 ring-line"
                     >
                       {discoverableNonContacts.map((m) => {
                         const norm = normalizeFpr(m.fingerprint);
@@ -523,24 +528,24 @@ export default function CreateRoomModal({ onClose, onJoin }: CreateRoomProps) {
                             <Avatar name={m.displayName || "?"} size={28} />
                             <div className="min-w-0 flex-1">
                               <div className="flex items-center gap-1.5">
-                                <span className="truncate text-[13px] text-ink">{m.displayName}</span>
+                                <span className="truncate text-[0.8125rem] text-ink">{m.displayName}</span>
                                 <span
                                   className="dot"
                                   data-status={m.online ? "online" : "disconnected"}
                                   aria-hidden="true"
                                 />
                                 {m.hasBundle && (
-                                  <span className="rounded bg-sage px-1 py-0.5 text-[10px] text-safe">含密钥束</span>
+                                  <span className="rounded bg-sage px-1.5 py-0.5 text-[0.75rem] text-safe">抗量子</span>
                                 )}
                               </div>
-                              <div className="truncate font-mono text-[11px] text-muted">
+                              <div className="truncate font-mono text-[0.75rem] text-muted">
                                 {norm.slice(0, 8)}…{norm.slice(-8)}
                               </div>
                             </div>
                             <span
                               className={
                                 "flex h-4 w-4 shrink-0 items-center justify-center rounded border " +
-                                (checked ? "border-clay bg-clay text-white" : "border-line")
+                                (checked ? "border-clay bg-clay text-[var(--color-on-clay)]" : "border-line")
                               }
                             >
                               {checked && <Icon name="check" size={10} />}
@@ -550,8 +555,8 @@ export default function CreateRoomModal({ onClose, onJoin }: CreateRoomProps) {
                       })}
                     </div>
                   )}
-                  <p className="hint text-[11px]">
-                    建群前会自动在本机拉取公钥材料并派生核验 OpenPGP 指纹（忽略服务端昵称）；若附带 BundleV2 密钥束，将额外校验双自签名与 PGP 绑定。
+                  <p className="hint text-[0.75rem]">
+                    建群前会在本机重新拉取并核验每位成员的公钥指纹与抗量子签名（不信任中继返回的昵称）。
                   </p>
                 </div>
               )}
@@ -559,6 +564,7 @@ export default function CreateRoomModal({ onClose, onJoin }: CreateRoomProps) {
           )}
           {error && <p className="error" role="alert">{error}</p>}
           <button type="submit" className="button primary" disabled={!canCreate}>
+            {busy && <Spinner />}
             {busy ? "创建中…" : "创建群组"}
           </button>
         </form>
@@ -567,7 +573,7 @@ export default function CreateRoomModal({ onClose, onJoin }: CreateRoomProps) {
       <div role="tabpanel" id={`${id}-deploy`} aria-labelledby={`${id}-deploy-tab`} hidden={tab !== "deploy"}>
         <IndependentRoom active={tab === "deploy"} onJoin={onJoin} />
       </div>
-      {showServer && <ServerModal onClose={() => setShowServer(false)} />}
+      {showServer && !onOpenServerSettings && <ServerModal onClose={() => setShowServer(false)} />}
     </Modal>
   );
 }
@@ -623,37 +629,11 @@ function IndependentRoom({ active, onJoin }: { active: boolean; onJoin: CreateRo
       <p className="hint text-balance">
         进阶选项：1 个 Cloudflare / Vercel 部署 = 1 个物理隔离房间（支持群聊管理员审批、用完即删）。常规多群聊与私聊推荐使用「私人中继」。
       </p>
-      {/* 第 1 步：打开仓库并点亮 Star */}
-      <section className="deploy-step">
-        <div className="deploy-step-head">
-          <span className="deploy-step-num" aria-hidden="true">1</span>
-          <h3>查看密鸽 GitHub 仓库（可选）</h3>
-        </div>
-        <p className="text-[13px] leading-6 text-body">
-          每次部署都会创建一个独立的加密房间。你可以到仓库查看代码，或点击右上角的 <strong>Star</strong> 支持项目。
-        </p>
-        <div className="mt-3 flex flex-wrap items-center gap-2">
-          <button
-            type="button"
-            className="button secondary"
-            onClick={() => launchUrl(PIGEON_GITHUB_REPO, "GitHub 仓库")}
-          >
-            <Icon name="star" size={16} />
-            打开 GitHub 仓库
-            <Icon name="externalLink" size={14} />
-          </button>
-          <CopyButton
-            text={PIGEON_GITHUB_REPO}
-            label={`${PIGEON_GITHUB_OWNER}/${PIGEON_GITHUB_REPO_NAME}`}
-            title="复制 GitHub 仓库地址"
-          />
-        </div>
-      </section>
 
-      {/* 第 2 步：配置房间参数与高熵口令 */}
+      {/* 第 1 步：配置房间参数与高熵口令 */}
       <section className="deploy-step flex flex-col gap-3.5">
         <div className="deploy-step-head mb-0">
-          <span className="deploy-step-num" aria-hidden="true">2</span>
+          <span className="deploy-step-num" aria-hidden="true">1</span>
           <h3>准备房间参数与加入口令</h3>
         </div>
         <div className="switcher" role="group" aria-label="房间类型">
@@ -688,17 +668,17 @@ function IndependentRoom({ active, onJoin }: { active: boolean; onJoin: CreateRo
         </div>
         {mode === "group" && (
           <div className="flex flex-col gap-2">
-            <label className="flex cursor-pointer items-center gap-2 text-[13px]">
+            <label className="flex cursor-pointer items-center gap-2 text-[0.8125rem]">
               <input type="checkbox" checked={joinApproval} onChange={(event) => setJoinApproval(event.target.checked)} />
               开启群聊管理员审批入群（推荐）
             </label>
-            <label className="flex cursor-pointer items-center gap-2 text-[13px]">
+            <label className="flex cursor-pointer items-center gap-2 text-[0.8125rem]">
               <input type="checkbox" checked={pinOwner} onChange={(event) => setPinOwner(event.target.checked)} />
               将我的指纹设为固定群主（留空则首位加入者自动成为群主）
             </label>
           </div>
         )}
-        <label className="flex cursor-pointer items-center gap-2 text-[13px]">
+        <label className="flex cursor-pointer items-center gap-2 text-[0.8125rem]">
           <input type="checkbox" checked={restricted} onChange={(event) => setRestricted(event.target.checked)} />
           将本机 PGP 指纹加入白名单（ALLOWED_FPRS）
         </label>
@@ -714,10 +694,10 @@ function IndependentRoom({ active, onJoin }: { active: boolean; onJoin: CreateRo
         )}
       </section>
 
-      {/* 第 3 步：一键部署到 Cloudflare Workers 或 Vercel */}
+      {/* 第 2 步：一键部署到 Cloudflare Workers 或 Vercel */}
       <section className="deploy-step flex flex-col gap-3">
         <div className="deploy-step-head mb-0">
-          <span className="deploy-step-num" aria-hidden="true">3</span>
+          <span className="deploy-step-num" aria-hidden="true">2</span>
           <h3>选择平台，一键部署房间</h3>
         </div>
         <div className="tabs" role="group" aria-label="部署平台">
@@ -732,21 +712,21 @@ function IndependentRoom({ active, onJoin }: { active: boolean; onJoin: CreateRo
           <p className="error" role="alert">请检查白名单，每条指纹应含 40 或 64 位十六进制字符。</p>
         ) : (
           <>
-            <p className="text-[13px] leading-6 text-body">
+            <p className="text-[0.8125rem] leading-6 text-body">
               {cloudflare ? (
                 <>
-                  点击下方按钮跳到 Cloudflare 官方部署页，自动克隆独立的 <code>pigeon-room/cloudflare</code> 仓库并创建 Worker（内置 SQLite Durable Object 与 WebSocket 实时推送，零外置数据库）。部署完成后在 Worker 的 <strong>Settings → Variables and Secrets</strong> 填入下方环境变量并将 <code>ROOM_SECRET</code> 设为加密 Secret。
+                  前往 Cloudflare 官方部署页自动克隆 <code>pigeon-room/cloudflare</code> 创建 Worker（内置 SQLite Durable Object 与 WebSocket 实时推送）。部署后在 <strong>Settings → Variables and Secrets</strong> 填入下方变量并将 <code>ROOM_SECRET</code> 设为加密 Secret。
                 </>
               ) : (
                 <>
-                  点击下方按钮跳到 Vercel 官方克隆页，按提示填入下方环境变量并绑定一个免费的 <strong>Upstash Redis / Vercel KV</strong>（<code>UPSTASH_REDIS_REST_URL</code> 与 <code>UPSTASH_REDIS_REST_TOKEN</code>，再设一个 <code>REDIS_KEY_PREFIX</code> 隔离房间键空间），部署后即可通过 HTTP 自适应同步收发。
+                  前往 Vercel 官方克隆页，按提示填入下方环境变量并绑定免费的 <strong>Upstash Redis / Vercel KV</strong>（再设 <code>REDIS_KEY_PREFIX</code> 隔离房间键空间），部署后即可通过 HTTP 自适应同步收发。
                 </>
               )}
             </p>
             <div className="flex flex-wrap items-center gap-2">
               <button
                 type="button"
-                className="button primary"
+                className="button secondary"
                 onClick={() => launchUrl(deployUrl, cloudflare ? "Cloudflare 一键部署页" : "Vercel 一键部署页")}
               >
                 <Icon name="cloud" size={16} />
@@ -784,7 +764,7 @@ function IndependentRoom({ active, onJoin }: { active: boolean; onJoin: CreateRo
 
       {!invalidFpr && (
         <button type="button" className="button primary" onClick={() => onJoin({ url: "", name, secret })}>
-          <Icon name="link" size={16} />第 4 步：部署好了，立即加入此房间
+          <Icon name="link" size={16} />第 3 步：部署好了，立即加入此房间
         </button>
       )}
     </div>

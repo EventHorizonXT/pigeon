@@ -1,7 +1,7 @@
 // 首次启动引导：创建身份（强制访问口令 + 可选数据保护）或导入已有私钥/完整备份（支持选文件）
 import React, { useRef, useState } from "react";
 import { useStore } from "../lib/store";
-import { Field, Icon, PigeonIcon, inputCls, primaryBtnCls, secondaryBtnCls } from "./common";
+import { Field, Icon, PigeonIcon, Spinner, inputCls, primaryBtnCls, secondaryBtnCls } from "./common";
 import { DEFAULT_FAILED_WIPE_LIMIT } from "../lib/wipeProtection";
 import * as pgp from "../lib/pgp";
 import type { CurveId } from "../lib/pgp";
@@ -196,15 +196,21 @@ export default function Onboarding() {
                     </Field>
                   </div>
                   <p className="hint -mt-2">每次打开密鸽都需要输入访问口令，解锁前不会加载本机记录与会话。</p>
-                  <Field label="椭圆曲线">
-                    <select className={inputCls} value={curve} onChange={(e) => setCurve(e.target.value as CurveId)}>
-                      <option value="curve25519">Curve25519（推荐）</option>
-                      <option value="p256">NIST P-256（兼容性更好）</option>
-                    </select>
-                  </Field>
+                  {passphrase.length > 0 && passphrase.length < 6 && (
+                    <p className="error -mt-2">请设置至少 6 位字符的访问口令（当前 {passphrase.length} 位）</p>
+                  )}
+                  {passphrase2.length > 0 && passphrase !== passphrase2 && (
+                    <p className="error -mt-2">两次输入的访问口令不一致</p>
+                  )}
                   <details className="deploy-details rounded-xl border border-line bg-linen/60 px-3.5 py-2.5">
-                    <summary>更多数据保护（可选）</summary>
+                    <summary>更多安全与高级选项（可选）</summary>
                     <div className="mt-3 flex flex-col gap-3">
+                      <Field label="椭圆曲线" hint="默认 Curve25519，绝大多数场景无需修改">
+                        <select className={inputCls} value={curve} onChange={(e) => setCurve(e.target.value as CurveId)}>
+                          <option value="curve25519">Curve25519（推荐）</option>
+                          <option value="p256">NIST P-256（兼容性更好）</option>
+                        </select>
+                      </Field>
                       <p className="hint">
                         可额外设置一组备用抹除口令。在锁屏页输入此备用口令时，将立即不可逆地销毁本机私钥、全部消息、联系人与附件文件，且无法恢复。
                       </p>
@@ -339,6 +345,7 @@ export default function Onboarding() {
               )}
               {error && <p role="alert" className="error">{error}</p>}
               <button type="submit" className={primaryBtnCls} disabled={busy}>
+                {busy && <Spinner />}
                 {mode === "create" ? (busy ? "正在生成密钥…" : "创建身份") : (busy ? "正在导入…" : "导入身份")}
               </button>
             </fieldset>

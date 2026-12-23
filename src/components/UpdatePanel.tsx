@@ -3,7 +3,8 @@ import { formatFileSize } from "../lib/fileTransfer";
 import { openExternalUrl } from "../lib/platform";
 import { useStore } from "../lib/store";
 import { APP_VERSION, isSecurityRelease, selectPlatformAssets, type ReleaseAsset } from "../lib/updater";
-import { CopyButton, primaryBtnCls, secondaryBtnCls } from "./common";
+import { CopyButton, Icon, Spinner, Switch, primaryBtnCls, secondaryBtnCls } from "./common";
+import { PIGEON_GITHUB_OWNER, PIGEON_GITHUB_REPO, PIGEON_GITHUB_REPO_NAME } from "../lib/roomInvite";
 
 const labels = {
   android: "Android", macos: "macOS", windows: "Windows", linux: "Linux",
@@ -59,17 +60,37 @@ export default function UpdatePanel() {
             labels[platform.os], platform.arch, platform.browser && platform.os !== "web" && "Web / PWA",
           ].filter(Boolean).join(" · ") : "系统信息暂不可用"}</p>
         </div>
-        <button className={secondaryBtnCls} disabled={loading} onClick={updates.check}>
+        <button type="button" className={secondaryBtnCls} disabled={loading} onClick={updates.check}>
+          {loading && <Spinner />}
           {loading ? "正在检查…" : "检查更新"}
         </button>
       </div>
-      <div>
-        <label className="inline-flex items-center gap-2">
-          <input type="checkbox" checked={settings.autoCheckUpdates} onChange={(e) =>
-            void setSetting("autoCheckUpdates", e.target.checked).catch(onSaveError)} />
-          解锁后自动检查更新
-        </label>
-        <p className="hint">仅解锁后向 GitHub Releases 查询最新版本号，不上传任何身份或聊天数据。</p>
+      <div className="protection-card">
+        <Switch
+          label="解锁后自动检查更新"
+          description="仅解锁后向 GitHub Releases 查询最新版本号，不上传任何身份或聊天数据。"
+          checked={settings.autoCheckUpdates}
+          onChange={(next) => void setSetting("autoCheckUpdates", next).catch(onSaveError)}
+        />
+      </div>
+      <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-line bg-linen/60 px-3.5 py-2.5 text-[0.8125rem] text-body">
+        <span>开源代码与发行包</span>
+        <div className="flex flex-wrap items-center gap-1.5">
+          <button
+            type="button"
+            className={secondaryBtnCls + " min-h-8 px-2.5 py-1 text-xs"}
+            onClick={() => void openExternalUrl(PIGEON_GITHUB_REPO).catch(() => toast("无法打开 GitHub 仓库", "error"))}
+          >
+            <Icon name="star" size={14} />
+            GitHub 仓库
+            <Icon name="externalLink" size={13} />
+          </button>
+          <CopyButton
+            text={PIGEON_GITHUB_REPO}
+            label={`${PIGEON_GITHUB_OWNER}/${PIGEON_GITHUB_REPO_NAME}`}
+            title="复制 GitHub 仓库地址"
+          />
+        </div>
       </div>
       {error && <p role="alert" className="error">{error}</p>}
       {!error && !loading && release && !newer && <p role="status" className="text-safe">已是最新版本</p>}

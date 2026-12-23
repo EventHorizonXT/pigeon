@@ -13,7 +13,7 @@ const pigeon = {
     const fold = 'M4.56 23.46L12.1 18.8Q12.92 18.28 13.8 18.66L14.2 18.9Q15.5 19.7 16.8 18.9L17.2 18.66Q18.08 18.28 18.9 18.8L26.44 23.46Q25.9 24 24.8 24H6.2Q5.1 24 4.56 23.46Z';
     return `
       <g filter="${u.sh}"><path fill="${u.loS}" d="${back}"/></g>
-      <path data-n="bird" fill="#fff"/>
+      <path data-n="bird" class="plumage" fill="var(--pigeon-plumage, #fff)"/>
       <path data-n="edge" ${OL}/>
       <g data-n="face">
         <path d="${circ(10.5, 8.9, 1.45) + circ(20.5, 8.9, 1.45)}" data-t="fill:#005050"/>
@@ -25,7 +25,7 @@ const pigeon = {
       <path d="${fold}" ${OL} stroke-linejoin="round"/>
       ${['', 'translate(31 0) scale(-1 1)'].map(t => {
         const wing = 'M4 14.9C4 13.4 5.4 12.6 7.2 13.6C8.8 14.5 9 16 8.1 17C7.2 18 5.8 17.6 4.9 16.6Q4 15.7 4 14.9Z';
-        return `<g transform="${t}"><path d="${wing}" fill="#fff"/><path d="${wing}" ${OL}/></g>`;
+        return `<g transform="${t}"><path d="${wing}" class="plumage" fill="var(--pigeon-plumage, #fff)"/><path d="${wing}" ${OL}/></g>`;
       }).join('')}`;
   },
   target(hover) {

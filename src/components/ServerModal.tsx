@@ -12,7 +12,7 @@ import {
   parseRelayInvite,
   sanitizeRelayWorkerName,
 } from "../lib/roomInvite";
-import { CopyButton, Field, Icon, Modal, inputCls, primaryBtnCls, secondaryBtnCls } from "./common";
+import { CopyButton, Field, Icon, Modal, Spinner, Switch, inputCls, primaryBtnCls, secondaryBtnCls } from "./common";
 
 function canonicalRelayScope(raw: string): string {
   const trimmed = raw.trim();
@@ -450,44 +450,41 @@ export default function ServerModal({ onClose }: { onClose: () => void }) {
             </div>
           </Field>
 
-          <div className="rounded-lg bg-linen/70 px-3.5 py-3 ring-1 ring-line">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <label className="flex cursor-pointer items-center gap-2 text-[13px] font-medium text-ink">
-                <input
-                  type="checkbox"
-                  checked={effectiveHiddenChecked}
-                  disabled={relayVisibilityBusy || connecting || (!online && !url.trim())}
-                  onChange={(e) => void toggleHidden(e.target.checked)}
-                />
-                在此中继中隐藏我（不被同中继成员目录发现）
-              </label>
+          <div className="rounded-xl bg-linen/70 px-3.5 py-3 ring-1 ring-line">
+            <Switch
+              label="在此中继中隐藏我（不被同中继成员目录发现）"
+              description="开启后不会出现在同中继成员目录中；对方仍可通过你主动分享的完整指纹添加你。"
+              checked={effectiveHiddenChecked}
+              disabled={relayVisibilityBusy || connecting || (!online && !url.trim())}
+              onChange={(next) => void toggleHidden(next)}
+            />
+            <div className="mt-2 flex flex-wrap items-center justify-end gap-2">
               {relayVisibilityBusy ? (
-                <span className="text-[11px] text-clay">等待中继确认…</span>
+                <span className="inline-flex items-center gap-1.5 text-[0.75rem] text-clay">
+                  <Spinner />等待中继确认…
+                </span>
               ) : online ? (
                 relayDirectoryEnabled === false ? (
-                  <span className="rounded-full bg-peach px-2 py-0.5 text-[11px] text-clay">
+                  <span className="rounded-full bg-peach px-2.5 py-0.5 text-[0.75rem] text-clay">
                     此中继已关闭成员目录
                   </span>
                 ) : relayServerHidden === true ? (
-                  <span className="rounded-full bg-sage px-2 py-0.5 text-[11px] text-safe">
+                  <span className="rounded-full bg-sage px-2.5 py-0.5 text-[0.75rem] text-safe">
                     已在此中继隐藏
                   </span>
                 ) : relayServerHidden === false ? (
-                  <span className="rounded-full bg-white px-2 py-0.5 text-[11px] text-body ring-1 ring-line">
+                  <span className="rounded-full bg-surface px-2.5 py-0.5 text-[0.75rem] text-body ring-1 ring-line">
                     同中继成员可见
                   </span>
                 ) : (
-                  <span className="text-[11px] text-muted">服务端未上报可见性</span>
+                  <span className="text-[0.75rem] text-muted">服务端未上报可见性</span>
                 )
               ) : currentScopeUrl && effectiveHiddenChecked ? (
-                <span className="rounded-full bg-sage px-2 py-0.5 text-[11px] text-safe">
+                <span className="rounded-full bg-sage px-2.5 py-0.5 text-[0.75rem] text-safe">
                   连接时即隐藏
                 </span>
               ) : null}
             </div>
-            <p className="hint mt-1.5 text-[12px]">
-              开启后不会出现在同中继成员目录中；对方仍可通过你主动分享的完整指纹添加你。
-            </p>
           </div>
 
           {preview && (
@@ -520,7 +517,7 @@ export default function ServerModal({ onClose }: { onClose: () => void }) {
                 disabled={busy !== null || !url.trim()}
                 onClick={() => void doProbe()}
               >
-                <Icon name="globe" size={15} />
+                {busy === "probe" ? <Spinner /> : <Icon name="globe" size={15} />}
                 {busy === "probe" ? "探测中…" : "探测中继"}
               </button>
               <button
@@ -613,7 +610,7 @@ export default function ServerModal({ onClose }: { onClose: () => void }) {
                 <div className="flex flex-wrap items-center gap-2">
                   <button
                     type="button"
-                    className={primaryBtnCls}
+                    className={secondaryBtnCls}
                     onClick={() => void launchUrl(deployUrl, "Cloudflare 一键部署页")}
                   >
                     <Icon name="cloud" size={16} />

@@ -56,6 +56,7 @@ export default function ImageLightbox({
 }: ImageLightboxProps) {
   const [view, setView] = useState<ViewState>({ scale: 1, offset: { x: 0, y: 0 } });
   const [rotation, setRotation] = useState(0);
+  const dialogRef = useRef<HTMLDivElement>(null);
   const stageRef = useRef<HTMLDivElement>(null);
   const viewRef = useRef<ViewState>(view);
   viewRef.current = view;
@@ -108,8 +109,38 @@ export default function ImageLightbox({
   }, [applyScale]);
 
   useEffect(() => {
+    const prevFocused = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const dialog = dialogRef.current;
+    dialog?.querySelector<HTMLButtonElement>("button[aria-label='关闭预览']")?.focus({ preventScroll: true });
+    return () => {
+      prevFocused?.focus?.({ preventScroll: true });
+    };
+  }, []);
+
+  useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
+      if (event.key === "Tab") {
+        const dialog = dialogRef.current;
+        if (!dialog) return;
+        const focusables = Array.from(
+          dialog.querySelectorAll<HTMLElement>("button:not(:disabled), [tabindex]:not([tabindex='-1'])"),
+        );
+        if (focusables.length === 0) return;
+        const first = focusables[0];
+        const last = focusables[focusables.length - 1];
+        const active = document.activeElement as HTMLElement | null;
+        if (event.shiftKey) {
+          if (!active || active === first || !dialog.contains(active)) {
+            event.preventDefault();
+            last.focus();
+          }
+        } else if (!active || active === last || !dialog.contains(active)) {
+          event.preventDefault();
+          first.focus();
+        }
+        return;
+      }
+      if (event.key === "Escape" || ((event.metaKey || event.ctrlKey) && event.key === ".")) {
         event.preventDefault();
         event.stopPropagation();
         onClose();
@@ -249,6 +280,7 @@ export default function ImageLightbox({
   const pct = Math.round(view.scale * 100);
   const content = (
     <div
+      ref={dialogRef}
       className="lightbox-backdrop"
       role="dialog"
       aria-modal="true"
@@ -269,8 +301,8 @@ export default function ImageLightbox({
         <button
           type="button"
           className="lightbox-btn lightbox-zoom-label"
-          aria-label={`当前缩放 ${pct}%，点击重置`}
-          title="点击重置缩放和旋转 (0)"
+          aria-label={`当前缩放 ${pct}%，重置缩放`}
+          title="重置缩放和旋转 (0)"
           onClick={resetView}
         >
           {pct}%

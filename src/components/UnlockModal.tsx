@@ -1,7 +1,7 @@
 // 安全锁屏门禁页：打开界面必须先输入正确访问口令才能查看任何页面内容，锁屏态不泄露昵称/头像/邮箱/指纹
 import React, { useState } from "react";
 import { useStore } from "../lib/store";
-import { Icon, PigeonIcon } from "./common";
+import { Icon, PigeonIcon, Spinner } from "./common";
 import { BACK_PRIORITY, useBackHandler } from "../lib/backNavigation";
 
 export default function UnlockModal() {
@@ -68,7 +68,8 @@ export default function UnlockModal() {
         )}
         {error && <p className="error mt-2.5 text-left" role="alert">{error}</p>}
         <button type="submit" className="button primary mt-4 w-full" disabled={busy || (needsPassphrase && !pass)}>
-          <Icon name="unlock" size={16} />{busy ? "正在验证…" : "解锁"}
+          {busy ? <Spinner /> : <Icon name="unlock" size={16} />}
+          {busy ? "正在验证…" : "解锁"}
         </button>
       </form>
     </main>

@@ -1,15 +1,37 @@
 // 聊天视图：私聊（联系人）与群聊统一组件
-// 头部、消息列表（日期分隔、传输中横幅）、粘贴接收、加密发送（网络直投 / 密文块回退）
+// 头部、消息分组流、写信栏（按在线/离线语境自适应）、宽屏非模态检查器、移动端边缘右滑返回
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { useStore, type ReceiveReport } from "../lib/store";
 import { formatDate, type Contact, type Group, type Message } from "../lib/types";
-import { Avatar, BackButton, Icon, PigeonIcon, roomStatusLabel, transportLabel } from "./common";
+import { Avatar, BackButton, Icon, PigeonIcon, Spinner, roomStatusLabel, transportLabel } from "./common";
 import { InviteButton } from "./RoomWaitingView";
 import { parseContactBundle } from "../lib/km";
-import MessageBubble from "./MessageBubble";
+import { parseAttachmentMessage } from "../lib/fileTransfer";
+import MessageBubble, { type MessageGroupPosition } from "./MessageBubble";
 import { pasteText } from "../lib/platform";
 import ContactDetail from "./ContactDetail";
 import GroupDetail from "./GroupDetail";
+
+const GROUP_WINDOW_MS = 3 * 60 * 1000;
+
+function computeGroupPositions(items: Message[]): MessageGroupPosition[] {
+  const canCluster = (a: Message, b: Message) => {
+    if (a.direction !== b.direction) return false;
+    if ((a.senderFpr ?? "") !== (b.senderFpr ?? "")) return false;
+    if (Math.abs(b.createdAt - a.createdAt) > GROUP_WINDOW_MS) return false;
+    if (parseAttachmentMessage(a.body) || parseAttachmentMessage(b.body)) return false;
+    if (a.status === "failed" || a.status === "partial" || b.status === "failed" || b.status === "partial") return false;
+    return true;
+  };
+  return items.map((item, i) => {
+    const prevSame = i > 0 && canCluster(items[i - 1], item);
+    const nextSame = i < items.length - 1 && canCluster(item, items[i + 1]);
+    if (!prevSame && !nextSame) return "single";
+    if (!prevSame && nextSame) return "first";
+    if (prevSame && nextSame) return "middle";
+    return "last";
+  });
+}
 
 function PartialBanner({ contactId, groupId }: { contactId: number | null; groupId: string | null }) {
   const { partials, clearPartial } = useStore();
@@ -20,15 +42,13 @@ function PartialBanner({ contactId, groupId }: { contactId: number | null; group
       {mine.map((p) => {
         const received = Object.keys(JSON.parse(p.received)).length;
         return (
-          <div
-            key={p.msgId}
-            className="notice flex items-center gap-2"
-          >
+          <div key={p.msgId} className="notice flex items-center gap-2">
             <Icon name="inbox" size={15} />
-            <span>
+            <span className="tabular-nums">
               已收到 {received}/{p.total} 块，可分次粘贴剩余密文（{p.msgId}）
             </span>
             <button
+              type="button"
               className="quiet-action ml-auto shrink-0"
               onClick={() => clearPartial(p.msgId)}
               title="放弃这条未完成的消息"
@@ -48,9 +68,19 @@ interface ChatViewProps {
   preferredEndpointId?: string;
   input: string;
   setInput: React.Dispatch<React.SetStateAction<string>>;
+  sidebarCollapsed?: boolean;
+  onExpandSidebar?: () => void;
 }
 
-export default function ChatView({ contact, group, preferredEndpointId, input, setInput }: ChatViewProps) {
+export default function ChatView({
+  contact,
+  group,
+  preferredEndpointId,
+  input,
+  setInput,
+  sidebarCollapsed = false,
+  onExpandSidebar,
+}: ChatViewProps) {
   const {
     messages,
     partials,
@@ -82,12 +112,41 @@ export default function ChatView({ contact, group, preferredEndpointId, input, s
   const [importingFile, setImportingFile] = useState(false);
   const [dragging, setDragging] = useState(false);
   const [showDetail, setShowDetail] = useState(false);
+  const [cipherMenuOpen, setCipherMenuOpen] = useState(false);
   const scrollRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const offlineInputRef = useRef<HTMLInputElement>(null);
+  const cipherMenuRef = useRef<HTMLDivElement>(null);
   const dragDepthRef = useRef(0);
+  const swipeStartRef = useRef<{ x: number; y: number } | null>(null);
   const followLatest = useRef(true);
   const [hasNewMessages, setHasNewMessages] = useState(false);
+
+  // ⌘I 切换详情检查器
+  useEffect(() => {
+    const onToggle = () => setShowDetail((v) => !v);
+    window.addEventListener("pigeon:toggle-inspector", onToggle);
+    return () => window.removeEventListener("pigeon:toggle-inspector", onToggle);
+  }, []);
+
+  // 点击外部或按 Escape 关闭写信栏密文工具菜单
+  useEffect(() => {
+    if (!cipherMenuOpen) return;
+    const onOutside = (event: PointerEvent) => {
+      if (cipherMenuRef.current && !cipherMenuRef.current.contains(event.target as Node)) {
+        setCipherMenuOpen(false);
+      }
+    };
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setCipherMenuOpen(false);
+    };
+    document.addEventListener("pointerdown", onOutside);
+    window.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("pointerdown", onOutside);
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [cipherMenuOpen]);
 
   const dmEndpoints = contact ? endpointsForContact(contact.id) : [];
   const endpoint = contact ? endpointForContact(contact.id, preferredEndpointId) : group && endpointForGroup(group.id);
@@ -95,7 +154,7 @@ export default function ChatView({ contact, group, preferredEndpointId, input, s
   const roomOnline = runtime?.status === "online";
   const transport = runtime?.transport ?? endpoint?.transport;
   const archived = group?.id.startsWith("sr_") && !endpoint;
-  // 独立群只走绑定的节点。私聊节点掉线后，Store 会选经典中继或本地密文。
+  // 独立群只走绑定的节点。私聊节点掉线后，Store 会选私人中继或本地密文。
   const relayActive = relayStatus === "online" && (group ? !endpoint && !archived : !!contact?.fingerprint);
   const onNetwork = roomOnline || relayActive;
   const peerOnline = contact?.fingerprint && (roomOnline ? runtime.onlineFprs : onlineFprs).includes(contact.fingerprint);
@@ -114,9 +173,9 @@ export default function ChatView({ contact, group, preferredEndpointId, input, s
     ? onNetwork && !archived && !waitingForPeer
     : !!contact?.publicKey && !security?.revoked);
   const channel = roomOnline ? transportLabel(runtime.transport)
-    : relayActive ? "经典中继"
+    : relayActive ? "私人中继"
     : group && endpoint ? transportLabel(runtime?.transport ?? endpoint.transport) + " · " + roomStatusLabel[runtime?.status ?? "disconnected"]
-    : group && !archived ? "经典中继 · " + roomStatusLabel[relayStatus]
+    : group && !archived ? "私人中继 · " + roomStatusLabel[relayStatus]
     : "离线密文模式";
   const sendAction = onNetwork || group ? "发送" : "生成密文";
   const visiblePartials = partials.filter((p) => p.contextContactId === (contact?.id ?? null));
@@ -136,12 +195,15 @@ export default function ChatView({ contact, group, preferredEndpointId, input, s
   }, [last?.id, last?.direction]);
 
   const dateGroups = useMemo(() => {
-    const groups: { day: string; items: Message[] }[] = [];
+    const groups: { day: string; items: Message[]; positions: MessageGroupPosition[] }[] = [];
     for (const m of list) {
       const day = formatDate(m.createdAt);
       const lastG = groups[groups.length - 1];
       if (lastG && lastG.day === day) lastG.items.push(m);
-      else groups.push({ day, items: [m] });
+      else groups.push({ day, items: [m], positions: [] });
+    }
+    for (const g of groups) {
+      g.positions = computeGroupPositions(g.items);
     }
     return groups;
   }, [list]);
@@ -227,7 +289,6 @@ export default function ChatView({ contact, group, preferredEndpointId, input, s
           normalFiles[i],
           { caption: !captionUsed && captionDraft ? captionDraft : undefined },
         );
-        // P1-13: 仅在真正发出或导出离线文件后才清空附言，用户取消离线保存对话框时保留输入草稿
         if (res.exportedPath !== null && !captionUsed && captionDraft) {
           captionUsed = true;
           setInput((draft) => (draft === input ? "" : draft));
@@ -296,6 +357,27 @@ export default function ChatView({ contact, group, preferredEndpointId, input, s
     }
   }
 
+  // 移动端左边缘右滑返回会话列表
+  function onTouchStart(e: React.TouchEvent<HTMLDivElement>) {
+    if (e.touches.length !== 1) return;
+    const t = e.touches[0];
+    if (t.clientX <= 28) {
+      swipeStartRef.current = { x: t.clientX, y: t.clientY };
+    } else {
+      swipeStartRef.current = null;
+    }
+  }
+  function onTouchEnd(e: React.TouchEvent<HTMLDivElement>) {
+    if (!swipeStartRef.current || e.changedTouches.length !== 1) return;
+    const t = e.changedTouches[0];
+    const dx = t.clientX - swipeStartRef.current.x;
+    const dy = Math.abs(t.clientY - swipeStartRef.current.y);
+    swipeStartRef.current = null;
+    if (dx > 72 && dy < 48 && window.innerWidth < 768) {
+      setView(null);
+    }
+  }
+
   const placeholder = !canEncrypt
     ? waitingForPeer && onNetwork ? "等待其他成员加入…" : "当前无法发送消息"
     : group ? "为所有群成员加密消息…" : "写一条加密消息…";
@@ -308,196 +390,290 @@ export default function ChatView({ contact, group, preferredEndpointId, input, s
   const pendingJoinCount = isRoomAdmin ? (runtime?.pendingJoinCount ?? 0) : 0;
 
   return (
-    <div
-      className="chat"
-      onDragEnter={onDragEnter}
-      onDragOver={onDragOver}
-      onDragLeave={onDragLeave}
-      onDrop={onDrop}
-    >
-      {dragging && (
-        <div className="drop-overlay" aria-live="polite">
-          <div className="drop-overlay-card">
-            <Icon name="paperclip" size={26} className="text-clay" />
-            <p className="text-[16px] font-semibold text-ink">松开以端到端加密发送文件</p>
-            <p className="text-[13px] text-muted">流式分片加密传输（受房间存储配额与本机磁盘空间约束）；拖入 .pigeon-file 将自动解密导入</p>
-          </div>
-        </div>
-      )}
-      <header className="page-heading">
-        <BackButton />
-        <button className="chat-title" onClick={() => setShowDetail(true)} title={group ? "群组信息" : "联系人详情"}>
-          <span className="relative">
-            <Avatar name={title} size={40} group={!!group} />
-            {peerOnline && <span className="presence" title="对方在线" />}
-          </span>
-          <span className="min-w-0 flex-1">
-            <span className="flex items-center gap-2">
-              <strong className="truncate">{title}</strong>
-              {contact?.verified && <span className="trust-stamp"><Icon name="verified" size={14} />已验证</span>}
-              {group && <span className="shrink-0 text-xs text-muted">{group.members.length} 位成员</span>}
-            </span>
-            <span className="chat-channel">
-              <span className="dot" data-status={onNetwork ? "online" : runtime?.status ?? "disconnected"} />
-              <span className={roomOnline && transport === "http" ? "text-sync" : ""}>{channel}</span>
-              {contact && !contact.publicKey ? " · 缺少公钥" : pq
-                ? <span className="whitespace-nowrap text-safe"> · 抗量子加密</span>
-                : " · 端到端加密"}
-            </span>
-          </span>
-        </button>
-        {endpoint && <InviteButton compact endpoint={endpoint} />}
-        <button className="icon-button" onClick={() => setShowDetail(true)} aria-label={group ? "群组信息" : "联系人详情"}>
-          <Icon name="more" size={21} />
-        </button>
-      </header>
-
-      <div className="chat-notices" aria-live="polite">
-        {pendingJoinCount > 0 && (
-          <div className="approval-bar">
-            <span>有 {pendingJoinCount} 条入群申请待审批</span>
-            <button type="button" className="quiet-action text-clay" onClick={() => setShowDetail(true)}>
-              查看审批
-            </button>
-          </div>
-        )}
-        {identity?.revokedAt && <p className="notice danger">本身份已吊销，无法发送消息。</p>}
-        {security?.revoked && <p className="notice danger">联系人已被吊销（{security.revoked.reason}），无法发送消息。</p>}
-        {contact && !contact.publicKey && <p className="notice">请先添加对方的公钥，再加密发送消息。</p>}
-        {contact && dmEndpoints.length > 1 && (
-          <div className="notice flex flex-wrap items-center justify-between gap-2">
-            <span>该联系人绑定了 {dmEndpoints.length} 条私聊线路：</span>
-            <select
-              aria-label="选择私聊房间线路"
-              className="rounded-md border border-line bg-paper px-2 py-1 text-xs text-ink"
-              value={endpoint?.id ?? ""}
-              onChange={(e) => setView({ type: "chat", contactId: contact.id, endpointId: e.target.value })}
-            >
-              {dmEndpoints.map((ep) => {
-                const st = roomRuntimes[ep.id]?.status ?? "disconnected";
-                return (
-                  <option key={ep.id} value={ep.id}>
-                    {ep.name}（{roomStatusLabel[st]}）
-                  </option>
-                );
-              })}
-            </select>
-          </div>
-        )}
-        {group && !groupPq && group.members.length > 1 && (
-          <p className="notice">群内包含仅支持经典 PGP 的成员，当前群消息将使用传统 OpenPGP 加密（无抗量子层）。</p>
-        )}
-        {showWarnings && (
-          <div className="notice flex items-center gap-2">
-            <span className="flex-1">房间节点{roomStatusLabel[runtime?.status ?? "disconnected"]}。{runtime?.lastError}</span>
-            {runtime?.status !== "connecting" && <button className="quiet-action shrink-0" onClick={() => reconnectRoomEndpoint(endpoint.id)}>重连</button>}
-          </div>
-        )}
-        {group && !endpoint && !onNetwork && (
-          <p className="notice">{archived ? "节点已移除，可查看本地记录。" : "请在会话列表底部连接经典中继，再发送群消息。"}</p>
-        )}
-      </div>
-
+    <div className="chat-layout">
       <div
-        className="message-scroll"
-        ref={scrollRef}
-        onScroll={({ currentTarget: el }) => {
-          followLatest.current = el.scrollHeight - el.scrollTop - el.clientHeight < 48;
-          if (followLatest.current) setHasNewMessages(false);
-        }}
+        className="chat"
+        onDragEnter={onDragEnter}
+        onDragOver={onDragOver}
+        onDragLeave={onDragLeave}
+        onDrop={onDrop}
+        onTouchStart={onTouchStart}
+        onTouchEnd={onTouchEnd}
       >
-        <div className="message-stream">
-          {list.length === 0 && !visiblePartials.length && (
-            <div className="empty-chat">
-              <PigeonIcon />
-              <h2>{group ? "还没有群消息" : "还没有消息"}</h2>
-              <p className="prose-copy">
-                {group
-                  ? waitingForPeer
-                    ? endpoint ? "复制邀请链接给其他成员，等他们加入后再发消息。" : "在群组信息中邀请联系人，等他们加入后再发消息。"
-                    : "密鸽会为每位成员加密群消息。"
-                  : onNetwork
-                    ? "在下方写下第一条消息，密鸽会在本机加密后发送。"
-                    : "生成密文后，复制并发给对方。收到回复时，点击「粘贴密文」。"}
-              </p>
+        {dragging && (
+          <div className="drop-overlay" aria-live="polite">
+            <div className="drop-overlay-card">
+              <Icon name="paperclip" size={26} className="text-clay" />
+              <p className="text-[1rem] font-semibold text-ink">松开以端到端加密发送文件</p>
+              <p className="text-[0.8125rem] text-muted">流式分片加密传输（受房间存储配额与本机磁盘空间约束）；拖入 .pigeon-file 将自动解密导入</p>
+            </div>
+          </div>
+        )}
+        <header className="page-heading">
+          {sidebarCollapsed && onExpandSidebar && (
+            <button
+              type="button"
+              className="icon-button sidebar-collapse-btn"
+              aria-label="显示边栏"
+              title="显示边栏 (⌃⌘S)"
+              onClick={onExpandSidebar}
+            >
+              <Icon name="sidebar" size={18} />
+            </button>
+          )}
+          <BackButton />
+          <button
+            type="button"
+            className="chat-title"
+            onClick={() => setShowDetail((v) => !v)}
+            title={group ? "群组信息 (⌘I)" : "联系人详情 (⌘I)"}
+          >
+            <span className="relative">
+              <Avatar name={title} size={38} group={!!group} />
+              {peerOnline && <span className="presence" title="对方在线" />}
+            </span>
+            <span className="min-w-0 flex-1">
+              <span className="flex items-center gap-2">
+                <strong className="truncate">{title}</strong>
+                {contact?.verified && <span className="trust-stamp"><Icon name="verified" size={13} />已验证</span>}
+                {group && <span className="shrink-0 text-xs text-muted tabular-nums">{group.members.length} 位成员</span>}
+              </span>
+              <span className="chat-channel">
+                <span className="dot" data-status={onNetwork ? "online" : runtime?.status ?? "disconnected"} />
+                <span className={roomOnline && transport === "http" ? "text-sync" : ""}>{channel}</span>
+                {contact && !contact.publicKey ? " · 缺少公钥" : pq
+                  ? <span className="whitespace-nowrap text-safe"> · 抗量子加密</span>
+                  : " · 端到端加密"}
+              </span>
+            </span>
+          </button>
+          {endpoint && <InviteButton compact endpoint={endpoint} />}
+          <button
+            type="button"
+            className="icon-button"
+            aria-pressed={showDetail}
+            onClick={() => setShowDetail((v) => !v)}
+            aria-label={group ? "群组信息" : "联系人详情"}
+            title={group ? "群组信息 (⌘I)" : "联系人详情 (⌘I)"}
+          >
+            <Icon name="info" size={19} />
+          </button>
+        </header>
+
+        <div className="chat-notices" aria-live="polite">
+          {pendingJoinCount > 0 && (
+            <div className="approval-bar">
+              <span>有 {pendingJoinCount} 条入群申请待审批</span>
+              <button type="button" className="quiet-action text-clay" onClick={() => setShowDetail(true)}>
+                查看审批
+              </button>
             </div>
           )}
-          {dateGroups.map(({ day, items }) => (
-            <section key={day}>
-              <h2 className="day-rule">{day}</h2>
-              {items.map((message) => <MessageBubble key={message.id} message={message} sender={senderName(message)} />)}
-            </section>
-          ))}
+          {identity?.revokedAt && <p className="notice danger">本身份已吊销，无法发送消息。</p>}
+          {security?.revoked && <p className="notice danger">联系人已被吊销（{security.revoked.reason}），无法发送消息。</p>}
+          {contact && !contact.publicKey && <p className="notice">请先添加对方的公钥，再加密发送消息。</p>}
+          {contact && dmEndpoints.length > 1 && (
+            <div className="notice flex flex-wrap items-center justify-between gap-2">
+              <span>该联系人绑定了 {dmEndpoints.length} 条私聊线路：</span>
+              <select
+                aria-label="选择私聊房间线路"
+                className="rounded-md border border-line bg-paper px-2 py-1 text-xs text-ink"
+                value={endpoint?.id ?? ""}
+                onChange={(e) => setView({ type: "chat", contactId: contact.id, endpointId: e.target.value })}
+              >
+                {dmEndpoints.map((ep) => {
+                  const st = roomRuntimes[ep.id]?.status ?? "disconnected";
+                  return (
+                    <option key={ep.id} value={ep.id}>
+                      {ep.name}（{roomStatusLabel[st]}）
+                    </option>
+                  );
+                })}
+              </select>
+            </div>
+          )}
+          {group && !groupPq && group.members.length > 1 && (
+            <p className="notice">群内包含仅支持经典 PGP 的成员，当前群消息将使用传统 OpenPGP 加密（无抗量子层）。</p>
+          )}
+          {showWarnings && (
+            <div className="notice flex items-center gap-2">
+              <span className="flex-1">房间节点{roomStatusLabel[runtime?.status ?? "disconnected"]}。{runtime?.lastError}</span>
+              {runtime?.status !== "connecting" && <button type="button" className="quiet-action shrink-0" onClick={() => reconnectRoomEndpoint(endpoint.id)}>重连</button>}
+            </div>
+          )}
+          {group && !endpoint && !onNetwork && (
+            <p className="notice">{archived ? "节点已移除，可查看本地记录。" : "请在会话列表底部连接私人中继，再发送群消息。"}</p>
+          )}
         </div>
-      </div>
 
-      {hasNewMessages && (
-        <button className="quiet-action mx-auto mb-2 bg-peach text-clay" onClick={scrollToLatest}>
-          <Icon name="chevronDown" size={16} />查看新消息
-        </button>
-      )}
-      <PartialBanner contactId={contact?.id ?? null} groupId={group?.id ?? null} />
-      <div className="composer">
-        <textarea
-          aria-label="消息"
-          rows={2}
-          placeholder={placeholder}
-          value={input}
-          disabled={!canEncrypt}
-          onChange={(e) => setInput(e.target.value)}
-          onPaste={onPasteArea}
-          onKeyDown={(e) => {
-            if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing && e.keyCode !== 229
-                && (!window.matchMedia?.("(pointer: coarse)").matches || e.ctrlKey || e.metaKey)) {
-              e.preventDefault();
-              void doSend();
-            }
+        <div
+          className="message-scroll"
+          ref={scrollRef}
+          onScroll={({ currentTarget: el }) => {
+            followLatest.current = el.scrollHeight - el.scrollTop - el.clientHeight < 48;
+            if (followLatest.current) setHasNewMessages(false);
           }}
-        />
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex flex-wrap items-center gap-1">
-            <button
-              type="button"
-              className="quiet-action"
-              onClick={() => fileInputRef.current?.click()}
-              disabled={!canEncrypt || sending}
-              title="选择文件或图片端到端加密发送（流式分片传输）"
-            >
-              <Icon name="paperclip" size={16} />发送文件
-            </button>
-            <input
-              ref={fileInputRef}
-              type="file"
-              multiple
-              hidden
-              aria-label="选择要加密发送的文件"
-              onChange={onPickFiles}
-            />
-            <button className="quiet-action" onClick={() => void pasteCiphertext()} disabled={pasting || !unlocked} title="从剪贴板读取密文块">
-              <Icon name="paste" size={16} />{pasting ? "读取中…" : "粘贴密文"}
-            </button>
-            <button
-              type="button"
-              className="quiet-action"
-              onClick={() => offlineInputRef.current?.click()}
-              disabled={importingFile || !unlocked}
-              title="导入 .pigeon-file 离线加密文件"
-            >
-              <Icon name="upload" size={16} />{importingFile ? "导入中…" : "导入密文文件"}
-            </button>
-            <input
-              ref={offlineInputRef}
-              type="file"
-              accept=".pigeon-file,.json"
-              hidden
-              aria-label="导入离线密文文件"
-              onChange={onPickOfflineFile}
-            />
+        >
+          <div className="message-stream">
+            {list.length === 0 && !visiblePartials.length && (
+              <div className="empty-chat">
+                <PigeonIcon />
+                <h2>{group ? "还没有群消息" : "还没有消息"}</h2>
+                <p className="prose-copy">
+                  {group
+                    ? waitingForPeer
+                      ? endpoint ? "复制邀请链接给其他成员，等他们加入后再发消息。" : "在群组信息中邀请联系人，等他们加入后再发消息。"
+                      : "密鸽会为每位成员加密群消息。"
+                    : onNetwork
+                      ? "在下方写下第一条消息，密鸽会在本机加密后发送。"
+                      : "生成密文后，复制并发给对方。收到回复时，选取「粘贴密文」。"}
+                </p>
+              </div>
+            )}
+            {dateGroups.map(({ day, items, positions }) => (
+              <section key={day}>
+                <h2 className="day-rule">{day}</h2>
+                {items.map((message, idx) => (
+                  <MessageBubble
+                    key={message.id}
+                    message={message}
+                    sender={senderName(message)}
+                    groupPosition={positions[idx]}
+                    isDirectChat={!group}
+                  />
+                ))}
+              </section>
+            ))}
           </div>
-          {canEncrypt && <span className="composer-hint ml-auto mr-2 text-xs text-muted">Enter {sendAction} · Shift + Enter 换行</span>}
-          <button className="button primary ml-auto sm:ml-0" onClick={doSend} disabled={!canEncrypt || sending || !input.trim()}>
-            <Icon name={onNetwork || group ? "send" : "lock"} size={16} />{sending ? "加密中…" : sendAction}
+        </div>
+
+        {hasNewMessages && (
+          <button type="button" className="quiet-action mx-auto mb-2 bg-peach text-clay" onClick={scrollToLatest}>
+            <Icon name="chevronDown" size={16} />查看新消息
           </button>
+        )}
+        <PartialBanner contactId={contact?.id ?? null} groupId={group?.id ?? null} />
+        <div className="composer">
+          <textarea
+            aria-label="消息"
+            rows={2}
+            placeholder={placeholder}
+            value={input}
+            disabled={!canEncrypt}
+            onChange={(e) => setInput(e.target.value)}
+            onPaste={onPasteArea}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing && e.keyCode !== 229
+                  && (!window.matchMedia?.("(pointer: coarse)").matches || e.ctrlKey || e.metaKey)) {
+                e.preventDefault();
+                void doSend();
+              }
+            }}
+          />
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-1">
+              <button
+                type="button"
+                className="quiet-action"
+                onClick={() => fileInputRef.current?.click()}
+                disabled={!canEncrypt || sending}
+                title="选择文件或图片端到端加密发送（流式分片传输）"
+              >
+                <Icon name="paperclip" size={16} />发送文件
+              </button>
+              <input
+                ref={fileInputRef}
+                type="file"
+                multiple
+                hidden
+                aria-label="选择要加密发送的文件"
+                onChange={onPickFiles}
+              />
+              <input
+                ref={offlineInputRef}
+                type="file"
+                accept=".pigeon-file,.json"
+                hidden
+                aria-label="导入离线密文文件"
+                onChange={onPickOfflineFile}
+              />
+              {onNetwork ? (
+                <div className="relative" ref={cipherMenuRef}>
+                  <button
+                    type="button"
+                    className="quiet-action"
+                    aria-haspopup="menu"
+                    aria-expanded={cipherMenuOpen}
+                    aria-label="更多密文工具"
+                    title="离线密文块与 .pigeon-file 导入"
+                    disabled={!unlocked}
+                    onClick={() => setCipherMenuOpen((v) => !v)}
+                  >
+                    {pasting || importingFile ? <Spinner /> : <Icon name="more" size={16} />}
+                    <span>密文工具</span>
+                  </button>
+                  {cipherMenuOpen && (
+                    <div className="composer-popover" role="menu" aria-label="密文工具">
+                      <button
+                        type="button"
+                        role="menuitem"
+                        className="context-menu-item"
+                        disabled={pasting || !unlocked}
+                        onClick={() => {
+                          setCipherMenuOpen(false);
+                          void pasteCiphertext();
+                        }}
+                      >
+                        <Icon name="paste" size={15} />
+                        <span>{pasting ? "读取中…" : "粘贴密文块"}</span>
+                      </button>
+                      <button
+                        type="button"
+                        role="menuitem"
+                        className="context-menu-item"
+                        disabled={importingFile || !unlocked}
+                        onClick={() => {
+                          setCipherMenuOpen(false);
+                          offlineInputRef.current?.click();
+                        }}
+                      >
+                        <Icon name="upload" size={15} />
+                        <span>{importingFile ? "导入中…" : "导入 .pigeon-file 密文文件"}</span>
+                      </button>
+                    </div>
+                  )}
+                </div>
+              ) : (
+                <>
+                  <button
+                    type="button"
+                    className="quiet-action"
+                    onClick={() => void pasteCiphertext()}
+                    disabled={pasting || !unlocked}
+                    title="从剪贴板读取密文块"
+                  >
+                    {pasting ? <Spinner /> : <Icon name="paste" size={16} />}
+                    {pasting ? "读取中…" : "粘贴密文"}
+                  </button>
+                  <button
+                    type="button"
+                    className="quiet-action"
+                    onClick={() => offlineInputRef.current?.click()}
+                    disabled={importingFile || !unlocked}
+                    title="导入 .pigeon-file 离线加密文件"
+                  >
+                    {importingFile ? <Spinner /> : <Icon name="upload" size={16} />}
+                    {importingFile ? "导入中…" : "导入密文文件"}
+                  </button>
+                </>
+              )}
+            </div>
+            {canEncrypt && <span className="composer-hint ml-auto mr-2 text-xs text-muted">Enter {sendAction} · Shift + Enter 换行</span>}
+            <button type="button" className="button primary ml-auto sm:ml-0" onClick={doSend} disabled={!canEncrypt || sending || !input.trim()}>
+              {sending ? <Spinner /> : <Icon name={onNetwork || group ? "send" : "lock"} size={16} />}
+              {sending ? "加密中…" : sendAction}
+            </button>
+          </div>
         </div>
       </div>
 
