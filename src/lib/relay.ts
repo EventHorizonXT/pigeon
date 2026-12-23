@@ -3,10 +3,17 @@
 import { sha256 } from "@noble/hashes/sha2.js";
 import { signDetachedB64 } from "./pgp";
 import { normalizeRoomHttpUrl } from "./roomInvite";
+import type { RelayDeviceInfo } from "./types";
 
 export type RelayStatus = "disconnected" | "connecting" | "online";
 
-export const FATAL_RELAY_ERROR_CODES = new Set(["bad_secret", "not_allowed", "bad_config"]);
+export const FATAL_RELAY_ERROR_CODES = new Set([
+  "bad_secret",
+  "not_allowed",
+  "bad_config",
+  "device_revoked",
+  "too_many_devices",
+]);
 export const TARGET_RELAY_ERROR_CODES = new Set(["target_not_allowed", "target_unknown_account"]);
 
 export interface RelayErrorContext {
@@ -14,6 +21,7 @@ export interface RelayErrorContext {
   reqId?: string;
   msgId?: string;
   target?: string;
+  targetDeviceId?: string;
   groupId?: string;
 }
 
@@ -64,6 +72,7 @@ export interface RelayHealthInfo {
   serverName: string;
   requiresSecret: boolean;
   directoryEnabled?: boolean;
+  deviceSyncEnabled?: boolean;
   limits?: {
     maxBlocks: number;
     maxBlockBytes: number;
@@ -106,6 +115,21 @@ export interface RelayVisibilityUpdateResult {
   error?: string;
 }
 
+export interface RelayDeviceListResult {
+  devices: RelayDeviceInfo[];
+  unsupported?: boolean;
+}
+
+export interface RelayDeviceOpResult {
+  ok: boolean;
+  op: "device_rename" | "device_revoke";
+  deviceId: string;
+  deviceName?: string;
+  deviceCount?: number;
+  unsupported?: boolean;
+  error?: string;
+}
+
 export type RelayBundlePublishResult =
   | { status: "confirmed"; generation: number; hash: string }
   | { status: "unsupported"; message: string }
@@ -123,6 +147,10 @@ export interface RelayHandlers {
   onBundlePublished?: (generation: number, hash: string) => void;
   onBundlePublishResult?: (result: RelayBundlePublishResult) => void;
   onVisibilityState?: (discoverable: boolean | null, directoryEnabled: boolean | null) => void;
+  onDeviceSyncState?: (info: { enabled: boolean; deviceId: string | null; deviceCount: number }) => void;
+  onDevicesChanged?: (deviceCount: number) => void;
+  onSyncMessage?: (fromDeviceId: string, msgId: string, blocks: string[], queueId?: number) => void;
+  onSyncAck?: (msgId: string, delivered: number, queued: number) => void;
 }
 
 export interface RelayIdentitySource {
@@ -253,6 +281,7 @@ export async function probeRelayEndpoint(
       serverName: serverName || "密鸽私人中继",
       requiresSecret: data.requires_secret === true,
       ...(typeof data.directory_enabled === "boolean" ? { directoryEnabled: data.directory_enabled } : {}),
+      ...(typeof data.device_sync_enabled === "boolean" ? { deviceSyncEnabled: data.device_sync_enabled } : {}),
       ...(limits ? { limits } : {}),
     };
   } finally {
@@ -272,6 +301,7 @@ export class RelayClient {
   private getPublishedBundleState?: () => PublishedBundleState | null;
   private setPublishedBundleState?: (state: PublishedBundleState | null) => void;
   private getDesiredDiscoverable?: () => boolean | undefined;
+  private getDeviceInfo?: () => { deviceId: string; deviceName: string } | null;
   private socketFactory: (url: string) => WebSocketLike;
   private allowInsecure: boolean;
   private secret: string;
@@ -281,6 +311,7 @@ export class RelayClient {
   private inFlightBundlePublish: PublishedBundleState | null = null;
   private lastSentBundleMeta: PublishedBundleState | null = null;
   private dirReqSeq = 0;
+  private devReqSeq = 0;
   private visibilityWaiters: Array<{
     connGen: number;
     expected: boolean;
@@ -297,10 +328,31 @@ export class RelayClient {
       cleanup?: () => void;
     }
   >();
+  private deviceListWaiters = new Map<
+    string,
+    {
+      connGen: number;
+      resolve: (res: RelayDeviceListResult) => void;
+      reject: (err: Error) => void;
+      timer: ReturnType<typeof setTimeout>;
+      cleanup?: () => void;
+    }
+  >();
+  private deviceOpWaiters = new Map<
+    string,
+    {
+      connGen: number;
+      op: "device_rename" | "device_revoke";
+      deviceId: string;
+      resolve: (res: RelayDeviceOpResult) => void;
+      timer: ReturnType<typeof setTimeout>;
+    }
+  >();
 
   url = "";
   status: RelayStatus = "disconnected";
   serverName = "";
+  deviceSyncEnabled = false;
   private nonce = "";
   private connGen = 0;
   private closedByUser = false;
@@ -317,6 +369,7 @@ export class RelayClient {
     getPublishedBundleState?: () => PublishedBundleState | null;
     setPublishedBundleState?: (state: PublishedBundleState | null) => void;
     getDesiredDiscoverable?: () => boolean | undefined;
+    getDeviceInfo?: () => { deviceId: string; deviceName: string } | null;
     secret?: string;
     socketFactory?: (url: string) => WebSocketLike;
     allowInsecure?: boolean;
@@ -328,6 +381,7 @@ export class RelayClient {
     this.getPublishedBundleState = opts.getPublishedBundleState;
     this.setPublishedBundleState = opts.setPublishedBundleState;
     this.getDesiredDiscoverable = opts.getDesiredDiscoverable;
+    this.getDeviceInfo = opts.getDeviceInfo;
     this.secret = (opts.secret ?? "").trim();
     this.allowInsecure = Boolean(opts.allowInsecure);
     this.socketFactory = opts.socketFactory ?? ((u) => new WebSocket(u) as unknown as WebSocketLike);
@@ -443,11 +497,25 @@ export class RelayClient {
       w.cleanup?.();
       w.reject(new Error(reason));
     }
+    const pendingDevLists = [...this.deviceListWaiters.values()];
+    this.deviceListWaiters.clear();
+    for (const w of pendingDevLists) {
+      clearTimeout(w.timer);
+      w.cleanup?.();
+      w.reject(new Error(reason));
+    }
+    const pendingDevOps = [...this.deviceOpWaiters.values()];
+    this.deviceOpWaiters.clear();
+    for (const w of pendingDevOps) {
+      clearTimeout(w.timer);
+      w.resolve({ ok: false, op: w.op, deviceId: w.deviceId, error: reason });
+    }
     const pendingKeys = [...this.keyWaiters.values()];
     this.keyWaiters.clear();
     for (const resolveKey of pendingKeys) {
       resolveKey(null);
     }
+    this.deviceSyncEnabled = false;
   }
 
   private disconnectInternal() {
@@ -499,6 +567,14 @@ export class RelayClient {
         const disc = typeof frame["discoverable"] === "boolean" ? frame["discoverable"] : null;
         const dirEnabled = typeof frame["directory_enabled"] === "boolean" ? frame["directory_enabled"] : null;
         this.handlers.onVisibilityState?.(disc, dirEnabled);
+        const syncEnabled = frame["device_sync_enabled"] === true;
+        const ackDevId = typeof frame["device_id"] === "string" && frame["device_id"] ? frame["device_id"] : null;
+        const ackDevCount =
+          typeof frame["device_count"] === "number" && Number.isSafeInteger(frame["device_count"]) && frame["device_count"] >= 0
+            ? frame["device_count"]
+            : 0;
+        this.deviceSyncEnabled = syncEnabled;
+        this.handlers.onDeviceSyncState?.({ enabled: syncEnabled, deviceId: ackDevId, deviceCount: ackDevCount });
         this.setStatus("online", this.serverName);
         this.publishBundleIfNeeded();
         break;
@@ -520,7 +596,84 @@ export class RelayClient {
         const disc = typeof frame["discoverable"] === "boolean" ? frame["discoverable"] : null;
         const dirEnabled = typeof frame["directory_enabled"] === "boolean" ? frame["directory_enabled"] : null;
         this.handlers.onVisibilityState?.(disc, dirEnabled);
+        const syncEnabled = frame["device_sync_enabled"] === true;
+        const ackDevId = typeof frame["device_id"] === "string" && frame["device_id"] ? frame["device_id"] : null;
+        const ackDevCount =
+          typeof frame["device_count"] === "number" && Number.isSafeInteger(frame["device_count"]) && frame["device_count"] >= 0
+            ? frame["device_count"]
+            : 0;
+        this.deviceSyncEnabled = syncEnabled;
+        this.handlers.onDeviceSyncState?.({ enabled: syncEnabled, deviceId: ackDevId, deviceCount: ackDevCount });
         this.setStatus("online", this.serverName);
+        break;
+      }
+      case "devices_changed": {
+        const count =
+          typeof frame["device_count"] === "number" && Number.isSafeInteger(frame["device_count"]) && frame["device_count"] >= 0
+            ? frame["device_count"]
+            : -1;
+        if (count >= 0) this.handlers.onDevicesChanged?.(count);
+        break;
+      }
+      case "devices": {
+        const reqId = typeof frame["req_id"] === "string" ? frame["req_id"] : "";
+        if (!reqId) break;
+        const waiter = this.deviceListWaiters.get(reqId);
+        if (!waiter || waiter.connGen !== this.connGen) break;
+        this.deviceListWaiters.delete(reqId);
+        clearTimeout(waiter.timer);
+        waiter.cleanup?.();
+        const rawDevices = Array.isArray(frame["devices"]) ? frame["devices"] : [];
+        const devices: RelayDeviceInfo[] = [];
+        for (const item of rawDevices) {
+          if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+          const d = item as Record<string, unknown>;
+          const deviceId = typeof d.device_id === "string" ? d.device_id : "";
+          if (!deviceId) continue;
+          devices.push({
+            deviceId,
+            deviceName: typeof d.device_name === "string" ? d.device_name : "",
+            online: d.online === true,
+            createdAt: typeof d.created_at === "number" ? d.created_at : 0,
+            lastSeenAt: typeof d.last_seen_at === "number" ? d.last_seen_at : 0,
+            isCurrent: d.is_current === true,
+          });
+        }
+        waiter.resolve({ devices });
+        break;
+      }
+      case "device_ok": {
+        const reqId = typeof frame["req_id"] === "string" ? frame["req_id"] : "";
+        if (!reqId) break;
+        const waiter = this.deviceOpWaiters.get(reqId);
+        if (!waiter || waiter.connGen !== this.connGen) break;
+        this.deviceOpWaiters.delete(reqId);
+        clearTimeout(waiter.timer);
+        waiter.resolve({
+          ok: true,
+          op: waiter.op,
+          deviceId: typeof frame["device_id"] === "string" ? frame["device_id"] : waiter.deviceId,
+          ...(typeof frame["device_name"] === "string" ? { deviceName: frame["device_name"] } : {}),
+          ...(typeof frame["device_count"] === "number" ? { deviceCount: frame["device_count"] } : {}),
+        });
+        break;
+      }
+      case "sync_message": {
+        const fromDeviceId = typeof frame["from_device_id"] === "string" ? frame["from_device_id"] : "";
+        const msgId = typeof frame["msg_id"] === "string" ? frame["msg_id"] : "";
+        const blocks = Array.isArray(frame["blocks"])
+          ? (frame["blocks"] as unknown[]).filter((x): x is string => typeof x === "string")
+          : [];
+        const rawQueueId = frame["queue_id"];
+        const queueId = typeof rawQueueId === "number" && Number.isInteger(rawQueueId) ? rawQueueId : undefined;
+        this.handlers.onSyncMessage?.(fromDeviceId, msgId, blocks, queueId);
+        break;
+      }
+      case "sync_ack": {
+        const msgId = typeof frame["msg_id"] === "string" ? frame["msg_id"] : "";
+        const delivered = typeof frame["delivered"] === "number" ? frame["delivered"] : 0;
+        const queued = typeof frame["queued"] === "number" ? frame["queued"] : 0;
+        this.handlers.onSyncAck?.(msgId, delivered, queued);
         break;
       }
       case "visibility_ok": {
@@ -676,6 +829,7 @@ export class RelayClient {
           ...(typeof frame["req_id"] === "string" ? { reqId: frame["req_id"] } : {}),
           ...(typeof frame["msg_id"] === "string" ? { msgId: frame["msg_id"] } : {}),
           ...(typeof frame["target"] === "string" ? { target: frame["target"] } : {}),
+          ...(typeof frame["target_device_id"] === "string" ? { targetDeviceId: frame["target_device_id"] } : {}),
           ...(typeof frame["group_id"] === "string" ? { groupId: frame["group_id"] } : {}),
         };
         const hasCtx = Object.keys(ctx).length > 0;
@@ -752,6 +906,39 @@ export class RelayClient {
           }
           return;
         }
+        if (rejectedType === "device_list") {
+          const resolveOne = (id: string) => {
+            const w = this.deviceListWaiters.get(id);
+            if (!w || w.connGen !== this.connGen) return;
+            this.deviceListWaiters.delete(id);
+            clearTimeout(w.timer);
+            w.cleanup?.();
+            if (isUnsupportedCode && (!ctx.op || messageIndicatesUnsupported)) {
+              w.resolve({ devices: [], unsupported: true });
+            } else {
+              w.reject(new Error(message || code));
+            }
+          };
+          if (ctx.reqId) resolveOne(ctx.reqId);
+          else for (const id of [...this.deviceListWaiters.keys()]) resolveOne(id);
+          return;
+        }
+        if (rejectedType === "device_rename" || rejectedType === "device_revoke") {
+          const resolveOne = (id: string) => {
+            const w = this.deviceOpWaiters.get(id);
+            if (!w || w.connGen !== this.connGen || w.op !== rejectedType) return;
+            this.deviceOpWaiters.delete(id);
+            clearTimeout(w.timer);
+            if (isUnsupportedCode && (!ctx.op || messageIndicatesUnsupported)) {
+              w.resolve({ ok: false, op: w.op, deviceId: w.deviceId, unsupported: true, error: message || "中继不支持设备管理" });
+            } else {
+              w.resolve({ ok: false, op: w.op, deviceId: w.deviceId, error: message || code });
+            }
+          };
+          if (ctx.reqId) resolveOne(ctx.reqId);
+          else for (const id of [...this.deviceOpWaiters.keys()]) resolveOne(id);
+          return;
+        }
         if (ctx.op === "update_bundle" || code === "bad_bundle") {
           const hadInFlight = Boolean(this.inFlightBundlePublish);
           this.inFlightBundlePublish = null;
@@ -760,6 +947,9 @@ export class RelayClient {
           }
         }
         if (FATAL_RELAY_ERROR_CODES.has(code)) {
+          if (code === "device_revoked") {
+            this.setToken("");
+          }
           this.fatalStopped = true;
           this.closedByUser = true;
           if (this.reconnectTimer) {
@@ -806,6 +996,7 @@ export class RelayClient {
       return;
     }
     const token = this.getToken();
+    const dev = this.getDeviceInfo?.() ?? null;
     if (token) {
       this.pendingAuth = "resume";
       const desired = this.desiredDiscoverable();
@@ -814,6 +1005,7 @@ export class RelayClient {
           type: "resume",
           token,
           ...(typeof desired === "boolean" ? { discoverable: desired } : {}),
+          ...(dev?.deviceId ? { device_id: dev.deviceId, device_name: dev.deviceName } : {}),
         }),
       );
       return;
@@ -844,6 +1036,7 @@ export class RelayClient {
           ? { generation: bundleMeta.generation, hash: bundleMeta.hash }
           : null;
         const desired = this.desiredDiscoverable();
+        const dev = this.getDeviceInfo?.() ?? null;
         if (register) {
           const pgpPublicKey = this.identity.getPgpPublicKey();
           if (!pgpPublicKey) {
@@ -858,6 +1051,7 @@ export class RelayClient {
               bundle: bundleRaw,
               sig_b64: sig,
               ...(typeof desired === "boolean" ? { discoverable: desired } : {}),
+              ...(dev?.deviceId ? { device_id: dev.deviceId, device_name: dev.deviceName } : {}),
               ...(this.secret ? { secret: this.secret } : {}),
             }),
           );
@@ -868,6 +1062,7 @@ export class RelayClient {
               fingerprint: fpr,
               sig_b64: sig,
               ...(typeof desired === "boolean" ? { discoverable: desired } : {}),
+              ...(dev?.deviceId ? { device_id: dev.deviceId, device_name: dev.deviceName } : {}),
               ...(bundleRaw ? { bundle: bundleRaw } : {}),
             }),
           );
@@ -956,6 +1151,104 @@ export class RelayClient {
   /** 发送密文块；返回是否已提交（未在线返回 false） */
   send(to: string, msgId: string, blocks: string[]): boolean {
     return this.sendRaw({ type: "send", to, msg_id: msgId, blocks });
+  }
+
+  /** 发送同账号多设备自同步密文块 */
+  syncSend(msgId: string, blocks: string[], targetDeviceId?: string): boolean {
+    return this.sendRaw({
+      type: "sync_send",
+      msg_id: msgId,
+      blocks,
+      ...(targetDeviceId ? { target_device_id: targetDeviceId } : {}),
+    });
+  }
+
+  /** 列出当前账号在中继登记的设备列表 */
+  listDevices(opts?: { signal?: AbortSignal; timeoutMs?: number }): Promise<RelayDeviceListResult> {
+    if (!this.ws || this.status !== "online") {
+      return Promise.reject(new Error("请先连接私人中继"));
+    }
+    if (opts?.signal?.aborted) {
+      return Promise.reject(new Error("查询已取消"));
+    }
+    const gen = this.connGen;
+    const reqId = `devl_${Date.now().toString(36)}_${++this.devReqSeq}`;
+    const timeoutMs = opts?.timeoutMs ?? 8000;
+    return new Promise((resolve, reject) => {
+      const onAbort = () => {
+        const entry = this.deviceListWaiters.get(reqId);
+        if (!entry) return;
+        this.deviceListWaiters.delete(reqId);
+        clearTimeout(entry.timer);
+        reject(new Error("查询已取消"));
+      };
+      const timer = setTimeout(() => {
+        const entry = this.deviceListWaiters.get(reqId);
+        if (!entry) return;
+        this.deviceListWaiters.delete(reqId);
+        entry.cleanup?.();
+        reject(new Error("查询设备列表超时，请重试"));
+      }, timeoutMs);
+      const cleanup = opts?.signal ? () => opts.signal!.removeEventListener("abort", onAbort) : undefined;
+      if (opts?.signal) opts.signal.addEventListener("abort", onAbort, { once: true });
+      this.deviceListWaiters.set(reqId, { connGen: gen, resolve, reject, timer, cleanup });
+      if (!this.sendRaw({ type: "device_list", req_id: reqId })) {
+        this.deviceListWaiters.delete(reqId);
+        clearTimeout(timer);
+        cleanup?.();
+        reject(new Error("请先连接私人中继"));
+      }
+    });
+  }
+
+  renameDevice(deviceName: string, deviceId?: string, opts?: { timeoutMs?: number }): Promise<RelayDeviceOpResult> {
+    const targetId = deviceId ?? this.getDeviceInfo?.()?.deviceId ?? "";
+    if (!this.ws || this.status !== "online") {
+      return Promise.resolve({ ok: false, op: "device_rename", deviceId: targetId, error: "中继未连接" });
+    }
+    const gen = this.connGen;
+    const reqId = `devr_${Date.now().toString(36)}_${++this.devReqSeq}`;
+    const timeoutMs = opts?.timeoutMs ?? 8000;
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        this.deviceOpWaiters.delete(reqId);
+        resolve({ ok: false, op: "device_rename", deviceId: targetId, error: "等待中继确认超时，请重试" });
+      }, timeoutMs);
+      this.deviceOpWaiters.set(reqId, { connGen: gen, op: "device_rename", deviceId: targetId, resolve, timer });
+      if (
+        !this.sendRaw({
+          type: "device_rename",
+          req_id: reqId,
+          ...(deviceId ? { device_id: deviceId } : {}),
+          device_name: deviceName,
+        })
+      ) {
+        clearTimeout(timer);
+        this.deviceOpWaiters.delete(reqId);
+        resolve({ ok: false, op: "device_rename", deviceId: targetId, error: "发送请求失败，中继未在线" });
+      }
+    });
+  }
+
+  revokeDevice(deviceId: string, opts?: { timeoutMs?: number }): Promise<RelayDeviceOpResult> {
+    if (!this.ws || this.status !== "online") {
+      return Promise.resolve({ ok: false, op: "device_revoke", deviceId, error: "中继未连接" });
+    }
+    const gen = this.connGen;
+    const reqId = `devk_${Date.now().toString(36)}_${++this.devReqSeq}`;
+    const timeoutMs = opts?.timeoutMs ?? 8000;
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        this.deviceOpWaiters.delete(reqId);
+        resolve({ ok: false, op: "device_revoke", deviceId, error: "等待中继确认超时，请重试" });
+      }, timeoutMs);
+      this.deviceOpWaiters.set(reqId, { connGen: gen, op: "device_revoke", deviceId, resolve, timer });
+      if (!this.sendRaw({ type: "device_revoke", req_id: reqId, device_id: deviceId })) {
+        clearTimeout(timer);
+        this.deviceOpWaiters.delete(reqId);
+        resolve({ ok: false, op: "device_revoke", deviceId, error: "发送请求失败，中继未在线" });
+      }
+    });
   }
 
   groupCreate(name: string, members: string[]): boolean {

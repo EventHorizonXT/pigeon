@@ -3,10 +3,13 @@
 // 常量时间 RELAY_SECRET 校验、ALLOWED_FPRS 白名单与动态断开、公钥生命周期复检。
 import { DurableObject } from "cloudflare:workers";
 import {
+  MAX_DEVICES_PER_ACCOUNT,
   RelayError,
+  isValidDeviceId,
   isValidFpr,
   normalizeFpr,
   parseRelayConfig,
+  sanitizeDeviceName,
   type RelayConfig,
   type RelayEnvVars,
 } from "./config.js";
@@ -36,6 +39,7 @@ export interface CloudflareRelayEnv extends RelayEnvVars {
 interface WsAttachment {
   nonce: string;
   fpr: string | null;
+  deviceId: string;
   inFlight: number[];
   lastFlushedId: number;
 }
@@ -121,6 +125,7 @@ export class PigeonRelayDO extends DurableObject<CloudflareRelayEnv> {
     return {
       nonce: typeof raw?.nonce === "string" ? raw.nonce : "",
       fpr: typeof raw?.fpr === "string" && raw.fpr ? raw.fpr : null,
+      deviceId: typeof raw?.deviceId === "string" ? raw.deviceId : "",
       inFlight: Array.isArray(raw?.inFlight)
         ? raw.inFlight.filter((id): id is number => typeof id === "number" && Number.isSafeInteger(id) && id > 0)
         : [],
@@ -140,13 +145,66 @@ export class PigeonRelayDO extends DurableObject<CloudflareRelayEnv> {
   }
 
   private disconnectSocketAsNotAllowed(ws: WebSocket): void {
-    this.setAttachment(ws, { nonce: "", fpr: null, inFlight: [], lastFlushedId: 0 });
+    this.setAttachment(ws, { nonce: "", fpr: null, deviceId: "", inFlight: [], lastFlushedId: 0 });
     sendJson(ws, { type: "error", code: "not_allowed", message: "你的指纹不在该中继白名单内" });
     try {
       ws.close(4001, "not_allowed");
     } catch {
       // 忽略关闭失败
     }
+  }
+
+  private disconnectDeviceSockets(fpr: string, deviceId: string): void {
+    for (const sock of this.ctx.getWebSockets()) {
+      const att = this.getAttachment(sock);
+      if (att.fpr !== fpr || att.deviceId !== deviceId) continue;
+      this.setAttachment(sock, { nonce: "", fpr: null, deviceId: "", inFlight: [], lastFlushedId: 0 });
+      sendJson(sock, { type: "error", code: "device_revoked", message: "该设备已被其他设备移除" });
+      try {
+        sock.close(4002, "device_revoked");
+      } catch {
+        // 忽略关闭失败
+      }
+    }
+  }
+
+  private broadcastDevicesChanged(config: RelayConfig, fpr: string, deviceCount: number, excludeWs?: WebSocket): void {
+    for (const sock of this.ctx.getWebSockets()) {
+      if (excludeWs && sock === excludeWs) continue;
+      const att = this.getAttachment(sock);
+      if (att.fpr !== fpr) continue;
+      if (!this.isFprAllowed(config, att.fpr)) {
+        this.disconnectSocketAsNotAllowed(sock);
+        continue;
+      }
+      sendJson(sock, { type: "devices_changed", device_count: deviceCount });
+    }
+  }
+
+  private parseOptionalDeviceMeta(
+    frame: Record<string, unknown>,
+    op: string,
+  ): { deviceId: string; deviceName: string } {
+    let deviceId = "";
+    if (frame.device_id !== undefined) {
+      if (typeof frame.device_id !== "string") {
+        throw new RelayError("bad_frame", "device_id 格式无效", 400, { op });
+      }
+      if (frame.device_id !== "") {
+        if (!isValidDeviceId(frame.device_id)) {
+          throw new RelayError("bad_frame", "device_id 须为 8–64 位字母、数字、下划线或连字符", 400, { op });
+        }
+        deviceId = frame.device_id;
+      }
+    }
+    let deviceName = "";
+    if (frame.device_name !== undefined) {
+      if (typeof frame.device_name !== "string") {
+        throw new RelayError("bad_frame", "device_name 格式无效", 400, { op });
+      }
+      deviceName = sanitizeDeviceName(frame.device_name);
+    }
+    return { deviceId, deviceName };
   }
 
   private enforceAllowedFprsOnAllSockets(allowedFprs: Set<string>): void {
@@ -216,9 +274,9 @@ export class PigeonRelayDO extends DurableObject<CloudflareRelayEnv> {
     }
   }
 
-  private reconcileInFlight(ws: WebSocket, att: WsAttachment, fpr: string, now: number): WsAttachment {
+  private reconcileInFlight(ws: WebSocket, att: WsAttachment, fpr: string, deviceId: string, now: number): WsAttachment {
     if (att.inFlight.length === 0) return att;
-    const liveIds = this.store.queueExistingIds(fpr, att.inFlight, now);
+    const liveIds = this.store.queueExistingIds(fpr, att.inFlight, now, deviceId);
     const filtered = att.inFlight.filter((id) => liveIds.has(id));
     if (filtered.length !== att.inFlight.length) {
       att.inFlight = filtered;
@@ -227,26 +285,36 @@ export class PigeonRelayDO extends DurableObject<CloudflareRelayEnv> {
     return att;
   }
 
-  private flushQueue(ws: WebSocket, fpr: string, now: number): void {
-    const att = this.reconcileInFlight(ws, this.getAttachment(ws), fpr, now);
-    if (att.fpr !== fpr) return;
+  private flushQueue(ws: WebSocket, fpr: string, deviceId: string, now: number): void {
+    const att = this.reconcileInFlight(ws, this.getAttachment(ws), fpr, deviceId, now);
+    if (att.fpr !== fpr || att.deviceId !== deviceId) return;
     const freeSlots = Math.max(0, QUEUE_PAGE_SIZE - att.inFlight.length);
     if (freeSlots === 0) return;
 
     const inFlightSet = new Set(att.inFlight);
-    const rows = this.store.queuePeekAfter(fpr, att.lastFlushedId, freeSlots, now);
+    const rows = this.store.queuePeekAfter(fpr, att.lastFlushedId, freeSlots, now, deviceId);
     let updated = false;
 
     for (const row of rows) {
       if (inFlightSet.has(row.id)) continue;
-      const sent = sendJson(ws, {
-        type: "message",
-        from: row.fromFpr,
-        group_id: row.groupId,
-        msg_id: row.msgId,
-        blocks: row.blocks,
-        queue_id: row.id,
-      });
+      const frame =
+        row.kind === "sync"
+          ? {
+              type: "sync_message",
+              from_device_id: row.fromDeviceId,
+              msg_id: row.msgId,
+              blocks: row.blocks,
+              queue_id: row.id,
+            }
+          : {
+              type: "message",
+              from: row.fromFpr,
+              group_id: row.groupId,
+              msg_id: row.msgId,
+              blocks: row.blocks,
+              queue_id: row.id,
+            };
+      const sent = sendJson(ws, frame);
       if (!sent) break;
       att.inFlight.push(row.id);
       inFlightSet.add(row.id);
@@ -262,35 +330,55 @@ export class PigeonRelayDO extends DurableObject<CloudflareRelayEnv> {
   private deliverLiveMessage(
     config: RelayConfig,
     recipientFpr: string,
-    msg: { queueId: number; from: string; groupId: string | null; msgId: string; blocks: string[] },
+    targetDeviceId: string,
+    msg: {
+      queueId: number;
+      from: string;
+      fromDeviceId?: string;
+      groupId: string | null;
+      msgId: string;
+      blocks: string[];
+      kind?: "msg" | "sync";
+    },
     now: number,
   ): boolean {
     let delivered = false;
+    const kind = msg.kind ?? "msg";
     for (const ws of this.ctx.getWebSockets()) {
       const att = this.getAttachment(ws);
-      if (att.fpr !== recipientFpr) continue;
+      if (att.fpr !== recipientFpr || att.deviceId !== targetDeviceId) continue;
       if (!this.isFprAllowed(config, att.fpr)) {
         this.disconnectSocketAsNotAllowed(ws);
         continue;
       }
-      this.reconcileInFlight(ws, att, recipientFpr, now);
+      this.reconcileInFlight(ws, att, recipientFpr, targetDeviceId, now);
       // 保留在途窗口上限，避免单连接堆积无限未确认帧；满窗时留在队列等待 ACK 后补发
       if (att.inFlight.length >= QUEUE_PAGE_SIZE || att.inFlight.includes(msg.queueId)) {
         continue;
       }
       // 严禁实时消息越过尚未冲刷的积压行（防止 lastFlushedId 跳过旧队列导致漏发）
-      if (this.store.queueHasBetween(recipientFpr, att.lastFlushedId, msg.queueId, now)) {
-        this.flushQueue(ws, recipientFpr, now);
+      if (this.store.queueHasBetween(recipientFpr, att.lastFlushedId, msg.queueId, now, targetDeviceId)) {
+        this.flushQueue(ws, recipientFpr, targetDeviceId, now);
         continue;
       }
-      const sent = sendJson(ws, {
-        type: "message",
-        from: msg.from,
-        group_id: msg.groupId,
-        msg_id: msg.msgId,
-        blocks: msg.blocks,
-        queue_id: msg.queueId,
-      });
+      const frame =
+        kind === "sync"
+          ? {
+              type: "sync_message",
+              from_device_id: msg.fromDeviceId ?? "",
+              msg_id: msg.msgId,
+              blocks: msg.blocks,
+              queue_id: msg.queueId,
+            }
+          : {
+              type: "message",
+              from: msg.from,
+              group_id: msg.groupId,
+              msg_id: msg.msgId,
+              blocks: msg.blocks,
+              queue_id: msg.queueId,
+            };
+      const sent = sendJson(ws, frame);
       if (!sent) continue;
       att.inFlight.push(msg.queueId);
       if (msg.queueId > att.lastFlushedId) att.lastFlushedId = msg.queueId;
@@ -300,16 +388,16 @@ export class PigeonRelayDO extends DurableObject<CloudflareRelayEnv> {
     return delivered;
   }
 
-  private async issueSessionToken(fpr: string, now: number): Promise<string> {
+  private async issueSessionToken(fpr: string, now: number, deviceId = ""): Promise<string> {
     const token = randomHex(32);
     const tokenHash = await sha256Hex(token);
-    this.store.sessionPut(tokenHash, fpr, now);
+    this.store.sessionPut(tokenHash, fpr, now, deviceId);
     return token;
   }
 
   private replyAuthErrorWithFreshNonce(ws: WebSocket, config: RelayConfig, code: string, message: string, now: number): void {
     const freshNonce = this.issueNonce(config, now);
-    this.setAttachment(ws, { nonce: freshNonce, fpr: null, inFlight: [], lastFlushedId: 0 });
+    this.setAttachment(ws, { nonce: freshNonce, fpr: null, deviceId: "", inFlight: [], lastFlushedId: 0 });
     sendJson(ws, { type: "error", code, message, nonce: freshNonce });
   }
 
@@ -356,6 +444,7 @@ export class PigeonRelayDO extends DurableObject<CloudflareRelayEnv> {
           server_name: config.serverName,
           requires_secret: config.relaySecret !== null,
           directory_enabled: config.allowDirectory,
+          device_sync_enabled: true,
           limits: {
             max_blocks: config.maxBlocks,
             max_block_bytes: config.maxBlockBytes,
@@ -389,7 +478,7 @@ export class PigeonRelayDO extends DurableObject<CloudflareRelayEnv> {
     await this.ensureCleanupAlarm();
 
     this.ctx.acceptWebSocket(server);
-    this.setAttachment(server, { nonce, fpr: null, inFlight: [], lastFlushedId: 0 });
+    this.setAttachment(server, { nonce, fpr: null, deviceId: "", inFlight: [], lastFlushedId: 0 });
 
     sendJson(server, {
       type: "hello",
@@ -441,16 +530,19 @@ export class PigeonRelayDO extends DurableObject<CloudflareRelayEnv> {
     const type = typeof frame.type === "string" ? frame.type : "";
     const safeOp = type && [...type].length <= 64 ? type : undefined;
     const safeReqId = typeof frame.req_id === "string" && [...frame.req_id].length <= 64 ? frame.req_id : undefined;
-    const dirEnvelopeExtra: Record<string, unknown> =
-      safeOp === "directory_list"
-        ? { op: "directory_list", ...(safeReqId !== undefined ? { req_id: safeReqId } : {}) }
-        : {};
+    const safeMsgId = typeof frame.msg_id === "string" && [...frame.msg_id].length <= MAX_MSG_ID_LEN ? frame.msg_id : undefined;
+    const envelopeExtra: Record<string, unknown> =
+      safeOp === "directory_list" || safeOp === "device_list" || safeOp === "device_rename" || safeOp === "device_revoke"
+        ? { op: safeOp, ...(safeReqId !== undefined ? { req_id: safeReqId } : {}) }
+        : safeOp === "sync_send"
+          ? { op: "sync_send", ...(safeMsgId !== undefined ? { msg_id: safeMsgId } : {}) }
+          : {};
     if (!this.consumeRateBudget(ws, type === "ack", now)) {
       sendJson(ws, {
         type: "error",
         code: "rate_limited",
         message: type === "ack" ? "确认帧过于频繁" : "发送过于频繁",
-        ...dirEnvelopeExtra,
+        ...envelopeExtra,
       });
       return;
     }
@@ -479,6 +571,10 @@ export class PigeonRelayDO extends DurableObject<CloudflareRelayEnv> {
         }
         case "send": {
           await this.handleSend(ws, config, frame, now);
+          return;
+        }
+        case "sync_send": {
+          await this.handleSyncSend(ws, config, frame, now);
           return;
         }
         case "ack": {
@@ -513,6 +609,18 @@ export class PigeonRelayDO extends DurableObject<CloudflareRelayEnv> {
           await this.handleDirectoryList(ws, config, frame, now);
           return;
         }
+        case "device_list": {
+          this.handleDeviceList(ws, config, frame);
+          return;
+        }
+        case "device_rename": {
+          this.handleDeviceRename(ws, config, frame, now);
+          return;
+        }
+        case "device_revoke": {
+          this.handleDeviceRevoke(ws, config, frame);
+          return;
+        }
         default: {
           sendJson(ws, { type: "error", code: "bad_frame", message: `未知帧类型: ${type}` });
         }
@@ -523,7 +631,7 @@ export class PigeonRelayDO extends DurableObject<CloudflareRelayEnv> {
           type: "error",
           code: err.code,
           message: err.message,
-          ...dirEnvelopeExtra,
+          ...envelopeExtra,
           ...(err.extra ?? {}),
         });
       } else {
@@ -531,7 +639,7 @@ export class PigeonRelayDO extends DurableObject<CloudflareRelayEnv> {
           type: "error",
           code: "internal",
           message: "服务内部错误",
-          ...dirEnvelopeExtra,
+          ...envelopeExtra,
         });
       }
     }
@@ -578,6 +686,7 @@ export class PigeonRelayDO extends DurableObject<CloudflareRelayEnv> {
     now: number,
   ): Promise<void> {
     const requestedDiscoverable = this.parseOptionalDiscoverable(frame, "register");
+    const { deviceId, deviceName } = this.parseOptionalDeviceMeta(frame, "register");
     if (config.relaySecret !== null) {
       const provided = typeof frame.secret === "string" ? frame.secret.trim() : "";
       if (!provided || !(await constantTimeSecretEqual(provided, config.relaySecret))) {
@@ -632,9 +741,44 @@ export class PigeonRelayDO extends DurableObject<CloudflareRelayEnv> {
       return;
     }
 
+    if (
+      deviceId &&
+      !this.store.deviceGet(parsedKey.fingerprint, deviceId) &&
+      this.store.deviceCount(parsedKey.fingerprint) >= MAX_DEVICES_PER_ACCOUNT
+    ) {
+      throw new RelayError(
+        "too_many_devices",
+        `当前账号已登记设备数量达到上限（最多 ${MAX_DEVICES_PER_ACCOUNT} 台），请先在设置中移除旧设备`,
+        400,
+        { op: "register" },
+      );
+    }
+
     if (!this.store.nonceConsume(att.nonce, now)) {
       this.replyAuthErrorWithFreshNonce(ws, config, "bad_nonce", "挑战已过期或已被使用，请重试", now);
       return;
+    }
+
+    let deviceCount = this.store.deviceCount(parsedKey.fingerprint);
+    let deviceCreated = false;
+    if (deviceId) {
+      const up = this.store.deviceUpsert(
+        parsedKey.fingerprint,
+        deviceId,
+        deviceName,
+        now,
+        MAX_DEVICES_PER_ACCOUNT,
+      );
+      if (!up.ok) {
+        throw new RelayError(
+          "too_many_devices",
+          `当前账号已登记设备数量达到上限（最多 ${MAX_DEVICES_PER_ACCOUNT} 台），请先在设置中移除旧设备`,
+          400,
+          { op: "register" },
+        );
+      }
+      deviceCount = up.deviceCount;
+      deviceCreated = up.created;
     }
 
     this.store.accountUpsert(
@@ -646,18 +790,24 @@ export class PigeonRelayDO extends DurableObject<CloudflareRelayEnv> {
     );
     const effectiveDiscoverable =
       this.store.accountGetDiscoverable(parsedKey.fingerprint) ?? requestedDiscoverable !== false;
-    const token = await this.issueSessionToken(parsedKey.fingerprint, now);
-    this.setAttachment(ws, { nonce: "", fpr: parsedKey.fingerprint, inFlight: [], lastFlushedId: 0 });
+    const token = await this.issueSessionToken(parsedKey.fingerprint, now, deviceId);
+    this.setAttachment(ws, { nonce: "", fpr: parsedKey.fingerprint, deviceId, inFlight: [], lastFlushedId: 0 });
     sendJson(ws, {
       type: "register_ok",
       token,
       discoverable: effectiveDiscoverable,
       directory_enabled: config.allowDirectory,
+      device_sync_enabled: true,
+      device_id: deviceId,
+      device_count: deviceCount,
       ...(bundleInfo ? { bundle_gen: bundleInfo.generation, bundle_hash: bundleInfo.hash } : {}),
     });
 
+    if (deviceCreated) {
+      this.broadcastDevicesChanged(config, parsedKey.fingerprint, deviceCount, ws);
+    }
     this.pushGroupStates(ws, parsedKey.fingerprint);
-    this.flushQueue(ws, parsedKey.fingerprint, now);
+    this.flushQueue(ws, parsedKey.fingerprint, deviceId, now);
   }
 
   private async handleAuth(
@@ -667,6 +817,7 @@ export class PigeonRelayDO extends DurableObject<CloudflareRelayEnv> {
     now: number,
   ): Promise<void> {
     const requestedDiscoverable = this.parseOptionalDiscoverable(frame, "auth");
+    const { deviceId, deviceName } = this.parseOptionalDeviceMeta(frame, "auth");
     const fpr = normalizeFpr(typeof frame.fingerprint === "string" ? frame.fingerprint : "");
     if (!isValidFpr(fpr)) {
       throw new RelayError("bad_key", "指纹格式无效", 400, { op: "auth" });
@@ -720,9 +871,34 @@ export class PigeonRelayDO extends DurableObject<CloudflareRelayEnv> {
       }
     }
 
+    if (deviceId && !this.store.deviceGet(fpr, deviceId) && this.store.deviceCount(fpr) >= MAX_DEVICES_PER_ACCOUNT) {
+      throw new RelayError(
+        "too_many_devices",
+        `当前账号已登记设备数量达到上限（最多 ${MAX_DEVICES_PER_ACCOUNT} 台），请先在设置中移除旧设备`,
+        400,
+        { op: "auth" },
+      );
+    }
+
     if (!this.store.nonceConsume(att.nonce, now)) {
       this.replyAuthErrorWithFreshNonce(ws, config, "bad_nonce", "挑战已过期或已被使用，请重试", now);
       return;
+    }
+
+    let deviceCount = this.store.deviceCount(fpr);
+    let deviceCreated = false;
+    if (deviceId) {
+      const up = this.store.deviceUpsert(fpr, deviceId, deviceName, now, MAX_DEVICES_PER_ACCOUNT);
+      if (!up.ok) {
+        throw new RelayError(
+          "too_many_devices",
+          `当前账号已登记设备数量达到上限（最多 ${MAX_DEVICES_PER_ACCOUNT} 台），请先在设置中移除旧设备`,
+          400,
+          { op: "auth" },
+        );
+      }
+      deviceCount = up.deviceCount;
+      deviceCreated = up.created;
     }
 
     if (bundleRaw !== null) {
@@ -733,20 +909,26 @@ export class PigeonRelayDO extends DurableObject<CloudflareRelayEnv> {
     }
     const effectiveDiscoverable = this.store.accountGetDiscoverable(fpr) ?? true;
 
-    const token = await this.issueSessionToken(fpr, now);
-    this.setAttachment(ws, { nonce: "", fpr, inFlight: [], lastFlushedId: 0 });
-    const queued = this.store.queueCount(fpr, now);
+    const token = await this.issueSessionToken(fpr, now, deviceId);
+    this.setAttachment(ws, { nonce: "", fpr, deviceId, inFlight: [], lastFlushedId: 0 });
+    const queued = this.store.queueCount(fpr, now, deviceId);
     sendJson(ws, {
       type: "auth_ok",
       token,
       queued,
       discoverable: effectiveDiscoverable,
       directory_enabled: config.allowDirectory,
+      device_sync_enabled: true,
+      device_id: deviceId,
+      device_count: deviceCount,
       ...(bundleInfo ? { bundle_gen: bundleInfo.generation, bundle_hash: bundleInfo.hash } : {}),
     });
 
+    if (deviceCreated) {
+      this.broadcastDevicesChanged(config, fpr, deviceCount, ws);
+    }
     this.pushGroupStates(ws, fpr);
-    this.flushQueue(ws, fpr, now);
+    this.flushQueue(ws, fpr, deviceId, now);
   }
 
   private async handleUpdateBundle(
@@ -783,6 +965,7 @@ export class PigeonRelayDO extends DurableObject<CloudflareRelayEnv> {
     now: number,
   ): Promise<void> {
     const requestedDiscoverable = this.parseOptionalDiscoverable(frame, "resume");
+    const { deviceId: requestedDeviceId, deviceName } = this.parseOptionalDeviceMeta(frame, "resume");
     const token = typeof frame.token === "string" ? frame.token.trim() : "";
     if (!token) {
       this.replyAuthErrorWithFreshNonce(ws, config, "bad_token", "会话已失效，请重新认证", now);
@@ -790,11 +973,12 @@ export class PigeonRelayDO extends DurableObject<CloudflareRelayEnv> {
     }
 
     const tokenHash = await sha256Hex(token);
-    const fpr = this.store.sessionGetFpr(tokenHash);
-    if (!fpr) {
+    const session = this.store.sessionGet(tokenHash);
+    if (!session) {
       this.replyAuthErrorWithFreshNonce(ws, config, "bad_token", "会话已失效，请重新认证", now);
       return;
     }
+    const fpr = session.fingerprint;
 
     if (!this.isFprAllowed(config, fpr)) {
       this.store.sessionDelete(tokenHash);
@@ -832,23 +1016,60 @@ export class PigeonRelayDO extends DurableObject<CloudflareRelayEnv> {
       return;
     }
 
+    let effectiveDeviceId = "";
+    let deviceCount = this.store.deviceCount(fpr);
+    let deviceCreated = false;
+    if (session.deviceId) {
+      if (requestedDeviceId && requestedDeviceId !== session.deviceId) {
+        this.replyAuthErrorWithFreshNonce(ws, config, "bad_token", "会话令牌与设备不匹配，请重新认证", now);
+        return;
+      }
+      if (!this.store.deviceGet(fpr, session.deviceId)) {
+        this.store.sessionDelete(tokenHash);
+        this.replyAuthErrorWithFreshNonce(ws, config, "bad_token", "会话关联设备已被移除，请重新认证", now);
+        return;
+      }
+      effectiveDeviceId = session.deviceId;
+      this.store.deviceUpsert(fpr, effectiveDeviceId, deviceName, now, MAX_DEVICES_PER_ACCOUNT);
+    } else if (requestedDeviceId) {
+      const up = this.store.deviceUpsert(fpr, requestedDeviceId, deviceName, now, MAX_DEVICES_PER_ACCOUNT);
+      if (!up.ok) {
+        throw new RelayError(
+          "too_many_devices",
+          `当前账号已登记设备数量达到上限（最多 ${MAX_DEVICES_PER_ACCOUNT} 台），请先在设置中移除旧设备`,
+          400,
+          { op: "resume" },
+        );
+      }
+      effectiveDeviceId = requestedDeviceId;
+      deviceCount = up.deviceCount;
+      deviceCreated = up.created;
+      this.store.sessionUpdateDevice(tokenHash, effectiveDeviceId);
+    }
+
     if (requestedDiscoverable !== undefined) {
       this.store.accountSetDiscoverable(fpr, requestedDiscoverable, now);
     }
     const effectiveDiscoverable = this.store.accountGetDiscoverable(fpr) ?? true;
 
-    this.setAttachment(ws, { nonce: "", fpr, inFlight: [], lastFlushedId: 0 });
-    const queued = this.store.queueCount(fpr, now);
+    this.setAttachment(ws, { nonce: "", fpr, deviceId: effectiveDeviceId, inFlight: [], lastFlushedId: 0 });
+    const queued = this.store.queueCount(fpr, now, effectiveDeviceId);
     sendJson(ws, {
       type: "auth_ok",
       token,
       queued,
       discoverable: effectiveDiscoverable,
       directory_enabled: config.allowDirectory,
+      device_sync_enabled: true,
+      device_id: effectiveDeviceId,
+      device_count: deviceCount,
     });
 
+    if (deviceCreated) {
+      this.broadcastDevicesChanged(config, fpr, deviceCount, ws);
+    }
     this.pushGroupStates(ws, fpr);
-    this.flushQueue(ws, fpr, now);
+    this.flushQueue(ws, fpr, effectiveDeviceId, now);
   }
 
   private async handleSend(
@@ -917,23 +1138,61 @@ export class PigeonRelayDO extends DurableObject<CloudflareRelayEnv> {
       recipients = [toNorm];
     }
 
-    // 原子批量预检与入队：全部收件人在单个同步 SQLite 事务内提交，任意一人满队即整体回滚，杜绝部分送达
+    // 按收件人解析全部目标设备槽：已登记设备全量扇出；无登记设备或存在在线旧版无设备ID连接时同时投递 ""
+    const onlineLegacyRecipients = new Set<string>();
+    const recipientSet = new Set(recipients);
+    for (const sock of this.ctx.getWebSockets()) {
+      const att = this.getAttachment(sock);
+      if (att.fpr && att.deviceId === "" && recipientSet.has(att.fpr) && this.isFprAllowed(config, att.fpr)) {
+        onlineLegacyRecipients.add(att.fpr);
+      }
+    }
+
     const expiresAt = now + config.queueTtlSecs * 1000;
+    const queueItems: Array<{
+      toFpr: string;
+      toDeviceId: string;
+      fromFpr: string;
+      fromDeviceId: string;
+      groupId: string | null;
+      msgId: string;
+      blocks: string[];
+      kind: "msg";
+      createdAt: number;
+      expiresAt: number;
+    }> = [];
+    for (const recipient of recipients) {
+      const regDevices = this.store.deviceList(recipient).map((d) => d.deviceId);
+      const targetDevices =
+        regDevices.length === 0
+          ? [""]
+          : onlineLegacyRecipients.has(recipient)
+            ? [...regDevices, ""]
+            : regDevices;
+      for (const devId of targetDevices) {
+        queueItems.push({
+          toFpr: recipient,
+          toDeviceId: devId,
+          fromFpr: from,
+          fromDeviceId: this.getAttachment(ws).deviceId,
+          groupId,
+          msgId,
+          blocks,
+          kind: "msg",
+          createdAt: now,
+          expiresAt,
+        });
+      }
+    }
+
     const batch = this.store.queuePushBatchAtomic(
-      recipients.map((recipient) => ({
-        toFpr: recipient,
-        fromFpr: from,
-        groupId,
-        msgId,
-        blocks,
-        createdAt: now,
-        expiresAt,
-      })),
+      queueItems,
       {
         queueMax: config.queueMax,
         maxQueueBytesPerRecipient: config.maxQueueBytesPerRecipient,
       },
       now,
+      { allowPartialPerRecipient: true },
     );
     if (!batch.ok) {
       throw new RelayError("queue_full", "对方离线消息队列已满", 400, {
@@ -946,28 +1205,337 @@ export class PigeonRelayDO extends DurableObject<CloudflareRelayEnv> {
 
     // 仅在 SQLite 事务成功提交后再调度清理闹钟、推送在线连接并返回 sent_ack
     await this.ensureCleanupAlarm();
-    let anyQueued = false;
+    const liveByRecipient = new Map<string, boolean>();
+    for (const r of recipients) liveByRecipient.set(r, false);
+    const senderDeviceId = this.getAttachment(ws).deviceId;
     for (const pushed of batch.results) {
       const delivered = this.deliverLiveMessage(
         config,
         pushed.toFpr,
+        pushed.toDeviceId,
         {
           queueId: pushed.id,
           from,
+          fromDeviceId: senderDeviceId,
           groupId,
           msgId,
           blocks,
+          kind: "msg",
         },
         now,
       );
-      if (!delivered) anyQueued = true;
+      if (delivered) {
+        liveByRecipient.set(pushed.toFpr, true);
+      }
     }
 
+    const unreachedRecipients = new Set(recipients.filter((r) => !liveByRecipient.get(r)));
+    const anyQueued = unreachedRecipients.size > 0;
     if (anyQueued) {
-      this.store.queueMarkNotifySender(batch.results.map((r) => r.id));
+      const notifyIds = batch.results.filter((r) => unreachedRecipients.has(r.toFpr)).map((r) => r.id);
+      this.store.queueMarkNotifySender(notifyIds);
     }
 
     sendJson(ws, { type: "sent_ack", msg_id: msgId, to: toNorm, queued: anyQueued });
+  }
+
+  private async handleSyncSend(
+    ws: WebSocket,
+    config: RelayConfig,
+    frame: Record<string, unknown>,
+    now: number,
+  ): Promise<void> {
+    const from = this.requireAuthedAllowed(ws, config);
+    const senderAtt = this.getAttachment(ws);
+    if (!senderAtt.deviceId) {
+      throw new RelayError("device_required", "当前会话未绑定设备 ID，无法发送多端同步帧", 400, {
+        op: "sync_send",
+      });
+    }
+
+    const msgId = typeof frame.msg_id === "string" ? frame.msg_id.trim() : "";
+    if (!msgId || msgId.length > MAX_MSG_ID_LEN) {
+      throw new RelayError("bad_msg_id", "消息 ID 格式无效", 400, { op: "sync_send" });
+    }
+
+    const rawBlocks = frame.blocks;
+    if (!Array.isArray(rawBlocks) || rawBlocks.length === 0 || rawBlocks.length > config.maxBlocks) {
+      throw new RelayError("bad_blocks", `密文块数量须在 1–${config.maxBlocks} 之间`, 400, {
+        op: "sync_send",
+        msg_id: msgId,
+      });
+    }
+    const blocks: string[] = [];
+    for (const item of rawBlocks) {
+      if (typeof item !== "string" || encoder.encode(item).byteLength > config.maxBlockBytes) {
+        throw new RelayError("bad_blocks", "单个密文块格式无效或过大", 400, {
+          op: "sync_send",
+          msg_id: msgId,
+        });
+      }
+      blocks.push(item);
+    }
+
+    let targets: string[];
+    const explicitTarget = frame.target_device_id !== undefined && frame.target_device_id !== null;
+    if (explicitTarget) {
+      if (typeof frame.target_device_id !== "string" || !isValidDeviceId(frame.target_device_id)) {
+        throw new RelayError("bad_frame", "target_device_id 格式无效", 400, {
+          op: "sync_send",
+          msg_id: msgId,
+        });
+      }
+      const targetId = frame.target_device_id;
+      if (targetId === senderAtt.deviceId) {
+        throw new RelayError("bad_target", "不能向当前设备自身发送同步帧", 400, {
+          op: "sync_send",
+          msg_id: msgId,
+          target_device_id: targetId,
+        });
+      }
+      if (!this.store.deviceGet(from, targetId)) {
+        throw new RelayError("unknown_device", "目标设备不存在或已被移除", 404, {
+          op: "sync_send",
+          msg_id: msgId,
+          target_device_id: targetId,
+        });
+      }
+      targets = [targetId];
+    } else {
+      targets = this.store
+        .deviceList(from)
+        .map((d) => d.deviceId)
+        .filter((d) => d !== senderAtt.deviceId);
+    }
+
+    if (targets.length === 0) {
+      sendJson(ws, { type: "sync_ack", msg_id: msgId, delivered: 0, queued: 0 });
+      return;
+    }
+
+    const expiresAt = now + config.queueTtlSecs * 1000;
+    const batch = this.store.queuePushBatchAtomic(
+      targets.map((devId) => ({
+        toFpr: from,
+        toDeviceId: devId,
+        fromFpr: from,
+        fromDeviceId: senderAtt.deviceId,
+        groupId: null,
+        msgId,
+        blocks,
+        kind: "sync" as const,
+        createdAt: now,
+        expiresAt,
+      })),
+      {
+        queueMax: config.queueMax,
+        maxQueueBytesPerRecipient: config.maxQueueBytesPerRecipient,
+      },
+      now,
+      { allowPartialPerRecipient: !explicitTarget && targets.length >= 2 },
+    );
+    if (!batch.ok) {
+      throw new RelayError("queue_full", "目标设备同步队列已满", 400, {
+        op: "sync_send",
+        msg_id: msgId,
+        target_device_id: batch.fullDeviceId,
+      });
+    }
+
+    await this.ensureCleanupAlarm();
+    let delivered = 0;
+    let queued = 0;
+    for (const pushed of batch.results) {
+      const ok = this.deliverLiveMessage(
+        config,
+        from,
+        pushed.toDeviceId,
+        {
+          queueId: pushed.id,
+          from,
+          fromDeviceId: senderAtt.deviceId,
+          groupId: null,
+          msgId,
+          blocks,
+          kind: "sync",
+        },
+        now,
+      );
+      if (ok) delivered += 1;
+      else queued += 1;
+    }
+
+    sendJson(ws, { type: "sync_ack", msg_id: msgId, delivered, queued });
+  }
+
+  private handleDeviceList(
+    ws: WebSocket,
+    config: RelayConfig,
+    frame: Record<string, unknown>,
+  ): void {
+    const reqId =
+      frame.req_id === undefined
+        ? undefined
+        : typeof frame.req_id === "string" && [...frame.req_id].length <= 64
+          ? frame.req_id
+          : null;
+    if (reqId === null) {
+      throw new RelayError("bad_frame", "req_id 格式无效", 400, { op: "device_list" });
+    }
+    const errExtra = (): Record<string, unknown> => ({
+      op: "device_list",
+      ...(reqId !== undefined ? { req_id: reqId } : {}),
+    });
+    let from: string;
+    try {
+      from = this.requireAuthedAllowed(ws, config);
+    } catch (err) {
+      if (err instanceof RelayError) {
+        throw new RelayError(err.code, err.message, err.httpStatus, { ...(err.extra ?? {}), ...errExtra() });
+      }
+      throw err;
+    }
+    const currentDeviceId = this.getAttachment(ws).deviceId;
+
+    const onlineDeviceIds = new Set<string>();
+    for (const sock of this.ctx.getWebSockets()) {
+      const att = this.getAttachment(sock);
+      if (att.fpr === from && att.deviceId && this.isFprAllowed(config, att.fpr)) {
+        onlineDeviceIds.add(att.deviceId);
+      }
+    }
+
+    const devices = this.store.deviceList(from).map((d) => ({
+      device_id: d.deviceId,
+      device_name: d.deviceName,
+      online: onlineDeviceIds.has(d.deviceId),
+      created_at: d.createdAt,
+      last_seen_at: d.lastSeenAt,
+      is_current: currentDeviceId !== "" && d.deviceId === currentDeviceId,
+    }));
+
+    devices.sort((a, b) => {
+      if (a.is_current !== b.is_current) return a.is_current ? -1 : 1;
+      if (a.online !== b.online) return a.online ? -1 : 1;
+      if (a.last_seen_at !== b.last_seen_at) return b.last_seen_at - a.last_seen_at;
+      return a.device_id < b.device_id ? -1 : a.device_id > b.device_id ? 1 : 0;
+    });
+
+    sendJson(ws, {
+      type: "devices",
+      ...(reqId !== undefined ? { req_id: reqId } : {}),
+      devices,
+    });
+  }
+
+  private handleDeviceRename(
+    ws: WebSocket,
+    config: RelayConfig,
+    frame: Record<string, unknown>,
+    now: number,
+  ): void {
+    const reqId =
+      frame.req_id === undefined
+        ? undefined
+        : typeof frame.req_id === "string" && [...frame.req_id].length <= 64
+          ? frame.req_id
+          : null;
+    if (reqId === null) {
+      throw new RelayError("bad_frame", "req_id 格式无效", 400, { op: "device_rename" });
+    }
+    const errExtra = (): Record<string, unknown> => ({
+      op: "device_rename",
+      ...(reqId !== undefined ? { req_id: reqId } : {}),
+    });
+    let from: string;
+    try {
+      from = this.requireAuthedAllowed(ws, config);
+    } catch (err) {
+      if (err instanceof RelayError) {
+        throw new RelayError(err.code, err.message, err.httpStatus, { ...(err.extra ?? {}), ...errExtra() });
+      }
+      throw err;
+    }
+    const currentDeviceId = this.getAttachment(ws).deviceId;
+
+    let targetId = currentDeviceId;
+    if (frame.device_id !== undefined) {
+      if (typeof frame.device_id !== "string" || !isValidDeviceId(frame.device_id)) {
+        throw new RelayError("bad_frame", "device_id 格式无效", 400, errExtra());
+      }
+      targetId = frame.device_id;
+    }
+    if (!targetId) {
+      throw new RelayError("device_required", "当前会话未绑定设备 ID", 400, errExtra());
+    }
+    if (typeof frame.device_name !== "string") {
+      throw new RelayError("bad_frame", "device_name 必须为字符串", 400, errExtra());
+    }
+    const cleanName = sanitizeDeviceName(frame.device_name);
+    if (!this.store.deviceRename(from, targetId, cleanName, now)) {
+      throw new RelayError("unknown_device", "目标设备不存在", 404, errExtra());
+    }
+
+    sendJson(ws, {
+      type: "device_ok",
+      ...(reqId !== undefined ? { req_id: reqId } : {}),
+      op: "device_rename",
+      device_id: targetId,
+      device_name: cleanName,
+    });
+  }
+
+  private handleDeviceRevoke(
+    ws: WebSocket,
+    config: RelayConfig,
+    frame: Record<string, unknown>,
+  ): void {
+    const reqId =
+      frame.req_id === undefined
+        ? undefined
+        : typeof frame.req_id === "string" && [...frame.req_id].length <= 64
+          ? frame.req_id
+          : null;
+    if (reqId === null) {
+      throw new RelayError("bad_frame", "req_id 格式无效", 400, { op: "device_revoke" });
+    }
+    const errExtra = (): Record<string, unknown> => ({
+      op: "device_revoke",
+      ...(reqId !== undefined ? { req_id: reqId } : {}),
+    });
+    let from: string;
+    try {
+      from = this.requireAuthedAllowed(ws, config);
+    } catch (err) {
+      if (err instanceof RelayError) {
+        throw new RelayError(err.code, err.message, err.httpStatus, { ...(err.extra ?? {}), ...errExtra() });
+      }
+      throw err;
+    }
+    const currentDeviceId = this.getAttachment(ws).deviceId;
+
+    if (typeof frame.device_id !== "string" || !isValidDeviceId(frame.device_id)) {
+      throw new RelayError("bad_frame", "device_id 格式无效", 400, errExtra());
+    }
+    const targetId = frame.device_id;
+    if (currentDeviceId && targetId === currentDeviceId) {
+      throw new RelayError("cannot_revoke_self", "不能移除当前正在使用的设备", 400, errExtra());
+    }
+
+    const res = this.store.deviceRevokeAtomic(from, targetId);
+    if (!res.ok) {
+      throw new RelayError("unknown_device", "目标设备不存在或已被移除", 404, errExtra());
+    }
+
+    this.disconnectDeviceSockets(from, targetId);
+    this.broadcastDevicesChanged(config, from, res.deviceCount, ws);
+    sendJson(ws, {
+      type: "device_ok",
+      ...(reqId !== undefined ? { req_id: reqId } : {}),
+      op: "device_revoke",
+      device_id: targetId,
+      device_count: res.deviceCount,
+    });
   }
 
   private notifyDelivered(config: RelayConfig, receipts: DeliveredReceipt[]): void {
@@ -1011,7 +1579,7 @@ export class PigeonRelayDO extends DurableObject<CloudflareRelayEnv> {
       ? frame.ids.filter((x): x is number => typeof x === "number" && Number.isSafeInteger(x) && x > 0)
       : [];
 
-    const att = this.reconcileInFlight(ws, this.getAttachment(ws), from, now);
+    const att = this.reconcileInFlight(ws, this.getAttachment(ws), from, this.getAttachment(ws).deviceId, now);
     const beforeLen = att.inFlight.length;
     if (ids.length > 0 && beforeLen > 0) {
       const ackedSet = new Set(ids);
@@ -1022,12 +1590,12 @@ export class PigeonRelayDO extends DurableObject<CloudflareRelayEnv> {
     }
     const removedFromInFlight = beforeLen - att.inFlight.length;
 
-    const { deleted, delivered } = this.store.queueAckWithReceipts(from, ids, now);
+    const { deleted, delivered } = this.store.queueAckWithReceipts(from, ids, now, att.deviceId);
     sendJson(ws, { type: "ack_ok", deleted });
     this.notifyDelivered(config, delivered);
 
     if (att.inFlight.length < QUEUE_PAGE_SIZE && (deleted > 0 || removedFromInFlight > 0 || beforeLen < QUEUE_PAGE_SIZE)) {
-      this.flushQueue(ws, from, now);
+      this.flushQueue(ws, from, att.deviceId, now);
     }
   }
 
@@ -1342,10 +1910,10 @@ export class PigeonRelayDO extends DurableObject<CloudflareRelayEnv> {
   }
 
   override async webSocketClose(ws: WebSocket): Promise<void> {
-    this.setAttachment(ws, { nonce: "", fpr: null, inFlight: [], lastFlushedId: 0 });
+    this.setAttachment(ws, { nonce: "", fpr: null, deviceId: "", inFlight: [], lastFlushedId: 0 });
   }
 
   override async webSocketError(ws: WebSocket): Promise<void> {
-    this.setAttachment(ws, { nonce: "", fpr: null, inFlight: [], lastFlushedId: 0 });
+    this.setAttachment(ws, { nonce: "", fpr: null, deviceId: "", inFlight: [], lastFlushedId: 0 });
   }
 }

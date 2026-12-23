@@ -67,6 +67,8 @@ export interface AppSettings {
   autoLockMins: number;
   /** 切换后台 / 页面隐藏时立即锁定 */
   lockOnBlur: boolean;
+  /** 多端同步时自动传输 ≤ 2 MiB 图片 */
+  syncSmallImages?: boolean;
   autoCheckUpdates: boolean;
   ignoredUpdateVersion: string;
 }
@@ -75,9 +77,19 @@ export const DEFAULT_SETTINGS: AppSettings = {
   blockSize: 1200,
   autoLockMins: 0,
   lockOnBlur: false,
+  syncSmallImages: true,
   autoCheckUpdates: false,
   ignoredUpdateVersion: "",
 };
+
+export interface RelayDeviceInfo {
+  deviceId: string;
+  deviceName: string;
+  online: boolean;
+  createdAt: number;
+  lastSeenAt: number;
+  isCurrent: boolean;
+}
 
 export interface WipeProtectionStatus {
   hasWipePassphrase: boolean;

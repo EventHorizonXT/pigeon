@@ -28,6 +28,7 @@ export default function SettingsView() {
     identity, settings, setSetting, changePass, wipeData, toast, lock, unlocked,
     pqFpr, pqAnchor, myOrg, rotateKeys, selfRevoke, revokeContact, createOrg, issueCertTo, contacts, exportFullBackup,
     wipeProtection, setWipePassphrase, clearWipePassphrase, setFailedWipeLimit,
+    relayDeviceCount,
   } = useStore();
   const protection = wipeProtection ?? { hasWipePassphrase: false, failedWipeLimit: 0, failedUnlockCount: 0 };
   const [oldPass, setOldPass] = useState("");
@@ -53,6 +54,7 @@ export default function SettingsView() {
   const [savingFailLimit, setSavingFailLimit] = useState(false);
   const [blockSizeDraft, setBlockSizeDraft] = useState(String(settings.blockSize));
   const [savingBlockSize, setSavingBlockSize] = useState(false);
+  const [confirmRotateMultiDevice, setConfirmRotateMultiDevice] = useState(false);
 
   useEffect(() => {
     setFailLimitDraft(String(protection.failedWipeLimit));
@@ -646,6 +648,22 @@ export default function SettingsView() {
                 {savingBlockSize ? "保存中…" : "保存"}
               </button>
             </div>
+            <label className="mt-3 flex cursor-pointer items-center gap-2 text-[13px] text-body">
+              <input
+                type="checkbox"
+                checked={settings.syncSmallImages !== false}
+                onChange={async (e) => {
+                  const next = e.target.checked;
+                  try {
+                    await setSetting("syncSmallImages", next);
+                    toast(next ? "已开启多端同步 ≤ 2 MB 图片" : "已关闭多端同步小图（仅同步占位元数据）", "success");
+                  } catch {
+                    toast("未能保存图片同步设置，请重试", "error");
+                  }
+                }}
+              />
+              多端同步 ≤ 2 MB 图片（关闭后其他设备仅显示附件占位卡片）
+            </label>
           </Section>
 
           <Section title="版本与更新">
@@ -685,12 +703,29 @@ export default function SettingsView() {
             </div>
             <button
               className={secondaryBtnCls}
-              onClick={() => rotateKeys().catch((e) => toast(String(e).replace(/^Error:\s*/, ""), "error"))}
+              onClick={() => {
+                if (relayDeviceCount > 1) {
+                  setConfirmRotateMultiDevice(true);
+                } else {
+                  rotateKeys().catch((e) => toast(String(e).replace(/^Error:\s*/, ""), "error"));
+                }
+              }}
               disabled={!unlocked}
             >
               <Icon name="key" size={15} />
               立即滚动封装钥
             </button>
+            {confirmRotateMultiDevice && (
+              <ConfirmDialog
+                title="确认在多设备环境下滚动封装钥？"
+                description={`当前账号在私人中继上已登记 ${relayDeviceCount} 台设备。滚动封装钥会发布新的公开封装钥，但其他设备不会自动获得新的封装私钥。一旦联系人开始使用新密钥加密，其他设备将无法解密新消息，直到你在本机导出更新后的完整加密身份备份并在这些设备上重新导入（本机旧封装钥会保留 14 天宽限期用于解密过渡消息）。`}
+                action="继续滚动"
+                onConfirm={async () => {
+                  await rotateKeys().catch((e) => toast(String(e).replace(/^Error:\s*/, ""), "error"));
+                }}
+                onClose={() => setConfirmRotateMultiDevice(false)}
+              />
+            )}
 
             {/* 组织与信任链 */}
             <div className="mt-5 border-t border-line pt-4">

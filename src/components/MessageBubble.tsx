@@ -246,7 +246,11 @@ function AttachmentCard({
       )}
 
       {!inProgress && !failed && !ready && (
-        <p className="mt-2 text-xs text-muted">等待接收完整分片，或本地附件已清理。</p>
+        <p className="mt-2 text-xs text-muted">
+          {att.syncedFromOtherDevice
+            ? "来自其他设备 · 本机未缓存原件"
+            : "等待接收完整分片，或本地附件已清理。"}
+        </p>
       )}
 
       {att.caption && <p className="attachment-caption" dir="auto">{att.caption}</p>}

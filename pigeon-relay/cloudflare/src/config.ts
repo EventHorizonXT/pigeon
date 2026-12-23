@@ -52,6 +52,20 @@ export function isValidFpr(fpr: string): boolean {
   return /^[0-9a-f]{40}$/.test(fpr) || /^[0-9a-f]{64}$/.test(fpr);
 }
 
+export const MAX_DEVICES_PER_ACCOUNT = 16;
+
+export function isValidDeviceId(raw: string): boolean {
+  return /^[a-zA-Z0-9_-]{8,64}$/.test(raw);
+}
+
+export function sanitizeDeviceName(raw: unknown): string {
+  if (typeof raw !== "string") return "";
+  const cleaned = raw
+    .replace(/[\u0000-\u001f\u007f-\u009f]+/g, " ")
+    .trim();
+  return [...cleaned].slice(0, 64).join("");
+}
+
 function parseBoundedInt(val: string | undefined, fallback: number, min: number, max: number): number {
   if (!val || !val.trim()) return fallback;
   const n = Number.parseInt(val.trim(), 10);

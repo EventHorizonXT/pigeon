@@ -18,6 +18,7 @@ import {
   type ReplacementContactInput,
   type ReplacementMessageInput,
   type PendingJoinSummary,
+  type RelayDeviceInfo,
   type RoomEndpoint,
   type RoomEndpointRuntime,
   type RoomHealthInfo,
@@ -45,6 +46,7 @@ import {
   generateFileId,
   generateFileKey,
   hashSourceStreaming,
+  isImageMime,
   looksLikeFileControlPayload,
   parseAttachmentMessage,
   parseFileControlPayload,
@@ -134,6 +136,25 @@ import {
   type RelayStatus,
   type WebSocketLike,
 } from "./relay";
+import {
+  DEVICE_ID_SETTING,
+  DEVICE_NAME_SETTING,
+  MAX_INFLIGHT_SYNC_IMAGES,
+  MAX_INLINE_SYNC_IMAGE_BYTES,
+  MAX_SYNC_IMG_CHUNKS,
+  SYNC_SMALL_IMAGES_SETTING,
+  defaultDeviceName,
+  encodeSyncPayload,
+  generateDeviceId,
+  isValidDeviceId,
+  parseSyncPayload,
+  sanitizeDeviceName,
+  selfSyncRoomId,
+  type SyncImgChunkPayload,
+  type SyncOutAttachmentPayload,
+  type SyncOutMsgPayload,
+  type SyncPayload,
+} from "./deviceSync";
 import { EndpointManager } from "./endpointManager";
 import {
   approvePendingJoin,
@@ -331,6 +352,14 @@ interface StoreValue {
   relayDirectoryEnabled: boolean | null;
   relayVisibilityBusy: boolean;
   onlineFprs: string[];
+  deviceId: string;
+  deviceName: string;
+  relayDeviceSyncEnabled: boolean;
+  relayDeviceCount: number;
+  relayDevices: RelayDeviceInfo[];
+  refreshRelayDevices: () => Promise<RelayDeviceInfo[]>;
+  renameRelayDevice: (name: string, targetDeviceId?: string) => Promise<boolean>;
+  revokeRelayDevice: (targetDeviceId: string) => Promise<boolean>;
 
   /* Serverless 单房间端点（Cloudflare Workers / Vercel，一部署一房间） */
   roomEndpoints: RoomEndpoint[];
@@ -446,7 +475,7 @@ interface StoreValue {
   addContactFromKey: (
     armored: string,
     name?: string,
-    opts?: { expectedFpr?: string; requirePgpSig?: boolean },
+    opts?: { expectedFpr?: string; requirePgpSig?: boolean; skipSync?: boolean },
   ) => Promise<Contact>;
   addContactByFingerprint: (
     fpr: string,
@@ -705,6 +734,11 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
   const [relayVisibilityBusy, setRelayVisibilityBusy] = useState(false);
   const [relayVisibilityMap, setRelayVisibilityMap] = useState<Record<string, boolean>>({});
   const [onlineFprs, setOnlineFprs] = useState<string[]>([]);
+  const [deviceId, setDeviceId] = useState("");
+  const [deviceName, setDeviceName] = useState("");
+  const [relayDeviceSyncEnabled, setRelayDeviceSyncEnabled] = useState(false);
+  const [relayDeviceCount, setRelayDeviceCount] = useState(0);
+  const [relayDevices, setRelayDevices] = useState<RelayDeviceInfo[]>([]);
 
   const [roomEndpoints, setRoomEndpoints] = useState<RoomEndpoint[]>([]);
   const [roomRuntimes, setRoomRuntimes] = useState<Record<string, RoomEndpointRuntime>>({});
@@ -820,6 +854,67 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
   const pendingRelayMessagesRef = useRef<PendingRelayIncomingMessage[]>([]);
   const inFlightKeyLookupsRef = useRef<Set<string>>(new Set());
   const pendingRelayDrainChainRef = useRef<Promise<void>>(Promise.resolve());
+  const deviceIdRef = useRef<string>("");
+  const deviceNameRef = useRef<string>("");
+  const relayDeviceSyncEnabledRef = useRef<boolean>(false);
+  const relayDeviceCountRef = useRef<number>(0);
+  const settingsRef = useRef<AppSettings>(DEFAULT_SETTINGS);
+  settingsRef.current = settings;
+  const pendingSyncOutMirrorsRef = useRef<
+    Map<
+      string,
+      { targetType: "dm" | "group"; peerFpr?: string; groupId?: string; msgId: string; text: string; createdAt: number }
+    >
+  >(new Map());
+  const pendingSyncMessagesRef = useRef<
+    Array<{
+      fromDeviceId: string;
+      outerMsgId: string;
+      blocks: string[];
+      queueId?: number;
+      client: RelayClient;
+      connGen: number;
+      startEpoch: number;
+      writeToken: number | null;
+      peerFpr?: string;
+      groupId?: string;
+      attempts: number;
+    }>
+  >([]);
+  const pendingSyncDrainChainRef = useRef<Promise<void>>(Promise.resolve());
+  const incomingSyncImagesRef = useRef<
+    Map<
+      string,
+      {
+        originDeviceId: string;
+        fileId: string;
+        localStorageId: string;
+        fileKey: Uint8Array;
+        meta: SyncOutAttachmentPayload["attachment"];
+        receivedChunks: Set<number>;
+      }
+    >
+  >(new Map());
+  const pendingSyncImgChunksRef = useRef<
+    Map<string, Array<{ payload: SyncImgChunkPayload; queueId?: number; client: RelayClient; connGen: number; startEpoch: number; writeToken: number | null }>>
+  >(new Map());
+  const pendingSyncImgBytesRef = useRef<number>(0);
+  const handleSelfSyncMessageRef = useRef<
+    | ((
+        fromDeviceId: string,
+        outerMsgId: string,
+        blocks: string[],
+        queueId?: number,
+        binding?: {
+          client?: RelayClient | null;
+          connGen?: number;
+          startEpoch?: number;
+          writeToken?: number | null;
+          attempt?: number;
+        },
+      ) => Promise<void>)
+    | null
+  >(null);
   const handleNetworkMessageRef = useRef<
     | ((
         from: string,
@@ -1277,6 +1372,165 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
     pendingRelayMessagesRef.current = [];
     inFlightKeyLookupsRef.current.clear();
   }, []);
+
+  const clearSyncRuntimeBuffers = useCallback(() => {
+    pendingSyncOutMirrorsRef.current.clear();
+    pendingSyncMessagesRef.current = [];
+    for (const st of incomingSyncImagesRef.current.values()) {
+      zeroizeBytes(st.fileKey);
+    }
+    incomingSyncImagesRef.current.clear();
+    pendingSyncImgChunksRef.current.clear();
+    pendingSyncImgBytesRef.current = 0;
+  }, []);
+
+  const ensureDeviceIdentity = useCallback(async (expectedEpoch?: number): Promise<{ deviceId: string; deviceName: string }> => {
+    if (deviceIdRef.current && isValidDeviceId(deviceIdRef.current)) {
+      const name = deviceNameRef.current || defaultDeviceName();
+      if (!deviceNameRef.current) {
+        deviceNameRef.current = name;
+        setDeviceName(name);
+      }
+      return { deviceId: deviceIdRef.current, deviceName: name };
+    }
+    const [rawId, rawName] = await Promise.all([
+      tauri.settingsGet(DEVICE_ID_SETTING).catch(() => null),
+      tauri.settingsGet(DEVICE_NAME_SETTING).catch(() => null),
+    ]);
+    if (expectedEpoch !== undefined && sessionEpochRef.current !== expectedEpoch) {
+      return { deviceId: "", deviceName: "" };
+    }
+    const nextId = isValidDeviceId(rawId) ? rawId : generateDeviceId();
+    const nextName = sanitizeDeviceName(rawName) || defaultDeviceName();
+    if (!isValidDeviceId(rawId)) {
+      await tauri.settingsSet(DEVICE_ID_SETTING, nextId).catch(() => {});
+    }
+    if (!sanitizeDeviceName(rawName)) {
+      await tauri.settingsSet(DEVICE_NAME_SETTING, nextName).catch(() => {});
+    }
+    if (expectedEpoch !== undefined && sessionEpochRef.current !== expectedEpoch) {
+      return { deviceId: "", deviceName: "" };
+    }
+    deviceIdRef.current = nextId;
+    deviceNameRef.current = nextName;
+    setDeviceId(nextId);
+    setDeviceName(nextName);
+    return { deviceId: nextId, deviceName: nextName };
+  }, []);
+
+  const emitSelfSyncPayload = useCallback(
+    async (payload: SyncPayload): Promise<boolean> => {
+      const client = relayClientRef.current;
+      const curId = identityRef.current;
+      if (
+        !client ||
+        client.status !== "online" ||
+        !relayDeviceSyncEnabledRef.current ||
+        relayDeviceCountRef.current <= 1 ||
+        !curId ||
+        !pqMetaRef.current ||
+        !pqSession.isPqUnlocked() ||
+        !deviceIdRef.current
+      ) {
+        return false;
+      }
+      const startEpoch = sessionEpochRef.current;
+      const writeToken = activeWriteTokenRef.current;
+      const startConnGen = client.getConnectionGen();
+      const myFpr = normalizeFpr(curId.fingerprint);
+      if (!myFpr) return false;
+      try {
+        const myBundle = myBundleRef.current ?? (await refreshMyBundle());
+        if (
+          sessionEpochRef.current !== startEpoch ||
+          activeWriteTokenRef.current !== writeToken ||
+          relayClientRef.current !== client ||
+          client.getConnectionGen() !== startConnGen ||
+          client.status !== "online"
+        ) {
+          return false;
+        }
+        const msgId = randomMsgId();
+        const seal = await pqSession.sealV2WithActive(
+          encodeSyncPayload(payload),
+          myFpr,
+          [{ fpr: myFpr, bundle: myBundle }],
+          {
+            bundle: myBundle,
+            ctx: { roomId: selfSyncRoomId(myFpr), msgId, recipients: [myFpr] },
+          },
+        );
+        if (
+          sessionEpochRef.current !== startEpoch ||
+          activeWriteTokenRef.current !== writeToken ||
+          relayClientRef.current !== client ||
+          client.getConnectionGen() !== startConnGen ||
+          client.status !== "online"
+        ) {
+          return false;
+        }
+        const blocks = splitMessage(sealToBytes(seal), { chunkSize: NET_FILE_BLOCK_SIZE, msgId }).map((b) => b.text);
+        return client.syncSend(msgId, blocks);
+      } catch {
+        return false;
+      }
+    },
+    [],
+  );
+
+  const drainPendingSyncMessages = useCallback(
+    (filter: { peerFpr?: string; groupId?: string }) => {
+      const targetPeer = filter.peerFpr ? normalizeFpr(filter.peerFpr) : undefined;
+      const targetGroup = filter.groupId ?? undefined;
+      if (!targetPeer && !targetGroup) return;
+      const run = async () => {
+        const isCurrent = (e: (typeof pendingSyncMessagesRef.current)[number]) =>
+          sessionEpochRef.current === e.startEpoch &&
+          activeWriteTokenRef.current === e.writeToken &&
+          unlockedRef.current &&
+          isLocalCryptoReady() &&
+          relayClientRef.current === e.client &&
+          e.client.status === "online" &&
+          e.client.getConnectionGen() === e.connGen;
+        const kept: typeof pendingSyncMessagesRef.current = [];
+        const ready: typeof pendingSyncMessagesRef.current = [];
+        for (const e of pendingSyncMessagesRef.current) {
+          if (!isCurrent(e)) continue;
+          const matches =
+            (targetPeer !== undefined && e.peerFpr === targetPeer) ||
+            (targetGroup !== undefined && e.groupId === targetGroup);
+          if (!matches) {
+            kept.push(e);
+            continue;
+          }
+          if (e.peerFpr && !contactsRef.current.some((c) => normalizeFpr(c.fingerprint) === e.peerFpr)) {
+            kept.push(e);
+            continue;
+          }
+          if (e.groupId && !groupsRef.current.some((g) => g.id === e.groupId)) {
+            kept.push(e);
+            continue;
+          }
+          ready.push(e);
+        }
+        pendingSyncMessagesRef.current = kept;
+        for (const e of ready) {
+          if (!isCurrent(e)) break;
+          const handler = handleSelfSyncMessageRef.current;
+          if (!handler) break;
+          await handler(e.fromDeviceId, e.outerMsgId, e.blocks, e.queueId, {
+            client: e.client,
+            connGen: e.connGen,
+            startEpoch: e.startEpoch,
+            writeToken: e.writeToken,
+            attempt: e.attempts + 1,
+          });
+        }
+      };
+      pendingSyncDrainChainRef.current = pendingSyncDrainChainRef.current.then(run, run);
+    },
+    [isLocalCryptoReady],
+  );
 
   const requestRelayKeyLookupOnce = useCallback(
     (client: RelayClient | null, connGen: number, normFpr: string) => {
@@ -1752,7 +2006,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
     async (
       material: string,
       name?: string,
-      opts?: { expectedFpr?: string; requirePgpSig?: boolean; skipPendingDrain?: boolean },
+      opts?: { expectedFpr?: string; requirePgpSig?: boolean; skipPendingDrain?: boolean; skipSync?: boolean },
     ) => {
       const inspection = inspectKeyMaterial(material);
       if (inspection.kind === "empty") throw new Error("请提供联系人公钥或密钥束");
@@ -1808,7 +2062,24 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         setMessages((m) => ({ ...m, [String(contact.id)]: m[String(contact.id)] ?? [] }));
         toast(`已添加联系人「${contact.name}」`, "success");
         refreshPresence();
-        if (!opts?.skipPendingDrain) drainPendingRelayMessages({ senderFpr: fingerprint });
+        if (!opts?.skipSync && deviceIdRef.current && normalizeFpr(identityRef.current?.fingerprint) !== fingerprint) {
+          void emitSelfSyncPayload({
+            v: 1,
+            kind: "pigeon-sync-contact",
+            originDeviceId: deviceIdRef.current,
+            action: "upsert",
+            fingerprint,
+            name: contact.name,
+            publicKey: storedKey,
+            verified: contact.verified,
+            createdAt: contact.createdAt,
+            updatedAt: Date.now(),
+          });
+        }
+        if (!opts?.skipPendingDrain) {
+          drainPendingRelayMessages({ senderFpr: fingerprint });
+          drainPendingSyncMessages({ peerFpr: fingerprint });
+        }
         return contact;
       })();
       pendingAddsRef.current.set(fingerprint, promise);
@@ -1818,7 +2089,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         pendingAddsRef.current.delete(fingerprint);
       }
     },
-    [drainPendingRelayMessages, toast, refreshPresence],
+    [drainPendingRelayMessages, drainPendingSyncMessages, emitSelfSyncPayload, toast, refreshPresence],
   );
 
   const handleKeyLookupResult = useCallback(
@@ -1870,6 +2141,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
               expectedFpr: norm,
               requirePgpSig: Boolean(bundle?.trim()),
               skipPendingDrain: true,
+              skipSync: true,
             });
             if (!isLookupSessionCurrent()) return;
             refreshPresence([contact.fingerprint ?? ""]);
@@ -1881,6 +2153,9 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
 
       if (!isLookupSessionCurrent()) return;
       const resolvedContact = contactsRef.current.find((c) => normalizeFpr(c.fingerprint) === norm);
+      if (resolvedContact) {
+        drainPendingSyncMessages({ peerFpr: norm });
+      }
       const hasBundle = Boolean(resolvedContact && parseContactBundle(resolvedContact));
       const waitingForSender = pendingRelayMessagesRef.current.filter(
         (e) =>
@@ -1972,6 +2247,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         }
       }
       drainPendingRelayMessages({ groupId: g.groupId });
+      drainPendingSyncMessages({ groupId: g.groupId });
     },
     [drainPendingRelayMessages, isLocalCryptoReady, requestRelayKeyLookupOnce, toast],
   );
@@ -3993,6 +4269,631 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
   );
   handleNetworkMessageRef.current = handleNetworkMessage;
 
+  const insertMessageSorted = useCallback((key: string, msg: Message) => {
+    const sortFn = (a: Message, b: Message) => a.createdAt - b.createdAt || a.id - b.id;
+    const prevList = messagesRef.current[key] ?? [];
+    if (prevList.some((x) => x.msgId === msg.msgId && x.direction === msg.direction)) return;
+    const nextList = [...prevList, msg].sort(sortFn);
+    messagesRef.current = { ...messagesRef.current, [key]: nextList };
+    setMessages((m) => {
+      const cur = m[key] ?? [];
+      if (cur.some((x) => x.msgId === msg.msgId && x.direction === msg.direction)) return m;
+      return { ...m, [key]: [...cur, msg].sort(sortFn) };
+    });
+  }, []);
+
+  const finalizeSyncImageChunk = useCallback(
+    async (
+      chunkPayload: SyncImgChunkPayload,
+      queueId: number | undefined,
+      isCurrent: () => boolean,
+      boundClient: RelayClient,
+      wsEpoch: string,
+      writeToken: number | null,
+    ) => {
+      if (settingsRef.current.syncSmallImages === false) {
+        if (typeof queueId === "number") boundClient.ack([queueId]);
+        return;
+      }
+      const key = `${chunkPayload.originDeviceId}:${chunkPayload.fileId}`;
+      const state = incomingSyncImagesRef.current.get(key);
+      if (!state) {
+        // 清单尚未到达：在全局 2 MiB + 16 文件上限内暂存，待清单到达后重放并 ACK
+        const existingList = pendingSyncImgChunksRef.current.get(key);
+        const estBytes = Math.ceil((chunkPayload.ctB64.length * 3) / 4);
+        if (
+          (!existingList && pendingSyncImgChunksRef.current.size >= MAX_INFLIGHT_SYNC_IMAGES) ||
+          pendingSyncImgBytesRef.current + estBytes > MAX_INLINE_SYNC_IMAGE_BYTES * 2
+        ) {
+          if (typeof queueId === "number") boundClient.ack([queueId]);
+          return;
+        }
+        const list = existingList ?? [];
+        if (list.some((x) => x.payload.idx === chunkPayload.idx)) {
+          if (typeof queueId === "number") boundClient.ack([queueId]);
+          return;
+        }
+        list.push({
+          payload: chunkPayload,
+          queueId,
+          client: boundClient,
+          connGen: boundClient.getConnectionGen(),
+          startEpoch: sessionEpochRef.current,
+          writeToken,
+        });
+        pendingSyncImgBytesRef.current += estBytes;
+        pendingSyncImgChunksRef.current.set(key, list);
+        return;
+      }
+
+      if (
+        chunkPayload.totalChunks !== state.meta.totalChunks ||
+        chunkPayload.fileSha256 !== state.meta.sha256
+      ) {
+        if (typeof queueId === "number") boundClient.ack([queueId]);
+        return;
+      }
+
+      let plain: Uint8Array;
+      try {
+        plain = decryptFileChunk({
+          fileKey: state.fileKey,
+          fileId: chunkPayload.fileId,
+          idx: chunkPayload.idx,
+          totalChunks: chunkPayload.totalChunks,
+          fileSha256: chunkPayload.fileSha256,
+          nonceB64: chunkPayload.nonceB64,
+          ctB64: chunkPayload.ctB64,
+        });
+      } catch {
+        // 密文损坏或认证标签不匹配：永久错误，安全 ACK 并丢弃
+        if (typeof queueId === "number") boundClient.ack([queueId]);
+        return;
+      }
+      if (!isCurrent()) {
+        plain.fill(0);
+        return;
+      }
+
+      try {
+        const encLocal = await pqSession.encryptLocalAttachmentChunkWithSession(
+          null,
+          state.localStorageId,
+          chunkPayload.idx,
+          plain,
+          state.meta.totalChunks,
+        );
+        plain.fill(0);
+        if (!isCurrent()) return;
+        await tauri.attachmentPutChunk(
+          state.localStorageId,
+          chunkPayload.idx,
+          bytesToBase64(encLocal),
+          wsEpoch || undefined,
+          writeToken ?? undefined,
+        );
+        if (!isCurrent()) return;
+        state.receivedChunks.add(chunkPayload.idx);
+        updateFileTransfer(state.localStorageId, {
+          initial: {
+            fileId: state.fileId,
+            storageId: state.localStorageId,
+            name: state.meta.name,
+            mime: state.meta.mime,
+            size: state.meta.size,
+            direction: "out",
+            completedChunks: state.receivedChunks.size,
+            totalChunks: state.meta.totalChunks,
+            stage: state.receivedChunks.size >= state.meta.totalChunks ? "verifying" : "transferring",
+            status: "receiving",
+            error: null,
+          },
+          completedChunks: state.receivedChunks.size,
+          stage: state.receivedChunks.size >= state.meta.totalChunks ? "verifying" : "transferring",
+          status: "receiving",
+        });
+
+        if (state.receivedChunks.size >= state.meta.totalChunks) {
+          await tauri.attachmentAssemble(
+            state.localStorageId,
+            state.meta.totalChunks,
+            wsEpoch || undefined,
+            writeToken ?? undefined,
+          );
+          if (!isCurrent()) return;
+          const ok = await verifyAssembledFileIntegrity(
+            state.localStorageId,
+            state.meta.size,
+            state.meta.sha256,
+            state.meta.totalChunks,
+          );
+          if (!isCurrent()) return;
+          if (ok) {
+            await tauri.attachmentMarkVerified(
+              state.localStorageId,
+              {
+                format: "pga2",
+                plainSize: state.meta.size,
+                sha256: state.meta.sha256,
+                totalChunks: state.meta.totalChunks,
+              },
+              wsEpoch || undefined,
+              writeToken ?? undefined,
+            );
+            if (!isCurrent()) return;
+            updateFileTransfer(state.localStorageId, {
+              completedChunks: state.meta.totalChunks,
+              stage: "ready",
+              status: "ready",
+              error: null,
+            });
+          } else {
+            await tauri.attachmentDelete(state.localStorageId, wsEpoch || undefined, writeToken ?? undefined).catch(() => {});
+            updateFileTransfer(state.localStorageId, {
+              stage: "error",
+              status: "error",
+              error: "同步图片校验失败",
+            });
+          }
+          zeroizeBytes(state.fileKey);
+          incomingSyncImagesRef.current.delete(key);
+        }
+        if (typeof queueId === "number") boundClient.ack([queueId]);
+      } catch {
+        // 瞬时本地存储写入失败：不 ACK，保留服务端队列等待重连重试
+        plain.fill(0);
+      }
+    },
+    [updateFileTransfer, verifyAssembledFileIntegrity],
+  );
+
+  const handleSelfSyncMessage = useCallback(
+    async (
+      fromDeviceId: string,
+      outerMsgId: string,
+      blocks: string[],
+      queueId?: number,
+      binding?: {
+        client?: RelayClient | null;
+        connGen?: number;
+        startEpoch?: number;
+        writeToken?: number | null;
+        attempt?: number;
+      },
+    ) => {
+      const startEpoch = binding?.startEpoch ?? sessionEpochRef.current;
+      const writeToken = binding?.writeToken !== undefined ? binding.writeToken : activeWriteTokenRef.current;
+      const boundClient = binding?.client ?? relayClientRef.current;
+      const startConnGen = binding?.connGen ?? boundClient?.getConnectionGen() ?? -1;
+      const attempt = binding?.attempt ?? 0;
+      const wsEpoch = workspaceEpochRef.current;
+      const isCurrent = () =>
+        sessionEpochRef.current === startEpoch &&
+        activeWriteTokenRef.current === writeToken &&
+        unlockedRef.current &&
+        isLocalCryptoReady() &&
+        !!boundClient &&
+        relayClientRef.current === boundClient &&
+        boundClient.getConnectionGen() === startConnGen;
+      if (!isCurrent() || !boundClient) return;
+
+      const myFpr = normalizeFpr(identityRef.current?.fingerprint);
+      const myDeviceId = deviceIdRef.current;
+      if (!myFpr) return;
+
+      // 忽略本设备自己的回显
+      if (fromDeviceId && myDeviceId && fromDeviceId === myDeviceId) {
+        if (typeof queueId === "number") boundClient.ack([queueId]);
+        return;
+      }
+
+      const { blocks: parsedBlocks } = parseBlocks(blocks.join("\n\n"));
+      const matchingBlocks = parsedBlocks.filter((b) => b.ok && b.msgId === outerMsgId);
+      const asm = matchingBlocks.length > 0 ? assemble(matchingBlocks) : { complete: false, binary: null };
+      if (!asm.complete || !asm.binary || !isSealV2(asm.binary)) {
+        if (typeof queueId === "number") boundClient.ack([queueId]);
+        return;
+      }
+
+      let payload: SyncPayload | null = null;
+      try {
+        const seal = parseSeal(asm.binary);
+        if (normalizeFpr(seal.from) !== myFpr) {
+          if (typeof queueId === "number") boundClient.ack([queueId]);
+          return;
+        }
+        const myBundle = myBundleRef.current ?? (await refreshMyBundle());
+        if (!isCurrent()) return;
+        const expectedRoom = selfSyncRoomId(myFpr);
+        const opened = await pqSession.openSealV2WithActive(
+          seal,
+          myFpr,
+          { edPk: myBundle.edPk, mldsaPk: myBundle.mldsaPk },
+          {
+            expectedFrom: myFpr,
+            expectedRoomId: expectedRoom,
+            expectedMsgId: outerMsgId,
+            requireRecipients: true,
+          },
+        );
+        if (!isCurrent()) return;
+        if (
+          !opened.sigOk ||
+          !opened.contextOk ||
+          opened.ctx?.roomId !== expectedRoom ||
+          opened.ctx?.msgId !== outerMsgId
+        ) {
+          if (typeof queueId === "number") boundClient.ack([queueId]);
+          return;
+        }
+        payload = parseSyncPayload(opened.text);
+      } catch {
+        if (typeof queueId === "number") boundClient.ack([queueId]);
+        return;
+      }
+
+      if (!payload || (fromDeviceId && payload.originDeviceId !== fromDeviceId) || (myDeviceId && payload.originDeviceId === myDeviceId)) {
+        if (typeof queueId === "number") boundClient.ack([queueId]);
+        return;
+      }
+
+      const bufferSync = (filter: { peerFpr?: string; groupId?: string }) => {
+        if (!isCurrent() || attempt >= MAX_PENDING_RELAY_REPLAY_ATTEMPTS) return;
+        const dup = pendingSyncMessagesRef.current.find((x) =>
+          queueId !== undefined
+            ? x.client === boundClient && x.connGen === startConnGen && x.queueId === queueId
+            : x.client === boundClient && x.connGen === startConnGen && x.outerMsgId === outerMsgId,
+        );
+        if (!dup && pendingSyncMessagesRef.current.length < MAX_PENDING_RELAY_MESSAGES) {
+          pendingSyncMessagesRef.current.push({
+            fromDeviceId,
+            outerMsgId,
+            blocks,
+            queueId,
+            client: boundClient,
+            connGen: startConnGen,
+            startEpoch,
+            writeToken,
+            peerFpr: filter.peerFpr,
+            groupId: filter.groupId,
+            attempts: attempt,
+          });
+        }
+        if (filter.peerFpr) {
+          requestRelayKeyLookupOnce(boundClient, startConnGen, filter.peerFpr);
+        }
+      };
+
+      if (payload.kind === "pigeon-sync-out-msg") {
+        let targetContactId: number | null = null;
+        let targetGroupId: string | null = null;
+        let msgKey = "";
+        if (payload.targetType === "dm" && payload.peerFpr) {
+          const peerContact = contactsRef.current.find((c) => normalizeFpr(c.fingerprint) === payload.peerFpr);
+          if (!peerContact) {
+            bufferSync({ peerFpr: payload.peerFpr });
+            return;
+          }
+          targetContactId = peerContact.id;
+          msgKey = String(peerContact.id);
+        } else if (payload.targetType === "group" && payload.groupId) {
+          const grp = groupsRef.current.find((g) => g.id === payload.groupId);
+          if (!grp) {
+            bufferSync({ groupId: payload.groupId });
+            return;
+          }
+          targetGroupId = grp.id;
+          msgKey = grp.id;
+        } else {
+          if (typeof queueId === "number") boundClient.ack([queueId]);
+          return;
+        }
+
+        try {
+          const memDup = (messagesRef.current[msgKey] ?? []).some(
+            (x) => x.msgId === payload!.msgId && x.direction === "out",
+          );
+          const dbDup = memDup || (await tauri.messageExists(payload.msgId, myFpr, targetGroupId));
+          if (!isCurrent()) return;
+          if (!dbDup) {
+            const encBody = await encryptMessageBody(payload.text);
+            if (!isCurrent()) return;
+            const saved = await tauri.messageAdd({
+              contactId: targetContactId,
+              groupId: targetGroupId,
+              direction: "out",
+              body: encBody,
+              msgId: payload.msgId,
+              blocks: [],
+              signatureOk: true,
+              status: payload.status,
+              senderFpr: myFpr,
+              createdAt: payload.createdAt,
+            });
+            if (!isCurrent()) return;
+            insertMessageSorted(msgKey, { ...saved, body: payload.text });
+          }
+          if (typeof queueId === "number") boundClient.ack([queueId]);
+        } catch {
+          // 落盘失败时不 ACK，等待下次重连重放
+        }
+        return;
+      }
+
+      if (payload.kind === "pigeon-sync-contact") {
+        if (payload.fingerprint === myFpr) {
+          if (typeof queueId === "number") boundClient.ack([queueId]);
+          return;
+        }
+        try {
+          const existing = contactsRef.current.find((c) => normalizeFpr(c.fingerprint) === payload!.fingerprint);
+          if (payload.action === "delete") {
+            if (existing) {
+              await cleanupAttachmentsFromMessages(messagesRef.current[String(existing.id)] ?? [], {
+                contactId: existing.id,
+              });
+              if (!isCurrent()) return;
+              await tauri.contactDelete(existing.id);
+              if (!isCurrent()) return;
+              contactsRef.current = contactsRef.current.filter((x) => x.id !== existing.id);
+              setContacts(contactsRef.current);
+              const { [String(existing.id)]: _removedRef, ...restRef } = messagesRef.current;
+              messagesRef.current = restRef;
+              setMessages((m) => {
+                const { [String(existing.id)]: _removed, ...rest } = m;
+                return rest;
+              });
+              setView((v) => (v && v.type === "chat" && v.contactId === existing.id ? null : v));
+            }
+            if (typeof queueId === "number") boundClient.ack([queueId]);
+            return;
+          }
+
+          const rawPub = payload.publicKey ?? "";
+          const insp = inspectKeyMaterial(rawPub);
+          if (insp.kind === "empty" || insp.kind === "invalid") {
+            if (typeof queueId === "number") boundClient.ack([queueId]);
+            return;
+          }
+          let validatedName = payload.name?.trim() || "";
+          if (insp.kind === "bundle-v2") {
+            const check = await verifyBundleIntegrity(insp.bundle, {
+              expectedFpr: payload.fingerprint,
+              requirePgpSig: true,
+            });
+            if (!isCurrent()) return;
+            if (!check.ok) {
+              if (typeof queueId === "number") boundClient.ack([queueId]);
+              return;
+            }
+            if (!validatedName) {
+              const info = await pgp.inspectPublicKey(insp.bundle.pgp).catch(() => null);
+              validatedName = info?.name || info?.keyId || payload.fingerprint.slice(0, 8);
+            }
+          } else {
+            const info = await pgp.inspectPublicKey(insp.pgpArmor).catch(() => null);
+            if (!isCurrent()) return;
+            if (!info || normalizeFpr(info.fingerprint) !== payload.fingerprint) {
+              if (typeof queueId === "number") boundClient.ack([queueId]);
+              return;
+            }
+            if (!validatedName) {
+              validatedName = info.name || info.keyId || payload.fingerprint.slice(0, 8);
+            }
+          }
+
+          let targetExisting = existing;
+          if (!targetExisting) {
+            // 与 addContactFromKey / key_lookup 共享 pendingAddsRef 锁，避免并发重复插入同一联系人
+            const inFlightAdd = pendingAddsRef.current.get(payload.fingerprint);
+            if (inFlightAdd) {
+              await inFlightAdd.catch(() => null);
+              if (!isCurrent()) return;
+            }
+            const freshList = await tauri.contactsList();
+            if (!isCurrent()) return;
+            contactsRef.current = freshList;
+            setContacts(freshList);
+            targetExisting = freshList.find((c) => normalizeFpr(c.fingerprint) === payload!.fingerprint);
+          }
+
+          if (!targetExisting) {
+            const addPromise = (async () => {
+              const latestList = await tauri.contactsList();
+              const dup = latestList.find((c) => normalizeFpr(c.fingerprint) === payload!.fingerprint);
+              if (dup) return dup;
+              return await tauri.contactAdd({
+                name: validatedName,
+                publicKey: rawPub,
+                fingerprint: payload!.fingerprint,
+                verified: Boolean(payload!.verified),
+                createdAt: payload!.createdAt ?? payload!.updatedAt,
+              });
+            })();
+            pendingAddsRef.current.set(payload.fingerprint, addPromise);
+            let created: Contact;
+            try {
+              created = await addPromise;
+            } finally {
+              if (pendingAddsRef.current.get(payload.fingerprint) === addPromise) {
+                pendingAddsRef.current.delete(payload.fingerprint);
+              }
+            }
+            if (!isCurrent()) return;
+            if (!contactsRef.current.some((c) => c.id === created.id)) {
+              contactsRef.current = [...contactsRef.current, created];
+              setContacts(contactsRef.current);
+            }
+            setMessages((m) => ({ ...m, [String(created.id)]: m[String(created.id)] ?? [] }));
+            drainPendingRelayMessages({ senderFpr: payload.fingerprint });
+            drainPendingSyncMessages({ peerFpr: payload.fingerprint });
+          } else {
+            const existingInsp = inspectKeyMaterial(targetExisting.publicKey);
+            let nextPub = targetExisting.publicKey ?? rawPub;
+            if (existingInsp.kind === "bundle-v2") {
+              // 绝不从 BundleV2 降级为经典 PGP；绝不静默覆盖不一致的 PQ 身份锚
+              if (insp.kind === "bundle-v2") {
+                const oldAnchor = pqIdentityAnchor(existingInsp.bundle);
+                const newAnchor = pqIdentityAnchor(insp.bundle);
+                if (oldAnchor !== newAnchor) {
+                  toast(`安全提示：忽略了来自其他设备的联系人「${targetExisting.name}」异常 PQ 身份锚变更`, "error");
+                  if (typeof queueId === "number") boundClient.ack([queueId]);
+                  return;
+                }
+                if ((insp.bundle.gen ?? 1) >= (existingInsp.bundle.gen ?? 1)) {
+                  nextPub = rawPub;
+                }
+              }
+            } else {
+              nextPub = rawPub;
+            }
+            const nextName = payload.name?.trim() || targetExisting.name;
+            const nextVerified = typeof payload.verified === "boolean" ? payload.verified : targetExisting.verified;
+            if (nextPub !== targetExisting.publicKey || nextName !== targetExisting.name || nextVerified !== targetExisting.verified) {
+              const updated = await tauri.contactUpdate({
+                ...targetExisting,
+                name: nextName,
+                publicKey: nextPub,
+                verified: nextVerified,
+              });
+              if (!isCurrent()) return;
+              contactsRef.current = contactsRef.current.map((x) => (x.id === updated.id ? updated : x));
+              setContacts(contactsRef.current);
+            }
+          }
+          if (typeof queueId === "number") boundClient.ack([queueId]);
+        } catch {
+          // 落盘失败时不 ACK
+        }
+        return;
+      }
+
+      if (payload.kind === "pigeon-sync-out-attachment") {
+        let targetContactId: number | null = null;
+        let targetGroupId: string | null = null;
+        let msgKey = "";
+        let convKey = "";
+        if (payload.targetType === "dm" && payload.peerFpr) {
+          const peerContact = contactsRef.current.find((c) => normalizeFpr(c.fingerprint) === payload.peerFpr);
+          if (!peerContact) {
+            bufferSync({ peerFpr: payload.peerFpr });
+            return;
+          }
+          targetContactId = peerContact.id;
+          msgKey = String(peerContact.id);
+          convKey = `c:${peerContact.id}`;
+        } else if (payload.targetType === "group" && payload.groupId) {
+          const grp = groupsRef.current.find((g) => g.id === payload.groupId);
+          if (!grp) {
+            bufferSync({ groupId: payload.groupId });
+            return;
+          }
+          targetGroupId = grp.id;
+          msgKey = grp.id;
+          convKey = `g:${grp.id}`;
+        } else {
+          if (typeof queueId === "number") boundClient.ack([queueId]);
+          return;
+        }
+
+        const localStorageId = deriveLocalStorageId(myFpr, payload.attachment.fileId, { conversationKey: convKey });
+        try {
+          const memDup = (messagesRef.current[msgKey] ?? []).some(
+            (x) => x.msgId === payload!.msgId && x.direction === "out",
+          );
+          const dbDup = memDup || (await tauri.messageExists(payload.msgId, myFpr, targetGroupId));
+          if (!isCurrent()) return;
+          if (!dbDup) {
+            const descBody = encodeAttachmentMessage({
+              fileId: payload.attachment.fileId,
+              storageId: localStorageId,
+              name: payload.attachment.name,
+              mime: payload.attachment.mime,
+              size: payload.attachment.size,
+              sha256: payload.attachment.sha256,
+              totalChunks: payload.attachment.totalChunks,
+              ...(payload.attachment.caption ? { caption: payload.attachment.caption } : {}),
+              syncedFromOtherDevice: true,
+            });
+            const encBody = await encryptMessageBody(descBody);
+            if (!isCurrent()) return;
+            const saved = await tauri.messageAdd({
+              contactId: targetContactId,
+              groupId: targetGroupId,
+              direction: "out",
+              body: encBody,
+              msgId: payload.msgId,
+              blocks: [],
+              signatureOk: true,
+              status: "sent",
+              senderFpr: myFpr,
+              createdAt: payload.createdAt,
+            });
+            if (!isCurrent()) return;
+            insertMessageSorted(msgKey, { ...saved, body: descBody });
+          }
+
+          if (
+            payload.hasInlineImageSync &&
+            payload.fileKeyB64 &&
+            settingsRef.current.syncSmallImages !== false &&
+            incomingSyncImagesRef.current.size < MAX_INFLIGHT_SYNC_IMAGES
+          ) {
+            const imgKey = `${payload.originDeviceId}:${payload.attachment.fileId}`;
+            const fileKey = unb64(payload.fileKeyB64);
+            if (!incomingSyncImagesRef.current.has(imgKey)) {
+              incomingSyncImagesRef.current.set(imgKey, {
+                originDeviceId: payload.originDeviceId,
+                fileId: payload.attachment.fileId,
+                localStorageId,
+                fileKey,
+                meta: payload.attachment,
+                receivedChunks: new Set<number>(),
+              });
+            } else {
+              zeroizeBytes(fileKey);
+            }
+            const buffered = pendingSyncImgChunksRef.current.get(imgKey);
+            if (buffered) {
+              pendingSyncImgChunksRef.current.delete(imgKey);
+              for (const item of buffered) {
+                pendingSyncImgBytesRef.current = Math.max(
+                  0,
+                  pendingSyncImgBytesRef.current - Math.ceil((item.payload.ctB64.length * 3) / 4),
+                );
+                if (item.client === boundClient && item.connGen === startConnGen && isCurrent()) {
+                  await finalizeSyncImageChunk(item.payload, item.queueId, isCurrent, boundClient, wsEpoch, writeToken);
+                }
+              }
+            }
+          }
+
+          if (typeof queueId === "number") boundClient.ack([queueId]);
+        } catch {
+          // 落盘失败时不 ACK
+        }
+        return;
+      }
+
+      if (payload.kind === "pigeon-sync-img-chunk") {
+        await finalizeSyncImageChunk(payload, queueId, isCurrent, boundClient, wsEpoch, writeToken);
+      }
+    },
+    [
+      cleanupAttachmentsFromMessages,
+      drainPendingRelayMessages,
+      drainPendingSyncMessages,
+      encryptMessageBody,
+      finalizeSyncImageChunk,
+      insertMessageSorted,
+      isLocalCryptoReady,
+      refreshMyBundle,
+      requestRelayKeyLookupOnce,
+      toast,
+    ],
+  );
+  handleSelfSyncMessageRef.current = handleSelfSyncMessage;
+
   const lockInternal = useCallback(
     (broadcastLock: boolean) => {
       // P0-02 & P1-02 & P0-08 & NEW8-P1-01: 先吊销活跃写会话令牌并递增会话代次、中止全部在途请求，确保任何晚到的异步回调都不会污染锁定态或新会话
@@ -4006,6 +4907,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       clearStartupTimers();
       clearPendingAcks();
       clearPendingRelayMessages();
+      clearSyncRuntimeBuffers();
       for (const ctrl of fileAbortersRef.current.values()) ctrl.abort();
       fileAbortersRef.current.clear();
       for (const ctrl of statusPollAbortersRef.current.values()) ctrl.abort();
@@ -4075,12 +4977,21 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       setRelayVisibilityBusy(false);
       setRelayVisibilityMap({});
       setOnlineFprs([]);
+      deviceIdRef.current = "";
+      deviceNameRef.current = "";
+      relayDeviceSyncEnabledRef.current = false;
+      relayDeviceCountRef.current = 0;
+      setDeviceId("");
+      setDeviceName("");
+      setRelayDeviceSyncEnabled(false);
+      setRelayDeviceCount(0);
+      setRelayDevices([]);
       clearToasts();
       if (broadcastLock) {
         broadcastWorkspaceEvent("lock", workspaceEpochRef.current);
       }
     },
-    [broadcastWorkspaceEvent, clearPendingAcks, clearPendingRelayMessages, clearStartupTimers, clearToasts, resetUpdates],
+    [broadcastWorkspaceEvent, clearPendingAcks, clearPendingRelayMessages, clearSyncRuntimeBuffers, clearStartupTimers, clearToasts, resetUpdates],
   );
 
   const lock = useCallback(() => {
@@ -4448,9 +5359,32 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         sessionEpochRef.current === connectEpoch &&
         activeWriteTokenRef.current === connectWriteToken &&
         unlockedRef.current;
+      clearPendingRelayMessages();
+      clearSyncRuntimeBuffers();
+      relayDeviceSyncEnabledRef.current = false;
+      relayDeviceCountRef.current = 0;
+      setRelayDeviceSyncEnabled(false);
+      setRelayDeviceCount(0);
+      setRelayDevices([]);
       const client = new RelayClient({
         secret: effectiveSecret,
         allowInsecure: allowInsecureRoomUrls,
+        getDeviceInfo: () => {
+          if (!deviceIdRef.current || !isValidDeviceId(deviceIdRef.current)) {
+            const generated = generateDeviceId();
+            const friendly = deviceNameRef.current || defaultDeviceName();
+            deviceIdRef.current = generated;
+            deviceNameRef.current = friendly;
+            setDeviceId(generated);
+            setDeviceName(friendly);
+            void tauri.settingsSet(DEVICE_ID_SETTING, generated).catch(() => {});
+            void tauri.settingsSet(DEVICE_NAME_SETTING, friendly).catch(() => {});
+          }
+          return {
+            deviceId: deviceIdRef.current,
+            deviceName: deviceNameRef.current || defaultDeviceName(),
+          };
+        },
         // P1-2: 隐藏偏好始终发送 discoverable:false（零暴露窗口）；显式取消隐藏仅在该次手动连接发送 true；
         // 其余自动恢复/未修改场景一律省略 discoverable，让服务端保持权威可见性，绝不静默重新公开！
         getDesiredDiscoverable: () => {
@@ -4474,6 +5408,12 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
               presenceTimerRef.current = setInterval(() => refreshPresence(), 30_000);
             } else {
               clearPendingRelayMessages();
+              clearSyncRuntimeBuffers();
+              relayDeviceSyncEnabledRef.current = false;
+              relayDeviceCountRef.current = 0;
+              setRelayDeviceSyncEnabled(false);
+              setRelayDeviceCount(0);
+              setRelayDevices([]);
               if (presenceTimerRef.current) {
                 clearInterval(presenceTimerRef.current);
                 presenceTimerRef.current = null;
@@ -4492,6 +5432,31 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
             if (typeof directoryEnabled === "boolean") {
               setRelayDirectoryEnabled(directoryEnabled);
             }
+          },
+          onDeviceSyncState: ({ enabled, deviceId: ackDevId, deviceCount }) => {
+            if (!isBoundClientCurrent()) return;
+            relayDeviceSyncEnabledRef.current = enabled;
+            relayDeviceCountRef.current = deviceCount;
+            setRelayDeviceSyncEnabled(enabled);
+            setRelayDeviceCount(deviceCount);
+            if (ackDevId && !deviceIdRef.current && isValidDeviceId(ackDevId)) {
+              deviceIdRef.current = ackDevId;
+              setDeviceId(ackDevId);
+            }
+          },
+          onDevicesChanged: (count) => {
+            if (!isBoundClientCurrent()) return;
+            relayDeviceCountRef.current = count;
+            setRelayDeviceCount(count);
+          },
+          onSyncMessage: (fromDeviceId, msgId, blocks, queueId) => {
+            if (!isBoundClientCurrent()) return;
+            void handleSelfSyncMessage(fromDeviceId, msgId, blocks, queueId, {
+              client,
+              connGen: client.getConnectionGen(),
+              startEpoch: connectEpoch,
+              writeToken: connectWriteToken,
+            });
           },
           onMessage: (from, groupId, msgId, blocks, queueId) => {
             void handleNetworkMessage(from, groupId, msgId, blocks, queueId, {
@@ -4517,6 +5482,23 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
           onSentAck: (msgId, _to, queued) => {
             if (!isBoundClientCurrent()) return;
             settlePendingAck(msgId, queued ? "queued" : "sent");
+            const mirror = pendingSyncOutMirrorsRef.current.get(msgId);
+            if (mirror) {
+              pendingSyncOutMirrorsRef.current.delete(msgId);
+              const syncMsg: SyncOutMsgPayload = {
+                v: 1,
+                kind: "pigeon-sync-out-msg",
+                originDeviceId: deviceIdRef.current,
+                targetType: mirror.targetType,
+                ...(mirror.peerFpr ? { peerFpr: mirror.peerFpr } : {}),
+                ...(mirror.groupId ? { groupId: mirror.groupId } : {}),
+                msgId: mirror.msgId,
+                text: mirror.text,
+                createdAt: mirror.createdAt,
+                status: queued ? "queued" : "sent",
+              };
+              void emitSelfSyncPayload(syncMsg);
+            }
           },
           onDelivered: (msgId, to) => {
             if (!isBoundClientCurrent()) return;
@@ -4543,6 +5525,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
             if (!isBoundClientCurrent()) return;
             if (code === "bad_token") return;
             if (ctx?.op === "send" && ctx.msgId) {
+              pendingSyncOutMirrorsRef.current.delete(ctx.msgId);
               settlePendingAck(ctx.msgId, "failed");
             }
             const isTargetError =
@@ -4696,12 +5679,15 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       allowInsecureRoomUrls,
       buildMyBundle,
       clearPendingRelayMessages,
+      clearSyncRuntimeBuffers,
       commitSettingsEntriesAtomic,
       demoMode,
+      emitSelfSyncPayload,
       enqueueRelaySettingsWrite,
       handleGroupState,
       handleKeyLookupResult,
       handleNetworkMessage,
+      handleSelfSyncMessage,
       isWriteGuardActive,
       persistSessionTokens,
       refreshPresence,
@@ -4720,6 +5706,12 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
     relayClientRef.current?.disconnect();
     relayClientRef.current = null;
     clearPendingRelayMessages();
+    clearSyncRuntimeBuffers();
+    relayDeviceSyncEnabledRef.current = false;
+    relayDeviceCountRef.current = 0;
+    setRelayDeviceSyncEnabled(false);
+    setRelayDeviceCount(0);
+    setRelayDevices([]);
     if (presenceTimerRef.current) {
       clearInterval(presenceTimerRef.current);
       presenceTimerRef.current = null;
@@ -4774,7 +5766,78 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
     setRelayUrl("");
     setRelaySecret("");
     toast("已断开服务器连接", "info");
-  }, [clearPendingRelayMessages, commitSettingsEntriesAtomic, enqueueRelaySettingsWrite, toast]);
+  }, [clearPendingRelayMessages, clearSyncRuntimeBuffers, commitSettingsEntriesAtomic, enqueueRelaySettingsWrite, toast]);
+
+  const refreshRelayDevices = useCallback(async (): Promise<RelayDeviceInfo[]> => {
+    const client = relayClientRef.current;
+    if (!client || client.status !== "online") return [];
+    const startEpoch = sessionEpochRef.current;
+    const startConnGen = client.getConnectionGen();
+    const res = await client.listDevices();
+    if (
+      sessionEpochRef.current !== startEpoch ||
+      relayClientRef.current !== client ||
+      client.getConnectionGen() !== startConnGen
+    ) {
+      return [];
+    }
+    if (res.unsupported) {
+      setRelayDevices([]);
+      return [];
+    }
+    setRelayDevices(res.devices);
+    relayDeviceCountRef.current = res.devices.length;
+    setRelayDeviceCount(res.devices.length);
+    return res.devices;
+  }, []);
+
+  const renameRelayDevice = useCallback(
+    async (name: string, targetDeviceId?: string): Promise<boolean> => {
+      const client = relayClientRef.current;
+      const cleanName = sanitizeDeviceName(name);
+      if (!cleanName) throw new Error("设备名称不能为空");
+      if (!client || client.status !== "online") {
+        toast("请先连接私人中继", "error");
+        return false;
+      }
+      const res = await client.renameDevice(cleanName, targetDeviceId);
+      if (!res.ok) {
+        toast(res.error || "重命名设备失败", "error");
+        return false;
+      }
+      const effectiveTarget = res.deviceId || targetDeviceId || deviceIdRef.current;
+      if (effectiveTarget && effectiveTarget === deviceIdRef.current) {
+        deviceNameRef.current = res.deviceName ?? cleanName;
+        setDeviceName(deviceNameRef.current);
+        await tauri.settingsSet(DEVICE_NAME_SETTING, deviceNameRef.current).catch(() => {});
+      }
+      await refreshRelayDevices().catch(() => {});
+      return true;
+    },
+    [refreshRelayDevices, toast],
+  );
+
+  const revokeRelayDevice = useCallback(
+    async (targetDeviceId: string): Promise<boolean> => {
+      const client = relayClientRef.current;
+      if (!client || client.status !== "online") {
+        toast("请先连接私人中继", "error");
+        return false;
+      }
+      const res = await client.revokeDevice(targetDeviceId);
+      if (!res.ok) {
+        toast(res.error || "移除设备失败", "error");
+        return false;
+      }
+      if (typeof res.deviceCount === "number") {
+        relayDeviceCountRef.current = res.deviceCount;
+        setRelayDeviceCount(res.deviceCount);
+      }
+      setRelayDevices((prev) => prev.filter((d) => d.deviceId !== targetDeviceId));
+      return true;
+    },
+    [toast],
+  );
 
   const getRelayHiddenForUrl = useCallback(
     (rawUrl: string): boolean => {
@@ -6595,6 +7658,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       clearStartupTimers();
       clearPendingAcks();
       clearPendingRelayMessages();
+      clearSyncRuntimeBuffers();
       relayClientRef.current?.disconnect();
       endpointManagerRef.current?.disconnectAll();
       if (presenceTimerRef.current) {
@@ -6777,6 +7841,9 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         revsRaw,
         savedEndpointsRaw,
         completedChunkKeysRaw,
+        savedDeviceIdRaw,
+        savedDeviceNameRaw,
+        syncSmallImagesRaw,
       ] = await Promise.all([
         tauri.settingsGet("blockSize"),
         tauri.settingsGet("autoLockMins"),
@@ -6792,7 +7859,19 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         tauri.settingsGet("myRevocations"),
         tauri.settingsGet("roomEndpoints"),
         tauri.settingsGet(COMPLETED_CHUNK_KEYS_SETTING),
+        tauri.settingsGet(DEVICE_ID_SETTING),
+        tauri.settingsGet(DEVICE_NAME_SETTING),
+        tauri.settingsGet(SYNC_SMALL_IMAGES_SETTING),
       ]);
+      ensureStillActive();
+      const loadedDeviceId = isValidDeviceId(savedDeviceIdRaw) ? savedDeviceIdRaw : generateDeviceId();
+      const loadedDeviceName = sanitizeDeviceName(savedDeviceNameRaw) || defaultDeviceName();
+      if (!isValidDeviceId(savedDeviceIdRaw)) {
+        await tauri.settingsSet(DEVICE_ID_SETTING, loadedDeviceId).catch(() => {});
+      }
+      if (!sanitizeDeviceName(savedDeviceNameRaw)) {
+        await tauri.settingsSet(DEVICE_NAME_SETTING, loadedDeviceName).catch(() => {});
+      }
       ensureStillActive();
       let nextRelay = (savedRelayUrl ?? "").trim();
       let nextRelaySecret = "";
@@ -6888,6 +7967,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         autoCheckUpdates: autoCheckUpdatesRaw === "true",
         ignoredUpdateVersion: ignoredUpdateVersion ?? "",
         lockOnBlur: lockOnBlurRaw === "true" || lockOnBlurRaw === "1",
+        syncSmallImages: syncSmallImagesRaw === null ? true : syncSmallImagesRaw !== "false" && syncSmallImagesRaw !== "0",
       };
 
       // 1. 先加载全部会话消息并迁移旧明文正文，同时建立跨会话附件槽位所有权索引（NEW-P0-01, NEW9-P1-01）
@@ -7522,6 +8602,8 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
 
       return {
         nextSettings,
+        deviceId: loadedDeviceId,
+        deviceName: loadedDeviceName,
         savedRelayUrl: nextRelay,
         savedRelaySecret: nextRelaySecret,
         savedRelayHidden: nextRelayHidden,
@@ -7557,6 +8639,10 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         st.writeToken = writeToken;
       }
       setSettingsState(prep.nextSettings);
+      deviceIdRef.current = prep.deviceId;
+      deviceNameRef.current = prep.deviceName;
+      setDeviceId(prep.deviceId);
+      setDeviceName(prep.deviceName);
       relayUrlRef.current = prep.savedRelayUrl;
       relaySecretRef.current = prep.savedRelaySecret;
       relayVisibilityMapRef.current = new Map(prep.savedRelayVisibilityMap);
@@ -8095,6 +9181,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
           activateWriteSession();
           unlockedRef.current = true;
           setUnlocked(true);
+          await ensureDeviceIdentity(sessionEpochRef.current);
           broadcastWorkspaceEvent("identity-changed", workspaceEpochRef.current);
           if (!demoMode && relayUrlRef.current) connectRelay(relayUrlRef.current);
           if (!demoMode && roomEndpointsRef.current.length > 0) connectSavedRoomEndpoints();
@@ -8499,6 +9586,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
           activateWriteSession();
           unlockedRef.current = true;
           setUnlocked(true);
+          await ensureDeviceIdentity(sessionEpochRef.current);
           broadcastWorkspaceEvent("identity-changed", workspaceEpochRef.current);
           if (!demoMode && relayUrlRef.current) connectRelay(relayUrlRef.current);
           if (!demoMode && roomEndpointsRef.current.length > 0) connectSavedRoomEndpoints();
@@ -9573,7 +10661,22 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
     const updated = await tauri.contactUpdate({ ...target, name });
     contactsRef.current = contactsRef.current.map((x) => (x.id === id ? updated : x));
     setContacts(contactsRef.current);
-  }, []);
+    const norm = normalizeFpr(updated.fingerprint);
+    if (norm && updated.publicKey && deviceIdRef.current) {
+      void emitSelfSyncPayload({
+        v: 1,
+        kind: "pigeon-sync-contact",
+        originDeviceId: deviceIdRef.current,
+        action: "upsert",
+        fingerprint: norm,
+        name: updated.name,
+        publicKey: updated.publicKey,
+        verified: updated.verified,
+        createdAt: updated.createdAt,
+        updatedAt: Date.now(),
+      });
+    }
+  }, [emitSelfSyncPayload]);
 
   const setContactVerified = useCallback(async (id: number, verified: boolean) => {
     const cs = await tauri.contactsList();
@@ -9582,10 +10685,26 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
     const updated = await tauri.contactUpdate({ ...target, verified });
     contactsRef.current = contactsRef.current.map((x) => (x.id === id ? updated : x));
     setContacts(contactsRef.current);
-  }, []);
+    const norm = normalizeFpr(updated.fingerprint);
+    if (norm && updated.publicKey && deviceIdRef.current) {
+      void emitSelfSyncPayload({
+        v: 1,
+        kind: "pigeon-sync-contact",
+        originDeviceId: deviceIdRef.current,
+        action: "upsert",
+        fingerprint: norm,
+        name: updated.name,
+        publicKey: updated.publicKey,
+        verified: updated.verified,
+        createdAt: updated.createdAt,
+        updatedAt: Date.now(),
+      });
+    }
+  }, [emitSelfSyncPayload]);
 
   const deleteContact = useCallback(
     async (id: number) => {
+      const targetFpr = normalizeFpr(contactsRef.current.find((x) => x.id === id)?.fingerprint);
       // P1-07: 删除联系人前先中止并清理该会话关联的全部附件与未完成传输，避免孤儿文件残留
       await cleanupAttachmentsFromMessages(messagesRef.current[String(id)] ?? [], { contactId: id });
       await tauri.contactDelete(id);
@@ -9596,9 +10715,19 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         return rest;
       });
       setView((v) => (v && v.type === "chat" && v.contactId === id ? null : v));
+      if (targetFpr && deviceIdRef.current) {
+        void emitSelfSyncPayload({
+          v: 1,
+          kind: "pigeon-sync-contact",
+          originDeviceId: deviceIdRef.current,
+          action: "delete",
+          fingerprint: targetFpr,
+          updatedAt: Date.now(),
+        });
+      }
       toast("联系人已删除", "success");
     },
-    [cleanupAttachmentsFromMessages, toast],
+    [cleanupAttachmentsFromMessages, emitSelfSyncPayload, toast],
   );
 
   // ---------- Serverless 房间状态同步与消息路由（P0-2, P0-5, P1-5, P1-10, P1-17） ----------
@@ -10088,16 +11217,48 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         binary = await pgp.encryptFor(encoded, pgpArmor);
       }
 
-      const { viaRelay } = await persistOutgoing({
-        contactId: contact.id,
-        groupId: null,
-        text,
-        msgId,
-        binary,
-        viaRelay: legacyOnline,
-        relayTarget: legacyOnline ? peerFpr : null,
-        roomEndpointId: boundOnline && boundEp ? boundEp.id : null,
-      });
+      if (legacyOnline && peerFpr) {
+        if (pendingSyncOutMirrorsRef.current.size >= 500) {
+          const oldestKey = pendingSyncOutMirrorsRef.current.keys().next().value;
+          if (oldestKey) pendingSyncOutMirrorsRef.current.delete(oldestKey);
+        }
+        pendingSyncOutMirrorsRef.current.set(msgId, {
+          targetType: "dm",
+          peerFpr,
+          msgId,
+          text,
+          createdAt: Date.now(),
+        });
+      }
+
+      let persistRes: Awaited<ReturnType<typeof persistOutgoing>>;
+      try {
+        persistRes = await persistOutgoing({
+          contactId: contact.id,
+          groupId: null,
+          text,
+          msgId,
+          binary,
+          viaRelay: legacyOnline,
+          relayTarget: legacyOnline ? peerFpr : null,
+          roomEndpointId: boundOnline && boundEp ? boundEp.id : null,
+        });
+      } catch (err) {
+        pendingSyncOutMirrorsRef.current.delete(msgId);
+        throw err;
+      }
+      const { viaRelay, msg: savedOutMsg } = persistRes;
+      if (!viaRelay) {
+        pendingSyncOutMirrorsRef.current.delete(msgId);
+      } else if (legacyOnline && peerFpr && pendingSyncOutMirrorsRef.current.has(msgId)) {
+        pendingSyncOutMirrorsRef.current.set(msgId, {
+          targetType: "dm",
+          peerFpr,
+          msgId,
+          text,
+          createdAt: savedOutMsg.createdAt,
+        });
+      }
 
       if (viaRelay) {
         const peerOnline =
@@ -10195,16 +11356,48 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         throw new Error("存在成员尚无抗量子密钥束，无法群发");
       }
 
-      await persistOutgoing({
-        contactId: null,
-        groupId: group.id,
-        text,
-        msgId,
-        binary,
-        viaRelay: !boundEp,
-        relayTarget: !boundEp ? group.id : null,
-        roomEndpointId: boundEp ? boundEp.id : null,
-      });
+      const relayGroupOnline = !boundEp && relayStatus === "online" && relayClientRef.current?.status === "online";
+      if (relayGroupOnline) {
+        if (pendingSyncOutMirrorsRef.current.size >= 500) {
+          const oldestKey = pendingSyncOutMirrorsRef.current.keys().next().value;
+          if (oldestKey) pendingSyncOutMirrorsRef.current.delete(oldestKey);
+        }
+        pendingSyncOutMirrorsRef.current.set(msgId, {
+          targetType: "group",
+          groupId: group.id,
+          msgId,
+          text,
+          createdAt: Date.now(),
+        });
+      }
+
+      let persistRes: Awaited<ReturnType<typeof persistOutgoing>>;
+      try {
+        persistRes = await persistOutgoing({
+          contactId: null,
+          groupId: group.id,
+          text,
+          msgId,
+          binary,
+          viaRelay: !boundEp,
+          relayTarget: !boundEp ? group.id : null,
+          roomEndpointId: boundEp ? boundEp.id : null,
+        });
+      } catch (err) {
+        pendingSyncOutMirrorsRef.current.delete(msgId);
+        throw err;
+      }
+      if (!persistRes.viaRelay) {
+        pendingSyncOutMirrorsRef.current.delete(msgId);
+      } else if (relayGroupOnline && pendingSyncOutMirrorsRef.current.has(msgId)) {
+        pendingSyncOutMirrorsRef.current.set(msgId, {
+          targetType: "group",
+          groupId: group.id,
+          msgId,
+          text,
+          createdAt: persistRes.msg.createdAt,
+        });
+      }
     },
     [buildMyBundle, contactSecurity, persistOutgoing, relayStatus, toast, unlocked],
   );
@@ -11111,6 +12304,85 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         if (viaNetwork) {
           updateFileTransfer(storageId, { completedChunks: totalChunks, stage: "ready", status: "ready", error: null });
           setMessageStatusLocal(msgKey, msg.id, overallStatus);
+          // 私人中继附件同步镜像（独立于 pigeon-room）：小图（≤ 2 MiB 且开启开关）附带加密分片；其余仅发占位元数据
+          if (
+            legacyOnline &&
+            !boundOnline &&
+            relayDeviceSyncEnabledRef.current &&
+            relayDeviceCountRef.current > 1 &&
+            deviceIdRef.current
+          ) {
+            const canSyncInlineImg =
+              settingsRef.current.syncSmallImages !== false &&
+              isImageMime(mime, safeName) &&
+              size <= MAX_INLINE_SYNC_IMAGE_BYTES &&
+              totalChunks <= MAX_SYNC_IMG_CHUNKS;
+            const syncKey = canSyncInlineImg ? generateFileKey() : null;
+            const syncMeta: SyncOutAttachmentPayload = {
+              v: 1,
+              kind: "pigeon-sync-out-attachment",
+              originDeviceId: deviceIdRef.current,
+              targetType: group ? "group" : "dm",
+              ...(group ? { groupId: group.id } : { peerFpr: normalizeFpr(contact!.fingerprint) }),
+              msgId: manifestMsgId,
+              attachment: {
+                fileId,
+                name: safeName,
+                mime,
+                size,
+                sha256: fileSha256,
+                totalChunks,
+                ...(opts.caption?.trim() ? { caption: opts.caption.trim() } : {}),
+              },
+              createdAt: msg.createdAt,
+              hasInlineImageSync: Boolean(syncKey),
+              ...(syncKey ? { fileKeyB64: b64(syncKey) } : {}),
+            };
+            try {
+              await emitSelfSyncPayload(syncMeta);
+              if (syncKey) {
+                for (let idx = 0; idx < totalChunks; idx += 1) {
+                  if (
+                    abortCtrl.signal.aborted ||
+                    sessionEpochRef.current !== startEpoch ||
+                    activeWriteTokenRef.current !== writeToken ||
+                    relayClientRef.current?.status !== "online" ||
+                    tombstonedStorageIdsRef.current.has(storageId)
+                  ) {
+                    break;
+                  }
+                  const plainSlice = isStreamInput
+                    ? await file.streamReadChunk(idx)
+                    : await readSliceBytes(source!, idx * FILE_CHUNK_SIZE, FILE_CHUNK_SIZE);
+                  const encSlice = encryptFileChunk({
+                    fileKey: syncKey,
+                    fileId,
+                    idx,
+                    totalChunks,
+                    fileSha256,
+                    plaintext: plainSlice,
+                  });
+                  await emitSelfSyncPayload({
+                    v: 1,
+                    kind: "pigeon-sync-img-chunk",
+                    originDeviceId: deviceIdRef.current,
+                    fileId,
+                    storageKey: storageId,
+                    idx,
+                    totalChunks,
+                    fileSha256,
+                    nonceB64: encSlice.nonceB64,
+                    ctB64: encSlice.ctB64,
+                  });
+                  if (idx < totalChunks - 1) {
+                    await new Promise((r) => setTimeout(r, 55));
+                  }
+                }
+              }
+            } finally {
+              if (syncKey) zeroizeBytes(syncKey);
+            }
+          }
           return { fileId, storageId };
         }
 
@@ -11171,6 +12443,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
     },
     [
       contactSecurity,
+      emitSelfSyncPayload,
       encryptMessageBody,
       endpointForContact,
       isLocalCryptoReady,
@@ -11499,6 +12772,14 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
     relayDirectoryEnabled,
     relayVisibilityBusy,
     onlineFprs,
+    deviceId,
+    deviceName,
+    relayDeviceSyncEnabled,
+    relayDeviceCount,
+    relayDevices,
+    refreshRelayDevices,
+    renameRelayDevice,
+    revokeRelayDevice,
 
     roomEndpoints,
     roomRuntimes,

@@ -31,12 +31,36 @@ export interface GroupSnapshot {
   members: string[];
 }
 
+export interface DeviceRow {
+  fingerprint: string;
+  deviceId: string;
+  deviceName: string;
+  createdAt: number;
+  lastSeenAt: number;
+}
+
 export interface QueuedRelayRow {
   id: number;
+  toDeviceId: string;
   fromFpr: string;
+  fromDeviceId: string;
   groupId: string | null;
   msgId: string;
   blocks: string[];
+  kind: "msg" | "sync";
+}
+
+export interface QueuePushItem {
+  toFpr: string;
+  toDeviceId?: string;
+  fromFpr: string;
+  fromDeviceId?: string;
+  groupId: string | null;
+  msgId: string;
+  blocks: string[];
+  kind?: "msg" | "sync";
+  createdAt: number;
+  expiresAt: number;
 }
 
 export interface DeliveredReceipt {
@@ -45,13 +69,17 @@ export interface DeliveredReceipt {
   msgId: string;
 }
 
+export type DeviceUpsertResult =
+  | { ok: true; created: boolean; deviceCount: number }
+  | { ok: false; reason: "too_many_devices" };
+
 export type QueuePushResult =
   | { ok: true; id: number; duplicate: boolean }
   | { ok: false; reason: "queue_full" };
 
 export type QueueBatchPushResult =
-  | { ok: true; results: Array<{ toFpr: string; id: number; duplicate: boolean }> }
-  | { ok: false; reason: "queue_full"; fullRecipient: string };
+  | { ok: true; results: Array<{ toFpr: string; toDeviceId: string; id: number; duplicate: boolean }> }
+  | { ok: false; reason: "queue_full"; fullRecipient: string; fullDeviceId: string };
 
 const encoder = new TextEncoder();
 
@@ -140,6 +168,54 @@ export function migrateRelaySchema(sql: SqlStorageLike): void {
       sql.exec("ALTER TABLE queue ADD COLUMN notify_sender INTEGER NOT NULL DEFAULT 0");
     }
     sql.exec("INSERT INTO _relay_schema_migrations (id, applied_at) VALUES (3, ?)", Date.now());
+  }
+
+  if (currentVersion < 4) {
+    sql.exec(`
+      CREATE TABLE IF NOT EXISTS devices (
+        fingerprint TEXT NOT NULL,
+        device_id TEXT NOT NULL,
+        device_name TEXT NOT NULL DEFAULT '',
+        created_at INTEGER NOT NULL,
+        last_seen_at INTEGER NOT NULL,
+        PRIMARY KEY (fingerprint, device_id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_devices_fpr ON devices(fingerprint);
+    `);
+
+    const sessionCols = sql.exec<{ name: string }>("PRAGMA table_info(sessions)").toArray();
+    if (!sessionCols.some((c) => c.name === "device_id")) {
+      sql.exec("ALTER TABLE sessions ADD COLUMN device_id TEXT NOT NULL DEFAULT ''");
+    }
+
+    const queueCols = sql.exec<{ name: string }>("PRAGMA table_info(queue)").toArray();
+    if (!queueCols.some((c) => c.name === "to_device_id")) {
+      sql.exec("ALTER TABLE queue ADD COLUMN to_device_id TEXT NOT NULL DEFAULT ''");
+    }
+    if (!queueCols.some((c) => c.name === "from_device_id")) {
+      sql.exec("ALTER TABLE queue ADD COLUMN from_device_id TEXT NOT NULL DEFAULT ''");
+    }
+    if (!queueCols.some((c) => c.name === "kind")) {
+      sql.exec("ALTER TABLE queue ADD COLUMN kind TEXT NOT NULL DEFAULT 'msg'");
+    }
+
+    sql.exec("DROP INDEX IF EXISTS idx_queue_dedup");
+    sql.exec(
+      "CREATE UNIQUE INDEX IF NOT EXISTS idx_queue_dedup_v4 ON queue(to_fpr, to_device_id, from_fpr, msg_id)",
+    );
+    sql.exec("CREATE INDEX IF NOT EXISTS idx_queue_to_dev ON queue(to_fpr, to_device_id, id)");
+
+    sql.exec("INSERT INTO _relay_schema_migrations (id, applied_at) VALUES (4, ?)", Date.now());
+  }
+
+  if (currentVersion < 5) {
+    // v5：将 kind 纳入队列去重唯一索引，避免同 msg_id 的普通 msg 与自同步 sync 帧冲突
+    sql.exec("DROP INDEX IF EXISTS idx_queue_dedup");
+    sql.exec("DROP INDEX IF EXISTS idx_queue_dedup_v4");
+    sql.exec(
+      "CREATE UNIQUE INDEX IF NOT EXISTS idx_queue_dedup_v5 ON queue(to_fpr, to_device_id, from_fpr, kind, msg_id)",
+    );
+    sql.exec("INSERT INTO _relay_schema_migrations (id, applied_at) VALUES (5, ?)", Date.now());
   }
 }
 
@@ -282,6 +358,154 @@ export class RelaySqliteStore {
     this.sql.exec("UPDATE accounts SET bundle = ?, updated_at = ? WHERE fingerprint = ?", bundle, now, fpr);
   }
 
+  // ---------- 设备登记 ----------
+
+  deviceList(fpr: string): DeviceRow[] {
+    return this.sql
+      .exec<{
+        fingerprint: string;
+        device_id: string;
+        device_name: string;
+        created_at: number;
+        last_seen_at: number;
+      }>(
+        "SELECT fingerprint, device_id, device_name, created_at, last_seen_at FROM devices WHERE fingerprint = ? ORDER BY last_seen_at DESC, device_id ASC",
+        fpr,
+      )
+      .toArray()
+      .map((r) => ({
+        fingerprint: r.fingerprint,
+        deviceId: r.device_id,
+        deviceName: r.device_name,
+        createdAt: Number(r.created_at ?? 0),
+        lastSeenAt: Number(r.last_seen_at ?? 0),
+      }));
+  }
+
+  deviceGet(fpr: string, deviceId: string): DeviceRow | null {
+    const rows = this.sql
+      .exec<{
+        fingerprint: string;
+        device_id: string;
+        device_name: string;
+        created_at: number;
+        last_seen_at: number;
+      }>(
+        "SELECT fingerprint, device_id, device_name, created_at, last_seen_at FROM devices WHERE fingerprint = ? AND device_id = ?",
+        fpr,
+        deviceId,
+      )
+      .toArray();
+    if (rows.length === 0) return null;
+    const r = rows[0];
+    return {
+      fingerprint: r.fingerprint,
+      deviceId: r.device_id,
+      deviceName: r.device_name,
+      createdAt: Number(r.created_at ?? 0),
+      lastSeenAt: Number(r.last_seen_at ?? 0),
+    };
+  }
+
+  deviceCount(fpr: string): number {
+    const row = this.sql
+      .exec<{ cnt: number }>("SELECT COUNT(*) AS cnt FROM devices WHERE fingerprint = ?", fpr)
+      .one();
+    return Number(row?.cnt ?? 0);
+  }
+
+  deviceUpsert(
+    fpr: string,
+    deviceId: string,
+    deviceName: string,
+    now: number,
+    maxDevices: number,
+  ): DeviceUpsertResult {
+    return this.runTransactionSync(() => {
+      const existing = this.deviceGet(fpr, deviceId);
+      if (existing) {
+        if (deviceName) {
+          this.sql.exec(
+            "UPDATE devices SET device_name = ?, last_seen_at = ? WHERE fingerprint = ? AND device_id = ?",
+            deviceName,
+            now,
+            fpr,
+            deviceId,
+          );
+        } else {
+          this.sql.exec(
+            "UPDATE devices SET last_seen_at = ? WHERE fingerprint = ? AND device_id = ?",
+            now,
+            fpr,
+            deviceId,
+          );
+        }
+        return { ok: true, created: false, deviceCount: this.deviceCount(fpr) };
+      }
+      const count = this.deviceCount(fpr);
+      if (count >= maxDevices) {
+        return { ok: false, reason: "too_many_devices" };
+      }
+      this.sql.exec(
+        "INSERT INTO devices (fingerprint, device_id, device_name, created_at, last_seen_at) VALUES (?, ?, ?, ?, ?)",
+        fpr,
+        deviceId,
+        deviceName,
+        now,
+        now,
+      );
+      // 升级迁移：账号首次登记设备时，将升级前遗留的 to_device_id='' 离线队列安全归并至首台设备
+      if (count === 0) {
+        this.sql.exec(
+          "UPDATE OR IGNORE queue SET to_device_id = ? WHERE to_fpr = ? AND to_device_id = ''",
+          deviceId,
+          fpr,
+        );
+        this.sql.exec(
+          `DELETE FROM queue
+           WHERE to_fpr = ? AND to_device_id = ''
+             AND EXISTS (
+               SELECT 1 FROM queue q2
+               WHERE q2.to_fpr = queue.to_fpr
+                 AND q2.to_device_id = ?
+                 AND q2.from_fpr = queue.from_fpr
+                 AND q2.kind = queue.kind
+                 AND q2.msg_id = queue.msg_id
+             )`,
+          fpr,
+          deviceId,
+        );
+      }
+      return { ok: true, created: true, deviceCount: count + 1 };
+    });
+  }
+
+  deviceRename(fpr: string, deviceId: string, deviceName: string, now: number): boolean {
+    const existing = this.deviceGet(fpr, deviceId);
+    if (!existing) return false;
+    this.sql.exec(
+      "UPDATE devices SET device_name = ?, last_seen_at = ? WHERE fingerprint = ? AND device_id = ?",
+      deviceName,
+      now,
+      fpr,
+      deviceId,
+    );
+    return true;
+  }
+
+  deviceRevokeAtomic(fpr: string, deviceId: string): { ok: boolean; deviceCount: number } {
+    return this.runTransactionSync(() => {
+      const existing = this.deviceGet(fpr, deviceId);
+      if (!existing) {
+        return { ok: false, deviceCount: this.deviceCount(fpr) };
+      }
+      this.sql.exec("DELETE FROM devices WHERE fingerprint = ? AND device_id = ?", fpr, deviceId);
+      this.sql.exec("DELETE FROM sessions WHERE fingerprint = ? AND device_id = ?", fpr, deviceId);
+      this.sql.exec("DELETE FROM queue WHERE to_fpr = ? AND to_device_id = ?", fpr, deviceId);
+      return { ok: true, deviceCount: this.deviceCount(fpr) };
+    });
+  }
+
   // ---------- 群组 ----------
 
   groupCreate(id: string, name: string, creator: string, members: string[], now: number): void {
@@ -350,19 +574,25 @@ export class RelaySqliteStore {
 
   // ---------- 离线与在途消息队列 ----------
 
-  queueCount(toFpr: string, now: number): number {
+  queueCount(toFpr: string, now: number, toDeviceId = ""): number {
     const row = this.sql
-      .exec<{ cnt: number }>("SELECT COUNT(*) AS cnt FROM queue WHERE to_fpr = ? AND expires_at >= ?", toFpr, now)
+      .exec<{ cnt: number }>(
+        "SELECT COUNT(*) AS cnt FROM queue WHERE to_fpr = ? AND to_device_id = ? AND expires_at >= ?",
+        toFpr,
+        toDeviceId,
+        now,
+      )
       .one();
     return Number(row?.cnt ?? 0);
   }
 
-  queueHasBetween(toFpr: string, afterId: number, beforeId: number, now: number): boolean {
+  queueHasBetween(toFpr: string, afterId: number, beforeId: number, now: number, toDeviceId = ""): boolean {
     if (beforeId <= afterId + 1) return false;
     const rows = this.sql
       .exec<{ present: number }>(
-        "SELECT 1 AS present FROM queue WHERE to_fpr = ? AND expires_at >= ? AND id > ? AND id < ? LIMIT 1",
+        "SELECT 1 AS present FROM queue WHERE to_fpr = ? AND to_device_id = ? AND expires_at >= ? AND id > ? AND id < ? LIMIT 1",
         toFpr,
+        toDeviceId,
         now,
         afterId,
         beforeId,
@@ -372,27 +602,29 @@ export class RelaySqliteStore {
   }
 
   queuePush(
-    item: {
-      toFpr: string;
-      fromFpr: string;
-      groupId: string | null;
-      msgId: string;
-      blocks: string[];
-      createdAt: number;
-      expiresAt: number;
-    },
+    item: QueuePushItem,
     limits: { queueMax: number; maxQueueBytesPerRecipient: number },
     now: number,
   ): QueuePushResult {
-    // 先清理该接收者已过期记录，避免过期条目误占配额
-    this.sql.exec("DELETE FROM queue WHERE to_fpr = ? AND expires_at < ?", item.toFpr, now);
+    const toDeviceId = item.toDeviceId ?? "";
+    const fromDeviceId = item.fromDeviceId ?? "";
+    const kind = item.kind ?? "msg";
+    // 先清理该接收设备已过期记录，避免过期条目误占配额
+    this.sql.exec(
+      "DELETE FROM queue WHERE to_fpr = ? AND to_device_id = ? AND expires_at < ?",
+      item.toFpr,
+      toDeviceId,
+      now,
+    );
 
-    // 幂等去重 (to_fpr, from_fpr, msg_id)
+    // 幂等去重 (to_fpr, to_device_id, from_fpr, kind, msg_id)
     const existing = this.sql
       .exec<{ id: number }>(
-        "SELECT id FROM queue WHERE to_fpr = ? AND from_fpr = ? AND msg_id = ?",
+        "SELECT id FROM queue WHERE to_fpr = ? AND to_device_id = ? AND from_fpr = ? AND kind = ? AND msg_id = ?",
         item.toFpr,
+        toDeviceId,
         item.fromFpr,
+        kind,
         item.msgId,
       )
       .toArray();
@@ -404,8 +636,9 @@ export class RelaySqliteStore {
     const byteSize = encoder.encode(blocksJson).byteLength;
     const stats = this.sql
       .exec<{ cnt: number; total_bytes: number }>(
-        "SELECT COUNT(*) AS cnt, COALESCE(SUM(byte_size), 0) AS total_bytes FROM queue WHERE to_fpr = ? AND expires_at >= ?",
+        "SELECT COUNT(*) AS cnt, COALESCE(SUM(byte_size), 0) AS total_bytes FROM queue WHERE to_fpr = ? AND to_device_id = ? AND expires_at >= ?",
         item.toFpr,
+        toDeviceId,
         now,
       )
       .one();
@@ -417,23 +650,28 @@ export class RelaySqliteStore {
     }
 
     this.sql.exec(
-      `INSERT INTO queue (to_fpr, from_fpr, group_id, msg_id, blocks, byte_size, created_at, expires_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO queue (to_fpr, to_device_id, from_fpr, from_device_id, group_id, msg_id, blocks, byte_size, kind, created_at, expires_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       item.toFpr,
+      toDeviceId,
       item.fromFpr,
+      fromDeviceId,
       item.groupId,
       item.msgId,
       blocksJson,
       byteSize,
+      kind,
       item.createdAt,
       item.expiresAt,
     );
 
     const inserted = this.sql
       .exec<{ id: number }>(
-        "SELECT id FROM queue WHERE to_fpr = ? AND from_fpr = ? AND msg_id = ?",
+        "SELECT id FROM queue WHERE to_fpr = ? AND to_device_id = ? AND from_fpr = ? AND kind = ? AND msg_id = ?",
         item.toFpr,
+        toDeviceId,
         item.fromFpr,
+        kind,
         item.msgId,
       )
       .one();
@@ -441,107 +679,155 @@ export class RelaySqliteStore {
   }
 
   /**
-   * 原子批量入队（供群聊投递使用）：
-   * 在单个同步 SQLite 事务内完成全部收件人的过期清理、去重、配额预检与插入；
-   * 若任意一个收件人触发 queue_full 或抛出异常，则零落库、全批原子回滚。
+   * 原子批量入队（供群聊/多设备扇出/自同步投递使用）：
+   * - 默认严格模式：任一目标设备满队即全批回滚返回 queue_full。
+   * - allowPartialPerRecipient=true 时：按收件人聚合，若某收件人至少有一台目标设备可接收（含重复行），
+   *   跳过其满队旧设备；仅当某收件人全部目标设备均满队时才全批原子回滚返回 queue_full。
    */
   queuePushBatchAtomic(
-    items: Array<{
-      toFpr: string;
-      fromFpr: string;
-      groupId: string | null;
-      msgId: string;
-      blocks: string[];
-      createdAt: number;
-      expiresAt: number;
-    }>,
+    items: QueuePushItem[],
     limits: { queueMax: number; maxQueueBytesPerRecipient: number },
     now: number,
+    options?: { allowPartialPerRecipient?: boolean },
   ): QueueBatchPushResult {
     if (items.length === 0) {
       return { ok: true, results: [] };
     }
-    const dedupedItems: typeof items = [];
-    const seenRecipients = new Set<string>();
+    const allowPartial = options?.allowPartialPerRecipient === true;
+    const dedupedItems: Array<QueuePushItem & { toDeviceId: string; fromDeviceId: string; kind: "msg" | "sync" }> = [];
+    const seenTargets = new Set<string>();
     for (const item of items) {
-      if (seenRecipients.has(item.toFpr)) continue;
-      seenRecipients.add(item.toFpr);
-      dedupedItems.push(item);
+      const toDeviceId = item.toDeviceId ?? "";
+      const key = `${item.toFpr}|${toDeviceId}`;
+      if (seenTargets.has(key)) continue;
+      seenTargets.add(key);
+      dedupedItems.push({
+        ...item,
+        toDeviceId,
+        fromDeviceId: item.fromDeviceId ?? "",
+        kind: item.kind ?? "msg",
+      });
     }
 
     return this.runTransactionSync(() => {
       const plans: Array<
-        | { kind: "duplicate"; toFpr: string; id: number }
+        | { kind: "duplicate"; toFpr: string; toDeviceId: string; id: number }
         | { kind: "insert"; item: (typeof dedupedItems)[number]; blocksJson: string; byteSize: number }
       > = [];
+      const acceptedByRecipient = new Map<string, number>();
+      const firstFullDeviceByRecipient = new Map<string, string>();
+      const recipientOrder: string[] = [];
 
-      // 阶段 1：先清理过期并完成所有收件人的去重与配额预检（绝不在预检阶段写入新行）
+      // 阶段 1：先清理过期并完成所有目标设备的去重与配额预检（绝不在预检阶段写入新行）
       for (const item of dedupedItems) {
-        this.sql.exec("DELETE FROM queue WHERE to_fpr = ? AND expires_at < ?", item.toFpr, now);
+        if (!acceptedByRecipient.has(item.toFpr)) {
+          acceptedByRecipient.set(item.toFpr, 0);
+          recipientOrder.push(item.toFpr);
+        }
+        this.sql.exec(
+          "DELETE FROM queue WHERE to_fpr = ? AND to_device_id = ? AND expires_at < ?",
+          item.toFpr,
+          item.toDeviceId,
+          now,
+        );
         const existing = this.sql
           .exec<{ id: number }>(
-            "SELECT id FROM queue WHERE to_fpr = ? AND from_fpr = ? AND msg_id = ?",
+            "SELECT id FROM queue WHERE to_fpr = ? AND to_device_id = ? AND from_fpr = ? AND kind = ? AND msg_id = ?",
             item.toFpr,
+            item.toDeviceId,
             item.fromFpr,
+            item.kind,
             item.msgId,
           )
           .toArray();
         if (existing.length > 0) {
-          plans.push({ kind: "duplicate", toFpr: item.toFpr, id: Number(existing[0].id) });
+          plans.push({ kind: "duplicate", toFpr: item.toFpr, toDeviceId: item.toDeviceId, id: Number(existing[0].id) });
+          acceptedByRecipient.set(item.toFpr, (acceptedByRecipient.get(item.toFpr) ?? 0) + 1);
           continue;
         }
         const blocksJson = JSON.stringify(item.blocks);
         const byteSize = encoder.encode(blocksJson).byteLength;
         const stats = this.sql
           .exec<{ cnt: number; total_bytes: number }>(
-            "SELECT COUNT(*) AS cnt, COALESCE(SUM(byte_size), 0) AS total_bytes FROM queue WHERE to_fpr = ? AND expires_at >= ?",
+            "SELECT COUNT(*) AS cnt, COALESCE(SUM(byte_size), 0) AS total_bytes FROM queue WHERE to_fpr = ? AND to_device_id = ? AND expires_at >= ?",
             item.toFpr,
+            item.toDeviceId,
             now,
           )
           .one();
         const currentCount = Number(stats?.cnt ?? 0);
         const currentBytes = Number(stats?.total_bytes ?? 0);
         if (currentCount >= limits.queueMax || currentBytes + byteSize > limits.maxQueueBytesPerRecipient) {
-          return { ok: false, reason: "queue_full", fullRecipient: item.toFpr };
+          if (!allowPartial) {
+            return { ok: false, reason: "queue_full", fullRecipient: item.toFpr, fullDeviceId: item.toDeviceId };
+          }
+          if (!firstFullDeviceByRecipient.has(item.toFpr)) {
+            firstFullDeviceByRecipient.set(item.toFpr, item.toDeviceId);
+          }
+          continue;
         }
         plans.push({ kind: "insert", item, blocksJson, byteSize });
+        acceptedByRecipient.set(item.toFpr, (acceptedByRecipient.get(item.toFpr) ?? 0) + 1);
       }
 
-      // 阶段 2：全员预检通过后在同一事务内一次性插入
-      const results: Array<{ toFpr: string; id: number; duplicate: boolean }> = [];
+      if (allowPartial) {
+        for (const recipient of recipientOrder) {
+          if ((acceptedByRecipient.get(recipient) ?? 0) === 0) {
+            return {
+              ok: false,
+              reason: "queue_full",
+              fullRecipient: recipient,
+              fullDeviceId: firstFullDeviceByRecipient.get(recipient) ?? "",
+            };
+          }
+        }
+      }
+
+      // 阶段 2：校验通过后在同一事务内一次性插入全部可接收槽位
+      const results: Array<{ toFpr: string; toDeviceId: string; id: number; duplicate: boolean }> = [];
       for (const plan of plans) {
         if (plan.kind === "duplicate") {
-          results.push({ toFpr: plan.toFpr, id: plan.id, duplicate: true });
+          results.push({ toFpr: plan.toFpr, toDeviceId: plan.toDeviceId, id: plan.id, duplicate: true });
           continue;
         }
         this.sql.exec(
-          `INSERT INTO queue (to_fpr, from_fpr, group_id, msg_id, blocks, byte_size, created_at, expires_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+          `INSERT INTO queue (to_fpr, to_device_id, from_fpr, from_device_id, group_id, msg_id, blocks, byte_size, kind, created_at, expires_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           plan.item.toFpr,
+          plan.item.toDeviceId,
           plan.item.fromFpr,
+          plan.item.fromDeviceId,
           plan.item.groupId,
           plan.item.msgId,
           plan.blocksJson,
           plan.byteSize,
+          plan.item.kind,
           plan.item.createdAt,
           plan.item.expiresAt,
         );
         const inserted = this.sql
           .exec<{ id: number }>(
-            "SELECT id FROM queue WHERE to_fpr = ? AND from_fpr = ? AND msg_id = ?",
+            "SELECT id FROM queue WHERE to_fpr = ? AND to_device_id = ? AND from_fpr = ? AND kind = ? AND msg_id = ?",
             plan.item.toFpr,
+            plan.item.toDeviceId,
             plan.item.fromFpr,
+            plan.item.kind,
             plan.item.msgId,
           )
           .one();
-        results.push({ toFpr: plan.item.toFpr, id: Number(inserted.id), duplicate: false });
+        results.push({
+          toFpr: plan.item.toFpr,
+          toDeviceId: plan.item.toDeviceId,
+          id: Number(inserted.id),
+          duplicate: false,
+        });
       }
       return { ok: true, results };
     });
   }
 
   /** 查询给定队列 ID 中当前仍存在且未过期的记录，用于回收在途窗口中已过期的槽位 */
-  queueExistingIds(toFpr: string, ids: number[], now: number): Set<number> {
+  queueExistingIds(toFpr: string, ids: number[], now: number, toDeviceId = ""): Set<number> {
     const valid = [...new Set(ids.filter((id) => Number.isSafeInteger(id) && id > 0))];
     const live = new Set<number>();
     if (valid.length === 0) return live;
@@ -551,8 +837,9 @@ export class RelaySqliteStore {
       const placeholders = slice.map(() => "?").join(", ");
       const rows = this.sql
         .exec<{ id: number }>(
-          `SELECT id FROM queue WHERE to_fpr = ? AND expires_at >= ? AND id IN (${placeholders})`,
+          `SELECT id FROM queue WHERE to_fpr = ? AND to_device_id = ? AND expires_at >= ? AND id IN (${placeholders})`,
           toFpr,
+          toDeviceId,
           now,
           ...slice,
         )
@@ -562,16 +849,26 @@ export class RelaySqliteStore {
     return live;
   }
 
-  queuePeekAfter(toFpr: string, afterId: number, limit: number, now: number): QueuedRelayRow[] {
+  queuePeekAfter(toFpr: string, afterId: number, limit: number, now: number, toDeviceId = ""): QueuedRelayRow[] {
     const cap = Math.max(1, Math.min(256, Math.floor(limit)));
     const rows = this.sql
-      .exec<{ id: number; from_fpr: string; group_id: string | null; msg_id: string; blocks: string }>(
-        `SELECT id, from_fpr, group_id, msg_id, blocks
+      .exec<{
+        id: number;
+        to_device_id: string;
+        from_fpr: string;
+        from_device_id: string;
+        group_id: string | null;
+        msg_id: string;
+        blocks: string;
+        kind: string;
+      }>(
+        `SELECT id, to_device_id, from_fpr, from_device_id, group_id, msg_id, blocks, kind
          FROM queue
-         WHERE to_fpr = ? AND expires_at >= ? AND id > ?
+         WHERE to_fpr = ? AND to_device_id = ? AND expires_at >= ? AND id > ?
          ORDER BY id ASC
          LIMIT ?`,
         toFpr,
+        toDeviceId,
         now,
         afterId,
         cap,
@@ -588,16 +885,19 @@ export class RelaySqliteStore {
       }
       return {
         id: Number(r.id),
+        toDeviceId: r.to_device_id ?? "",
         fromFpr: r.from_fpr,
+        fromDeviceId: r.from_device_id ?? "",
         groupId: r.group_id ?? null,
         msgId: r.msg_id,
         blocks,
+        kind: r.kind === "sync" ? "sync" : "msg",
       };
     });
   }
 
-  queueAck(toFpr: string, ids: number[], now = Date.now()): number {
-    return this.queueAckWithReceipts(toFpr, ids, now).deleted;
+  queueAck(toFpr: string, ids: number[], now = Date.now(), toDeviceId = ""): number {
+    return this.queueAckWithReceipts(toFpr, ids, now, toDeviceId).deleted;
   }
 
   /** 标记该批已返回 queued=true 的队列行在最终被接收方确认后向在线发送方回推 delivered 回执 */
@@ -614,35 +914,49 @@ export class RelaySqliteStore {
     });
   }
 
-  /** 删除已确认队列项并在同一事务内计算可回推给发送方的送达回执（仅针对 queued=true 入队的消息：私聊即时回推，群聊待全员确认后回推） */
+  /** 删除已确认队列项（严格按 to_fpr + to_device_id 隔离）并在同一事务内计算可回推给发送方的送达回执 */
   queueAckWithReceipts(
     toFpr: string,
     ids: number[],
     now = Date.now(),
+    toDeviceId = "",
   ): { deleted: number; delivered: DeliveredReceipt[] } {
     if (ids.length === 0) return { deleted: 0, delivered: [] };
     return this.runTransactionSync(() => {
       const seen = new Set<number>();
       let deleted = 0;
-      const ackedRows: Array<{ fromFpr: string; groupId: string | null; msgId: string; notifySender: boolean }> = [];
+      const ackedRows: Array<{
+        fromFpr: string;
+        groupId: string | null;
+        msgId: string;
+        notifySender: boolean;
+        kind: "msg" | "sync";
+      }> = [];
       for (const rawId of ids) {
         if (!Number.isSafeInteger(rawId) || rawId <= 0 || seen.has(rawId)) continue;
         seen.add(rawId);
         const rows = this.sql
-          .exec<{ from_fpr: string; group_id: string | null; msg_id: string; notify_sender: number }>(
-            "SELECT from_fpr, group_id, msg_id, notify_sender FROM queue WHERE to_fpr = ? AND id = ?",
+          .exec<{ from_fpr: string; group_id: string | null; msg_id: string; notify_sender: number; kind: string }>(
+            "SELECT from_fpr, group_id, msg_id, notify_sender, kind FROM queue WHERE to_fpr = ? AND to_device_id = ? AND id = ?",
             toFpr,
+            toDeviceId,
             rawId,
           )
           .toArray();
         if (rows.length > 0) {
-          this.sql.exec("DELETE FROM queue WHERE to_fpr = ? AND id = ?", toFpr, rawId);
+          this.sql.exec(
+            "DELETE FROM queue WHERE to_fpr = ? AND to_device_id = ? AND id = ?",
+            toFpr,
+            toDeviceId,
+            rawId,
+          );
           deleted += 1;
           ackedRows.push({
             fromFpr: rows[0].from_fpr,
             groupId: rows[0].group_id ?? null,
             msgId: rows[0].msg_id,
             notifySender: Number(rows[0].notify_sender ?? 0) !== 0,
+            kind: rows[0].kind === "sync" ? "sync" : "msg",
           });
         }
       }
@@ -650,14 +964,31 @@ export class RelaySqliteStore {
       const delivered: DeliveredReceipt[] = [];
       const emitted = new Set<string>();
       for (const row of ackedRows) {
-        if (!row.notifySender) continue;
+        if (row.kind !== "msg" || !row.notifySender) continue;
+        // 清除同收件人其他兄弟设备上的 notify_sender，保证多设备只回推一次 delivered
+        if (row.groupId === null) {
+          this.sql.exec(
+            "UPDATE queue SET notify_sender = 0 WHERE from_fpr = ? AND to_fpr = ? AND group_id IS NULL AND msg_id = ? AND kind = 'msg'",
+            row.fromFpr,
+            toFpr,
+            row.msgId,
+          );
+        } else {
+          this.sql.exec(
+            "UPDATE queue SET notify_sender = 0 WHERE from_fpr = ? AND to_fpr = ? AND group_id = ? AND msg_id = ? AND kind = 'msg'",
+            row.fromFpr,
+            toFpr,
+            row.groupId,
+            row.msgId,
+          );
+        }
         const to = row.groupId ?? toFpr;
         const key = `${row.fromFpr}|${to}|${row.msgId}`;
         if (emitted.has(key)) continue;
         if (row.groupId !== null) {
           const remaining = this.sql
             .exec<{ present: number }>(
-              "SELECT 1 AS present FROM queue WHERE from_fpr = ? AND group_id = ? AND msg_id = ? AND expires_at >= ? LIMIT 1",
+              "SELECT 1 AS present FROM queue WHERE from_fpr = ? AND group_id = ? AND msg_id = ? AND kind = 'msg' AND notify_sender = 1 AND expires_at >= ? LIMIT 1",
               row.fromFpr,
               row.groupId,
               row.msgId,
@@ -675,21 +1006,34 @@ export class RelaySqliteStore {
 
   // ---------- 会话令牌（仅存 SHA-256 哈希） ----------
 
-  sessionPut(tokenHash: string, fpr: string, now: number): void {
+  sessionPut(tokenHash: string, fpr: string, now: number, deviceId = ""): void {
     this.sql.exec(
-      "INSERT OR REPLACE INTO sessions (token_hash, fingerprint, created_at) VALUES (?, ?, ?)",
+      "INSERT OR REPLACE INTO sessions (token_hash, fingerprint, device_id, created_at) VALUES (?, ?, ?, ?)",
       tokenHash,
       fpr,
+      deviceId,
       now,
     );
   }
 
-  sessionGetFpr(tokenHash: string): string | null {
+  sessionGet(tokenHash: string): { fingerprint: string; deviceId: string } | null {
     if (!tokenHash) return null;
     const rows = this.sql
-      .exec<{ fingerprint: string }>("SELECT fingerprint FROM sessions WHERE token_hash = ?", tokenHash)
+      .exec<{ fingerprint: string; device_id: string }>(
+        "SELECT fingerprint, device_id FROM sessions WHERE token_hash = ?",
+        tokenHash,
+      )
       .toArray();
-    return rows.length > 0 ? rows[0].fingerprint : null;
+    if (rows.length === 0) return null;
+    return { fingerprint: rows[0].fingerprint, deviceId: rows[0].device_id ?? "" };
+  }
+
+  sessionUpdateDevice(tokenHash: string, deviceId: string): void {
+    this.sql.exec("UPDATE sessions SET device_id = ? WHERE token_hash = ?", deviceId, tokenHash);
+  }
+
+  sessionGetFpr(tokenHash: string): string | null {
+    return this.sessionGet(tokenHash)?.fingerprint ?? null;
   }
 
   sessionDelete(tokenHash: string): number {

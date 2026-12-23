@@ -515,6 +515,7 @@ async fn pgp_lifecycle_revoked_expired_and_malformed_rejections() {
         let mut ctx = ConnCtx {
             nonce: lf.nonce.clone(),
             authed_fpr: None,
+            device_id: String::new(),
             frames_this_sec: 0,
             acks_this_sec: 0,
             frames_window_started: Instant::now(),
@@ -561,6 +562,7 @@ async fn pgp_lifecycle_revoked_expired_and_malformed_rejections() {
             let mut ctx_ok = ConnCtx {
                 nonce: lf.nonce.clone(),
                 authed_fpr: None,
+                device_id: String::new(),
                 frames_this_sec: 0,
                 acks_this_sec: 0,
                 frames_window_started: Instant::now(),
@@ -576,6 +578,7 @@ async fn pgp_lifecycle_revoked_expired_and_malformed_rejections() {
             let mut ctx_bad = ConnCtx {
                 nonce: lf.nonce.clone(),
                 authed_fpr: None,
+                device_id: String::new(),
                 frames_this_sec: 0,
                 acks_this_sec: 0,
                 frames_window_started: Instant::now(),
@@ -645,6 +648,7 @@ async fn pgp_lifecycle_revoked_expired_and_malformed_rejections() {
     let mut big_ctx = ConnCtx {
         nonce: "n1".into(),
         authed_fpr: None,
+        device_id: String::new(),
         frames_this_sec: 0,
         acks_this_sec: 0,
         frames_window_started: Instant::now(),
@@ -1430,6 +1434,7 @@ async fn pgp_directory_derives_name_and_supports_hidden_register() {
     let mut rctx = ConnCtx {
         nonce: "n".into(),
         authed_fpr: Some(alice.fingerprint.clone()),
+        device_id: String::new(),
         frames_this_sec: 30,
         acks_this_sec: 0,
         frames_window_started: Instant::now(),
@@ -1559,4 +1564,327 @@ async fn offline_queue_ack_emits_delivered_receipts_and_send_errors_include_cont
     let dlv_grp = a.expect_type("delivered").await;
     assert_eq!(dlv_grp["msg_id"], json!("GRP-DLV-1"));
     assert_eq!(dlv_grp["to"], json!(gid));
+}
+
+#[cfg(feature = "testing")]
+#[tokio::test(flavor = "multi_thread")]
+async fn multi_device_sync_fanout_scoped_ack_and_revoke_parity() {
+    let (port, _dir, _handle) = spawn_server().await;
+    let a_fpr = fpr("aa");
+    let b_fpr = fpr("bb");
+
+    // 1. /health reports device_sync_enabled: true
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    stream
+        .write_all(b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let mut health = String::new();
+    stream.read_to_string(&mut health).await.unwrap();
+    assert!(health.contains("\"device_sync_enabled\":true"), "health={health}");
+
+    // 2. Register Alice A1 & A2
+    let mut a1 = TestClient::connect(port).await;
+    a1.send_json(json!({
+        "type": "register",
+        "fingerprint": a_fpr,
+        "public_key": format!("TESTKEY-{a_fpr}"),
+        "sig_b64": "dGVzdA==",
+        "device_id": "alice_dev_001",
+        "device_name": "Mac\u{0007} Pro",
+    }))
+    .await;
+    let a1_ok = a1.expect_type("register_ok").await;
+    assert_eq!(a1_ok["device_sync_enabled"], json!(true));
+    assert_eq!(a1_ok["device_id"], json!("alice_dev_001"));
+    assert_eq!(a1_ok["device_count"], json!(1));
+    let a1_token = a1_ok["token"].as_str().unwrap().to_string();
+
+    let mut a2 = TestClient::connect(port).await;
+    a2.send_json(json!({
+        "type": "auth",
+        "fingerprint": a_fpr,
+        "sig_b64": "dGVzdA==",
+        "device_id": "alice_dev_002",
+        "device_name": "Phone",
+    }))
+    .await;
+    let a2_ok = a2.expect_type("auth_ok").await;
+    assert_eq!(a2_ok["device_count"], json!(2));
+    let a2_token = a2_ok["token"].as_str().unwrap().to_string();
+    let changed = a1.expect_type("devices_changed").await;
+    assert_eq!(changed["device_count"], json!(2));
+
+    // 3. Resume token device binding check
+    let mut bad_res = TestClient::connect(port).await;
+    bad_res
+        .send_json(json!({ "type": "resume", "token": a1_token, "device_id": "alice_dev_002" }))
+        .await;
+    assert_eq!(bad_res.expect_type("error").await["code"], json!("bad_token"));
+
+    // 4. Register Bob B1 & B2, disconnect both -> offline fan-out + scoped ACK + single delivered receipt
+    let mut b1 = TestClient::connect(port).await;
+    b1.send_json(json!({
+        "type": "register",
+        "fingerprint": b_fpr,
+        "public_key": format!("TESTKEY-{b_fpr}"),
+        "sig_b64": "dGVzdA==",
+        "device_id": "bob_dev_001",
+        "device_name": "B1",
+    }))
+    .await;
+    let b1_tok = b1.expect_type("register_ok").await["token"].as_str().unwrap().to_string();
+
+    let mut b2 = TestClient::connect(port).await;
+    b2.send_json(json!({
+        "type": "auth",
+        "fingerprint": b_fpr,
+        "sig_b64": "dGVzdA==",
+        "device_id": "bob_dev_002",
+        "device_name": "B2",
+    }))
+    .await;
+    let b2_tok = b2.expect_type("auth_ok").await["token"].as_str().unwrap().to_string();
+    drop(b1);
+    drop(b2);
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    a1.send_json(json!({ "type": "send", "to": b_fpr, "msg_id": "MD-1", "blocks": ["blk"] }))
+        .await;
+    assert_eq!(a1.expect_type("sent_ack").await["queued"], json!(true));
+
+    let mut b1_on = TestClient::connect(port).await;
+    b1_on.send_json(json!({ "type": "resume", "token": b1_tok, "device_id": "bob_dev_001" })).await;
+    let _ = b1_on.expect_type("auth_ok").await;
+    let b1_m = b1_on.expect_type("message").await;
+    let b1_qid = b1_m["queue_id"].as_i64().unwrap();
+
+    let mut b2_on = TestClient::connect(port).await;
+    b2_on.send_json(json!({ "type": "resume", "token": b2_tok, "device_id": "bob_dev_002" })).await;
+    let _ = b2_on.expect_type("auth_ok").await;
+    let b2_m = b2_on.expect_type("message").await;
+    let b2_qid = b2_m["queue_id"].as_i64().unwrap();
+    assert_ne!(b1_qid, b2_qid);
+
+    // B1 cannot ACK B2's row
+    b1_on.send_json(json!({ "type": "ack", "ids": [b2_qid] })).await;
+    assert_eq!(b1_on.expect_type("ack_ok").await["deleted"], json!(0));
+
+    // B1 ACKs own row -> Alice receives delivered once (broadcast to both A1 and A2)
+    b1_on.send_json(json!({ "type": "ack", "ids": [b1_qid] })).await;
+    assert_eq!(b1_on.expect_type("ack_ok").await["deleted"], json!(1));
+    let dlv = a1.expect_type("delivered").await;
+    assert_eq!(dlv["msg_id"], json!("MD-1"));
+    assert_eq!(dlv["to"], json!(b_fpr));
+    let dlv_a2 = a2.expect_type("delivered").await;
+    assert_eq!(dlv_a2["msg_id"], json!("MD-1"));
+    assert_eq!(dlv_a2["to"], json!(b_fpr));
+
+    // B2 ACKs own row -> no duplicate delivered
+    b2_on.send_json(json!({ "type": "ack", "ids": [b2_qid] })).await;
+    assert_eq!(b2_on.expect_type("ack_ok").await["deleted"], json!(1));
+
+    // 5. sync_send / sync_message
+    a1.send_json(json!({ "type": "sync_send", "msg_id": "SYNC-1", "blocks": ["s1"] })).await;
+    assert_eq!(a1.expect_type("sync_ack").await, json!({ "type": "sync_ack", "msg_id": "SYNC-1", "delivered": 1, "queued": 0 }));
+    let sm = a2.expect_type("sync_message").await;
+    assert_eq!(sm["from_device_id"], json!("alice_dev_001"));
+    assert_eq!(sm["msg_id"], json!("SYNC-1"));
+    a2.send_json(json!({ "type": "ack", "ids": [sm["queue_id"].as_i64().unwrap()] })).await;
+    assert_eq!(a2.expect_type("ack_ok").await["deleted"], json!(1));
+
+    // 6. device_list / device_rename / device_revoke (kicks live socket + invalidates token)
+    a1.send_json(json!({ "type": "device_list", "req_id": "dl1" })).await;
+    let list = a1.expect_type("devices").await;
+    assert_eq!(list["req_id"], json!("dl1"));
+    assert_eq!(list["devices"].as_array().unwrap().len(), 2);
+
+    a1.send_json(json!({ "type": "device_rename", "req_id": "dr1", "device_name": "主力电脑" })).await;
+    let ren = a1.expect_type("device_ok").await;
+    assert_eq!(ren["device_name"], json!("主力电脑"));
+
+    a1.send_json(json!({ "type": "device_revoke", "req_id": "rv-self", "device_id": "alice_dev_001" })).await;
+    assert_eq!(a1.expect_type("error").await["code"], json!("cannot_revoke_self"));
+
+    a1.send_json(json!({ "type": "device_revoke", "req_id": "rv2", "device_id": "alice_dev_002" })).await;
+    let rev_ok = a1.expect_type("device_ok").await;
+    assert_eq!(rev_ok["device_count"], json!(1));
+    let kicked = a2.expect_type("error").await;
+    assert_eq!(kicked["code"], json!("device_revoked"));
+
+    let mut a2_after = TestClient::connect(port).await;
+    a2_after
+        .send_json(json!({ "type": "resume", "token": a2_token, "device_id": "alice_dev_002" }))
+        .await;
+    assert_eq!(a2_after.expect_type("error").await["code"], json!("bad_token"));
+}
+
+#[cfg(feature = "testing")]
+#[tokio::test(flavor = "multi_thread")]
+async fn round1_audit_regressions_migration_revoked_resume_cross_kind_and_partial_queue_full() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = Config {
+        data_dir: dir.path().to_path_buf(),
+        queue_max: 5,
+        ..Config::default()
+    };
+    let state = AppState::new(cfg, Verifier::AcceptAll).unwrap();
+    let handle = serve(state, 0).await.unwrap();
+    let port = handle.port;
+
+    let a_fpr = fpr("1a");
+    let b_fpr = fpr("2b");
+    let c_fpr = fpr("3c");
+
+    // [P1-01] Legacy account gets offline msg before registering first device -> migrated on first device auth
+    let mut a1 = TestClient::connect(port).await;
+    a1.send_json(json!({
+        "type": "register", "fingerprint": a_fpr, "public_key": "KA", "sig_b64": "dGVzdA==",
+        "device_id": "a_r1_dev_001", "device_name": "A1"
+    })).await;
+    let _ = a1.expect_type("register_ok").await;
+
+    let mut b_leg = TestClient::connect(port).await;
+    b_leg.register(&b_fpr).await;
+    drop(b_leg);
+    tokio::time::sleep(Duration::from_millis(60)).await;
+
+    a1.send_json(json!({ "type": "send", "to": b_fpr, "msg_id": "PRE-UPG-RUST", "blocks": ["old"] })).await;
+    assert_eq!(a1.expect_type("sent_ack").await["queued"], json!(true));
+
+    let mut b1 = TestClient::connect(port).await;
+    b1.send_json(json!({
+        "type": "auth", "fingerprint": b_fpr, "sig_b64": "dGVzdA==",
+        "device_id": "b_r1_dev_001", "device_name": "B1"
+    })).await;
+    let _ = b1.expect_type("auth_ok").await;
+    let migrated = b1.expect_type("message").await;
+    assert_eq!(migrated["msg_id"], json!("PRE-UPG-RUST"));
+    b1.send_json(json!({ "type": "ack", "ids": [migrated["queue_id"].as_i64().unwrap()] })).await;
+    assert_eq!(b1.expect_type("ack_ok").await["deleted"], json!(1));
+    let _ = a1.expect_type("delivered").await;
+
+    // [P1-02] Revoked device's bound token + explicit matching device_id rejects bad_token & never recreates device
+    let mut a2 = TestClient::connect(port).await;
+    a2.send_json(json!({
+        "type": "auth", "fingerprint": a_fpr, "sig_b64": "dGVzdA==",
+        "device_id": "a_r1_dev_002", "device_name": "A2"
+    })).await;
+    let a2_tok = a2.expect_type("auth_ok").await["token"].as_str().unwrap().to_string();
+    let _ = a1.expect_type("devices_changed").await;
+    a1.send_json(json!({ "type": "device_revoke", "req_id": "rv1", "device_id": "a_r1_dev_002" })).await;
+    let _ = a1.expect_type("device_ok").await;
+    assert_eq!(a2.expect_type("error").await["code"], json!("device_revoked"));
+    let mut a2_res = TestClient::connect(port).await;
+    a2_res.send_json(json!({ "type": "resume", "token": a2_tok, "device_id": "a_r1_dev_002" })).await;
+    assert_eq!(a2_res.expect_type("error").await["code"], json!("bad_token"));
+    a1.send_json(json!({ "type": "device_list", "req_id": "dl1" })).await;
+    let devs = a1.expect_type("devices").await;
+    assert_eq!(devs["devices"].as_array().unwrap().len(), 1);
+
+    // [P1-03] Same msg_id across msg and sync does not collide
+    let mut a3 = TestClient::connect(port).await;
+    a3.send_json(json!({
+        "type": "auth", "fingerprint": a_fpr, "sig_b64": "dGVzdA==",
+        "device_id": "a_r1_dev_003", "device_name": "A3"
+    })).await;
+    let _ = a3.expect_type("auth_ok").await;
+    let _ = a1.expect_type("devices_changed").await;
+    a1.send_json(json!({ "type": "send", "to": a_fpr, "msg_id": "SAME-ID", "blocks": ["m"] })).await;
+    let _ = a1.expect_type("message").await;
+    let _ = a1.expect_type("sent_ack").await;
+    a1.send_json(json!({ "type": "sync_send", "msg_id": "SAME-ID", "blocks": ["s"] })).await;
+    assert_eq!(a1.expect_type("sync_ack").await["delivered"], json!(1));
+    let f1 = a3.next_frame().await;
+    let f2 = a3.next_frame().await;
+    let types = [f1["type"].as_str().unwrap(), f2["type"].as_str().unwrap()];
+    assert!(types.contains(&"message") && types.contains(&"sync_message"), "got {types:?}");
+
+    // [P1-04] Full offline B2 does not block B1 or group chat; all-full rolls back atomically
+    let mut c1 = TestClient::connect(port).await;
+    c1.send_json(json!({
+        "type": "register", "fingerprint": c_fpr, "public_key": "KC", "sig_b64": "dGVzdA==",
+        "device_id": "c_r1_dev_001", "device_name": "C1"
+    })).await;
+    let _ = c1.expect_type("register_ok").await;
+    let mut b2 = TestClient::connect(port).await;
+    b2.send_json(json!({
+        "type": "auth", "fingerprint": b_fpr, "sig_b64": "dGVzdA==",
+        "device_id": "b_r1_dev_002", "device_name": "B2"
+    })).await;
+    let _ = b2.expect_type("auth_ok").await;
+    let _ = b1.expect_type("devices_changed").await;
+    drop(b2);
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    for i in 0..5 {
+        a1.send_json(json!({ "type": "send", "to": b_fpr, "msg_id": format!("FB2-{i}"), "blocks": ["x"] })).await;
+        let _ = a1.expect_type("sent_ack").await;
+        let bm = b1.expect_type("message").await;
+        b1.send_json(json!({ "type": "ack", "ids": [bm["queue_id"].as_i64().unwrap()] })).await;
+        let _ = b1.expect_type("ack_ok").await;
+    }
+    a1.send_json(json!({ "type": "send", "to": b_fpr, "msg_id": "SKIP-B2", "blocks": ["ok"] })).await;
+    assert_eq!(a1.expect_type("sent_ack").await["queued"], json!(false));
+    let _ = b1.expect_type("message").await;
+
+    // Now fill B1 to queue_max = 5 (SKIP-B2 already occupies 1 un-ACKed slot) -> ALL of Bob's devices full -> group send rolls back with queue_full
+    for i in 0..4 {
+        a1.send_json(json!({ "type": "send", "to": b_fpr, "msg_id": format!("FB1-{i}"), "blocks": ["x"] })).await;
+        let _ = a1.expect_type("sent_ack").await;
+        let _ = b1.expect_type("message").await;
+    }
+    a1.send_json(json!({ "type": "group_create", "name": "G", "members": [b_fpr, c_fpr] })).await;
+    let gid = a1.expect_type("group_state").await["group_id"].as_str().unwrap().to_string();
+    let _ = b1.expect_type("group_state").await;
+    let _ = c1.expect_type("group_state").await;
+    a1.send_json(json!({ "type": "send", "to": gid, "msg_id": "ALL-FULL", "blocks": ["x"] })).await;
+    assert_eq!(a1.expect_type("error").await["code"], json!("queue_full"));
+
+    // Broadcast sync_send skips full sibling when another sibling has room; explicit target rejects queue_full
+    let mut a4 = TestClient::connect(port).await;
+    a4.send_json(json!({
+        "type": "auth", "fingerprint": a_fpr, "sig_b64": "dGVzdA==",
+        "device_id": "a_r1_dev_004", "device_name": "A4"
+    })).await;
+    let _ = a4.expect_type("auth_ok").await;
+    let _ = a1.expect_type("devices_changed").await;
+    drop(a3);
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    // a_r1_dev_003 already holds 2 un-ACKed rows (SAME-ID msg + SAME-ID sync), so 3 more fill it to queue_max = 5
+    for i in 0..3 {
+        a1.send_json(json!({
+            "type": "sync_send", "msg_id": format!("FA3-{i}"), "target_device_id": "a_r1_dev_003", "blocks": ["s"]
+        })).await;
+        let _ = a1.expect_type("sync_ack").await;
+    }
+    a1.send_json(json!({
+        "type": "sync_send", "msg_id": "FA3-OVER", "target_device_id": "a_r1_dev_003", "blocks": ["s"]
+    })).await;
+    assert_eq!(a1.expect_type("error").await["code"], json!("queue_full"));
+    a1.send_json(json!({ "type": "sync_send", "msg_id": "BC-SKIP-A3", "blocks": ["s"] })).await;
+    assert_eq!(a1.expect_type("sync_ack").await, json!({ "type": "sync_ack", "msg_id": "BC-SKIP-A3", "delivered": 1, "queued": 0 }));
+    assert_eq!(a4.expect_type("sync_message").await["msg_id"], json!("BC-SKIP-A3"));
+
+    // [P2-01] Auth hitting too_many_devices MUST NOT mutate bundle
+    for i in 4..=16 {
+        let mut d = TestClient::connect(port).await;
+        d.send_json(json!({
+            "type": "auth", "fingerprint": a_fpr, "sig_b64": "dGVzdA==",
+            "device_id": format!("a_r1_cap_{i:03}"), "device_name": "D"
+        })).await;
+        let _ = d.expect_type("auth_ok").await;
+        let _ = a1.expect_type("devices_changed").await;
+    }
+    let mut over = TestClient::connect(port).await;
+    over.send_json(json!({
+        "type": "auth", "fingerprint": a_fpr, "sig_b64": "dGVzdA==",
+        "bundle": "{\"v\":2,\"gen\":9}",
+        "device_id": "a_r1_cap_017", "device_name": "Over"
+    })).await;
+    assert_eq!(over.expect_type("error").await["code"], json!("too_many_devices"));
+    a1.send_json(json!({ "type": "key_lookup", "fingerprint": a_fpr })).await;
+    let key_resp = a1.expect_type("key").await;
+    assert!(key_resp["bundle"].is_null(), "bundle should not have been mutated: {key_resp}");
+
+    let _ = handle.shutdown.send(true);
 }

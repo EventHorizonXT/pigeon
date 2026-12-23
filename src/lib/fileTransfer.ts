@@ -39,6 +39,8 @@ export interface AttachmentDescriptor {
   caption?: string;
   /** P1-13: 离线导出落地方式（native/fsa 为已确认落盘，blob-download 为仅触发浏览器下载） */
   deliveryKind?: "native" | "fsa" | "blob-download";
+  /** 由其他同身份设备同步过来的附件占位描述符（本机尚未缓存原件时展示占位卡片） */
+  syncedFromOtherDevice?: boolean;
 }
 
 export interface FileManifestPayload {
@@ -331,6 +333,7 @@ export function parseAttachmentMessage(body: string): AttachmentDescriptor | nul
       totalChunks: Math.max(1, Math.floor(parsed.totalChunks)),
       ...(typeof parsed.caption === "string" && parsed.caption.trim() ? { caption: parsed.caption.trim() } : {}),
       ...(deliveryKind ? { deliveryKind } : {}),
+      ...(parsed.syncedFromOtherDevice === true ? { syncedFromOtherDevice: true } : {}),
     };
   } catch {
     return null;

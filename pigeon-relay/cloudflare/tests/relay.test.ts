@@ -386,6 +386,7 @@ describe("Cloudflare Workers Relay (PigeonRelayDO)", () => {
       server_name: "Alice 中继",
       requires_secret: true,
       directory_enabled: true,
+      device_sync_enabled: true,
       limits: {
         max_blocks: 512,
         max_block_bytes: 16384,
@@ -1146,7 +1147,7 @@ describe("Cloudflare Workers Relay (PigeonRelayDO)", () => {
     migrateRelaySchema(sql); // 二次执行须完全幂等
 
     const maxVer = Number(sql.exec<{ v: number }>("SELECT MAX(id) AS v FROM _relay_schema_migrations").one().v);
-    expect(maxVer).toBe(3);
+    expect(maxVer).toBe(5);
     const accRow = sql
       .exec<{ fingerprint: string; discoverable: number }>("SELECT fingerprint, discoverable FROM accounts WHERE fingerprint = ?", alice.fpr)
       .one();
@@ -1647,5 +1648,437 @@ describe("Cloudflare Workers Relay (PigeonRelayDO)", () => {
     const aKickOut = a.ws.drain();
     expect(aKickOut.some((f) => f.type === "delivered")).toBe(false);
     expect(a.ws.closed).toBe(true);
+  });
+
+  it("多设备同步（Phase A）：v4 迁移保留数据、设备登记上限、按设备扇出与隔离 ACK、单次回推 delivered、sync_send、device_list/rename/revoke 踢下线、resume 绑定校验", async () => {
+    const h = createHarness({ RELAY_SECRET: "dev-sec", MAX_GROUP_MEMBERS: "10" });
+
+    // Helper: register user with optional device info
+    async function registerDev(user: TestUser, deviceId?: string, deviceName?: string) {
+      const sock = await h.openSocket();
+      const sig = await signDetachedB64(user.priv, authPayload("pigeon-register", user.fpr, String(sock.hello.nonce)));
+      const frames = await h.send(sock.ws, {
+        type: "register",
+        fingerprint: user.fpr,
+        public_key: user.pub,
+        sig_b64: sig,
+        secret: "dev-sec",
+        ...(deviceId !== undefined ? { device_id: deviceId } : {}),
+        ...(deviceName !== undefined ? { device_name: deviceName } : {}),
+      });
+      return { ws: sock.ws, frames, ok: frames.find((f) => f.type === "register_ok") };
+    }
+
+    async function authDev(user: TestUser, deviceId: string, deviceName?: string) {
+      const sock = await h.openSocket();
+      const sig = await signDetachedB64(user.priv, authPayload("pigeon-auth", user.fpr, String(sock.hello.nonce)));
+      const frames = await h.send(sock.ws, {
+        type: "auth",
+        fingerprint: user.fpr,
+        sig_b64: sig,
+        device_id: deviceId,
+        ...(deviceName !== undefined ? { device_name: deviceName } : {}),
+      });
+      return { ws: sock.ws, frames, ok: frames.find((f) => f.type === "auth_ok") };
+    }
+
+    // 1. Reject invalid device_id format
+    const badSock = await h.openSocket();
+    const badSig = await signDetachedB64(alice.priv, authPayload("pigeon-register", alice.fpr, String(badSock.hello.nonce)));
+    const badFrames = await h.send(badSock.ws, {
+      type: "register",
+      fingerprint: alice.fpr,
+      public_key: alice.pub,
+      sig_b64: badSig,
+      secret: "dev-sec",
+      device_id: "short!",
+    });
+    expect(badFrames[0].code).toBe("bad_frame");
+
+    // 2. Register Alice on device A1 and Bob on B1 + B2
+    const a1 = await registerDev(alice, "alice_dev_001", "MacBook\u0007 Pro");
+    expect(a1.ok).toMatchObject({
+      type: "register_ok",
+      device_sync_enabled: true,
+      device_id: "alice_dev_001",
+      device_count: 1,
+    });
+    const a1Token = String(a1.ok!.token);
+
+    // Register A2 notifies A1 via devices_changed
+    const a2 = await authDev(alice, "alice_dev_002", "iPhone");
+    expect(a2.ok).toMatchObject({
+      type: "auth_ok",
+      device_sync_enabled: true,
+      device_id: "alice_dev_002",
+      device_count: 2,
+    });
+    expect(a1.ws.drain()).toContainEqual({ type: "devices_changed", device_count: 2 });
+
+    // Resume token binding check: device A2 cannot resume using A1's token!
+    const badResume = await h.openSocket();
+    const badResumeFrames = await h.send(badResume.ws, {
+      type: "resume",
+      token: a1Token,
+      device_id: "alice_dev_002",
+    });
+    expect(badResumeFrames[0].code).toBe("bad_token");
+
+    // Resume omitting device_id inherits A1's bound device_id cleanly
+    const inheritResume = await h.openSocket();
+    const inheritFrames = await h.send(inheritResume.ws, {
+      type: "resume",
+      token: a1Token,
+    });
+    expect(inheritFrames[0]).toMatchObject({
+      type: "auth_ok",
+      device_id: "alice_dev_001",
+      device_count: 2,
+    });
+    inheritResume.ws.close();
+
+    // Register Bob on B1 & B2, then disconnect both
+    const b1 = await registerDev(bob, "bob_dev_001", "Bob Laptop");
+    const b1Token = String(b1.ok!.token);
+    const b2 = await authDev(bob, "bob_dev_002", "Bob Phone");
+    const b2Token = String(b2.ok!.token);
+    b1.ws.close();
+    b2.ws.close();
+
+    // 3. Per-device fan-out for offline DM & single delivered receipt across sibling devices
+    const sendRes = await h.send(a1.ws, {
+      type: "send",
+      to: bob.fpr,
+      msg_id: "MD-DM-1",
+      blocks: ["blk-dm-1"],
+    });
+    expect(sendRes[0]).toEqual({ type: "sent_ack", msg_id: "MD-DM-1", to: bob.fpr, queued: true });
+
+    // B1 comes online and receives MD-DM-1
+    const b1Online = await h.openSocket();
+    const b1OnlineFrames = await h.send(b1Online.ws, { type: "resume", token: b1Token, device_id: "bob_dev_001" });
+    const b1Msg = b1OnlineFrames.find((f) => f.type === "message" && f.msg_id === "MD-DM-1");
+    expect(b1Msg).toBeDefined();
+
+    // B2 comes online and receives its OWN copy with a different queue_id
+    const b2Online = await h.openSocket();
+    const b2OnlineFrames = await h.send(b2Online.ws, { type: "resume", token: b2Token, device_id: "bob_dev_002" });
+    const b2Msg = b2OnlineFrames.find((f) => f.type === "message" && f.msg_id === "MD-DM-1");
+    expect(b2Msg).toBeDefined();
+    expect(b2Msg!.queue_id).not.toBe(b1Msg!.queue_id);
+
+    // Scoped ACK: B1 CANNOT ACK/delete B2's queue_id!
+    const crossAck = await h.send(b1Online.ws, { type: "ack", ids: [Number(b2Msg!.queue_id)] });
+    expect(crossAck[0]).toEqual({ type: "ack_ok", deleted: 0 });
+
+    // B1 ACKs its own row -> Alice receives delivered ONCE
+    const b1Ack = await h.send(b1Online.ws, { type: "ack", ids: [Number(b1Msg!.queue_id)] });
+    expect(b1Ack[0]).toEqual({ type: "ack_ok", deleted: 1 });
+    const a1Delivered = a1.ws.drain().filter((f) => f.type === "delivered");
+    expect(a1Delivered).toEqual([{ type: "delivered", msg_id: "MD-DM-1", to: bob.fpr }]);
+
+    // B2 ACKs its own row -> NO duplicate delivered emitted!
+    const b2Ack = await h.send(b2Online.ws, { type: "ack", ids: [Number(b2Msg!.queue_id)] });
+    expect(b2Ack[0]).toEqual({ type: "ack_ok", deleted: 1 });
+    expect(a1.ws.drain().filter((f) => f.type === "delivered")).toEqual([]);
+
+    // One device online, one offline -> queued: false, no delivered receipt
+    b2Online.ws.close();
+    const partialLive = await h.send(a1.ws, {
+      type: "send",
+      to: bob.fpr,
+      msg_id: "MD-DM-2",
+      blocks: ["blk-dm-2"],
+    });
+    expect(partialLive[0]).toEqual({ type: "sent_ack", msg_id: "MD-DM-2", to: bob.fpr, queued: false });
+    const b1Msg2 = b1Online.ws.drain().find((f) => f.type === "message" && f.msg_id === "MD-DM-2");
+    expect(b1Msg2).toBeDefined();
+    await h.send(b1Online.ws, { type: "ack", ids: [Number(b1Msg2!.queue_id)] });
+    expect(a1.ws.drain().filter((f) => f.type === "delivered")).toEqual([]);
+
+    // 4. Self-sync: sync_send -> sync_message (live to A2, never back to A1)
+    a2.ws.drain();
+    const syncRes = await h.send(a1.ws, {
+      type: "sync_send",
+      msg_id: "SYNC-1",
+      blocks: ["sync-blk-1"],
+    });
+    expect(syncRes[0]).toEqual({ type: "sync_ack", msg_id: "SYNC-1", delivered: 1, queued: 0 });
+    expect(a1.ws.drain().some((f) => f.type === "sync_message")).toBe(false);
+    const a2Sync = a2.ws.drain().find((f) => f.type === "sync_message" && f.msg_id === "SYNC-1");
+    expect(a2Sync).toMatchObject({
+      type: "sync_message",
+      from_device_id: "alice_dev_001",
+      msg_id: "SYNC-1",
+      blocks: ["sync-blk-1"],
+    });
+    await h.send(a2.ws, { type: "ack", ids: [Number(a2Sync!.queue_id)] });
+
+    // Unknown target_device_id -> unknown_device
+    const badTarget = await h.send(a1.ws, {
+      type: "sync_send",
+      msg_id: "SYNC-BAD",
+      target_device_id: "nonexistent_dev",
+      blocks: ["x"],
+    });
+    expect(badTarget[0]).toMatchObject({
+      type: "error",
+      code: "unknown_device",
+      op: "sync_send",
+      msg_id: "SYNC-BAD",
+      target_device_id: "nonexistent_dev",
+    });
+
+    // 5. Legacy client (no device_id) cannot call sync_send
+    const legacy = await registerDev(charlie);
+    expect(legacy.ok).toMatchObject({ type: "register_ok", device_id: "", device_count: 0, device_sync_enabled: true });
+    const legacySync = await h.send(legacy.ws, { type: "sync_send", msg_id: "LS-1", blocks: ["b"] });
+    expect(legacySync[0]).toMatchObject({ type: "error", code: "device_required", op: "sync_send", msg_id: "LS-1" });
+
+    // 6. device_list, device_rename, cannot_revoke_self, device_revoke (kicks live socket + deletes queue & session)
+    const listRes = await h.send(a1.ws, { type: "device_list", req_id: "dl-1" });
+    expect(listRes[0].type).toBe("devices");
+    expect(listRes[0].req_id).toBe("dl-1");
+    const devArr = listRes[0].devices as Array<Record<string, unknown>>;
+    expect(devArr).toHaveLength(2);
+    expect(devArr[0]).toMatchObject({ device_id: "alice_dev_001", device_name: "MacBook  Pro", is_current: true, online: true });
+
+    const renRes = await h.send(a1.ws, { type: "device_rename", req_id: "dr-1", device_name: "工作 MacBook" });
+    expect(renRes[0]).toEqual({
+      type: "device_ok",
+      req_id: "dr-1",
+      op: "device_rename",
+      device_id: "alice_dev_001",
+      device_name: "工作 MacBook",
+    });
+
+    const selfRevoke = await h.send(a1.ws, { type: "device_revoke", req_id: "rv-self", device_id: "alice_dev_001" });
+    expect(selfRevoke[0]).toMatchObject({ type: "error", code: "cannot_revoke_self", op: "device_revoke", req_id: "rv-self" });
+
+    // Queue a sync message for A2 before revoking A2? Better verify A2 is kicked & session deleted
+    const revRes = await h.send(a1.ws, { type: "device_revoke", req_id: "rv-2", device_id: "alice_dev_002" });
+    expect(revRes[0]).toEqual({
+      type: "device_ok",
+      req_id: "rv-2",
+      op: "device_revoke",
+      device_id: "alice_dev_002",
+      device_count: 1,
+    });
+    expect(a2.ws.closed).toBe(true);
+    expect(a2.ws.drain()).toContainEqual({
+      type: "error",
+      code: "device_revoked",
+      message: "该设备已被其他设备移除",
+    });
+    const a2Token = String(a2.ok!.token);
+    const revokedResume = await h.openSocket();
+    const revokedFrames = await h.send(revokedResume.ws, { type: "resume", token: a2Token, device_id: "alice_dev_002" });
+    expect(revokedFrames[0].code).toBe("bad_token");
+
+    // 7. Enforces MAX_DEVICES_PER_ACCOUNT = 16
+    for (let i = 2; i <= 16; i += 1) {
+      const r = await authDev(alice, `alice_cap_${String(i).padStart(3, "0")}`, `Dev ${i}`);
+      expect(r.ok?.type).toBe("auth_ok");
+      r.ws.close();
+    }
+    const overCap = await authDev(alice, "alice_cap_017", "Too Many");
+    expect(overCap.frames[0]).toMatchObject({ type: "error", code: "too_many_devices", op: "auth" });
+
+    // 8. Group multi-device single delivered receipt + sync_send with 0 sibling devices returns delivered:0, queued:0
+    const gCreateRes = await h.send(a1.ws, { type: "group_create", name: "多端群", members: [bob.fpr, charlie.fpr] });
+    const gState = gCreateRes.find((f) => f.type === "group_state");
+    expect(gState).toBeDefined();
+    const gid = String(gState!.group_id);
+    b1Online.ws.close();
+    legacy.ws.close();
+    await h.send(a1.ws, { type: "send", to: gid, msg_id: "MD-GRP-1", blocks: ["grp-blk"] });
+    const b1Grp = await h.openSocket();
+    const b1GrpFrames = await h.send(b1Grp.ws, { type: "resume", token: b1Token, device_id: "bob_dev_001" });
+    const b1GrpMsg = b1GrpFrames.find((f) => f.type === "message" && f.msg_id === "MD-GRP-1");
+    expect(b1GrpMsg).toBeDefined();
+    const b2Grp = await h.openSocket();
+    const b2GrpFrames = await h.send(b2Grp.ws, { type: "resume", token: b2Token, device_id: "bob_dev_002" });
+    const b2GrpMsg = b2GrpFrames.find((f) => f.type === "message" && f.msg_id === "MD-GRP-1");
+    expect(b2GrpMsg).toBeDefined();
+    await h.send(b1Grp.ws, { type: "ack", ids: [Number(b1GrpMsg!.queue_id)] });
+    expect(a1.ws.drain().filter((f) => f.type === "delivered")).toEqual([]);
+    const cGrp = await h.openSocket();
+    const cGrpFrames = await h.send(cGrp.ws, { type: "resume", token: String(legacy.ok!.token) });
+    const cGrpMsg = cGrpFrames.find((f) => f.type === "message" && f.msg_id === "MD-GRP-1");
+    expect(cGrpMsg).toBeDefined();
+    await h.send(cGrp.ws, { type: "ack", ids: [Number(cGrpMsg!.queue_id)] });
+    expect(a1.ws.drain().filter((f) => f.type === "delivered")).toEqual([{ type: "delivered", msg_id: "MD-GRP-1", to: gid }]);
+    await h.send(b2Grp.ws, { type: "ack", ids: [Number(b2GrpMsg!.queue_id)] });
+    expect(a1.ws.drain().filter((f) => f.type === "delivered")).toEqual([]);
+
+    const revBob2 = await h.send(b1Grp.ws, { type: "device_revoke", device_id: "bob_dev_002" });
+    expect(revBob2[0].type).toBe("device_ok");
+    const soloSync = await h.send(b1Grp.ws, { type: "sync_send", msg_id: "SOLO-SYNC", blocks: ["b"] });
+    expect(soloSync[0]).toEqual({ type: "sync_ack", msg_id: "SOLO-SYNC", delivered: 0, queued: 0 });
+  });
+
+  it("Round-1 审计回归（P1-01..04, P2-01..02）：旧版队列迁移、已移除设备 resume 拒绝、跨 kind 去重、部分满队不 DoS、register 不耗 nonce 与 req_id 保留", async () => {
+    const h = createHarness({ RELAY_SECRET: "r1-sec", QUEUE_MAX: "10" });
+
+    async function reg(user: TestUser, deviceId?: string) {
+      const sock = await h.openSocket();
+      const sig = await signDetachedB64(user.priv, authPayload("pigeon-register", user.fpr, String(sock.hello.nonce)));
+      const frames = await h.send(sock.ws, {
+        type: "register",
+        fingerprint: user.fpr,
+        public_key: user.pub,
+        sig_b64: sig,
+        secret: "r1-sec",
+        ...(deviceId ? { device_id: deviceId, device_name: deviceId } : {}),
+      });
+      return { ws: sock.ws, nonce: String(sock.hello.nonce), frames, ok: frames.find((f) => f.type === "register_ok") };
+    }
+
+    async function login(user: TestUser, deviceId: string) {
+      const sock = await h.openSocket();
+      const sig = await signDetachedB64(user.priv, authPayload("pigeon-auth", user.fpr, String(sock.hello.nonce)));
+      const frames = await h.send(sock.ws, {
+        type: "auth",
+        fingerprint: user.fpr,
+        sig_b64: sig,
+        device_id: deviceId,
+        device_name: deviceId,
+      });
+      return { ws: sock.ws, frames, ok: frames.find((f) => f.type === "auth_ok") };
+    }
+
+    // [P1-01] Legacy account receives offline message BEFORE registering first device -> migrated cleanly!
+    const aUser = await makeUser("a_r1");
+    const bUser = await makeUser("b_r1");
+    const cUser = await makeUser("c_r1");
+    const a1 = await reg(aUser, "a_r1_dev_001");
+    const bLegacy = await reg(bUser);
+    const c1 = await reg(cUser, "c_r1_dev_001");
+    bLegacy.ws.close();
+    const preUpgrade = await h.send(a1.ws, { type: "send", to: bUser.fpr, msg_id: "PRE-UPG-1", blocks: ["old-blk"] });
+    expect(preUpgrade[0]).toMatchObject({ type: "sent_ack", queued: true });
+    // Now Bob upgrades and connects with first device_id -> receives PRE-UPG-1!
+    const b1 = await login(bUser, "b_r1_dev_001");
+    const migratedMsg = b1.frames.find((f) => f.type === "message" && f.msg_id === "PRE-UPG-1");
+    expect(migratedMsg).toBeDefined();
+    expect(await h.send(b1.ws, { type: "ack", ids: [Number(migratedMsg!.queue_id)] })).toEqual([
+      { type: "ack_ok", deleted: 1 },
+    ]);
+
+    // [P1-02] Revoked device's bound token + explicit matching device_id MUST fail closed with bad_token (never recreate device!)
+    const a2 = await login(aUser, "a_r1_dev_002");
+    const a2Token = String(a2.ok!.token);
+    await h.send(a1.ws, { type: "device_revoke", req_id: "rv-p102", device_id: "a_r1_dev_002" });
+    const resumeRevoked = await h.openSocket();
+    const resumeRevFrames = await h.send(resumeRevoked.ws, {
+      type: "resume",
+      token: a2Token,
+      device_id: "a_r1_dev_002",
+    });
+    expect(resumeRevFrames[0]).toMatchObject({ type: "error", code: "bad_token" });
+    expect(typeof resumeRevFrames[0].nonce).toBe("string");
+    const listAfter = await h.send(a1.ws, { type: "device_list", req_id: "dl-p102" });
+    expect((listAfter[0].devices as Array<Record<string, unknown>>).map((d) => d.device_id)).toEqual(["a_r1_dev_001"]);
+
+    // [P1-03] Same msg_id across kind='msg' (self-send) and kind='sync' does NOT collide under idx_queue_dedup_v5
+    const a2New = await login(aUser, "a_r1_dev_003");
+    a1.ws.drain();
+    a2New.ws.drain();
+    const selfMsgRes = await h.send(a1.ws, { type: "send", to: aUser.fpr, msg_id: "SHARED-ID-1", blocks: ["msg-blk"] });
+    expect(selfMsgRes.find((f) => f.type === "sent_ack")).toMatchObject({ type: "sent_ack", msg_id: "SHARED-ID-1" });
+    const selfSyncRes = await h.send(a1.ws, { type: "sync_send", msg_id: "SHARED-ID-1", blocks: ["sync-blk"] });
+    expect(selfSyncRes[0]).toMatchObject({ type: "sync_ack", msg_id: "SHARED-ID-1", delivered: 1, queued: 0 });
+    const a2Got = a2New.ws.drain();
+    expect(a2Got.some((f) => f.type === "message" && f.msg_id === "SHARED-ID-1")).toBe(true);
+    expect(a2Got.some((f) => f.type === "sync_message" && f.msg_id === "SHARED-ID-1")).toBe(true);
+
+    // [P1-04] Full offline secondary device does NOT DoS online primary device or group chat; all-full rolls back atomically
+    const b2 = await login(bUser, "b_r1_dev_002");
+    b2.ws.close();
+    // Fill offline B2's queue to QUEUE_MAX = 10 while online B1 ACKs its own copies so B1 stays open
+    for (let i = 0; i < 10; i += 1) {
+      await h.send(a1.ws, { type: "send", to: bUser.fpr, msg_id: `FILL-B2-${i}`, blocks: ["f"] });
+      const b1Msgs = b1.ws.drain().filter((f) => f.type === "message");
+      if (b1Msgs.length > 0) {
+        await h.send(b1.ws, { type: "ack", ids: b1Msgs.map((m) => Number(m.queue_id)) });
+      }
+    }
+    b1.ws.drain();
+    // DM succeeds because B1 is still open (B2 skipped)
+    const dmPartial = await h.send(a1.ws, { type: "send", to: bUser.fpr, msg_id: "DM-SKIP-B2", blocks: ["live"] });
+    expect(dmPartial[0]).toEqual({ type: "sent_ack", msg_id: "DM-SKIP-B2", to: bUser.fpr, queued: false });
+    expect(b1.ws.drain().some((f) => f.type === "message" && f.msg_id === "DM-SKIP-B2")).toBe(true);
+    // Group succeeds too
+    const grpCreate = await h.send(a1.ws, { type: "group_create", name: "容错群", members: [bUser.fpr, cUser.fpr] });
+    const gid = String(grpCreate.find((f) => f.type === "group_state")!.group_id);
+    c1.ws.drain();
+    const grpPartial = await h.send(a1.ws, { type: "send", to: gid, msg_id: "GRP-SKIP-B2", blocks: ["g"] });
+    expect(grpPartial[0]).toEqual({ type: "sent_ack", msg_id: "GRP-SKIP-B2", to: gid, queued: false });
+    expect(b1.ws.drain().some((f) => f.type === "message" && f.msg_id === "GRP-SKIP-B2")).toBe(true);
+    expect(c1.ws.drain().some((f) => f.type === "message" && f.msg_id === "GRP-SKIP-B2")).toBe(true);
+    // Now fill B1 as well -> ALL of Bob's devices are full -> group rolls back atomically (Charlie receives nothing)
+    b1.ws.close();
+    for (let i = 0; i < 8; i += 1) {
+      await h.send(a1.ws, { type: "send", to: bUser.fpr, msg_id: `FILL-B1-${i}`, blocks: ["f"] });
+    }
+    // Wait: DM-SKIP-B2 and GRP-SKIP-B2 were already in B1's queue (un-ACKed!), so B1 hits 10 after 8 inserts
+    c1.ws.drain();
+    const grpAllFull = await h.send(a1.ws, { type: "send", to: gid, msg_id: "GRP-ALL-FULL", blocks: ["x"] });
+    expect(grpAllFull[0]).toMatchObject({ type: "error", code: "queue_full", op: "send", msg_id: "GRP-ALL-FULL" });
+    expect(c1.ws.drain().some((f) => f.msg_id === "GRP-ALL-FULL")).toBe(false);
+
+    // Broadcast sync_send skips full sibling when another sibling has room; explicit target_device_id rejects full
+    // Use a fresh A1 socket so the 30/s per-socket rate limit from earlier queue fills isn't tripped
+    const a1Sync = await login(aUser, "a_r1_dev_001");
+    const a3 = await login(aUser, "a_r1_dev_004");
+    a2New.ws.close();
+    a3.ws.close();
+    for (let i = 0; i < 10; i += 1) {
+      await h.send(a1Sync.ws, {
+        type: "sync_send",
+        msg_id: `FILL-A2-${i}`,
+        target_device_id: "a_r1_dev_003",
+        blocks: ["s"],
+      });
+    }
+    const explicitFull = await h.send(a1Sync.ws, {
+      type: "sync_send",
+      msg_id: "SYNC-EXP-FULL",
+      target_device_id: "a_r1_dev_003",
+      blocks: ["s"],
+    });
+    expect(explicitFull[0]).toMatchObject({ type: "error", code: "queue_full", op: "sync_send", msg_id: "SYNC-EXP-FULL" });
+    const broadcastPartial = await h.send(a1Sync.ws, { type: "sync_send", msg_id: "SYNC-BC-OK", blocks: ["s"] });
+    expect(broadcastPartial[0]).toEqual({ type: "sync_ack", msg_id: "SYNC-BC-OK", delivered: 0, queued: 1 });
+
+    // [P2-01] register hitting too_many_devices MUST NOT consume nonce
+    for (let i = 3; i <= 16; i += 1) {
+      const r = await login(aUser, `a_r1_cap_${String(i).padStart(3, "0")}`);
+      r.ws.close();
+    }
+    const regCapSock = await h.openSocket();
+    const regCapSig = await signDetachedB64(aUser.priv, authPayload("pigeon-register", aUser.fpr, String(regCapSock.hello.nonce)));
+    const regCapRes = await h.send(regCapSock.ws, {
+      type: "register",
+      fingerprint: aUser.fpr,
+      public_key: aUser.pub,
+      sig_b64: regCapSig,
+      secret: "r1-sec",
+      device_id: "a_r1_cap_017",
+    });
+    expect(regCapRes[0]).toMatchObject({ type: "error", code: "too_many_devices", op: "register" });
+    const nonceRow = h.sql
+      .exec<{ nonce: string }>("SELECT nonce FROM nonces WHERE nonce = ?", String(regCapSock.hello.nonce))
+      .toArray();
+    expect(nonceRow).toHaveLength(1);
+
+    // [P2-02] Unauthed device_list / device_rename / device_revoke preserve req_id on error
+    const unauth = await h.openSocket();
+    const e1 = await h.send(unauth.ws, { type: "device_list", req_id: "unauth-dl" });
+    expect(e1[0]).toMatchObject({ type: "error", code: "not_authed", op: "device_list", req_id: "unauth-dl" });
+    const e2 = await h.send(unauth.ws, { type: "device_rename", req_id: "unauth-dr", device_name: "X" });
+    expect(e2[0]).toMatchObject({ type: "error", code: "not_authed", op: "device_rename", req_id: "unauth-dr" });
+    const e3 = await h.send(unauth.ws, { type: "device_revoke", req_id: "unauth-rv", device_id: "a_r1_dev_001" });
+    expect(e3[0]).toMatchObject({ type: "error", code: "not_authed", op: "device_revoke", req_id: "unauth-rv" });
   });
 });
