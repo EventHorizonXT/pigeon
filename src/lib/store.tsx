@@ -155,6 +155,30 @@ import {
   type SyncOutMsgPayload,
   type SyncPayload,
 } from "./deviceSync";
+import {
+  HISTORY_BATCH_ACK_TIMEOUT_MS,
+  HISTORY_RECEIVE_IDLE_TIMEOUT_MS,
+  HISTORY_SEND_PACING_MS,
+  HISTORY_SESSION_TTL_MS,
+  HISTORY_SYNC_ROOM_PREFIX,
+  deriveHistoryPairCode,
+  encodeHistorySyncPayload,
+  generateHistorySessionId,
+  historySyncRoomId,
+  packHistoryBatches,
+  parseHistorySyncPayload,
+  stripAttachmentForHistory,
+  validateHistoryReqFreshness,
+  type HistoryBatchPayload,
+  type HistoryDonePayload,
+  type HistoryRejectReason,
+  type HistorySyncContact,
+  type HistorySyncGroup,
+  type HistorySyncMessage,
+  type HistorySyncPayload,
+  type IncomingHistorySyncState,
+  type OutgoingHistorySyncState,
+} from "./historySync";
 import { EndpointManager } from "./endpointManager";
 import {
   approvePendingJoin,
@@ -360,6 +384,13 @@ interface StoreValue {
   refreshRelayDevices: () => Promise<RelayDeviceInfo[]>;
   renameRelayDevice: (name: string, targetDeviceId?: string) => Promise<boolean>;
   revokeRelayDevice: (targetDeviceId: string) => Promise<boolean>;
+  incomingHistorySync: IncomingHistorySyncState | null;
+  outgoingHistorySync: OutgoingHistorySyncState | null;
+  requestHistorySync: (targetDeviceId: string, targetDeviceName?: string) => Promise<boolean>;
+  approveHistorySync: () => Promise<void>;
+  rejectHistorySync: (reason?: HistoryRejectReason) => Promise<void>;
+  cancelHistorySync: (role: "responder" | "requester") => Promise<void>;
+  dismissHistorySyncModal: (role: "responder" | "requester") => void;
 
   /* Serverless 单房间端点（Cloudflare Workers / Vercel，一部署一房间） */
   roomEndpoints: RoomEndpoint[];
@@ -739,6 +770,8 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
   const [relayDeviceSyncEnabled, setRelayDeviceSyncEnabled] = useState(false);
   const [relayDeviceCount, setRelayDeviceCount] = useState(0);
   const [relayDevices, setRelayDevices] = useState<RelayDeviceInfo[]>([]);
+  const [incomingHistorySync, setIncomingHistorySync] = useState<IncomingHistorySyncState | null>(null);
+  const [outgoingHistorySync, setOutgoingHistorySync] = useState<OutgoingHistorySyncState | null>(null);
 
   const [roomEndpoints, setRoomEndpoints] = useState<RoomEndpoint[]>([]);
   const [roomRuntimes, setRoomRuntimes] = useState<Record<string, RoomEndpointRuntime>>({});
@@ -899,6 +932,56 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
     Map<string, Array<{ payload: SyncImgChunkPayload; queueId?: number; client: RelayClient; connGen: number; startEpoch: number; writeToken: number | null }>>
   >(new Map());
   const pendingSyncImgBytesRef = useRef<number>(0);
+  const incomingHistoryRuntimeRef = useRef<{
+    sessionId: string;
+    requesterDeviceId: string;
+    requesterName: string;
+    pairCode: string;
+    expiresAt: number;
+    phase: IncomingHistorySyncState["phase"];
+    batches: HistoryBatchPayload[];
+    totalContacts: number;
+    totalGroups: number;
+    totalMessages: number;
+    sentBatches: number;
+    expiryTimer: ReturnType<typeof setTimeout> | null;
+    ackWaiters: Map<
+      number,
+      { resolve: () => void; reject: (err: Error) => void; timer: ReturnType<typeof setTimeout> }
+    >;
+    cancelled: boolean;
+    client: RelayClient;
+    connGen: number;
+    startEpoch: number;
+    writeToken: number | null;
+  } | null>(null);
+  const outgoingHistoryRuntimeRef = useRef<{
+    sessionId: string;
+    targetDeviceId: string;
+    targetDeviceName: string;
+    pairCode: string;
+    expiresAt: number;
+    phase: OutgoingHistorySyncState["phase"];
+    totalBatches: number;
+    receivedBatchIdxs: Set<number>;
+    donePayload: HistoryDonePayload | null;
+    importedContacts: number;
+    skippedContacts: number;
+    importedGroups: number;
+    importedMessages: number;
+    skippedMessages: number;
+    totalContacts: number;
+    totalGroups: number;
+    totalMessages: number;
+    expiryTimer: ReturnType<typeof setTimeout> | null;
+    batchQueue: Promise<void>;
+    convSeenMsgKeys: Map<string, Set<string>>;
+    cancelled: boolean;
+    client: RelayClient;
+    connGen: number;
+    startEpoch: number;
+    writeToken: number | null;
+  } | null>(null);
   const handleSelfSyncMessageRef = useRef<
     | ((
         fromDeviceId: string,
@@ -1373,6 +1456,37 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
     inFlightKeyLookupsRef.current.clear();
   }, []);
 
+  const abortHistorySyncSessions = useCallback((clearUi = true) => {
+    const inc = incomingHistoryRuntimeRef.current;
+    if (inc) {
+      inc.cancelled = true;
+      if (inc.expiryTimer) {
+        clearTimeout(inc.expiryTimer);
+        inc.expiryTimer = null;
+      }
+      for (const w of inc.ackWaiters.values()) {
+        clearTimeout(w.timer);
+        w.reject(new Error("history_sync_aborted"));
+      }
+      inc.ackWaiters.clear();
+      incomingHistoryRuntimeRef.current = null;
+    }
+    const out = outgoingHistoryRuntimeRef.current;
+    if (out) {
+      out.cancelled = true;
+      if (out.expiryTimer) {
+        clearTimeout(out.expiryTimer);
+        out.expiryTimer = null;
+      }
+      out.convSeenMsgKeys.clear();
+      outgoingHistoryRuntimeRef.current = null;
+    }
+    if (clearUi) {
+      setIncomingHistorySync(null);
+      setOutgoingHistorySync(null);
+    }
+  }, []);
+
   const clearSyncRuntimeBuffers = useCallback(() => {
     pendingSyncOutMirrorsRef.current.clear();
     pendingSyncMessagesRef.current = [];
@@ -1382,7 +1496,8 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
     incomingSyncImagesRef.current.clear();
     pendingSyncImgChunksRef.current.clear();
     pendingSyncImgBytesRef.current = 0;
-  }, []);
+    abortHistorySyncSessions(true);
+  }, [abortHistorySyncSessions]);
 
   const ensureDeviceIdentity = useCallback(async (expectedEpoch?: number): Promise<{ deviceId: string; deviceName: string }> => {
     if (deviceIdRef.current && isValidDeviceId(deviceIdRef.current)) {
@@ -4447,6 +4562,938 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
     [updateFileTransfer, verifyAssembledFileIntegrity],
   );
 
+  const emitHistorySyncPayload = useCallback(
+    async (
+      targetDeviceId: string,
+      sessionId: string,
+      payload: HistorySyncPayload,
+      binding?: { client: RelayClient; connGen: number; startEpoch: number; writeToken: number | null },
+    ): Promise<boolean> => {
+      const client = binding?.client ?? relayClientRef.current;
+      const startEpoch = binding?.startEpoch ?? sessionEpochRef.current;
+      const writeToken = binding?.writeToken !== undefined ? binding.writeToken : activeWriteTokenRef.current;
+      const startConnGen = binding?.connGen ?? client?.getConnectionGen() ?? -1;
+      const curId = identityRef.current;
+      const myDeviceId = deviceIdRef.current;
+      if (
+        !client ||
+        relayClientRef.current !== client ||
+        client.status !== "online" ||
+        client.getConnectionGen() !== startConnGen ||
+        !relayDeviceSyncEnabledRef.current ||
+        !curId ||
+        !pqMetaRef.current ||
+        !pqSession.isPqUnlocked() ||
+        !myDeviceId ||
+        !targetDeviceId ||
+        targetDeviceId === myDeviceId ||
+        sessionEpochRef.current !== startEpoch ||
+        activeWriteTokenRef.current !== writeToken
+      ) {
+        return false;
+      }
+      const myFpr = normalizeFpr(curId.fingerprint);
+      if (!myFpr) return false;
+      try {
+        const myBundle = myBundleRef.current ?? (await refreshMyBundle());
+        if (
+          sessionEpochRef.current !== startEpoch ||
+          activeWriteTokenRef.current !== writeToken ||
+          relayClientRef.current !== client ||
+          client.getConnectionGen() !== startConnGen ||
+          client.status !== "online"
+        ) {
+          return false;
+        }
+        const msgId = randomMsgId();
+        const roomId = historySyncRoomId(myFpr, sessionId, myDeviceId, targetDeviceId);
+        const seal = await pqSession.sealV2WithActive(
+          encodeHistorySyncPayload(payload),
+          myFpr,
+          [{ fpr: myFpr, bundle: myBundle }],
+          {
+            bundle: myBundle,
+            ctx: { roomId, msgId, recipients: [myFpr] },
+          },
+        );
+        if (
+          sessionEpochRef.current !== startEpoch ||
+          activeWriteTokenRef.current !== writeToken ||
+          relayClientRef.current !== client ||
+          client.getConnectionGen() !== startConnGen ||
+          client.status !== "online"
+        ) {
+          return false;
+        }
+        const blocks = splitMessage(sealToBytes(seal), { chunkSize: NET_FILE_BLOCK_SIZE, msgId }).map((b) => b.text);
+        return client.syncSend(msgId, blocks, targetDeviceId);
+      } catch {
+        return false;
+      }
+    },
+    [refreshMyBundle],
+  );
+
+  const buildHistorySnapshot = useCallback(
+    async (
+      sessionId: string,
+      requesterDeviceId: string,
+      myDeviceId: string,
+      isCurrent: () => boolean,
+    ): Promise<{
+      batches: HistoryBatchPayload[];
+      totalContacts: number;
+      totalGroups: number;
+      totalMessages: number;
+    } | null> => {
+      const myFpr = normalizeFpr(identityRef.current?.fingerprint);
+      if (!myFpr) return null;
+      const hexFprRe = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
+      const allContacts = await tauri.contactsList();
+      if (!isCurrent()) return null;
+      const snapshotContacts: HistorySyncContact[] = [];
+      const exportContacts = allContacts.filter((c) => normalizeFpr(c.fingerprint) !== myFpr);
+      for (const c of exportContacts) {
+        const fpr = normalizeFpr(c.fingerprint);
+        if (!hexFprRe.test(fpr) || !c.publicKey?.trim()) continue;
+        snapshotContacts.push({
+          fingerprint: fpr,
+          name: c.name,
+          publicKey: c.publicKey,
+          verified: Boolean(c.verified),
+          createdAt: c.createdAt > 0 ? c.createdAt : Date.now(),
+        });
+      }
+
+      // 严格排除绑定了 pigeon-room 端点的群组，绝不泄漏或混入外部房间端点/密钥/历史
+      const roomGroupIds = new Set(
+        roomEndpointsRef.current
+          .filter((e) => e.mode === "group" && e.groupId)
+          .map((e) => e.groupId!.toLowerCase()),
+      );
+      const allGroups = await tauri.groupsList();
+      if (!isCurrent()) return null;
+      const snapshotGroups: HistorySyncGroup[] = [];
+      const exportGroups = allGroups.filter((g) => !roomGroupIds.has(g.id.toLowerCase()));
+      for (const g of exportGroups) {
+        const creator = normalizeFpr(g.creator);
+        const members = Array.from(
+          new Set(g.members.map((m) => normalizeFpr(m)).filter((m) => hexFprRe.test(m))),
+        );
+        if (!hexFprRe.test(creator) || members.length === 0) continue;
+        snapshotGroups.push({
+          id: g.id.toLowerCase(),
+          name: g.name,
+          creator,
+          members,
+          createdAt: g.createdAt > 0 ? g.createdAt : Date.now(),
+        });
+      }
+
+      const snapshotMessages: HistorySyncMessage[] = [];
+      for (const c of exportContacts) {
+        const peerFpr = normalizeFpr(c.fingerprint);
+        if (!hexFprRe.test(peerFpr)) continue;
+        const rows = await tauri.messagesList(c.id);
+        if (!isCurrent()) return null;
+        const decRows = await decryptMessageRows(rows);
+        if (!isCurrent()) return null;
+        for (const m of decRows) {
+          if (!m.msgId || !m.msgId.trim() || isLocalEncryptedString(m.body)) continue;
+          const senderFpr = normalizeFpr(m.senderFpr || (m.direction === "out" ? myFpr : peerFpr));
+          if (!hexFprRe.test(senderFpr)) continue;
+          snapshotMessages.push({
+            targetType: "dm",
+            peerFpr,
+            direction: m.direction,
+            msgId: m.msgId,
+            body: stripAttachmentForHistory(m.body),
+            signatureOk: Boolean(m.signatureOk),
+            status: m.status,
+            senderFpr,
+            createdAt: m.createdAt > 0 ? m.createdAt : Date.now(),
+          });
+        }
+      }
+      for (const g of exportGroups) {
+        const gid = g.id.toLowerCase();
+        const rows = await tauri.messagesListByGroup(g.id);
+        if (!isCurrent()) return null;
+        const decRows = await decryptMessageRows(rows);
+        if (!isCurrent()) return null;
+        for (const m of decRows) {
+          if (!m.msgId || !m.msgId.trim() || isLocalEncryptedString(m.body)) continue;
+          const senderFpr = normalizeFpr(m.senderFpr || (m.direction === "out" ? myFpr : ""));
+          if (!hexFprRe.test(senderFpr)) continue;
+          snapshotMessages.push({
+            targetType: "group",
+            groupId: gid,
+            direction: m.direction,
+            msgId: m.msgId,
+            body: stripAttachmentForHistory(m.body),
+            signatureOk: Boolean(m.signatureOk),
+            status: m.status,
+            senderFpr,
+            createdAt: m.createdAt > 0 ? m.createdAt : Date.now(),
+          });
+        }
+      }
+
+      return packHistoryBatches(
+        {
+          contacts: snapshotContacts,
+          groups: snapshotGroups,
+          messages: snapshotMessages,
+        },
+        {
+          sessionId,
+          fromDeviceId: myDeviceId,
+          toDeviceId: requesterDeviceId,
+        },
+      );
+    },
+    [decryptMessageRows],
+  );
+
+  const handleHistorySyncPayload = useCallback(
+    async (
+      hp: HistorySyncPayload,
+      fromDeviceId: string,
+      queueId: number | undefined,
+      ctx: {
+        boundClient: RelayClient;
+        startConnGen: number;
+        startEpoch: number;
+        writeToken: number | null;
+        isCurrent: () => boolean;
+      },
+    ) => {
+      const { boundClient, startConnGen, startEpoch, writeToken, isCurrent } = ctx;
+      const myFpr = normalizeFpr(identityRef.current?.fingerprint);
+      const myDeviceId = deviceIdRef.current;
+      if (!myFpr || !myDeviceId || !isCurrent()) return;
+      const sendBinding = { client: boundClient, connGen: startConnGen, startEpoch, writeToken };
+      const armReceiveIdleTimer = (rt: NonNullable<typeof outgoingHistoryRuntimeRef.current>) => {
+        if (rt.expiryTimer) {
+          clearTimeout(rt.expiryTimer);
+          rt.expiryTimer = null;
+        }
+        rt.expiryTimer = setTimeout(() => {
+          if (outgoingHistoryRuntimeRef.current !== rt || rt.cancelled || rt.phase !== "receiving") return;
+          rt.cancelled = true;
+          rt.expiryTimer = null;
+          rt.convSeenMsgKeys.clear();
+          outgoingHistoryRuntimeRef.current = null;
+          setOutgoingHistorySync((prev) =>
+            prev && prev.sessionId === rt.sessionId
+              ? { ...prev, phase: "error", error: "等待对方设备下一批数据超时，请重试" }
+              : prev,
+          );
+        }, HISTORY_RECEIVE_IDLE_TIMEOUT_MS);
+      };
+
+      if (hp.kind === "pigeon-history-req") {
+        const freshness = validateHistoryReqFreshness(hp);
+        if (!freshness.ok) {
+          void emitHistorySyncPayload(
+            fromDeviceId,
+            hp.sessionId,
+            {
+              v: 1,
+              kind: "pigeon-history-reject",
+              sessionId: hp.sessionId,
+              fromDeviceId: myDeviceId,
+              toDeviceId: fromDeviceId,
+              reason: freshness.reason === "expired" ? "expired" : "error",
+              message: freshness.reason === "expired" ? "历史同步请求已过期" : "历史同步请求时间戳无效",
+            },
+            sendBinding,
+          );
+          if (typeof queueId === "number") boundClient.ack([queueId]);
+          return;
+        }
+        if (incomingHistoryRuntimeRef.current) {
+          if (
+            incomingHistoryRuntimeRef.current.sessionId === hp.sessionId &&
+            incomingHistoryRuntimeRef.current.requesterDeviceId === fromDeviceId
+          ) {
+            if (typeof queueId === "number") boundClient.ack([queueId]);
+            return;
+          }
+          void emitHistorySyncPayload(
+            fromDeviceId,
+            hp.sessionId,
+            {
+              v: 1,
+              kind: "pigeon-history-reject",
+              sessionId: hp.sessionId,
+              fromDeviceId: myDeviceId,
+              toDeviceId: fromDeviceId,
+              reason: "busy",
+              message: "对方设备正在处理另一项历史同步请求",
+            },
+            sendBinding,
+          );
+          if (typeof queueId === "number") boundClient.ack([queueId]);
+          return;
+        }
+
+        const pairCode = deriveHistoryPairCode(myFpr, hp.sessionId, fromDeviceId, myDeviceId);
+        // 先占位 runtime，防止并发请求穿透 busy 检查
+        const placeholderRt = {
+          sessionId: hp.sessionId,
+          requesterDeviceId: fromDeviceId,
+          requesterName: hp.requesterName,
+          pairCode,
+          expiresAt: hp.expiresAt,
+          phase: "awaiting_approval" as const,
+          batches: [] as HistoryBatchPayload[],
+          totalContacts: 0,
+          totalGroups: 0,
+          totalMessages: 0,
+          sentBatches: 0,
+          expiryTimer: null as ReturnType<typeof setTimeout> | null,
+          ackWaiters: new Map<
+            number,
+            { resolve: () => void; reject: (err: Error) => void; timer: ReturnType<typeof setTimeout> }
+          >(),
+          cancelled: false,
+          client: boundClient,
+          connGen: startConnGen,
+          startEpoch,
+          writeToken,
+        };
+        incomingHistoryRuntimeRef.current = placeholderRt;
+
+        const snap = await buildHistorySnapshot(hp.sessionId, fromDeviceId, myDeviceId, () => {
+          return isCurrent() && incomingHistoryRuntimeRef.current === placeholderRt && !placeholderRt.cancelled;
+        });
+        if (!isCurrent() || incomingHistoryRuntimeRef.current !== placeholderRt || placeholderRt.cancelled) {
+          if (incomingHistoryRuntimeRef.current === placeholderRt) incomingHistoryRuntimeRef.current = null;
+          return;
+        }
+        if (!snap) {
+          incomingHistoryRuntimeRef.current = null;
+          void emitHistorySyncPayload(
+            fromDeviceId,
+            hp.sessionId,
+            {
+              v: 1,
+              kind: "pigeon-history-reject",
+              sessionId: hp.sessionId,
+              fromDeviceId: myDeviceId,
+              toDeviceId: fromDeviceId,
+              reason: "error",
+              message: "读取本机历史快照失败",
+            },
+            sendBinding,
+          );
+          if (typeof queueId === "number") boundClient.ack([queueId]);
+          return;
+        }
+
+        placeholderRt.batches = snap.batches;
+        placeholderRt.totalContacts = snap.totalContacts;
+        placeholderRt.totalGroups = snap.totalGroups;
+        placeholderRt.totalMessages = snap.totalMessages;
+
+        const remainMs = Math.max(0, hp.expiresAt - Date.now());
+        placeholderRt.expiryTimer = setTimeout(() => {
+          if (incomingHistoryRuntimeRef.current !== placeholderRt || placeholderRt.phase !== "awaiting_approval") return;
+          placeholderRt.cancelled = true;
+          incomingHistoryRuntimeRef.current = null;
+          setIncomingHistorySync((prev) =>
+            prev && prev.sessionId === placeholderRt.sessionId
+              ? { ...prev, phase: "error", error: "同步请求已过期" }
+              : prev,
+          );
+          void emitHistorySyncPayload(
+            placeholderRt.requesterDeviceId,
+            placeholderRt.sessionId,
+            {
+              v: 1,
+              kind: "pigeon-history-reject",
+              sessionId: placeholderRt.sessionId,
+              fromDeviceId: myDeviceId,
+              toDeviceId: placeholderRt.requesterDeviceId,
+              reason: "expired",
+              message: "确认超时，同步请求已过期",
+            },
+            sendBinding,
+          );
+        }, remainMs);
+
+        setIncomingHistorySync({
+          sessionId: hp.sessionId,
+          requesterDeviceId: fromDeviceId,
+          requesterName: hp.requesterName,
+          pairCode,
+          expiresAt: hp.expiresAt,
+          phase: "awaiting_approval",
+          totalBatches: snap.batches.length,
+          sentBatches: 0,
+          totalContacts: snap.totalContacts,
+          totalGroups: snap.totalGroups,
+          totalMessages: snap.totalMessages,
+          error: null,
+        });
+        if (typeof queueId === "number") boundClient.ack([queueId]);
+        return;
+      }
+
+      if (hp.kind === "pigeon-history-accept") {
+        const rt = outgoingHistoryRuntimeRef.current;
+        if (!rt || rt.sessionId !== hp.sessionId || rt.targetDeviceId !== fromDeviceId || rt.phase !== "awaiting_approval") {
+          if (typeof queueId === "number") boundClient.ack([queueId]);
+          return;
+        }
+        if (rt.expiryTimer) {
+          clearTimeout(rt.expiryTimer);
+          rt.expiryTimer = null;
+        }
+        rt.phase = "receiving";
+        rt.totalBatches = hp.totalBatches;
+        rt.totalContacts = hp.totalContacts;
+        rt.totalGroups = hp.totalGroups;
+        rt.totalMessages = hp.totalMessages;
+        armReceiveIdleTimer(rt);
+        setOutgoingHistorySync((prev) =>
+          prev && prev.sessionId === rt.sessionId
+            ? {
+                ...prev,
+                phase: "receiving",
+                totalBatches: hp.totalBatches,
+                totalContacts: hp.totalContacts,
+                totalGroups: hp.totalGroups,
+                totalMessages: hp.totalMessages,
+                error: null,
+              }
+            : prev,
+        );
+        if (typeof queueId === "number") boundClient.ack([queueId]);
+        return;
+      }
+
+      if (hp.kind === "pigeon-history-reject") {
+        const rt = outgoingHistoryRuntimeRef.current;
+        if (!rt || rt.sessionId !== hp.sessionId || rt.targetDeviceId !== fromDeviceId) {
+          if (typeof queueId === "number") boundClient.ack([queueId]);
+          return;
+        }
+        rt.cancelled = true;
+        if (rt.expiryTimer) {
+          clearTimeout(rt.expiryTimer);
+          rt.expiryTimer = null;
+        }
+        outgoingHistoryRuntimeRef.current = null;
+        const msgMap: Record<HistoryRejectReason, string> = {
+          denied: "对方设备已拒绝历史同步请求",
+          busy: "对方设备正在处理另一项历史同步请求",
+          expired: "历史同步请求已过期",
+          cancelled: "对方设备已取消历史同步",
+          error: hp.message || "对方设备无法完成历史同步",
+        };
+        setOutgoingHistorySync((prev) =>
+          prev && prev.sessionId === rt.sessionId
+            ? { ...prev, phase: "rejected", error: msgMap[hp.reason] || hp.message || "同步请求未获通过" }
+            : prev,
+        );
+        if (typeof queueId === "number") boundClient.ack([queueId]);
+        return;
+      }
+
+      if (hp.kind === "pigeon-history-cancel") {
+        const inc = incomingHistoryRuntimeRef.current;
+        if (inc && inc.sessionId === hp.sessionId && inc.requesterDeviceId === fromDeviceId) {
+          inc.cancelled = true;
+          if (inc.expiryTimer) {
+            clearTimeout(inc.expiryTimer);
+            inc.expiryTimer = null;
+          }
+          for (const w of inc.ackWaiters.values()) {
+            clearTimeout(w.timer);
+            w.reject(new Error("history_sync_cancelled"));
+          }
+          inc.ackWaiters.clear();
+          incomingHistoryRuntimeRef.current = null;
+          setIncomingHistorySync((prev) =>
+            prev && prev.sessionId === inc.sessionId
+              ? { ...prev, phase: "cancelled", error: hp.reason || "对方设备已取消同步" }
+              : prev,
+          );
+        }
+        const out = outgoingHistoryRuntimeRef.current;
+        if (out && out.sessionId === hp.sessionId && out.targetDeviceId === fromDeviceId) {
+          out.cancelled = true;
+          if (out.expiryTimer) {
+            clearTimeout(out.expiryTimer);
+            out.expiryTimer = null;
+          }
+          out.convSeenMsgKeys.clear();
+          outgoingHistoryRuntimeRef.current = null;
+          setOutgoingHistorySync((prev) =>
+            prev && prev.sessionId === out.sessionId
+              ? { ...prev, phase: "cancelled", error: hp.reason || "对方设备已取消同步" }
+              : prev,
+          );
+        }
+        if (typeof queueId === "number") boundClient.ack([queueId]);
+        return;
+      }
+
+      if (hp.kind === "pigeon-history-batch-ack") {
+        const inc = incomingHistoryRuntimeRef.current;
+        if (inc && inc.sessionId === hp.sessionId && inc.requesterDeviceId === fromDeviceId) {
+          const waiter = inc.ackWaiters.get(hp.batchIdx);
+          if (waiter) {
+            clearTimeout(waiter.timer);
+            inc.ackWaiters.delete(hp.batchIdx);
+            waiter.resolve();
+          }
+        }
+        if (typeof queueId === "number") boundClient.ack([queueId]);
+        return;
+      }
+
+      if (hp.kind === "pigeon-history-batch") {
+        const rt = outgoingHistoryRuntimeRef.current;
+        if (
+          !rt ||
+          rt.sessionId !== hp.sessionId ||
+          rt.targetDeviceId !== fromDeviceId ||
+          (rt.phase !== "receiving" && rt.phase !== "awaiting_approval")
+        ) {
+          if (typeof queueId === "number") boundClient.ack([queueId]);
+          return;
+        }
+        const isRtCurrent = () =>
+          isCurrent() && outgoingHistoryRuntimeRef.current === rt && !rt.cancelled;
+
+        rt.batchQueue = rt.batchQueue
+          .then(async () => {
+            if (!isRtCurrent()) return;
+            if (rt.phase === "awaiting_approval") {
+              rt.phase = "receiving";
+              rt.totalBatches = Math.max(rt.totalBatches, hp.totalBatches);
+            }
+            if (hp.batchIdx >= hp.totalBatches || (rt.totalBatches > 0 && hp.totalBatches !== rt.totalBatches)) {
+              if (typeof queueId === "number") boundClient.ack([queueId]);
+              return;
+            }
+            // 重复批次幂等处理：直接重发 batch-ack 与 ACK queueId，不重复落库
+            if (rt.receivedBatchIdxs.has(hp.batchIdx)) {
+              await emitHistorySyncPayload(
+                fromDeviceId,
+                rt.sessionId,
+                {
+                  v: 1,
+                  kind: "pigeon-history-batch-ack",
+                  sessionId: rt.sessionId,
+                  fromDeviceId: myDeviceId,
+                  toDeviceId: fromDeviceId,
+                  batchIdx: hp.batchIdx,
+                },
+                sendBinding,
+              );
+              if (isRtCurrent() && typeof queueId === "number") boundClient.ack([queueId]);
+              return;
+            }
+            if (rt.expiryTimer) {
+              clearTimeout(rt.expiryTimer);
+              rt.expiryTimer = null;
+            }
+
+            let addedContacts = 0;
+            let skippedContacts = 0;
+            let addedGroups = 0;
+            let addedMessages = 0;
+            let skippedMessages = 0;
+            const roomGroupIds = new Set(
+              roomEndpointsRef.current
+                .filter((e) => e.mode === "group" && e.groupId)
+                .map((e) => e.groupId!.toLowerCase()),
+            );
+
+            try {
+              // 1. 安全合并联系人（共享 pendingAddsRef + contactsList，绝不降级 BundleV2 或覆盖 PQ 锚点，绝不降级 verified）
+              for (const c of hp.contacts ?? []) {
+                if (!isRtCurrent()) return;
+                if (c.fingerprint === myFpr) {
+                  skippedContacts += 1;
+                  continue;
+                }
+                const insp = inspectKeyMaterial(c.publicKey);
+                if (insp.kind === "empty" || insp.kind === "invalid") {
+                  skippedContacts += 1;
+                  continue;
+                }
+                if (insp.kind === "bundle-v2") {
+                  const check = await verifyBundleIntegrity(insp.bundle, {
+                    expectedFpr: c.fingerprint,
+                    requirePgpSig: true,
+                  });
+                  if (!isRtCurrent()) return;
+                  if (!check.ok) {
+                    skippedContacts += 1;
+                    continue;
+                  }
+                } else {
+                  const info = await pgp.inspectPublicKey(insp.pgpArmor).catch(() => null);
+                  if (!isRtCurrent()) return;
+                  if (!info || normalizeFpr(info.fingerprint) !== c.fingerprint) {
+                    skippedContacts += 1;
+                    continue;
+                  }
+                }
+
+                const inFlightAdd = pendingAddsRef.current.get(c.fingerprint);
+                if (inFlightAdd) {
+                  await inFlightAdd.catch(() => null);
+                  if (!isRtCurrent()) return;
+                }
+                const freshContacts = await tauri.contactsList();
+                if (!isRtCurrent()) return;
+                contactsRef.current = freshContacts;
+                setContacts(freshContacts);
+                const existing = freshContacts.find((x) => normalizeFpr(x.fingerprint) === c.fingerprint);
+                if (!existing) {
+                  const addPromise = (async () => {
+                    const latest = await tauri.contactsList();
+                    const dup = latest.find((x) => normalizeFpr(x.fingerprint) === c.fingerprint);
+                    if (dup) return dup;
+                    return await tauri.contactAdd({
+                      name: c.name,
+                      publicKey: c.publicKey,
+                      fingerprint: c.fingerprint,
+                      verified: c.verified,
+                      createdAt: c.createdAt,
+                    });
+                  })();
+                  pendingAddsRef.current.set(c.fingerprint, addPromise);
+                  let created: Contact;
+                  try {
+                    created = await addPromise;
+                  } finally {
+                    if (pendingAddsRef.current.get(c.fingerprint) === addPromise) {
+                      pendingAddsRef.current.delete(c.fingerprint);
+                    }
+                  }
+                  if (!isRtCurrent()) return;
+                  if (!contactsRef.current.some((x) => x.id === created.id)) {
+                    contactsRef.current = [...contactsRef.current, created];
+                    setContacts(contactsRef.current);
+                    addedContacts += 1;
+                  } else {
+                    skippedContacts += 1;
+                  }
+                  setMessages((m) => ({ ...m, [String(created.id)]: m[String(created.id)] ?? [] }));
+                } else {
+                  const existingInsp = inspectKeyMaterial(existing.publicKey);
+                  let nextPub = existing.publicKey;
+                  let keyRejected = false;
+                  if (existingInsp.kind === "bundle-v2") {
+                    if (insp.kind !== "bundle-v2") {
+                      // 绝不从 BundleV2 降级为经典 PGP
+                      keyRejected = true;
+                    } else {
+                      const oldAnchor = pqIdentityAnchor(existingInsp.bundle);
+                      const newAnchor = pqIdentityAnchor(insp.bundle);
+                      if (oldAnchor !== newAnchor) {
+                        // 绝不静默覆盖不一致的 PQ 身份锚
+                        keyRejected = true;
+                      } else if ((insp.bundle.gen ?? 1) > (existingInsp.bundle.gen ?? 1)) {
+                          nextPub = c.publicKey;
+                      }
+                    }
+                  } else if (insp.kind === "bundle-v2") {
+                    nextPub = c.publicKey;
+                  }
+                  if (keyRejected) {
+                    skippedContacts += 1;
+                    continue;
+                  }
+                  // 绝不将 verified: true 降级为 false
+                  const nextVerified = existing.verified || c.verified;
+                  if (nextPub !== existing.publicKey || nextVerified !== existing.verified) {
+                    const updated: Contact = { ...existing, publicKey: nextPub, verified: nextVerified };
+                    await tauri.contactUpdate(updated);
+                    if (!isRtCurrent()) return;
+                    contactsRef.current = contactsRef.current.map((x) => (x.id === existing.id ? updated : x));
+                    setContacts(contactsRef.current);
+                    addedContacts += 1;
+                  } else {
+                    skippedContacts += 1;
+                  }
+                }
+              }
+
+              // 2. 安全合并私人中继群组（绝不覆盖 pigeon-room 端点群，不删除已有本地消息）
+              for (const g of hp.groups ?? []) {
+                if (!isRtCurrent()) return;
+                if (roomGroupIds.has(g.id.toLowerCase())) continue;
+                const existing = groupsRef.current.find((x) => x.id.toLowerCase() === g.id.toLowerCase());
+                if (!existing) {
+                  const created = await tauri.groupUpsert({
+                    id: g.id,
+                    name: g.name,
+                    creator: g.creator,
+                    members: g.members,
+                    createdAt: g.createdAt,
+                  });
+                  if (!isRtCurrent()) return;
+                  if (!groupsRef.current.some((x) => x.id.toLowerCase() === created.id.toLowerCase())) {
+                    groupsRef.current = [...groupsRef.current, created];
+                    setGroups(groupsRef.current);
+                  }
+                  setMessages((m) => ({ ...m, [created.id]: m[created.id] ?? [] }));
+                  addedGroups += 1;
+                } else {
+                  const mergedMembers = Array.from(
+                    new Set([...existing.members.map((m) => normalizeFpr(m)), ...g.members.map((m) => normalizeFpr(m))]),
+                  );
+                  if (mergedMembers.length > existing.members.length) {
+                    const updated = await tauri.groupUpsert({
+                      ...existing,
+                      members: mergedMembers,
+                    });
+                    if (!isRtCurrent()) return;
+                    groupsRef.current = groupsRef.current.map((x) => (x.id === existing.id ? updated : x));
+                    setGroups(groupsRef.current);
+                    addedGroups += 1;
+                  }
+                }
+              }
+
+              // 3. 安全合并消息（按会话严格去重 direction:msgId，时间正序插入，附件保留占位符不含原件）
+              for (const m of hp.messages ?? []) {
+                if (!isRtCurrent()) return;
+                let targetContactId: number | null = null;
+                let targetGroupId: string | null = null;
+                let msgKey = "";
+                let convKey = "";
+                if (m.targetType === "dm" && m.peerFpr) {
+                  const peer = contactsRef.current.find((c) => normalizeFpr(c.fingerprint) === m.peerFpr);
+                  if (!peer) {
+                    skippedMessages += 1;
+                    continue;
+                  }
+                  targetContactId = peer.id;
+                  msgKey = String(peer.id);
+                  convKey = `c:${peer.id}`;
+                } else if (m.targetType === "group" && m.groupId) {
+                  if (roomGroupIds.has(m.groupId.toLowerCase())) {
+                    skippedMessages += 1;
+                    continue;
+                  }
+                  const grp = groupsRef.current.find((g) => g.id.toLowerCase() === m.groupId!.toLowerCase());
+                  if (!grp) {
+                    skippedMessages += 1;
+                    continue;
+                  }
+                  targetGroupId = grp.id;
+                  msgKey = grp.id;
+                  convKey = `g:${grp.id}`;
+                } else {
+                  skippedMessages += 1;
+                  continue;
+                }
+
+                let seenSet = rt.convSeenMsgKeys.get(msgKey);
+                if (!seenSet) {
+                  seenSet = new Set<string>();
+                  for (const row of messagesRef.current[msgKey] ?? []) {
+                    if (row.msgId) seenSet.add(`${row.direction}:${row.msgId}`);
+                  }
+                  const dbRows =
+                    targetGroupId !== null
+                      ? await tauri.messagesListByGroup(targetGroupId)
+                      : await tauri.messagesList(targetContactId);
+                  if (!isRtCurrent()) return;
+                  for (const row of dbRows) {
+                    if (row.msgId) seenSet.add(`${row.direction}:${row.msgId}`);
+                  }
+                  rt.convSeenMsgKeys.set(msgKey, seenSet);
+                }
+                const dedupKey = `${m.direction}:${m.msgId}`;
+                if (seenSet.has(dedupKey)) {
+                  skippedMessages += 1;
+                  continue;
+                }
+
+                let plainBody = m.body;
+                const att = parseAttachmentMessage(m.body);
+                if (att) {
+                  const effectiveSenderFpr = m.direction === "out" ? myFpr : normalizeFpr(m.senderFpr);
+                  const localStorageId = deriveLocalStorageId(effectiveSenderFpr, att.fileId, {
+                    conversationKey: convKey,
+                  });
+                  plainBody = encodeAttachmentMessage({
+                    fileId: att.fileId,
+                    name: att.name,
+                    mime: att.mime,
+                    size: att.size,
+                    sha256: att.sha256,
+                    totalChunks: att.totalChunks,
+                    ...(att.caption ? { caption: att.caption } : {}),
+                    storageId: localStorageId,
+                    syncedFromOtherDevice: true,
+                  });
+                }
+
+                const encBody = await encryptMessageBody(plainBody);
+                if (!isRtCurrent()) return;
+                const saved = await tauri.messageAdd({
+                  contactId: targetContactId,
+                  groupId: targetGroupId,
+                  direction: m.direction,
+                  body: encBody,
+                  msgId: m.msgId,
+                  blocks: [],
+                  signatureOk: m.signatureOk,
+                  status: m.status,
+                  senderFpr: m.senderFpr,
+                  createdAt: m.createdAt,
+                });
+                if (!isRtCurrent()) return;
+                seenSet.add(dedupKey);
+                insertMessageSorted(msgKey, { ...saved, body: plainBody });
+                addedMessages += 1;
+              }
+            } catch (err) {
+              // 落库失败绝不发送 batch-ack 或 ACK queueId，以免中继提前删除未落盘批次
+              if (!isRtCurrent()) return;
+              rt.cancelled = true;
+              if (rt.expiryTimer) {
+                clearTimeout(rt.expiryTimer);
+                rt.expiryTimer = null;
+              }
+              outgoingHistoryRuntimeRef.current = null;
+              const errMsg = err instanceof Error ? err.message : "写入历史记录失败";
+              setOutgoingHistorySync((prev) =>
+                prev && prev.sessionId === rt.sessionId
+                  ? { ...prev, phase: "error", error: `导入第 ${hp.batchIdx + 1} 批失败：${errMsg}` }
+                  : prev,
+              );
+              return;
+            }
+
+            if (!isRtCurrent()) return;
+            rt.receivedBatchIdxs.add(hp.batchIdx);
+            rt.importedContacts += addedContacts;
+            rt.skippedContacts += skippedContacts;
+            rt.importedGroups += addedGroups;
+            rt.importedMessages += addedMessages;
+            rt.skippedMessages += skippedMessages;
+
+            const isComplete =
+              rt.donePayload !== null && rt.receivedBatchIdxs.size >= rt.donePayload.totalBatches;
+            if (isComplete) {
+              if (rt.expiryTimer) {
+                clearTimeout(rt.expiryTimer);
+                rt.expiryTimer = null;
+              }
+              outgoingHistoryRuntimeRef.current = null;
+              rt.convSeenMsgKeys.clear();
+            } else {
+              armReceiveIdleTimer(rt);
+            }
+            setOutgoingHistorySync((prev) =>
+              prev && prev.sessionId === rt.sessionId
+                ? {
+                    ...prev,
+                    phase: isComplete ? "done" : "receiving",
+                    receivedBatches: rt.receivedBatchIdxs.size,
+                    totalBatches: rt.totalBatches || hp.totalBatches,
+                    importedContacts: rt.importedContacts,
+                    skippedContacts: rt.skippedContacts,
+                    importedGroups: rt.importedGroups,
+                    importedMessages: rt.importedMessages,
+                    skippedMessages: rt.skippedMessages,
+                    error: null,
+                  }
+                : prev,
+            );
+
+            await emitHistorySyncPayload(
+              fromDeviceId,
+              rt.sessionId,
+              {
+                v: 1,
+                kind: "pigeon-history-batch-ack",
+                sessionId: rt.sessionId,
+                fromDeviceId: myDeviceId,
+                toDeviceId: fromDeviceId,
+                batchIdx: hp.batchIdx,
+              },
+              sendBinding,
+            );
+            // 严格在全部本地 DB 落盘成功后才向中继 ACK 以立即删除该批次
+            if (isCurrent() && typeof queueId === "number") boundClient.ack([queueId]);
+          })
+          .catch(() => {});
+        return;
+      }
+
+      if (hp.kind === "pigeon-history-done") {
+        const rt = outgoingHistoryRuntimeRef.current;
+        if (!rt || rt.sessionId !== hp.sessionId || rt.targetDeviceId !== fromDeviceId) {
+          if (typeof queueId === "number") boundClient.ack([queueId]);
+          return;
+        }
+        const isRtCurrent = () =>
+          isCurrent() && outgoingHistoryRuntimeRef.current === rt && !rt.cancelled;
+        rt.batchQueue = rt.batchQueue
+          .then(() => {
+            if (!isRtCurrent()) return;
+            // 若 accept/batch 已确认总批数且 done.totalBatches 不一致，忽略异常 done（不提前结束或篡改总数）
+            if (rt.totalBatches > 0 && hp.totalBatches !== rt.totalBatches) {
+              if (typeof queueId === "number") boundClient.ack([queueId]);
+              return;
+            }
+            rt.donePayload = hp;
+            rt.totalBatches = hp.totalBatches;
+            rt.totalContacts = hp.totalContacts;
+            rt.totalGroups = hp.totalGroups;
+            rt.totalMessages = hp.totalMessages;
+            const isComplete =
+              hp.totalBatches === 0 || rt.receivedBatchIdxs.size >= hp.totalBatches;
+            if (isComplete) {
+              if (rt.expiryTimer) {
+                clearTimeout(rt.expiryTimer);
+                rt.expiryTimer = null;
+              }
+              outgoingHistoryRuntimeRef.current = null;
+              rt.convSeenMsgKeys.clear();
+            }
+            setOutgoingHistorySync((prev) =>
+              prev && prev.sessionId === rt.sessionId
+                ? {
+                    ...prev,
+                    phase: isComplete ? "done" : "receiving",
+                    totalBatches: hp.totalBatches,
+                    totalContacts: hp.totalContacts,
+                    totalGroups: hp.totalGroups,
+                    totalMessages: hp.totalMessages,
+                    receivedBatches: rt.receivedBatchIdxs.size,
+                    importedContacts: rt.importedContacts,
+                    skippedContacts: rt.skippedContacts,
+                    importedGroups: rt.importedGroups,
+                    importedMessages: rt.importedMessages,
+                    skippedMessages: rt.skippedMessages,
+                    error: null,
+                  }
+                : prev,
+            );
+            if (typeof queueId === "number") boundClient.ack([queueId]);
+          })
+          .catch(() => {});
+        return;
+      }
+    },
+    [buildHistorySnapshot, emitHistorySyncPayload, encryptMessageBody, insertMessageSorted],
+  );
+
+
   const handleSelfSyncMessage = useCallback(
     async (
       fromDeviceId: string,
@@ -4496,6 +5543,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       }
 
       let payload: SyncPayload | null = null;
+      let historyPayload: HistorySyncPayload | null = null;
       try {
         const seal = parseSeal(asm.binary);
         if (normalizeFpr(seal.from) !== myFpr) {
@@ -4504,31 +5552,61 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         }
         const myBundle = myBundleRef.current ?? (await refreshMyBundle());
         if (!isCurrent()) return;
-        const expectedRoom = selfSyncRoomId(myFpr);
         const opened = await pqSession.openSealV2WithActive(
           seal,
           myFpr,
           { edPk: myBundle.edPk, mldsaPk: myBundle.mldsaPk },
           {
             expectedFrom: myFpr,
-            expectedRoomId: expectedRoom,
             expectedMsgId: outerMsgId,
             requireRecipients: true,
           },
         );
         if (!isCurrent()) return;
+        const roomId = opened.ctx?.roomId;
         if (
           !opened.sigOk ||
           !opened.contextOk ||
-          opened.ctx?.roomId !== expectedRoom ||
+          typeof roomId !== "string" ||
           opened.ctx?.msgId !== outerMsgId
         ) {
           if (typeof queueId === "number") boundClient.ack([queueId]);
           return;
         }
-        payload = parseSyncPayload(opened.text);
+        if (roomId === selfSyncRoomId(myFpr)) {
+          payload = parseSyncPayload(opened.text);
+        } else if (roomId.startsWith(HISTORY_SYNC_ROOM_PREFIX)) {
+          const parsedHistory = parseHistorySyncPayload(opened.text);
+          if (
+            !parsedHistory ||
+            !fromDeviceId ||
+            !myDeviceId ||
+            fromDeviceId === myDeviceId ||
+            parsedHistory.fromDeviceId !== fromDeviceId ||
+            parsedHistory.toDeviceId !== myDeviceId ||
+            roomId !== historySyncRoomId(myFpr, parsedHistory.sessionId, fromDeviceId, myDeviceId)
+          ) {
+            if (typeof queueId === "number") boundClient.ack([queueId]);
+            return;
+          }
+          historyPayload = parsedHistory;
+        } else {
+          if (typeof queueId === "number") boundClient.ack([queueId]);
+          return;
+        }
       } catch {
         if (typeof queueId === "number") boundClient.ack([queueId]);
+        return;
+      }
+
+      if (historyPayload) {
+        await handleHistorySyncPayload(historyPayload, fromDeviceId, queueId, {
+          boundClient,
+          startConnGen,
+          startEpoch,
+          writeToken,
+          isCurrent,
+        });
         return;
       }
 
@@ -4885,6 +5963,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       drainPendingSyncMessages,
       encryptMessageBody,
       finalizeSyncImageChunk,
+      handleHistorySyncPayload,
       insertMessageSorted,
       isLocalCryptoReady,
       refreshMyBundle,
@@ -5528,6 +6607,52 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
               pendingSyncOutMirrorsRef.current.delete(ctx.msgId);
               settlePendingAck(ctx.msgId, "failed");
             }
+            if (ctx?.op === "sync_send" && ctx.targetDeviceId) {
+              const friendlySyncErr =
+                code === "unknown_device"
+                  ? "目标设备已离线或已被移除，历史同步已中止"
+                  : code === "queue_full"
+                    ? "目标设备离线队列已满，历史同步已中止"
+                    : code === "bad_blocks"
+                      ? "历史同步数据块校验失败"
+                      : code === "device_required"
+                        ? "当前连接未绑定设备 ID，无法执行历史同步"
+                        : message || code;
+              const inc = incomingHistoryRuntimeRef.current;
+              if (inc && inc.requesterDeviceId === ctx.targetDeviceId) {
+                inc.cancelled = true;
+                if (inc.expiryTimer) {
+                  clearTimeout(inc.expiryTimer);
+                  inc.expiryTimer = null;
+                }
+                for (const w of inc.ackWaiters.values()) {
+                  clearTimeout(w.timer);
+                  w.reject(new Error(friendlySyncErr));
+                }
+                inc.ackWaiters.clear();
+                incomingHistoryRuntimeRef.current = null;
+                setIncomingHistorySync((prev) =>
+                  prev && prev.sessionId === inc.sessionId
+                    ? { ...prev, phase: "error", error: friendlySyncErr }
+                    : prev,
+                );
+              }
+              const out = outgoingHistoryRuntimeRef.current;
+              if (out && out.targetDeviceId === ctx.targetDeviceId) {
+                out.cancelled = true;
+                if (out.expiryTimer) {
+                  clearTimeout(out.expiryTimer);
+                  out.expiryTimer = null;
+                }
+                out.convSeenMsgKeys.clear();
+                outgoingHistoryRuntimeRef.current = null;
+                setOutgoingHistorySync((prev) =>
+                  prev && prev.sessionId === out.sessionId
+                    ? { ...prev, phase: "error", error: friendlySyncErr }
+                    : prev,
+                );
+              }
+            }
             const isTargetError =
               code === "target_unknown_account" ||
               code === "target_not_allowed" ||
@@ -5796,7 +6921,15 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       const client = relayClientRef.current;
       const cleanName = sanitizeDeviceName(name);
       if (!cleanName) throw new Error("设备名称不能为空");
+      const isSelfTarget = !targetDeviceId || targetDeviceId === deviceIdRef.current;
       if (!client || client.status !== "online") {
+        if (isSelfTarget) {
+          deviceNameRef.current = cleanName;
+          setDeviceName(cleanName);
+          await tauri.settingsSet(DEVICE_NAME_SETTING, cleanName).catch(() => {});
+          toast("已保存本机设备名称，上线后将自动同步", "info");
+          return true;
+        }
         toast("请先连接私人中继", "error");
         return false;
       }
@@ -5837,6 +6970,385 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       return true;
     },
     [toast],
+  );
+
+  const requestHistorySync = useCallback(
+    async (targetDeviceId: string, targetDeviceName?: string): Promise<boolean> => {
+      const client = relayClientRef.current;
+      const myFpr = normalizeFpr(identityRef.current?.fingerprint);
+      const myDeviceId = deviceIdRef.current;
+      if (!client || client.status !== "online") {
+        toast("请先连接私人中继", "error");
+        return false;
+      }
+      if (!relayDeviceSyncEnabledRef.current) {
+        toast("当前私人中继暂不支持多端历史同步", "error");
+        return false;
+      }
+      if (!myFpr || !myDeviceId || !isValidDeviceId(targetDeviceId) || targetDeviceId === myDeviceId) {
+        toast("请选择其他在线设备发起同步", "error");
+        return false;
+      }
+      if (outgoingHistoryRuntimeRef.current) {
+        toast("已有正在进行的历史同步任务", "info");
+        return false;
+      }
+      const startEpoch = sessionEpochRef.current;
+      const writeToken = activeWriteTokenRef.current;
+      const startConnGen = client.getConnectionGen();
+      const sessionId = generateHistorySessionId();
+      const pairCode = deriveHistoryPairCode(myFpr, sessionId, myDeviceId, targetDeviceId);
+      const createdAt = Date.now();
+      const expiresAt = createdAt + HISTORY_SESSION_TTL_MS;
+      const label = sanitizeDeviceName(targetDeviceName) || targetDeviceId.slice(0, 8);
+
+      const rt = {
+        sessionId,
+        targetDeviceId,
+        targetDeviceName: label,
+        pairCode,
+        expiresAt,
+        phase: "awaiting_approval" as const,
+        totalBatches: 0,
+        receivedBatchIdxs: new Set<number>(),
+        donePayload: null as HistoryDonePayload | null,
+        importedContacts: 0,
+        skippedContacts: 0,
+        importedGroups: 0,
+        importedMessages: 0,
+        skippedMessages: 0,
+        totalContacts: 0,
+        totalGroups: 0,
+        totalMessages: 0,
+        expiryTimer: null as ReturnType<typeof setTimeout> | null,
+        batchQueue: Promise.resolve(),
+        convSeenMsgKeys: new Map<string, Set<string>>(),
+        cancelled: false,
+        client,
+        connGen: startConnGen,
+        startEpoch,
+        writeToken,
+      };
+      outgoingHistoryRuntimeRef.current = rt;
+      rt.expiryTimer = setTimeout(() => {
+        if (outgoingHistoryRuntimeRef.current !== rt || rt.phase !== "awaiting_approval") return;
+        rt.cancelled = true;
+        outgoingHistoryRuntimeRef.current = null;
+        setOutgoingHistorySync((prev) =>
+          prev && prev.sessionId === rt.sessionId
+            ? { ...prev, phase: "error", error: "等待对方设备确认超时，请重试" }
+            : prev,
+        );
+      }, HISTORY_SESSION_TTL_MS);
+
+      setOutgoingHistorySync({
+        sessionId,
+        targetDeviceId,
+        targetDeviceName: label,
+        pairCode,
+        expiresAt,
+        phase: "awaiting_approval",
+        totalBatches: 0,
+        receivedBatches: 0,
+        importedContacts: 0,
+        skippedContacts: 0,
+        importedGroups: 0,
+        importedMessages: 0,
+        skippedMessages: 0,
+        totalContacts: 0,
+        totalGroups: 0,
+        totalMessages: 0,
+        error: null,
+      });
+
+      const ok = await emitHistorySyncPayload(
+        targetDeviceId,
+        sessionId,
+        {
+          v: 1,
+          kind: "pigeon-history-req",
+          sessionId,
+          fromDeviceId: myDeviceId,
+          toDeviceId: targetDeviceId,
+          requesterName: deviceNameRef.current || defaultDeviceName(),
+          createdAt,
+          expiresAt,
+        },
+        { client, connGen: startConnGen, startEpoch, writeToken },
+      );
+      if (!ok) {
+        if (outgoingHistoryRuntimeRef.current === rt) {
+          rt.cancelled = true;
+          if (rt.expiryTimer) {
+            clearTimeout(rt.expiryTimer);
+            rt.expiryTimer = null;
+          }
+          outgoingHistoryRuntimeRef.current = null;
+          setOutgoingHistorySync((prev) =>
+            prev && prev.sessionId === sessionId
+              ? { ...prev, phase: "error", error: "发送历史同步请求失败，请确认连接正常" }
+              : prev,
+          );
+        }
+        return false;
+      }
+      return true;
+    },
+    [emitHistorySyncPayload, toast],
+  );
+
+  const rejectHistorySync = useCallback(
+    async (reason: HistoryRejectReason = "denied"): Promise<void> => {
+      const inc = incomingHistoryRuntimeRef.current;
+      const myDeviceId = deviceIdRef.current;
+      if (!inc) return;
+      inc.cancelled = true;
+      if (inc.expiryTimer) {
+        clearTimeout(inc.expiryTimer);
+        inc.expiryTimer = null;
+      }
+      for (const w of inc.ackWaiters.values()) {
+        clearTimeout(w.timer);
+        w.reject(new Error("history_sync_rejected"));
+      }
+      inc.ackWaiters.clear();
+      incomingHistoryRuntimeRef.current = null;
+      setIncomingHistorySync((prev) =>
+        prev && prev.sessionId === inc.sessionId ? { ...prev, phase: "rejected", error: null } : prev,
+      );
+      if (myDeviceId) {
+        await emitHistorySyncPayload(
+          inc.requesterDeviceId,
+          inc.sessionId,
+          {
+            v: 1,
+            kind: "pigeon-history-reject",
+            sessionId: inc.sessionId,
+            fromDeviceId: myDeviceId,
+            toDeviceId: inc.requesterDeviceId,
+            reason,
+          },
+          { client: inc.client, connGen: inc.connGen, startEpoch: inc.startEpoch, writeToken: inc.writeToken },
+        );
+      }
+    },
+    [emitHistorySyncPayload],
+  );
+
+  const approveHistorySync = useCallback(async (): Promise<void> => {
+    const inc = incomingHistoryRuntimeRef.current;
+    const myDeviceId = deviceIdRef.current;
+    if (!inc || inc.phase !== "awaiting_approval" || inc.cancelled || !myDeviceId) return;
+    if (Date.now() > inc.expiresAt) {
+      await rejectHistorySync("expired");
+      return;
+    }
+    const isIncCurrent = () =>
+      incomingHistoryRuntimeRef.current === inc &&
+      !inc.cancelled &&
+      sessionEpochRef.current === inc.startEpoch &&
+      activeWriteTokenRef.current === inc.writeToken &&
+      relayClientRef.current === inc.client &&
+      inc.client.status === "online" &&
+      inc.client.getConnectionGen() === inc.connGen;
+    if (!isIncCurrent()) return;
+
+    if (inc.expiryTimer) {
+      clearTimeout(inc.expiryTimer);
+      inc.expiryTimer = null;
+    }
+    inc.phase = "sending";
+    setIncomingHistorySync((prev) =>
+      prev && prev.sessionId === inc.sessionId ? { ...prev, phase: "sending", sentBatches: 0, error: null } : prev,
+    );
+
+    const sendBinding = {
+      client: inc.client,
+      connGen: inc.connGen,
+      startEpoch: inc.startEpoch,
+      writeToken: inc.writeToken,
+    };
+
+    try {
+      const acceptOk = await emitHistorySyncPayload(
+        inc.requesterDeviceId,
+        inc.sessionId,
+        {
+          v: 1,
+          kind: "pigeon-history-accept",
+          sessionId: inc.sessionId,
+          fromDeviceId: myDeviceId,
+          toDeviceId: inc.requesterDeviceId,
+          totalBatches: inc.batches.length,
+          totalContacts: inc.totalContacts,
+          totalGroups: inc.totalGroups,
+          totalMessages: inc.totalMessages,
+        },
+        sendBinding,
+      );
+      if (!acceptOk) throw new Error("发送确认消息失败");
+      if (!isIncCurrent()) return;
+
+      for (let i = 0; i < inc.batches.length; i += 1) {
+        if (!isIncCurrent()) return;
+        const batch = inc.batches[i];
+        const ackPromise = new Promise<void>((resolve, reject) => {
+          const timer = setTimeout(() => {
+            inc.ackWaiters.delete(batch.batchIdx);
+            reject(new Error(`第 ${batch.batchIdx + 1} 批等待确认超时`));
+          }, HISTORY_BATCH_ACK_TIMEOUT_MS);
+          inc.ackWaiters.set(batch.batchIdx, { resolve, reject, timer });
+        });
+        const sent = await emitHistorySyncPayload(inc.requesterDeviceId, inc.sessionId, batch, sendBinding);
+        if (!sent) {
+          const w = inc.ackWaiters.get(batch.batchIdx);
+          if (w) {
+            clearTimeout(w.timer);
+            inc.ackWaiters.delete(batch.batchIdx);
+          }
+          // 防止 unhandled rejection
+          ackPromise.catch(() => {});
+          throw new Error(`发送第 ${batch.batchIdx + 1} 批失败`);
+        }
+        await ackPromise;
+        if (!isIncCurrent()) return;
+        inc.sentBatches = i + 1;
+        setIncomingHistorySync((prev) =>
+          prev && prev.sessionId === inc.sessionId ? { ...prev, sentBatches: inc.sentBatches } : prev,
+        );
+        if (i + 1 < inc.batches.length) {
+          await new Promise<void>((r) => setTimeout(r, HISTORY_SEND_PACING_MS));
+        }
+      }
+
+      if (!isIncCurrent()) return;
+      const doneOk = await emitHistorySyncPayload(
+        inc.requesterDeviceId,
+        inc.sessionId,
+        {
+          v: 1,
+          kind: "pigeon-history-done",
+          sessionId: inc.sessionId,
+          fromDeviceId: myDeviceId,
+          toDeviceId: inc.requesterDeviceId,
+          totalBatches: inc.batches.length,
+          totalContacts: inc.totalContacts,
+          totalGroups: inc.totalGroups,
+          totalMessages: inc.totalMessages,
+        },
+        sendBinding,
+      );
+      if (!doneOk) throw new Error("发送完成通知失败");
+      if (!isIncCurrent()) return;
+      incomingHistoryRuntimeRef.current = null;
+      setIncomingHistorySync((prev) =>
+        prev && prev.sessionId === inc.sessionId
+          ? { ...prev, phase: "done", sentBatches: inc.batches.length, error: null }
+          : prev,
+      );
+    } catch (err) {
+      if (incomingHistoryRuntimeRef.current !== inc || inc.cancelled) return;
+      inc.cancelled = true;
+      for (const w of inc.ackWaiters.values()) {
+        clearTimeout(w.timer);
+      }
+      inc.ackWaiters.clear();
+      incomingHistoryRuntimeRef.current = null;
+      const msg = err instanceof Error ? err.message : "历史记录发送失败";
+      setIncomingHistorySync((prev) =>
+        prev && prev.sessionId === inc.sessionId ? { ...prev, phase: "error", error: msg } : prev,
+      );
+    }
+  }, [emitHistorySyncPayload, rejectHistorySync]);
+
+  const cancelHistorySync = useCallback(
+    async (role: "responder" | "requester"): Promise<void> => {
+      const myDeviceId = deviceIdRef.current;
+      if (role === "responder") {
+        const inc = incomingHistoryRuntimeRef.current;
+        if (!inc) return;
+        inc.cancelled = true;
+        if (inc.expiryTimer) {
+          clearTimeout(inc.expiryTimer);
+          inc.expiryTimer = null;
+        }
+        for (const w of inc.ackWaiters.values()) {
+          clearTimeout(w.timer);
+          w.reject(new Error("history_sync_cancelled"));
+        }
+        inc.ackWaiters.clear();
+        incomingHistoryRuntimeRef.current = null;
+        setIncomingHistorySync((prev) =>
+          prev && prev.sessionId === inc.sessionId
+            ? { ...prev, phase: "cancelled", error: "已在本机取消同步" }
+            : prev,
+        );
+        if (myDeviceId) {
+          await emitHistorySyncPayload(
+            inc.requesterDeviceId,
+            inc.sessionId,
+            {
+              v: 1,
+              kind: "pigeon-history-cancel",
+              sessionId: inc.sessionId,
+              fromDeviceId: myDeviceId,
+              toDeviceId: inc.requesterDeviceId,
+              reason: "对方设备已取消同步",
+            },
+            { client: inc.client, connGen: inc.connGen, startEpoch: inc.startEpoch, writeToken: inc.writeToken },
+          );
+        }
+        return;
+      }
+
+      const out = outgoingHistoryRuntimeRef.current;
+      if (!out) return;
+      out.cancelled = true;
+      if (out.expiryTimer) {
+        clearTimeout(out.expiryTimer);
+        out.expiryTimer = null;
+      }
+      out.convSeenMsgKeys.clear();
+      outgoingHistoryRuntimeRef.current = null;
+      setOutgoingHistorySync((prev) =>
+        prev && prev.sessionId === out.sessionId
+          ? { ...prev, phase: "cancelled", error: "已在本机取消同步" }
+          : prev,
+      );
+      if (myDeviceId) {
+        await emitHistorySyncPayload(
+          out.targetDeviceId,
+          out.sessionId,
+          {
+            v: 1,
+            kind: "pigeon-history-cancel",
+            sessionId: out.sessionId,
+            fromDeviceId: myDeviceId,
+            toDeviceId: out.targetDeviceId,
+            reason: "对方设备已取消同步",
+          },
+          { client: out.client, connGen: out.connGen, startEpoch: out.startEpoch, writeToken: out.writeToken },
+        );
+      }
+    },
+    [emitHistorySyncPayload],
+  );
+
+  const dismissHistorySyncModal = useCallback(
+    (role: "responder" | "requester") => {
+      if (role === "responder") {
+        if (incomingHistoryRuntimeRef.current) {
+          void cancelHistorySync("responder");
+        }
+        setIncomingHistorySync(null);
+      } else {
+        if (outgoingHistoryRuntimeRef.current) {
+          void cancelHistorySync("requester");
+        }
+        setOutgoingHistorySync(null);
+      }
+    },
+    [cancelHistorySync],
   );
 
   const getRelayHiddenForUrl = useCallback(
@@ -12780,6 +14292,13 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
     refreshRelayDevices,
     renameRelayDevice,
     revokeRelayDevice,
+    incomingHistorySync,
+    outgoingHistorySync,
+    requestHistorySync,
+    approveHistorySync,
+    rejectHistorySync,
+    cancelHistorySync,
+    dismissHistorySyncModal,
 
     roomEndpoints,
     roomRuntimes,

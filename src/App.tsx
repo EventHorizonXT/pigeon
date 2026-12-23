@@ -12,6 +12,7 @@ import ServerModal from "./components/ServerModal";
 import CreateRoomModal from "./components/CreateRoomModal";
 import JoinRoomModal from "./components/JoinRoomModal";
 import RoomWaitingView from "./components/RoomWaitingView";
+import HistorySyncModal from "./components/HistorySyncModal";
 import { BackButton, Icon, PigeonIcon, Toasts } from "./components/common";
 import type { ParsedRoomInvite } from "./lib/roomInvite";
 import { BACK_PRIORITY, useBackHandler, useBackNavigationBridge } from "./lib/backNavigation";
@@ -150,6 +151,7 @@ function AppInner() {
         {panel === "create" && <CreateRoomModal onClose={close} onJoin={(invite) => setPanel({ join: invite })} />}
         {panel === "server" && <ServerModal onClose={close} />}
         {panel && typeof panel === "object" && <JoinRoomModal initial={panel.join} onClose={close} />}
+        <HistorySyncModal />
       </div>
     );
   }

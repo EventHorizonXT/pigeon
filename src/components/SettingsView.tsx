@@ -28,9 +28,12 @@ export default function SettingsView() {
     identity, settings, setSetting, changePass, wipeData, toast, lock, unlocked,
     pqFpr, pqAnchor, myOrg, rotateKeys, selfRevoke, revokeContact, createOrg, issueCertTo, contacts, exportFullBackup,
     wipeProtection, setWipePassphrase, clearWipePassphrase, setFailedWipeLimit,
-    relayDeviceCount,
+    deviceId, deviceName, relayStatus, relayDeviceSyncEnabled, relayDeviceCount, relayDevices,
+    refreshRelayDevices, renameRelayDevice, revokeRelayDevice, requestHistorySync,
   } = useStore();
   const protection = wipeProtection ?? { hasWipePassphrase: false, failedWipeLimit: 0, failedUnlockCount: 0 };
+  const safeDeviceName = deviceName ?? "";
+  const safeRelayDevices = relayDevices ?? [];
   const [oldPass, setOldPass] = useState("");
   const [newPass, setNewPass] = useState("");
   const [newPass2, setNewPass2] = useState("");
@@ -55,6 +58,23 @@ export default function SettingsView() {
   const [blockSizeDraft, setBlockSizeDraft] = useState(String(settings.blockSize));
   const [savingBlockSize, setSavingBlockSize] = useState(false);
   const [confirmRotateMultiDevice, setConfirmRotateMultiDevice] = useState(false);
+  const [deviceNameDraft, setDeviceNameDraft] = useState(safeDeviceName);
+  const [savingDeviceName, setSavingDeviceName] = useState(false);
+  const [loadingDevices, setLoadingDevices] = useState(false);
+  const [revokeDeviceTarget, setRevokeDeviceTarget] = useState<{ deviceId: string; deviceName: string } | null>(null);
+
+  useEffect(() => {
+    setDeviceNameDraft(safeDeviceName);
+  }, [safeDeviceName]);
+
+  useEffect(() => {
+    if (relayStatus === "online" && relayDeviceSyncEnabled) {
+      setLoadingDevices(true);
+      void refreshRelayDevices()
+        .catch(() => {})
+        .finally(() => setLoadingDevices(false));
+    }
+  }, [relayStatus, relayDeviceSyncEnabled, relayDeviceCount, refreshRelayDevices]);
 
   useEffect(() => {
     setFailLimitDraft(String(protection.failedWipeLimit));
@@ -648,22 +668,186 @@ export default function SettingsView() {
                 {savingBlockSize ? "保存中…" : "保存"}
               </button>
             </div>
-            <label className="mt-3 flex cursor-pointer items-center gap-2 text-[13px] text-body">
-              <input
-                type="checkbox"
-                checked={settings.syncSmallImages !== false}
-                onChange={async (e) => {
-                  const next = e.target.checked;
-                  try {
-                    await setSetting("syncSmallImages", next);
-                    toast(next ? "已开启多端同步 ≤ 2 MB 图片" : "已关闭多端同步小图（仅同步占位元数据）", "success");
-                  } catch {
-                    toast("未能保存图片同步设置，请重试", "error");
-                  }
-                }}
-              />
-              多端同步 ≤ 2 MB 图片（关闭后其他设备仅显示附件占位卡片）
-            </label>
+          </Section>
+
+          {/* 已连接设备与多端同步 */}
+          <Section title="已连接设备与多端同步">
+            <div className="space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  {relayStatus !== "online" ? (
+                    <span className="rounded-full bg-linen px-2.5 py-0.5 text-[12px] font-medium text-muted">
+                      未连接私人中继
+                    </span>
+                  ) : relayDeviceSyncEnabled ? (
+                    <span className="rounded-full bg-sage px-2.5 py-0.5 text-[12px] font-medium text-safe">
+                      已启用多端同步 · 共 {Math.max(relayDeviceCount ?? 0, safeRelayDevices.length)} 台设备
+                    </span>
+                  ) : (
+                    <span className="rounded-full bg-peach px-2.5 py-0.5 text-[12px] font-medium text-clay">
+                      当前中继版本暂不支持多端同步
+                    </span>
+                  )}
+                </div>
+                <button
+                  type="button"
+                  className={secondaryBtnCls}
+                  disabled={relayStatus !== "online" || !relayDeviceSyncEnabled || loadingDevices}
+                  onClick={async () => {
+                    setLoadingDevices(true);
+                    try {
+                      await refreshRelayDevices();
+                    } catch (e) {
+                      toast(String(e).replace(/^Error:\s*/, ""), "error");
+                    } finally {
+                      setLoadingDevices(false);
+                    }
+                  }}
+                >
+                  <Icon name="refresh" size={14} />
+                  {loadingDevices ? "刷新中…" : "刷新设备列表"}
+                </button>
+              </div>
+
+              <div className="protection-card space-y-2">
+                <div className="flex flex-wrap items-end gap-2">
+                  <Field label="当前设备名称" hint={deviceId ? `设备 ID：${deviceId.slice(0, 12)}…` : undefined}>
+                    <input
+                      className={inputCls + " w-56 max-w-full"}
+                      maxLength={64}
+                      value={deviceNameDraft}
+                      onChange={(e) => setDeviceNameDraft(e.target.value)}
+                      placeholder="例如：工作笔记本"
+                    />
+                  </Field>
+                  <button
+                    type="button"
+                    className={secondaryBtnCls}
+                    disabled={savingDeviceName || !deviceNameDraft.trim() || deviceNameDraft.trim() === safeDeviceName}
+                    onClick={async () => {
+                      setSavingDeviceName(true);
+                      try {
+                        const ok = await renameRelayDevice(deviceNameDraft.trim());
+                        if (ok && relayStatus === "online") toast("设备名称已更新", "success");
+                      } catch (e) {
+                        toast(String(e).replace(/^Error:\s*/, ""), "error");
+                      } finally {
+                        setSavingDeviceName(false);
+                      }
+                    }}
+                  >
+                    {savingDeviceName ? "保存中…" : "保存名称"}
+                  </button>
+                </div>
+                <label className="flex cursor-pointer items-center gap-2 pt-1 text-[13px] text-body">
+                  <input
+                    type="checkbox"
+                    checked={settings.syncSmallImages !== false}
+                    onChange={async (e) => {
+                      const next = e.target.checked;
+                      try {
+                        await setSetting("syncSmallImages", next);
+                        toast(next ? "已开启多端同步 ≤ 2 MB 图片" : "已关闭多端同步小图（仅同步占位元数据）", "success");
+                      } catch {
+                        toast("未能保存图片同步设置，请重试", "error");
+                      }
+                    }}
+                  />
+                  多端同步 ≤ 2 MB 图片（关闭后其他设备仅显示附件占位卡片）
+                </label>
+              </div>
+
+              {relayStatus === "online" && relayDeviceSyncEnabled && (
+                <div className="space-y-2">
+                  {safeRelayDevices.length === 0 ? (
+                    <p className="rounded-lg bg-linen px-3 py-2 text-[12px] text-muted ring-1 ring-line">
+                      {loadingDevices ? "正在加载已连接设备…" : "暂未获取到设备列表，请点击「刷新设备列表」。"}
+                    </p>
+                  ) : (
+                    safeRelayDevices.map((dev) => {
+                      const label = dev.deviceName.trim() || `设备 ${dev.deviceId.slice(0, 8)}`;
+                      const lastSeenText = dev.lastSeenAt
+                        ? new Date(dev.lastSeenAt).toLocaleString("zh-CN", {
+                            month: "numeric",
+                            day: "numeric",
+                            hour: "2-digit",
+                            minute: "2-digit",
+                          })
+                        : "—";
+                      return (
+                        <div
+                          key={dev.deviceId}
+                          className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-line bg-paper px-3.5 py-2.5"
+                        >
+                          <div className="min-w-0 flex-1">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span className="truncate text-[14px] font-medium text-ink">{label}</span>
+                              {dev.isCurrent && (
+                                <span className="rounded-full bg-sage px-2 py-0.5 text-[11px] font-medium text-safe">
+                                  本机
+                                </span>
+                              )}
+                              <span
+                                className={
+                                  dev.online
+                                    ? "rounded-full bg-sage px-2 py-0.5 text-[11px] font-medium text-safe"
+                                    : "rounded-full bg-linen px-2 py-0.5 text-[11px] font-medium text-muted"
+                                }
+                              >
+                                {dev.online ? "在线" : "离线"}
+                              </span>
+                            </div>
+                            <div className="mt-0.5 text-[11px] text-muted">
+                              <span className="font-mono">{dev.deviceId.slice(0, 10)}</span>
+                              <span className="mx-1.5">·</span>
+                              <span>最近活跃：{lastSeenText}</span>
+                            </div>
+                          </div>
+                          {!dev.isCurrent && (
+                            <div className="flex shrink-0 flex-wrap items-center gap-2">
+                              {dev.online && (
+                                <button
+                                  type="button"
+                                  className={secondaryBtnCls}
+                                  onClick={() => {
+                                    void requestHistorySync(dev.deviceId, label).catch((e) =>
+                                      toast(String(e).replace(/^Error:\s*/, ""), "error"),
+                                    );
+                                  }}
+                                >
+                                  <Icon name="download" size={14} />
+                                  同步历史记录
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                className={secondaryBtnCls + " text-danger hover:bg-blush"}
+                                onClick={() => setRevokeDeviceTarget({ deviceId: dev.deviceId, deviceName: label })}
+                              >
+                                移除
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })
+                  )}
+                </div>
+              )}
+
+              {revokeDeviceTarget && (
+                <ConfirmDialog
+                  title={`移除设备「${revokeDeviceTarget.deviceName}」？`}
+                  description="移除后将立即断开该设备与当前私人中继的连接，并清除该设备的中继会话令牌与离线待收队列（不会删除该设备本地已保存的数据）。"
+                  action="确认移除"
+                  onConfirm={async () => {
+                    const ok = await revokeRelayDevice(revokeDeviceTarget.deviceId);
+                    if (ok) toast(`已移除设备「${revokeDeviceTarget.deviceName}」`, "success");
+                  }}
+                  onClose={() => setRevokeDeviceTarget(null)}
+                />
+              )}
+            </div>
           </Section>
 
           <Section title="版本与更新">
