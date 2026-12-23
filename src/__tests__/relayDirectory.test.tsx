@@ -285,9 +285,9 @@ describe("同中继成员发现与「在此中继中隐藏我」隐私控制", (
     });
 
     // 离线时默认打开粘贴公钥
-    expect(screen.getByRole("button", { name: "粘贴公钥" }).getAttribute("aria-pressed")).toBe("true");
+    expect(screen.getByRole("tab", { name: "粘贴公钥" }).getAttribute("aria-selected")).toBe("true");
     // 切到同中继成员，确认提示文案已更新为「私人中继」
-    fireEvent.click(screen.getByRole("button", { name: "按指纹查找" }));
+    fireEvent.click(screen.getByRole("tab", { name: "按指纹查找" }));
     expect(screen.getByText(/连接私人中继/)).toBeTruthy();
 
     // 上线并切换到同中继成员
@@ -304,7 +304,7 @@ describe("同中继成员发现与「在此中继中隐藏我」隐私控制", (
     });
     await waitFor(() => expect(getStore().relayStatus).toBe("online"));
 
-    fireEvent.click(screen.getByRole("button", { name: "同中继成员" }));
+    fireEvent.click(screen.getByRole("tab", { name: "同中继成员" }));
     await waitFor(() => expect(sockets[0].sent.some((f) => f.type === "directory_list")).toBe(true));
     const dirReq = sockets[0].sent.find((f) => f.type === "directory_list")!;
     act(() => {
@@ -943,7 +943,7 @@ describe("同中继成员发现与「在此中继中隐藏我」隐私控制", (
 
     // P2-5: AddContactModal 加载第 2 页时包含 1 条重叠指纹 -> 去重渲染 99 条，但下一页 wire offset 必须是 100 而非 99
     const beforeAddDirCount = sockets[0].sent.filter((f) => f.type === "directory_list").length;
-    fireEvent.click(within(addDialog).getByRole("button", { name: "同中继成员" }));
+    fireEvent.click(within(addDialog).getByRole("tab", { name: "同中继成员" }));
     await waitFor(() =>
       expect(sockets[0].sent.filter((f) => f.type === "directory_list").length).toBeGreaterThan(beforeAddDirCount),
     );

@@ -4,7 +4,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import App from "../App";
 import { copyText, openExternalUrl } from "../lib/platform";
-import { PIGEON_GITHUB_REPO, buildCloudflareDeployUrl } from "../lib/roomInvite";
+import { buildCloudflareDeployUrl } from "../lib/roomInvite";
 import { useStore } from "../lib/store";
 
 vi.mock("../lib/store", () => ({
@@ -109,12 +109,10 @@ describe("新建房间", () => {
     expect(document.activeElement).toBe(tab(RELAY_TAB));
   });
 
-  it("独立单房间保留仓库、两种部署链接及复制内容", async () => {
+  it("独立单房间保留两种部署链接及复制内容（仓库入口已迁移至设置→版本与危险操作）", async () => {
     setup();
     fireEvent.click(tab(ROOM_TAB));
     const roomSecret = secret();
-    fireEvent.click(button("打开 GitHub 仓库"));
-    expect(openExternalUrl).toHaveBeenCalledWith(PIGEON_GITHUB_REPO);
     fireEvent.click(button("一键部署到 Cloudflare Workers"));
     expect(openExternalUrl).toHaveBeenCalledWith(buildCloudflareDeployUrl());
     fireEvent.click(screen.getByText(/Wrangler CLI/));
@@ -145,12 +143,12 @@ describe("新建房间", () => {
     const guests = field(/其他成员的 PGP 指纹/);
     fireEvent.change(guests, { target: { value: "x".repeat(40) } });
     expect(screen.getByRole("alert").textContent).toContain("40 或 64");
-    expect(screen.queryByRole("button", { name: /第 4 步/ })).toBeNull();
+    expect(screen.queryByRole("button", { name: /第 3 步/ })).toBeNull();
     fireEvent.change(guests, { target: { value: "b".repeat(40) + "\n" + "c".repeat(64) } });
     expect(screen.getByText(/ROOM_MODE=dm/).textContent).toContain("ALLOWED_FPRS=" + [
       "a".repeat(40), "b".repeat(40), "c".repeat(64),
     ].join(","));
-    fireEvent.click(button(/第 4 步/));
+    fireEvent.click(button(/第 3 步/));
     expect(field(/房间口令/).value).toBe(regenerated);
     const address = field(/邀请链接或房间地址/);
     expect(address.value).toBe("");
@@ -186,7 +184,7 @@ describe("新建房间", () => {
     const { state, refresh } = setup();
     if (key === "unlocked") {
       fireEvent.click(tab(ROOM_TAB));
-      fireEvent.click(button(/第 4 步/));
+      fireEvent.click(button(/第 3 步/));
     }
     state[key] = false;
     refresh();

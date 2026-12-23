@@ -215,11 +215,10 @@ describe("密鸽交互", () => {
       exportFullBackup: vi.fn(),
     });
     const { container } = render(<SettingsView />);
+    fireEvent.click(screen.getByRole("tab", { name: "锁定与数据保护" }));
     expect(container.textContent).not.toMatch(/胁迫|duress/i);
     expect(container.textContent).toContain("备用抹除口令");
     expect(container.textContent).toContain("连续输错自动抹掉数据");
-    const expectedVersionRe = new RegExp(`v${pkg.version.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`);
-    expect(container.textContent).toMatch(expectedVersionRe);
 
     fireEvent.click(screen.getByRole("button", { name: "设置备用口令" }));
     fireEvent.change(screen.getByLabelText("当前访问口令"), { target: { value: "main-pass-1" } });
@@ -227,6 +226,11 @@ describe("密鸽交互", () => {
     fireEvent.change(screen.getByLabelText("确认备用抹除口令"), { target: { value: "erase-pass-9" } });
     fireEvent.click(screen.getByRole("button", { name: "保存备用抹除口令" }));
     await waitFor(() => expect(setWipePassphrase).toHaveBeenCalledWith("main-pass-1", "erase-pass-9"));
+
+    fireEvent.click(screen.getByRole("tab", { name: "版本与危险操作" }));
+    const expectedVersionRe = new RegExp(`v${pkg.version.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`);
+    expect(container.textContent).toMatch(expectedVersionRe);
+    expect(container.textContent).not.toMatch(/胁迫|duress/i);
   });
 
   it("附件消息渲染进度条、取消与保存按钮，绝不暴露内部前缀", async () => {

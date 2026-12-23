@@ -160,7 +160,7 @@ describe("Real-device UX fixes (ImageLightbox, no-email PGP User ID, bubble UI, 
     fireEvent.wheel(stage, { deltaY: -120 });
     expect(img.style.transform).toMatch(/scale\(1\.18/);
 
-    fireEvent.click(screen.getByRole("button", { name: /点击重置/ }));
+    fireEvent.click(screen.getByRole("button", { name: /重置缩放/ }));
     expect(screen.getByText("100%")).toBeTruthy();
 
     fireEvent.doubleClick(stage);
@@ -555,7 +555,7 @@ describe("Real-device UX fixes (ImageLightbox, no-email PGP User ID, bubble UI, 
     expect(screen.getByText("250%")).toBeTruthy();
 
     // Reset back to 100% then simulate touch double-tap + synthetic browser dblclick -> stays at 250%
-    fireEvent.click(screen.getByRole("button", { name: /点击重置/ }));
+    fireEvent.click(screen.getByRole("button", { name: /重置缩放/ }));
     expect(screen.getByText("100%")).toBeTruthy();
     fireEvent.pointerDown(img, { pointerId: 1, button: 0, clientX: 50, clientY: 50, pointerType: "touch" });
     fireEvent.pointerUp(img, { pointerId: 1, clientX: 50, clientY: 50, pointerType: "touch" });

@@ -56,6 +56,7 @@ async function create() {
   });
   expect(store.unlocked).toBe(true);
   expect(request).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByRole("tab", { name: "版本与危险操作" }));
 }
 function click(label: string) {
   fireEvent.click(screen.getByRole("button", { name: label }));
@@ -65,6 +66,7 @@ const badge = () => screen.queryByLabelText("有新版本");
 beforeEach(() => {
   mock = createMockTauriDb();
   localStorage.clear();
+  sessionStorage.clear();
   request.mockReset();
   vi.stubGlobal("fetch", request);
 });
@@ -163,6 +165,7 @@ it("never fetches on cold locked startup with saved opt-in, checks once after un
   request.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
   await act(async () => store.unlock(pass));
   expect(request).toHaveBeenCalledTimes(1);
+  fireEvent.click(screen.getByRole("tab", { name: "版本与危险操作" }));
   expect(screen.getByText("正在检查…")).toBeTruthy();
   const signal = request.mock.calls[0][1].signal as AbortSignal;
   expect(signal.aborted).toBe(false);

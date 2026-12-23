@@ -787,12 +787,14 @@ describe("Multi-device Sync Phase A (RelayClient + StoreProvider + UI)", () => {
     );
     expect(await screen.findByText("来自其他设备 · 本机未缓存原件")).toBeTruthy();
 
-    // 4. SettingsView: 图片同步开关 & 多端轮换确认弹窗
+    // 4. SettingsView: 切换到「设备与多端同步」验证图片同步开关，切换到「高级密码学与传输」验证多端轮换确认弹窗
+    fireEvent.click(screen.getByRole("tab", { name: "设备与多端同步" }));
     const toggle = screen.getByLabelText(/多端同步 ≤ 2 MB 图片/) as HTMLInputElement;
     expect(toggle.checked).toBe(true);
     fireEvent.click(toggle);
     await waitFor(() => expect(getStore().settings.syncSmallImages).toBe(false));
 
+    fireEvent.click(screen.getByRole("tab", { name: "高级密码学与传输" }));
     const rotateBtn = screen.getByRole("button", { name: /立即滚动封装钥/ });
     fireEvent.click(rotateBtn);
     expect(await screen.findByText("确认在多设备环境下滚动封装钥？")).toBeTruthy();
@@ -883,6 +885,7 @@ describe("Multi-device Sync Phase A (RelayClient + StoreProvider + UI)", () => {
     const { ws, bundle: myBundle } = await connectAndAuthRelay(getStore, 2);
 
     // [P2-03] 多端轮换弹窗文案准确提示其他设备不会自动获得新私钥
+    fireEvent.click(screen.getByRole("tab", { name: "高级密码学与传输" }));
     fireEvent.click(screen.getByRole("button", { name: /立即滚动封装钥/ }));
     expect(await screen.findByText(/其他设备不会自动获得新的封装私钥/)).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "取消" }));

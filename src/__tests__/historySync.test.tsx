@@ -1438,6 +1438,7 @@ describe("Multi-device History Sync Phase B (Domain Isolation + E2E + UI)", () =
       });
     });
 
+    fireEvent.click(screen.getByRole("tab", { name: "设备与多端同步" }));
     await waitFor(() => expect(screen.getByText("随身手机")).toBeTruthy());
     expect(screen.getByText("家中台式")).toBeTruthy();
     // 仅另一台在线设备显示「同步历史记录」按钮
