@@ -1,6 +1,6 @@
 [package]
 name = "pigeon"
-version = "26.12.24"
+version = "26.12.25"
 description = "密鸽 — OpenPGP 椭圆曲线端到端密钥管理与可靠传输工具"
 authors = ["you"]
 edition = "2021"
