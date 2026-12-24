@@ -21,7 +21,6 @@ use zeroize::Zeroizing;
 
 use crate::{db, mem_hardening, profiles};
 
-#[cfg(not(test))]
 pub const DEFAULT_KEYRING_SERVICE: &str = "app.pigeon.desktop.vault_seal";
 pub const SEAL_KEY_LEN: usize = 32;
 pub type SealKeyWithKind = (Zeroizing<[u8; SEAL_KEY_LEN]>, KeystoreBackendKind);
@@ -144,7 +143,6 @@ impl VaultKeystoreManager {
         Self { backend }
     }
 
-    #[cfg(not(test))]
     pub fn os_default() -> Self {
         Self::new(Arc::new(OsKeystoreBackend::default()))
     }
@@ -617,7 +615,6 @@ impl SealKeyBackend for FileFallbackOnlyBackend {
 }
 
 /// Production platform backend dispatcher.
-#[cfg(not(test))]
 pub struct OsKeystoreBackend {
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     inner: apple::AppleKeychainBackend,
@@ -629,7 +626,6 @@ pub struct OsKeystoreBackend {
     inner: linux::SecretServiceBackend,
 }
 
-#[cfg(not(test))]
 impl Default for OsKeystoreBackend {
     fn default() -> Self {
         Self {
@@ -645,7 +641,6 @@ impl Default for OsKeystoreBackend {
     }
 }
 
-#[cfg(not(test))]
 impl SealKeyBackend for OsKeystoreBackend {
     fn get(
         &self,
@@ -2387,6 +2382,23 @@ mod tests {
         assert_eq!(ANDROID_BLOB_LEN, 61);
         assert_eq!(slot_account_name("default").unwrap(), "profile:default");
         assert!(slot_account_name("../escape").is_err());
+    }
+
+    #[test]
+    fn os_keystore_backend_constructs_and_reports_platform_kind() {
+        let mgr = VaultKeystoreManager::os_default();
+        let kind = mgr.backend.default_backend_kind();
+        #[cfg(target_os = "macos")]
+        assert_eq!(kind, KeystoreBackendKind::MacosKeychain);
+        #[cfg(target_os = "ios")]
+        assert_eq!(kind, KeystoreBackendKind::IosKeychain);
+        #[cfg(target_os = "windows")]
+        assert_eq!(kind, KeystoreBackendKind::WindowsDpapi);
+        #[cfg(target_os = "android")]
+        assert_eq!(kind, KeystoreBackendKind::AndroidKeystoreTee);
+        #[cfg(target_os = "linux")]
+        assert_eq!(kind, KeystoreBackendKind::LinuxSecretService);
+        let _ = kind;
     }
 
     #[cfg(target_os = "macos")]
