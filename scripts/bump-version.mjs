@@ -150,6 +150,13 @@ stageEdit("src-tauri/tauri.conf.json", (raw) => {
   conf.bundle.android = { ...(conf.bundle.android ?? {}), versionCode: nextVersionCode };
   conf.bundle.iOS = { ...(conf.bundle.iOS ?? {}), bundleVersion: String(nextVersionCode) };
   conf.bundle.macOS = { ...(conf.bundle.macOS ?? {}), bundleVersion: String(nextVersionCode) };
+  conf.bundle.windows = {
+    ...(conf.bundle.windows ?? {}),
+    wix: {
+      ...(conf.bundle.windows?.wix ?? {}),
+      version: `${base.canonical}.${fixNum}`,
+    },
+  };
   return JSON.stringify(conf, null, 2) + "\n";
 });
 
