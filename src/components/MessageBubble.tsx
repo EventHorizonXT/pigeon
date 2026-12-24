@@ -25,9 +25,9 @@ function CiphertextPanel({ blocks, quickCopy }: { blocks: string[]; quickCopy: b
       <div className="flex flex-wrap items-center justify-end gap-2">
         {quickCopy && <CopyButton text={() => blocks.join("\n\n")} label="复制密文" className="quick-copy" />}
         <button type="button" className="cipher-toggle" aria-expanded={open} onClick={() => setOpen(!open)}>
-          <Icon name="key" size={14} />
+          <Icon name="key" size={11} />
           密文块（{blocks.length}）
-          <Icon name="chevronDown" size={13} className={open ? "rotate-180" : ""} />
+          <Icon name="chevronDown" size={11} className={open ? "rotate-180" : ""} />
         </button>
       </div>
       {open && (
@@ -274,9 +274,10 @@ function AttachmentCard({
 }
 
 const delivery: Record<Message["status"], { label: string; title: string; icon: string; tone?: string }> = {
-  sending: { label: "发送中…", title: "正在等待房间节点确认", icon: "refresh" },
-  sent: { label: "已发送", title: "密文已由节点确认并投递", icon: "check" },
-  queued: { label: "排队中", title: "节点已确认暂存密文，等待对方上线", icon: "inbox" },
+  sending: { label: "发送中", title: "正在等待房间节点确认", icon: "refresh" },
+  queued: { label: "排队中", title: "节点已确认暂存密文，等待对方上线", icon: "check" },
+  sent: { label: "已发送", title: "已送达对方设备", icon: "checkDouble" },
+  read: { label: "对方已读", title: "对方已读", icon: "checkDouble", tone: "receipt-read" },
   partial: { label: "部分送达", title: "部分成员队列已满，可选择重试", icon: "alert", tone: "text-clay" },
   failed: { label: "发送失败", title: "节点未确认或网络错误，可重试或复制密文块", icon: "alert", tone: "text-danger" },
   local: { label: "已加密，未发送", title: "请复制密文发给对方", icon: "lock" },
@@ -337,7 +338,7 @@ export default function MessageBubble({
   groupPosition?: MessageGroupPosition;
   isDirectChat?: boolean;
 }) {
-  const { retryMessage, toast, fileTransfers, cancelFileTransfer, saveAttachmentFile, loadAttachmentPreviewUrl, identity } = useStore();
+  const { retryMessage, toast, fileTransfers, cancelFileTransfer, saveAttachmentFile, loadAttachmentPreviewUrl, identity, settings } = useStore();
   const [retrying, setRetrying] = useState(false);
   const [copiedBody, setCopiedBody] = useState(false);
   const [menuPos, setMenuPos] = useState<{ x: number; y: number } | null>(null);
@@ -353,6 +354,9 @@ export default function MessageBubble({
   const displaySender = (sender?.trim() || (outgoing ? identity?.name?.trim() || "我" : "对方"));
   const att = parseAttachmentMessage(message.body);
   const transfer = att ? (att.storageId ? fileTransfers?.[att.storageId] : fileTransfers?.[att.fileId]) : undefined;
+  const readReceiptsEnabled = settings?.readReceipts !== false;
+  const effectiveStatusKey: Message["status"] =
+    message.status === "read" && !readReceiptsEnabled ? "sent" : message.status;
   const status = att && message.status === "local"
     ? transfer?.status === "sending"
       ? { label: "正在生成密文文件…", title: "正在流式加密并导出离线 .pigeon-file 文件", icon: "refresh" }
@@ -373,7 +377,7 @@ export default function MessageBubble({
               title: "已生成离线 .pigeon-file 密文文件并导出（浏览器回退模式下已触发下载，请确认保存完成后发给对方）",
               icon: "lock",
             }
-    : (delivery[message.status] ?? delivery.local);
+    : (delivery[effectiveStatusKey] ?? delivery.local);
   const canRetry =
     outgoing &&
     (message.status === "failed" || message.status === "partial") &&
@@ -391,7 +395,7 @@ export default function MessageBubble({
       {outgoing ? (
         <span className={status.tone} title={status.title} aria-label={status.label}>
           <Icon name={status.icon} size={13} />
-          {message.status !== "sent" && <span>{status.label}</span>}
+          {effectiveStatusKey !== "sent" && effectiveStatusKey !== "read" && <span>{status.label}</span>}
         </span>
       ) : message.signatureOk ? (
         <VerifiedShieldBadge />

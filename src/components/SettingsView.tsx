@@ -1,7 +1,7 @@
 // 设置页：Apple HIG 5 分组架构（身份与备份 / 锁定与数据保护 / 设备与多端同步 / 高级密码学与传输 / 版本与危险操作）
 import React, { useEffect, useId, useRef, useState } from "react";
 import { useStore } from "../lib/store";
-import { fingerprintGroups, type KeystoreBackendKind } from "../lib/types";
+import { fingerprintGroups, type KeystoreBackendKind, type PushWebhookKind } from "../lib/types";
 import {
   Avatar,
   BackButton,
@@ -129,6 +129,8 @@ export default function SettingsView({ initialTab }: { initialTab?: SettingsTab 
     deviceId, deviceName, relayStatus, relayDeviceSyncEnabled, relayDeviceCount, relayDevices,
     relayStaleBundleInfo,
     refreshRelayDevices, renameRelayDevice, revokeRelayDevice, requestHistorySync,
+    pushWebhookUrl = "", pushWebhookKind = "bark", pushWakeupSupported = false, pushWakeupEnabledOnServer = false,
+    savePushWebhook,
     profiles = [], activeProfileId = "default", securityPosture = null,
     refreshSecurityPosture,
     switchProfile, createProfile, renameProfileLabel, deleteProfile,
@@ -184,6 +186,18 @@ export default function SettingsView({ initialTab }: { initialTab?: SettingsTab 
   const [savingProfileLabel, setSavingProfileLabel] = useState(false);
   const [creatingProfile, setCreatingProfile] = useState(false);
   const [deleteProfileTarget, setDeleteProfileTarget] = useState<{ id: string; label: string; isActive: boolean } | null>(null);
+  const [pushUrlDraft, setPushUrlDraft] = useState(pushWebhookUrl);
+  const [pushKindDraft, setPushKindDraft] = useState<PushWebhookKind>(pushWebhookKind);
+  const [savingPushWebhook, setSavingPushWebhook] = useState(false);
+  const [pushWebhookError, setPushWebhookError] = useState("");
+
+  useEffect(() => {
+    setPushUrlDraft(pushWebhookUrl);
+  }, [pushWebhookUrl]);
+
+  useEffect(() => {
+    setPushKindDraft(pushWebhookKind);
+  }, [pushWebhookKind]);
 
   useEffect(() => {
     const onTabEvent = (event: Event) => {
@@ -1099,6 +1113,165 @@ export default function SettingsView({ initialTab }: { initialTab?: SettingsTab 
                       </form>
                     )}
                     {failLimitError && <p role="alert" className="error mt-2">{failLimitError}</p>}
+                  </div>
+                </div>
+              </Section>
+
+              <Section title="通知与离线唤醒">
+                <div className="space-y-3">
+                  <div className="protection-card space-y-3">
+                    <Switch
+                      label="零明文系统通知"
+                      description="收到新消息且处于后台或非当前会话时，仅提示「密鸽 · 收到一条新的加密消息」，绝不包含发送者、正文或文件名。"
+                      checked={settings.desktopNotifications !== false}
+                      onChange={async (next) => {
+                        try {
+                          await setSetting("desktopNotifications", next);
+                          toast(next ? "已开启零明文系统通知" : "已关闭系统通知", "success");
+                        } catch {
+                          toast("未能保存通知设置，请重试", "error");
+                        }
+                      }}
+                    />
+                    <div className="border-t border-line pt-3">
+                      <Switch
+                        label="端到端加密已读回执"
+                        description="遵循双向互惠规则：关闭后不再向对方发送已读回执，同时也不会以高亮双勾区分对方是否已读。"
+                        checked={settings.readReceipts !== false}
+                        onChange={async (next) => {
+                          try {
+                            await setSetting("readReceipts", next);
+                            toast(next ? "已开启加密已读回执" : "已关闭加密已读回执", "success");
+                          } catch {
+                            toast("未能保存已读回执设置，请重试", "error");
+                          }
+                        }}
+                      />
+                    </div>
+                  </div>
+
+                  <div className="protection-card space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <div className="text-[0.875rem] font-semibold text-ink">离线唤醒推送（Bark / ntfy / Webhook）</div>
+                        <p className="mt-1 text-[0.75rem] leading-5 text-muted">
+                          仅在真实私聊/群聊消息离线入队时向你的 HTTPS 端点发送固定无明文唤醒提示（15 秒冷却去抖）。地址仅加密保存于当前身份档案。
+                        </p>
+                      </div>
+                      <span
+                        className={
+                          relayStatus === "online" && pushWakeupSupported && pushWakeupEnabledOnServer
+                            ? "rounded-full bg-sage px-2 py-0.5 text-[0.75rem] font-medium text-safe"
+                            : "rounded-full bg-linen px-2 py-0.5 text-[0.75rem] font-medium text-muted"
+                        }
+                      >
+                        {relayStatus !== "online"
+                          ? pushWebhookUrl ? "已保存（待连接同步）" : "未配置"
+                          : !pushWakeupSupported
+                            ? "中继暂不支持"
+                            : pushWakeupEnabledOnServer
+                              ? "已在当前中继生效"
+                              : "未启用"}
+                      </span>
+                    </div>
+                    <form
+                      className="space-y-2.5"
+                      onSubmit={async (e) => {
+                        e.preventDefault();
+                        if (!savePushWebhook || savingPushWebhook) return;
+                        setPushWebhookError("");
+                        const trimmed = pushUrlDraft.trim();
+                        if (trimmed && !/^https:\/\//i.test(trimmed)) {
+                          setPushWebhookError("推送地址必须以 https:// 开头");
+                          return;
+                        }
+                        setSavingPushWebhook(true);
+                        try {
+                          const res = await savePushWebhook(trimmed || null, pushKindDraft);
+                          if (!res.ok) {
+                            setPushWebhookError(res.error || "保存离线唤醒推送失败");
+                          } else {
+                            toast(
+                              trimmed
+                                ? relayStatus === "online"
+                                  ? "已保存并同步离线唤醒推送"
+                                  : "已加密保存，将在连接私人中继后自动同步"
+                                : "已清除离线唤醒推送配置",
+                              "success",
+                            );
+                          }
+                        } catch (err) {
+                          setPushWebhookError(err instanceof Error ? err.message : String(err));
+                        } finally {
+                          setSavingPushWebhook(false);
+                        }
+                      }}
+                    >
+                      <div className="flex flex-wrap items-end gap-2">
+                        <Field label="推送协议">
+                          <select
+                            aria-label="离线唤醒推送协议"
+                            className={inputCls + " w-36"}
+                            value={pushKindDraft}
+                            disabled={savingPushWebhook}
+                            onChange={(e) => setPushKindDraft(e.target.value as PushWebhookKind)}
+                          >
+                            <option value="bark">Bark</option>
+                            <option value="ntfy">ntfy</option>
+                            <option value="webhook">通用 Webhook</option>
+                          </select>
+                        </Field>
+                        <div className="min-w-0 flex-1">
+                          <Field label="HTTPS 端点地址" hint="严禁内网、回环、链路本地地址或 URL 内嵌凭据（上限 512 字符）。">
+                            <input
+                              type="url"
+                              className={inputCls}
+                              maxLength={512}
+                              disabled={savingPushWebhook}
+                              value={pushUrlDraft}
+                              onChange={(e) => {
+                                setPushUrlDraft(e.target.value);
+                                setPushWebhookError("");
+                              }}
+                              placeholder="https://api.day.app/your-key"
+                            />
+                          </Field>
+                        </div>
+                      </div>
+                      {pushWebhookError && <p role="alert" className="error">{pushWebhookError}</p>}
+                      <div className="flex flex-wrap gap-2">
+                        <button type="submit" className={primaryBtnCls} disabled={savingPushWebhook || !unlocked}>
+                          {savingPushWebhook && <Spinner />}
+                          {savingPushWebhook ? "保存中…" : "保存并同步"}
+                        </button>
+                        {(pushWebhookUrl || pushUrlDraft) && (
+                          <button
+                            type="button"
+                            className={secondaryBtnCls}
+                            disabled={savingPushWebhook || !unlocked}
+                            onClick={async () => {
+                              if (!savePushWebhook) return;
+                              setSavingPushWebhook(true);
+                              setPushWebhookError("");
+                              try {
+                                const res = await savePushWebhook(null, pushKindDraft);
+                                if (!res.ok) setPushWebhookError(res.error || "清除失败");
+                                else {
+                                  setPushUrlDraft("");
+                                  toast("已清除离线唤醒推送配置", "success");
+                                }
+                              } catch (err) {
+                                setPushWebhookError(err instanceof Error ? err.message : String(err));
+                              } finally {
+                                setSavingPushWebhook(false);
+                              }
+                            }}
+                          >
+                            清除配置
+                          </button>
+                        )}
+                      </div>
+                    </form>
                   </div>
                 </div>
               </Section>

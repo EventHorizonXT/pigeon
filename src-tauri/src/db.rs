@@ -971,6 +971,7 @@ fn classify_contact_key_for_migration(raw: Option<&str>, norm_fpr: &str) -> Clas
 
 fn message_status_rank(status: &str) -> u8 {
     match status {
+        "read" => 7,
         "sent" => 6,
         "queued" => 5,
         "sending" => 4,
@@ -4916,5 +4917,12 @@ mod tests {
         let grp_rows = messages_list_by_group(&conn, "g_ord").unwrap();
         let grp_ids: Vec<i64> = grp_rows.iter().map(|m| m.id).collect();
         assert_eq!(grp_ids, vec![g_early_1.id, g_early_2.id, g_late.id]);
+    }
+
+    #[test]
+    fn read_status_outranks_sent_queued_and_failed() {
+        assert!(message_status_rank("read") > message_status_rank("sent"));
+        assert!(message_status_rank("sent") > message_status_rank("queued"));
+        assert!(message_status_rank("queued") > message_status_rank("failed"));
     }
 }

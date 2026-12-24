@@ -253,6 +253,14 @@ export default function ChatView({
   const relayActive = relayStatus === "online" && (group ? !endpoint && !archived : !!contact?.fingerprint);
   const onNetwork = roomOnline || relayActive;
   const peerOnline = contact?.fingerprint && (roomOnline ? runtime.onlineFprs : onlineFprs).includes(contact.fingerprint);
+  const groupOnlineCount = useMemo(() => {
+    if (!group) return 0;
+    const myFpr = identity?.fingerprint ?? "";
+    const live = roomOnline ? runtime.onlineFprs : onlineFprs;
+    return new Set(
+      group.members.filter((fpr) => fpr !== myFpr && live.includes(fpr)),
+    ).size;
+  }, [group, identity?.fingerprint, onlineFprs, roomOnline, runtime?.onlineFprs]);
   const security = useMemo(() => contact && contactSecurity(contact.id), [contact, contacts, contactSecurity, identity]);
   const groupPq = useMemo(() => {
     if (!group) return false;
@@ -288,6 +296,22 @@ export default function ChatView({
     reportFollowLatest(true);
     setBelowViewportNewCount(0);
   }, [reportFollowLatest]);
+
+  // 软键盘弹出 / VisualViewport 缩放时保持跟底滚动
+  useEffect(() => {
+    const onViewportResize = () => {
+      if (!followLatest.current) return;
+      if (typeof requestAnimationFrame === "function") {
+        requestAnimationFrame(() => {
+          if (followLatest.current) scrollToLatest();
+        });
+      } else {
+        scrollToLatest();
+      }
+    };
+    window.addEventListener("pigeon:viewport-resize", onViewportResize);
+    return () => window.removeEventListener("pigeon:viewport-resize", onViewportResize);
+  }, [scrollToLatest]);
 
   const evaluateFirstUnreadVisibility = useCallback(() => {
     const scrollEl = scrollRef.current;
@@ -714,8 +738,25 @@ export default function ChatView({
                 {group && <span className="shrink-0 text-xs text-muted tabular-nums">{group.members.length} 位成员</span>}
               </span>
               <span className="chat-channel">
-                <span className="dot" data-status={onNetwork ? "online" : runtime?.status ?? "disconnected"} />
-                <span className={roomOnline && transport === "http" ? "text-sync" : ""}>{channel}</span>
+                {contact && onNetwork ? (
+                  <>
+                    <span className="dot" data-status={peerOnline ? "online" : "offline"} />
+                    <span className={peerOnline ? "text-safe" : "text-muted"}>
+                      {peerOnline ? "在线" : "离线"}
+                    </span>
+                    <span className="mx-1 text-faint">·</span>
+                    <Icon name="lock" size={11} className="channel-lock-icon" />
+                    <span className={roomOnline && transport === "http" ? "text-sync" : ""}>{channel}</span>
+                  </>
+                ) : (
+                  <>
+                    <Icon name="lock" size={11} className="channel-lock-icon" />
+                    <span className={roomOnline && transport === "http" ? "text-sync" : ""}>{channel}</span>
+                    {group && onNetwork && groupOnlineCount > 0 && (
+                      <span className="whitespace-nowrap text-safe tabular-nums"> · {groupOnlineCount} 人在线</span>
+                    )}
+                  </>
+                )}
                 {contact && !contact.publicKey ? " · 缺少公钥" : pq
                   ? <span className="whitespace-nowrap text-safe"> · 抗量子加密</span>
                   : " · 端到端加密"}
@@ -871,6 +912,16 @@ export default function ChatView({
             value={input}
             disabled={!canEncrypt}
             onChange={(e) => setInput(e.target.value)}
+            onFocus={() => {
+              if (!followLatest.current) return;
+              if (typeof requestAnimationFrame === "function") {
+                requestAnimationFrame(() => {
+                  if (followLatest.current) scrollToLatest();
+                });
+              } else {
+                scrollToLatest();
+              }
+            }}
             onPaste={onPasteArea}
             onKeyDown={(e) => {
               if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing && e.keyCode !== 229

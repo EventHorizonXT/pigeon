@@ -1704,6 +1704,53 @@ mod android {
             }
         }
     }
+
+    pub fn install_apk(apk_path: &Path) -> Result<(), String> {
+        const INSTALL_LAUNCHED: i32 = 1;
+        const INSTALL_NEEDS_PERMISSION: i32 = 2;
+        let path_str = apk_path
+            .to_str()
+            .ok_or_else(|| "APK 路径包含非 UTF-8 字符".to_string())?;
+        with_bridge(|env, bridge, app_ctx| {
+            let j_path = env.new_string(path_str).map_err(|e| {
+                clear_exception(env);
+                KeystoreError::Fatal(format!("构造 APK 路径失败: {e}"))
+            })?;
+            let status = env
+                .call_static_method(
+                    bridge,
+                    "installApk",
+                    "(Landroid/content/Context;Ljava/lang/String;)I",
+                    &[JValue::Object(app_ctx), JValue::Object(&j_path)],
+                )
+                .map_err(|e| {
+                    clear_exception(env);
+                    KeystoreError::Fatal(format!("调用系统 APK 安装器失败: {e}"))
+                })?
+                .i()
+                .map_err(|e| {
+                    clear_exception(env);
+                    KeystoreError::Fatal(format!("解析 APK 安装器返回值失败: {e}"))
+                })?;
+            match status {
+                INSTALL_LAUNCHED => Ok(()),
+                INSTALL_NEEDS_PERMISSION => Err(KeystoreError::Fatal(
+                    "已打开系统「安装未知应用」权限页，请允许「密鸽」安装应用后返回再次点击「立即安装」"
+                        .into(),
+                )),
+                _ => Err(KeystoreError::Fatal("未能调起系统 APK 安装器".into())),
+            }
+        })
+        .map_err(|e| match e {
+            KeystoreError::Fatal(m) | KeystoreError::Unavailable(m) => m,
+            KeystoreError::NotFound => "Android 桥接不可用".into(),
+        })
+    }
+}
+
+#[cfg(target_os = "android")]
+pub fn android_install_apk(apk_path: &Path) -> Result<(), String> {
+    android::install_apk(apk_path)
 }
 
 #[cfg(target_os = "linux")]

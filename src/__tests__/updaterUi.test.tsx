@@ -101,7 +101,10 @@ it("checks on demand, shows safe notes, downloads via the system opener and dism
   expect(screen.getByText(/2.0 KB/)).toBeTruthy();
   click("复制 SHA-256");
   expect(copyText).toHaveBeenCalledWith(hash);
-  click("下载安装包");
+  click("下载并校验安装包");
+  expect(await screen.findByText("SHA-256 本地校验通过（未被篡改）")).toBeTruthy();
+  expect(screen.getByRole("button", { name: "立即安装" })).toBeTruthy();
+  click("浏览器下载");
   expect(openExternalUrl).toHaveBeenCalledWith(base + "download/" + tag + "/Pigeon_" + tag + "_android_arm64.apk");
   click("打开发布页");
   expect(openExternalUrl).toHaveBeenCalledWith(base + "tag/" + tag);

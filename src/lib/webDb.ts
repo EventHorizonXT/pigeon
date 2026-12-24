@@ -489,6 +489,8 @@ function webClassifiedKeyEqual(a: WebClassifiedKey, b: WebClassifiedKey): boolea
 
 function messageStatusRank(status: string | undefined): number {
   switch (status) {
+    case "read":
+      return 7;
     case "sent":
       return 6;
     case "queued":

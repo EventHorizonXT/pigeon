@@ -2788,6 +2788,20 @@ export function createMockTauriDb(): {
           zeroizeBytes(target.localDek);
         }
       }
+      case "core_send_local_notification":
+        return true;
+      case "core_update_download_asset":
+        return {
+          path: `/tmp/updates/Pigeon_mock.dmg`,
+          sha256: typeof args.expectedSha256 === "string" && args.expectedSha256 ? args.expectedSha256 : "a".repeat(64),
+          size: Number(args.expectedSize ?? 0),
+          route: args.preferMirrors && args.expectedSha256 ? "gh-proxy.com" : "github",
+          verified: Boolean(args.expectedSha256),
+        };
+      case "core_update_cancel_download":
+        return true;
+      case "core_update_install_file":
+        return null;
       default:
         throw new Error(`Unexpected invoke: ${cmd}`);
     }

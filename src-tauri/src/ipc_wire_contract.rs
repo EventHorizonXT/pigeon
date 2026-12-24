@@ -189,7 +189,14 @@ fn ipc_wire_contract() {
         },
     });
     let mut types = json!({"String":"AQ==","u64":1u64,"usize":1usize,"bool":true,"()":(),
-        "PlatformInfo":PlatformInfo { os:"android", arch:"aarch64" }});
+        "PlatformInfo":PlatformInfo { os:"android", arch:"aarch64" },
+        "UpdateDownloadResult":updater::UpdateDownloadResult {
+            path:"/tmp/updates/Pigeon_v26.12.27_test.dmg".into(),
+            sha256:"a".repeat(64),
+            size:1024,
+            route:"gh-proxy.com".into(),
+            verified:true,
+        }});
     for group in [pgp_types, pq_types, db_types, profile_types] {
         types.as_object_mut().unwrap().extend(group.as_object().unwrap().clone());
     }

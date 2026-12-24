@@ -16,6 +16,7 @@ vi.mock("cloudflare:workers", () => ({
 }));
 
 import { parseRelayConfig } from "../src/config";
+import { validatePushWebhookUrl } from "../src/push";
 import {
   authPayload,
   bytesToBase64,
@@ -426,6 +427,7 @@ describe("Cloudflare Workers Relay (PigeonRelayDO)", () => {
       requires_secret: true,
       directory_enabled: true,
       device_sync_enabled: true,
+      push_wakeup_enabled: true,
       limits: {
         max_blocks: 512,
         max_block_bytes: 16384,
@@ -1187,7 +1189,7 @@ describe("Cloudflare Workers Relay (PigeonRelayDO)", () => {
     migrateRelaySchema(sql); // 二次执行须完全幂等
 
     const maxVer = Number(sql.exec<{ v: number }>("SELECT MAX(id) AS v FROM _relay_schema_migrations").one().v);
-    expect(maxVer).toBe(5);
+    expect(maxVer).toBe(6);
     const accRow = sql
       .exec<{ fingerprint: string; discoverable: number }>("SELECT fingerprint, discoverable FROM accounts WHERE fingerprint = ?", alice.fpr)
       .one();
@@ -2718,6 +2720,200 @@ describe("Cloudflare Workers Relay (PigeonRelayDO)", () => {
       expect(String(rateErr?.msg_id)).toMatch(/^RL_SEND_\d+$/);
     } finally {
       nowSpy.mockRestore();
+    }
+  });
+
+  it("supports v6 push_url/push_kind/last_push_at migration, strict SSRF rejection, 15s cooldown, zero-plaintext wakeup, and revoke clearing", async () => {
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response("ok", { status: 200 }));
+    try {
+      // 1. v5 -> v6 idempotent schema migration preserves existing device rows
+      const migSql = createSqliteAdapter();
+      migrateRelaySchema(migSql);
+      const cols = migSql.exec<{ name: string }>("PRAGMA table_info(devices)").toArray().map((c) => c.name);
+      expect(cols).toContain("push_url");
+      expect(cols).toContain("push_kind");
+      expect(cols).toContain("last_push_at");
+      // Second migration run is idempotent
+      migrateRelaySchema(migSql);
+
+      const h = createHarness({ RELAY_SECRET: "push-sec" });
+      const healthRes = await h.relay.fetch(new Request("https://relay.example/health"));
+      const healthJson = await healthRes.json() as Record<string, unknown>;
+      expect(healthJson.push_wakeup_enabled).toBe(true);
+
+      // Unbound legacy session rejects set_push_webhook with device_required
+      const legacyUser = await makeUser("legacy");
+      const sLegacy = await h.openSocket();
+      await h.send(sLegacy.ws, {
+        type: "register",
+        fingerprint: legacyUser.fpr,
+        public_key: legacyUser.pub,
+        sig_b64: await signDetachedB64(legacyUser.priv, authPayload("pigeon-register", legacyUser.fpr, String(sLegacy.hello.nonce))),
+        secret: "push-sec",
+      });
+      const legacyErr = await h.send(sLegacy.ws, {
+        type: "set_push_webhook",
+        req_id: "p_legacy",
+        url: "https://api.day.app/validkey",
+        kind: "bark",
+      });
+      expect(legacyErr[0]).toMatchObject({ type: "error", code: "device_required", op: "set_push_webhook", req_id: "p_legacy" });
+
+      const sAlice = await h.openSocket();
+      const regAlice = await h.send(sAlice.ws, {
+        type: "register",
+        fingerprint: alice.fpr,
+        public_key: alice.pub,
+        sig_b64: await signDetachedB64(alice.priv, authPayload("pigeon-register", alice.fpr, String(sAlice.hello.nonce))),
+        secret: "push-sec",
+        device_id: "cf_push_alice_01",
+      });
+      expect(regAlice[0]).toMatchObject({ type: "register_ok", push_wakeup_enabled: true, push_enabled: false });
+
+      const sBob = await h.openSocket();
+      await h.send(sBob.ws, {
+        type: "register",
+        fingerprint: bob.fpr,
+        public_key: bob.pub,
+        sig_b64: await signDetachedB64(bob.priv, authPayload("pigeon-register", bob.fpr, String(sBob.hello.nonce))),
+        secret: "push-sec",
+        device_id: "cf_push_bob_01",
+      });
+
+      // Strict SSRF rejection matrix
+      const badUrls = [
+        "http://api.day.app/insecure",
+        "https://user:pass@api.day.app/key",
+        "https://localhost/hook",
+        "https://sub.localhost/hook",
+        "https://device.local/hook",
+        "https://meta.internal/hook",
+        "https://127.0.0.1/hook",
+        "https://10.0.0.5/hook",
+        "https://100.64.0.1/hook",
+        "https://169.254.169.254/latest/meta-data",
+        "https://172.16.0.1/hook",
+        "https://192.168.1.10/hook",
+        "https://224.0.0.1/hook",
+        "https://2130706433/hook",
+        "https://[::1]/hook",
+        "https://[fc00::1]/hook",
+        "https://[fe80::1]/hook",
+        "https://[::ffff:127.0.0.1]/hook",
+        "https://[::ffff:7f00:1]/hook",
+        "https://[64:ff9b::127.0.0.1]/hook",
+        "https://[64:ff9b:1::10.0.0.1]/hook",
+        "https://[2002:7f00:1::]/hook",
+        "https://[2001:0::1]/hook",
+        "https://[2001:db8::1]/hook",
+        "https://[fec0::1]/hook",
+        "https://[100::1]/hook",
+        "https://198.18.0.1/hook",
+        "https://192.0.2.1/hook",
+        "https://localhost./hook",
+        `https://api.day.app/${"a".repeat(512)}`,
+      ];
+      for (const url of badUrls) {
+        expect(validatePushWebhookUrl(url).ok, url).toBe(false);
+      }
+      for (const url of [
+        "http://api.day.app/insecure",
+        "https://127.0.0.1/hook",
+        "https://169.254.169.254/latest/meta-data",
+        "https://[64:ff9b::127.0.0.1]/hook",
+        "https://[2002:7f00:1::]/hook",
+        `https://api.day.app/${"a".repeat(512)}`,
+      ]) {
+        const res = await h.send(sBob.ws, {
+          type: "set_push_webhook",
+          req_id: "bad_url",
+          url,
+          kind: "bark",
+        });
+        expect(res[0], url).toMatchObject({ type: "error", code: "bad_push_url", op: "set_push_webhook", req_id: "bad_url" });
+      }
+
+      // Valid Bark webhook registration
+      const setOk = await h.send(sBob.ws, {
+        type: "set_push_webhook",
+        req_id: "ok_bark",
+        url: "https://api.day.app/test-key",
+        kind: "bark",
+      });
+      expect(setOk[0]).toMatchObject({ type: "push_webhook_ok", req_id: "ok_bark", enabled: true, kind: "bark" });
+
+      // Online delivery must NOT trigger wakeup push
+      await h.send(sAlice.ws, { type: "send", to: bob.fpr, msg_id: "PUSH_ONLINE", blocks: ["secret-cipher-online"] });
+      expect(fetchSpy).not.toHaveBeenCalled();
+
+      // Sync frame to offline sibling device must NOT trigger wakeup push
+      const sBob2 = await h.openSocket();
+      await h.send(sBob2.ws, {
+        type: "auth",
+        fingerprint: bob.fpr,
+        sig_b64: await signDetachedB64(bob.priv, authPayload("pigeon-auth", bob.fpr, String(sBob2.hello.nonce))),
+        device_id: "cf_push_bob_02",
+      });
+      await h.send(sBob.ws, {
+        type: "set_push_webhook",
+        req_id: "ok_ntfy",
+        url: "https://ntfy.example/topic",
+        kind: "ntfy",
+      });
+      sBob.ws.close();
+      h.sockets.delete(sBob.ws);
+
+      await h.send(sBob2.ws, {
+        type: "sync_send",
+        msg_id: "PUSH_SYNC_NO",
+        blocks: ["sync-secret"],
+        target_device_id: "cf_push_bob_01",
+      });
+      expect(fetchSpy).not.toHaveBeenCalled();
+
+      // Offline real "msg" triggers strictly zero-plaintext wakeup + 15s atomic cooldown
+      let clockMs = 1_900_000_000_000;
+      const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => clockMs);
+      try {
+        await h.send(sAlice.ws, { type: "send", to: bob.fpr, msg_id: "PUSH_OFF_1", blocks: ["TOP_SECRET_CIPHER_1"] });
+        await h.send(sAlice.ws, { type: "send", to: bob.fpr, msg_id: "PUSH_OFF_2", blocks: ["TOP_SECRET_CIPHER_2"] });
+        await new Promise((r) => setTimeout(r, 10));
+        expect(fetchSpy).toHaveBeenCalledTimes(1);
+        const [calledUrl, init] = fetchSpy.mock.calls[0];
+        expect(calledUrl).toBe("https://ntfy.example/topic");
+        expect(init?.redirect).toBe("error");
+        const bodyStr = String(init?.body ?? "");
+        expect(bodyStr).toBe("你有一条新的加密消息");
+        expect(bodyStr).not.toContain(alice.fpr);
+        expect(bodyStr).not.toContain("PUSH_OFF_1");
+        expect(bodyStr).not.toContain("TOP_SECRET_CIPHER_1");
+
+        // After 15s cooldown passes, duplicate retry of already-queued msg_id must NOT fire wakeup
+        clockMs += 15_001;
+        await h.send(sAlice.ws, { type: "send", to: bob.fpr, msg_id: "PUSH_OFF_1", blocks: ["TOP_SECRET_CIPHER_1"] });
+        await new Promise((r) => setTimeout(r, 10));
+        expect(fetchSpy).toHaveBeenCalledTimes(1);
+
+        // Fresh offline msg after 15s cooldown fires again
+        await h.send(sAlice.ws, { type: "send", to: bob.fpr, msg_id: "PUSH_OFF_3", blocks: ["TOP_SECRET_CIPHER_3"] });
+        await new Promise((r) => setTimeout(r, 10));
+        expect(fetchSpy).toHaveBeenCalledTimes(2);
+      } finally {
+        nowSpy.mockRestore();
+      }
+
+      // device_revoke removes device & push config completely
+      sBob2.ws.drain();
+      const revRes = await h.send(sBob2.ws, {
+        type: "device_revoke",
+        req_id: "rev_bob1",
+        device_id: "cf_push_bob_01",
+      });
+      const devOk = revRes.find((f) => f.type === "device_ok");
+      expect(devOk).toMatchObject({ type: "device_ok", op: "device_revoke", device_id: "cf_push_bob_01" });
+      expect(h.sql.exec("SELECT push_url FROM devices WHERE device_id = 'cf_push_bob_01'").toArray()).toHaveLength(0);
+    } finally {
+      fetchSpy.mockRestore();
     }
   });
 });

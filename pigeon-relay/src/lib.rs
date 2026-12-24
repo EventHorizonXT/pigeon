@@ -3,6 +3,7 @@
 // 安全模型：服务端不可信。所有消息负载都是端到端加密的 OpenPGP 密文块，
 // 服务端只按指纹路由，无法读取任何消息内容；群组成员列表对服务端可见（元数据）。
 mod auth;
+pub mod push;
 pub mod store;
 
 use base64::Engine;
@@ -187,6 +188,14 @@ pub enum ClientFrame {
         req_id: Option<String>,
         device_id: String,
     },
+    /// 设置或清除当前设备的零明文离线唤醒推送 Webhook（Bark / ntfy / 通用 Webhook）
+    SetPushWebhook {
+        #[serde(default)]
+        req_id: Option<String>,
+        url: Option<String>,
+        #[serde(default)]
+        kind: Option<String>,
+    },
     /// P0-11: 显式确认离线队列消息已本地可靠落库，服务端据此删除队列行
     Ack { ids: Vec<i64> },
 }
@@ -200,6 +209,10 @@ pub enum ServerFrame {
         discoverable: bool,
         directory_enabled: bool,
         device_sync_enabled: bool,
+        push_wakeup_enabled: bool,
+        push_enabled: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        push_kind: Option<String>,
         device_id: String,
         device_count: usize,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -213,12 +226,23 @@ pub enum ServerFrame {
         discoverable: bool,
         directory_enabled: bool,
         device_sync_enabled: bool,
+        push_wakeup_enabled: bool,
+        push_enabled: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        push_kind: Option<String>,
         device_id: String,
         device_count: usize,
         #[serde(skip_serializing_if = "Option::is_none")]
         bundle_gen: Option<u32>,
         #[serde(skip_serializing_if = "Option::is_none")]
         bundle_hash: Option<String>,
+    },
+    PushWebhookOk {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        req_id: Option<String>,
+        enabled: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        kind: Option<String>,
     },
     VisibilityOk {
         discoverable: bool,
@@ -757,12 +781,13 @@ pub fn handle_frame(state: &AppState, ctx: &mut ConnCtx, raw: &str, sink: &Sink)
         | Some("device_list")
         | Some("device_rename")
         | Some("device_revoke")
+        | Some("set_push_webhook")
         | Some("send")
         | Some("sync_send") => env_type,
         _ => None,
     };
     let env_is_dir = env_type == Some("directory_list");
-    let env_req_id = if matches!(env_op, Some("directory_list") | Some("device_list") | Some("device_rename") | Some("device_revoke")) {
+    let env_req_id = if matches!(env_op, Some("directory_list") | Some("device_list") | Some("device_rename") | Some("device_revoke") | Some("set_push_webhook")) {
         raw_obj
             .as_ref()
             .and_then(|o| o.get("req_id"))
@@ -1075,11 +1100,26 @@ pub fn handle_frame(state: &AppState, ctx: &mut ConnCtx, raw: &str, sink: &Sink)
             if outcome.device_created {
                 state.broadcast_devices_changed(&fpr, outcome.device_count, Some(ctx.conn_id));
             }
+            let (push_enabled, push_kind) = if outcome.device_id.is_empty() {
+                (false, None)
+            } else {
+                let db = state.0.db.lock().unwrap();
+                match db.device_get(&fpr, &outcome.device_id).ok().flatten() {
+                    Some(d) if !d.push_url.is_empty() => (
+                        true,
+                        Some(if d.push_kind.is_empty() { "webhook".to_string() } else { d.push_kind }),
+                    ),
+                    _ => (false, None),
+                }
+            };
             let reply = ServerFrame::RegisterOk {
                 token,
                 discoverable: outcome.discoverable,
                 directory_enabled: state.0.config.allow_directory,
                 device_sync_enabled: true,
+                push_wakeup_enabled: true,
+                push_enabled,
+                push_kind,
                 device_id: outcome.device_id,
                 device_count: outcome.device_count,
                 bundle_gen: outcome.bundle_meta.as_ref().map(|m| m.generation),
@@ -1184,12 +1224,27 @@ pub fn handle_frame(state: &AppState, ctx: &mut ConnCtx, raw: &str, sink: &Sink)
             if outcome.device_created {
                 state.broadcast_devices_changed(&fpr, outcome.device_count, Some(ctx.conn_id));
             }
+            let (push_enabled, push_kind) = if outcome.device_id.is_empty() {
+                (false, None)
+            } else {
+                let db = state.0.db.lock().unwrap();
+                match db.device_get(&fpr, &outcome.device_id).ok().flatten() {
+                    Some(d) if !d.push_url.is_empty() => (
+                        true,
+                        Some(if d.push_kind.is_empty() { "webhook".to_string() } else { d.push_kind }),
+                    ),
+                    _ => (false, None),
+                }
+            };
             FrameOutcome::ReplyWithFlush(ServerFrame::AuthOk {
                 token,
                 queued: outcome.queued,
                 discoverable: outcome.discoverable,
                 directory_enabled: state.0.config.allow_directory,
                 device_sync_enabled: true,
+                push_wakeup_enabled: true,
+                push_enabled,
+                push_kind,
                 device_id: outcome.device_id,
                 device_count: outcome.device_count,
                 bundle_gen: outcome.bundle_meta.as_ref().map(|m| m.generation),
@@ -1314,12 +1369,27 @@ pub fn handle_frame(state: &AppState, ctx: &mut ConnCtx, raw: &str, sink: &Sink)
                     if outcome.device_created {
                         state.broadcast_devices_changed(&fpr, outcome.device_count, Some(ctx.conn_id));
                     }
+                    let (push_enabled, push_kind) = if outcome.device_id.is_empty() {
+                        (false, None)
+                    } else {
+                        let db = state.0.db.lock().unwrap();
+                        match db.device_get(&fpr, &outcome.device_id).ok().flatten() {
+                            Some(d) if !d.push_url.is_empty() => (
+                                true,
+                                Some(if d.push_kind.is_empty() { "webhook".to_string() } else { d.push_kind }),
+                            ),
+                            _ => (false, None),
+                        }
+                    };
                     FrameOutcome::ReplyWithFlush(ServerFrame::AuthOk {
                         token,
                         queued: outcome.queued,
                         discoverable: outcome.discoverable,
                         directory_enabled: state.0.config.allow_directory,
                         device_sync_enabled: true,
+                        push_wakeup_enabled: true,
+                        push_enabled,
+                        push_kind,
                         device_id: outcome.device_id,
                         device_count: outcome.device_count,
                         bundle_gen: outcome.bundle_meta.as_ref().map(|m| m.generation),
@@ -1500,6 +1570,27 @@ pub fn handle_frame(state: &AppState, ctx: &mut ConnCtx, raw: &str, sink: &Sink)
                 };
                 if state.deliver_live_message(&pushed.to_fpr, &pushed.to_device_id, pushed.id, msg) {
                     live_by_recipient.insert(pushed.to_fpr.clone(), true);
+                } else if !pushed.to_device_id.is_empty() && !pushed.duplicate {
+                    // 仅在真实 "msg" 首次离线入队且目标设备未在线收件时，按 15s 原子冷却触发零明文唤醒推送
+                    let wakeup = {
+                        let db = state.0.db.lock().unwrap();
+                        db.device_claim_push_wakeup(
+                            &pushed.to_fpr,
+                            &pushed.to_device_id,
+                            push::PUSH_COOLDOWN_MS,
+                        )
+                        .ok()
+                        .flatten()
+                    };
+                    if let Some((push_url, push_kind_str)) = wakeup {
+                        let kind = push::PushKind::parse_optional(Some(&push_kind_str))
+                            .unwrap_or(push::PushKind::Webhook);
+                        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                            handle.spawn(async move {
+                                let _ = push::dispatch_zero_plaintext_wakeup(push_url, kind).await;
+                            });
+                        }
+                    }
                 }
             }
             let unreached: HashSet<String> = live_by_recipient
@@ -2062,6 +2153,144 @@ pub fn handle_frame(state: &AppState, ctx: &mut ConnCtx, raw: &str, sink: &Sink)
                 device_count: Some(device_count),
             })
         }
+        ClientFrame::SetPushWebhook { req_id, url, kind } => {
+            if let Some(ref r) = req_id {
+                if r.chars().count() > 64 {
+                    return FrameOutcome::Reply(err_ctx(
+                        "bad_frame",
+                        "req_id 格式无效",
+                        Some("set_push_webhook"),
+                        None,
+                        None,
+                        None,
+                    ));
+                }
+            }
+            let Some(from) = ctx.authed_fpr.clone() else {
+                return FrameOutcome::Reply(err_ctx_req(
+                    "not_authed",
+                    "请先认证",
+                    Some("set_push_webhook"),
+                    req_id.as_deref(),
+                    None,
+                    None,
+                    None,
+                ));
+            };
+            if ctx.device_id.is_empty() {
+                return FrameOutcome::Reply(err_ctx_req(
+                    "device_required",
+                    "当前会话未绑定设备 ID，无法配置离线唤醒推送",
+                    Some("set_push_webhook"),
+                    req_id.as_deref(),
+                    None,
+                    None,
+                    None,
+                ));
+            }
+            let clean_url = url.as_deref().map(str::trim).unwrap_or("");
+            if clean_url.is_empty() {
+                let updated = {
+                    let db = state.0.db.lock().unwrap();
+                    match db.device_set_push_webhook(&from, &ctx.device_id, "", "") {
+                        Ok(v) => v,
+                        Err(e) => {
+                            return FrameOutcome::Reply(err_ctx_req(
+                                "internal",
+                                e,
+                                Some("set_push_webhook"),
+                                req_id.as_deref(),
+                                None,
+                                None,
+                                None,
+                            ));
+                        }
+                    }
+                };
+                if !updated {
+                    return FrameOutcome::Reply(err_ctx_req(
+                        "unknown_device",
+                        "当前设备不存在",
+                        Some("set_push_webhook"),
+                        req_id.as_deref(),
+                        None,
+                        None,
+                        None,
+                    ));
+                }
+                return FrameOutcome::Reply(ServerFrame::PushWebhookOk {
+                    req_id,
+                    enabled: false,
+                    kind: None,
+                });
+            }
+            let parsed_kind = match push::PushKind::parse_optional(kind.as_deref()) {
+                Ok(k) => k,
+                Err(msg) => {
+                    return FrameOutcome::Reply(err_ctx_req(
+                        "bad_frame",
+                        msg,
+                        Some("set_push_webhook"),
+                        req_id.as_deref(),
+                        None,
+                        None,
+                        None,
+                    ));
+                }
+            };
+            let validated_url = match push::validate_push_webhook_url(clean_url) {
+                Ok(u) => u,
+                Err(msg) => {
+                    return FrameOutcome::Reply(err_ctx_req(
+                        "bad_push_url",
+                        msg,
+                        Some("set_push_webhook"),
+                        req_id.as_deref(),
+                        None,
+                        None,
+                        None,
+                    ));
+                }
+            };
+            let updated = {
+                let db = state.0.db.lock().unwrap();
+                match db.device_set_push_webhook(
+                    &from,
+                    &ctx.device_id,
+                    validated_url.as_str(),
+                    parsed_kind.as_str(),
+                ) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        return FrameOutcome::Reply(err_ctx_req(
+                            "internal",
+                            e,
+                            Some("set_push_webhook"),
+                            req_id.as_deref(),
+                            None,
+                            None,
+                            None,
+                        ));
+                    }
+                }
+            };
+            if !updated {
+                return FrameOutcome::Reply(err_ctx_req(
+                    "unknown_device",
+                    "当前设备不存在",
+                    Some("set_push_webhook"),
+                    req_id.as_deref(),
+                    None,
+                    None,
+                    None,
+                ));
+            }
+            FrameOutcome::Reply(ServerFrame::PushWebhookOk {
+                req_id,
+                enabled: true,
+                kind: Some(parsed_kind.as_str().to_string()),
+            })
+        }
         ClientFrame::Ack { ids } => {
             let Some(from) = ctx.authed_fpr.clone() else {
                 return FrameOutcome::Reply(err("not_authed", "请先认证"));
@@ -2304,6 +2533,7 @@ pub async fn serve(state: AppState, port: u16) -> Result<ServerHandle, String> {
             "protocol": 1,
             "directory_enabled": state.0.config.allow_directory,
             "device_sync_enabled": true,
+            "push_wakeup_enabled": true,
         }))
     }
 

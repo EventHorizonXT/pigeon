@@ -35,8 +35,8 @@ export interface Message {
   msgId: string;
   blocks: string[];
   signatureOk: boolean;
-  /** local（仅本地）| sending（待确认）| sent（已网络投递）| queued（服务端排队）| partial（部分送达）| failed（发送失败） */
-  status: "local" | "sending" | "sent" | "queued" | "partial" | "failed";
+  /** local（仅本地）| sending（待确认）| sent（已网络投递）| queued（服务端排队）| read（对方已读）| partial（部分送达）| failed（发送失败） */
+  status: "local" | "sending" | "sent" | "queued" | "read" | "partial" | "failed";
   /** 网络消息的发送者指纹 */
   senderFpr: string | null;
   /** 持久化传输通道来源："relay" | "room" | "offline" | null（旧版未标记） */
@@ -75,6 +75,26 @@ export interface PartialMessage {
   createdAt: number;
 }
 
+export type PushWebhookKind = "bark" | "ntfy" | "webhook";
+export type UpdateDownloadMode = "auto" | "direct";
+
+export interface UpdateDownloadResult {
+  path: string;
+  sha256: string;
+  size: number;
+  route: string;
+  verified: boolean;
+}
+
+export interface UpdateProgressEvent {
+  downloadId: string;
+  route: string;
+  downloaded: number;
+  total: number;
+  stage: "downloading" | "verifying" | "verified" | "fallback" | "cancelled" | "error";
+  note: string;
+}
+
 export interface AppSettings {
   /** 密文块原始字节大小 */
   blockSize: number;
@@ -84,6 +104,12 @@ export interface AppSettings {
   lockOnBlur: boolean;
   /** 多端同步时自动传输 ≤ 2 MiB 图片 */
   syncSmallImages?: boolean;
+  /** 端到端加密已读回执（遵循双向互惠规则） */
+  readReceipts: boolean;
+  /** 零明文系统通知 */
+  desktopNotifications: boolean;
+  /** 应用内更新下载线路策略："auto"（优先镜像加速 + 强制 SHA-256）| "direct"（仅 GitHub 直连） */
+  updateDownloadMode: UpdateDownloadMode;
   autoCheckUpdates: boolean;
   ignoredUpdateVersion: string;
 }
@@ -93,6 +119,9 @@ export const DEFAULT_SETTINGS: AppSettings = {
   autoLockMins: 0,
   lockOnBlur: false,
   syncSmallImages: true,
+  readReceipts: true,
+  desktopNotifications: true,
+  updateDownloadMode: "auto",
   autoCheckUpdates: false,
   ignoredUpdateVersion: "",
 };

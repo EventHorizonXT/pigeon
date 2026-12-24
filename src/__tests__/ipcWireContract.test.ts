@@ -283,5 +283,15 @@ it.each(["Rust serde", "mockTauriDb"])("%s → real native unlock, rotation, sea
   await tauri.profileSwitch(createdProf.id, curRid);
   await tauri.profileDelete(createdProf.id, curRid);
   await tauri.securityPosture();
+  await tauri.sendLocalNotification("密鸽", "收到一条新的加密消息");
+  await tauri.updateDownloadAsset({
+    downloadId: "dl_1",
+    assetUrl: "https://github.com/EventHorizonXT/pigeon/releases/download/v26.12.27/Pigeon_v26.12.27_macos_arm64.dmg",
+    expectedSha256: "a".repeat(64),
+    expectedSize: 1024,
+    preferMirrors: true,
+  });
+  await tauri.updateCancelDownload("dl_1");
+  await tauri.updateInstallFile("/tmp/updates/Pigeon_v26.12.27_test.dmg", "a".repeat(64));
   expect([...seen].sort()).toEqual(registered);
 }, 30000);

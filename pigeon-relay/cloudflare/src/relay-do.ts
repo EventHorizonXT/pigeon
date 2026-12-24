@@ -31,6 +31,13 @@ import {
   type DeliveredReceipt,
   type GroupSnapshot,
 } from "./sqlite-store.js";
+import {
+  PUSH_COOLDOWN_MS,
+  dispatchZeroPlaintextWakeup,
+  normalizePushKind,
+  validatePushWebhookUrl,
+  type PushKind,
+} from "./push.js";
 
 export interface CloudflareRelayEnv extends RelayEnvVars {
   RELAY: DurableObjectNamespace<PigeonRelayDO>;
@@ -443,6 +450,7 @@ export class PigeonRelayDO extends DurableObject<CloudflareRelayEnv> {
           requires_secret: config.relaySecret !== null,
           directory_enabled: config.allowDirectory,
           device_sync_enabled: true,
+          push_wakeup_enabled: true,
           limits: {
             max_blocks: config.maxBlocks,
             max_block_bytes: config.maxBlockBytes,
@@ -530,7 +538,11 @@ export class PigeonRelayDO extends DurableObject<CloudflareRelayEnv> {
     const safeReqId = typeof frame.req_id === "string" && [...frame.req_id].length <= 64 ? frame.req_id : undefined;
     const safeMsgId = typeof frame.msg_id === "string" && [...frame.msg_id].length <= MAX_MSG_ID_LEN ? frame.msg_id : undefined;
     const envelopeExtra: Record<string, unknown> =
-      safeOp === "directory_list" || safeOp === "device_list" || safeOp === "device_rename" || safeOp === "device_revoke"
+      safeOp === "directory_list" ||
+      safeOp === "device_list" ||
+      safeOp === "device_rename" ||
+      safeOp === "device_revoke" ||
+      safeOp === "set_push_webhook"
         ? { op: safeOp, ...(safeReqId !== undefined ? { req_id: safeReqId } : {}) }
         : safeOp === "send" || safeOp === "sync_send"
           ? { op: safeOp, ...(safeMsgId !== undefined ? { msg_id: safeMsgId } : {}) }
@@ -617,6 +629,10 @@ export class PigeonRelayDO extends DurableObject<CloudflareRelayEnv> {
         }
         case "device_revoke": {
           this.handleDeviceRevoke(ws, config, frame);
+          return;
+        }
+        case "set_push_webhook": {
+          this.handleSetPushWebhook(ws, config, frame);
           return;
         }
         default: {
@@ -773,12 +789,17 @@ export class PigeonRelayDO extends DurableObject<CloudflareRelayEnv> {
     }
 
     this.setAttachment(ws, { nonce: "", fpr: parsedKey.fingerprint, deviceId: commit.deviceId, inFlight: [], lastFlushedId: 0 });
+    const devRow = commit.deviceId ? this.store.deviceGet(parsedKey.fingerprint, commit.deviceId) : null;
+    const pushEnabled = Boolean(devRow?.pushUrl);
     sendJson(ws, {
       type: "register_ok",
       token,
       discoverable: commit.discoverable,
       directory_enabled: config.allowDirectory,
       device_sync_enabled: true,
+      push_wakeup_enabled: true,
+      push_enabled: pushEnabled,
+      ...(pushEnabled && devRow?.pushKind ? { push_kind: devRow.pushKind } : {}),
       device_id: commit.deviceId,
       device_count: commit.deviceCount,
       ...(commit.bundleMeta ? { bundle_gen: commit.bundleMeta.generation, bundle_hash: commit.bundleMeta.hash } : {}),
@@ -889,6 +910,8 @@ export class PigeonRelayDO extends DurableObject<CloudflareRelayEnv> {
     }
 
     this.setAttachment(ws, { nonce: "", fpr, deviceId: commit.deviceId, inFlight: [], lastFlushedId: 0 });
+    const authDevRow = commit.deviceId ? this.store.deviceGet(fpr, commit.deviceId) : null;
+    const authPushEnabled = Boolean(authDevRow?.pushUrl);
     sendJson(ws, {
       type: "auth_ok",
       token,
@@ -896,6 +919,9 @@ export class PigeonRelayDO extends DurableObject<CloudflareRelayEnv> {
       discoverable: commit.discoverable,
       directory_enabled: config.allowDirectory,
       device_sync_enabled: true,
+      push_wakeup_enabled: true,
+      push_enabled: authPushEnabled,
+      ...(authPushEnabled && authDevRow?.pushKind ? { push_kind: authDevRow.pushKind } : {}),
       device_id: commit.deviceId,
       device_count: commit.deviceCount,
       ...(commit.bundleMeta ? { bundle_gen: commit.bundleMeta.generation, bundle_hash: commit.bundleMeta.hash } : {}),
@@ -1029,6 +1055,8 @@ export class PigeonRelayDO extends DurableObject<CloudflareRelayEnv> {
     }
 
     this.setAttachment(ws, { nonce: "", fpr, deviceId: commit.deviceId, inFlight: [], lastFlushedId: 0 });
+    const authDevRow = commit.deviceId ? this.store.deviceGet(fpr, commit.deviceId) : null;
+    const authPushEnabled = Boolean(authDevRow?.pushUrl);
     sendJson(ws, {
       type: "auth_ok",
       token,
@@ -1036,6 +1064,9 @@ export class PigeonRelayDO extends DurableObject<CloudflareRelayEnv> {
       discoverable: commit.discoverable,
       directory_enabled: config.allowDirectory,
       device_sync_enabled: true,
+      push_wakeup_enabled: true,
+      push_enabled: authPushEnabled,
+      ...(authPushEnabled && authDevRow?.pushKind ? { push_kind: authDevRow.pushKind } : {}),
       device_id: commit.deviceId,
       device_count: commit.deviceCount,
       ...(commit.bundleMeta ? { bundle_gen: commit.bundleMeta.generation, bundle_hash: commit.bundleMeta.hash } : {}),
@@ -1203,6 +1234,21 @@ export class PigeonRelayDO extends DurableObject<CloudflareRelayEnv> {
       );
       if (delivered) {
         liveByRecipient.set(pushed.toFpr, true);
+      } else if (pushed.toDeviceId && !pushed.duplicate) {
+        // 仅在真实 "msg" 首次离线入队且目标设备未在线收件时，按 15s 原子冷却触发零明文唤醒推送
+        const wakeup = this.store.deviceClaimPushWakeup(
+          pushed.toFpr,
+          pushed.toDeviceId,
+          now,
+          PUSH_COOLDOWN_MS,
+        );
+        if (wakeup) {
+          const kind: PushKind =
+            wakeup.pushKind === "bark" || wakeup.pushKind === "ntfy"
+              ? wakeup.pushKind
+              : "webhook";
+          this.ctx.waitUntil(dispatchZeroPlaintextWakeup(wakeup.pushUrl, kind));
+        }
       }
     }
 
@@ -1514,6 +1560,72 @@ export class PigeonRelayDO extends DurableObject<CloudflareRelayEnv> {
       op: "device_revoke",
       device_id: targetId,
       device_count: res.deviceCount,
+    });
+  }
+
+  private handleSetPushWebhook(
+    ws: WebSocket,
+    config: RelayConfig,
+    frame: Record<string, unknown>,
+  ): void {
+    const reqId =
+      frame.req_id === undefined
+        ? undefined
+        : typeof frame.req_id === "string" && [...frame.req_id].length <= 64
+          ? frame.req_id
+          : null;
+    if (reqId === null) {
+      throw new RelayError("bad_frame", "req_id 格式无效", 400, { op: "set_push_webhook" });
+    }
+    const errExtra = (): Record<string, unknown> => ({
+      op: "set_push_webhook",
+      ...(reqId !== undefined ? { req_id: reqId } : {}),
+    });
+    let from: string;
+    try {
+      from = this.requireAuthedAllowed(ws, config);
+    } catch (err) {
+      if (err instanceof RelayError) {
+        throw new RelayError(err.code, err.message, err.httpStatus, { ...(err.extra ?? {}), ...errExtra() });
+      }
+      throw err;
+    }
+    const currentDeviceId = this.getAttachment(ws).deviceId;
+    if (!currentDeviceId) {
+      throw new RelayError("device_required", "当前会话未绑定设备 ID，无法配置离线唤醒推送", 400, errExtra());
+    }
+
+    const rawUrl = frame.url;
+    if (rawUrl === null || (typeof rawUrl === "string" && rawUrl.trim() === "")) {
+      if (!this.store.deviceSetPushWebhook(from, currentDeviceId, "", "")) {
+        throw new RelayError("unknown_device", "当前设备不存在", 404, errExtra());
+      }
+      sendJson(ws, {
+        type: "push_webhook_ok",
+        ...(reqId !== undefined ? { req_id: reqId } : {}),
+        enabled: false,
+      });
+      return;
+    }
+    if (typeof rawUrl !== "string") {
+      throw new RelayError("bad_frame", "url 字段必须为字符串或 null", 400, errExtra());
+    }
+    const kind = normalizePushKind(frame.kind);
+    if (!kind) {
+      throw new RelayError("bad_frame", "kind 仅支持 bark、ntfy 或 webhook", 400, errExtra());
+    }
+    const checked = validatePushWebhookUrl(rawUrl);
+    if (!checked.ok) {
+      throw new RelayError("bad_push_url", checked.error, 400, errExtra());
+    }
+    if (!this.store.deviceSetPushWebhook(from, currentDeviceId, checked.normalizedUrl, kind)) {
+      throw new RelayError("unknown_device", "当前设备不存在", 404, errExtra());
+    }
+    sendJson(ws, {
+      type: "push_webhook_ok",
+      ...(reqId !== undefined ? { req_id: reqId } : {}),
+      enabled: true,
+      kind,
     });
   }
 

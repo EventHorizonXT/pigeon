@@ -38,6 +38,9 @@ export interface DeviceRow {
   deviceName: string;
   createdAt: number;
   lastSeenAt: number;
+  pushUrl?: string;
+  pushKind?: string;
+  lastPushAt?: number;
 }
 
 export interface QueuedRelayRow {
@@ -310,6 +313,21 @@ export function migrateRelaySchema(sql: SqlStorageLike): void {
       "CREATE UNIQUE INDEX IF NOT EXISTS idx_queue_dedup_v5 ON queue(to_fpr, to_device_id, from_fpr, kind, msg_id)",
     );
     sql.exec("INSERT INTO _relay_schema_migrations (id, applied_at) VALUES (5, ?)", Date.now());
+  }
+
+  if (currentVersion < 6) {
+    // v6：设备零明文离线唤醒推送配置（push_url / push_kind / last_push_at）
+    const deviceCols = sql.exec<{ name: string }>("PRAGMA table_info(devices)").toArray();
+    if (!deviceCols.some((c) => c.name === "push_url")) {
+      sql.exec("ALTER TABLE devices ADD COLUMN push_url TEXT NOT NULL DEFAULT ''");
+    }
+    if (!deviceCols.some((c) => c.name === "push_kind")) {
+      sql.exec("ALTER TABLE devices ADD COLUMN push_kind TEXT NOT NULL DEFAULT ''");
+    }
+    if (!deviceCols.some((c) => c.name === "last_push_at")) {
+      sql.exec("ALTER TABLE devices ADD COLUMN last_push_at INTEGER NOT NULL DEFAULT 0");
+    }
+    sql.exec("INSERT INTO _relay_schema_migrations (id, applied_at) VALUES (6, ?)", Date.now());
   }
 }
 
@@ -798,8 +816,11 @@ export class RelaySqliteStore {
         device_name: string;
         created_at: number;
         last_seen_at: number;
+        push_url: string;
+        push_kind: string;
+        last_push_at: number;
       }>(
-        "SELECT fingerprint, device_id, device_name, created_at, last_seen_at FROM devices WHERE fingerprint = ? AND device_id = ?",
+        "SELECT fingerprint, device_id, device_name, created_at, last_seen_at, push_url, push_kind, last_push_at FROM devices WHERE fingerprint = ? AND device_id = ?",
         fpr,
         deviceId,
       )
@@ -812,7 +833,54 @@ export class RelaySqliteStore {
       deviceName: r.device_name,
       createdAt: Number(r.created_at ?? 0),
       lastSeenAt: Number(r.last_seen_at ?? 0),
+      pushUrl: typeof r.push_url === "string" ? r.push_url : "",
+      pushKind: typeof r.push_kind === "string" ? r.push_kind : "",
+      lastPushAt: Number(r.last_push_at ?? 0),
     };
+  }
+
+  deviceSetPushWebhook(fpr: string, deviceId: string, pushUrl: string, pushKind: string): boolean {
+    const existing = this.deviceGet(fpr, deviceId);
+    if (!existing) return false;
+    if (!pushUrl) {
+      this.sql.exec(
+        "UPDATE devices SET push_url = '', push_kind = '', last_push_at = 0 WHERE fingerprint = ? AND device_id = ?",
+        fpr,
+        deviceId,
+      );
+    } else {
+      this.sql.exec(
+        "UPDATE devices SET push_url = ?, push_kind = ? WHERE fingerprint = ? AND device_id = ?",
+        pushUrl,
+        pushKind,
+        fpr,
+        deviceId,
+      );
+    }
+    return true;
+  }
+
+  /** 原子占位离线唤醒推送冷却窗口（最小 cooldownMs 毫秒），仅在允许触发时返回目标配置 */
+  deviceClaimPushWakeup(
+    fpr: string,
+    deviceId: string,
+    now: number,
+    cooldownMs: number,
+  ): { pushUrl: string; pushKind: string } | null {
+    if (!deviceId) return null;
+    return this.runTransactionSync(() => {
+      const dev = this.deviceGet(fpr, deviceId);
+      if (!dev || !dev.pushUrl) return null;
+      const last = Number(dev.lastPushAt ?? 0);
+      if (last > 0 && now - last < cooldownMs) return null;
+      this.sql.exec(
+        "UPDATE devices SET last_push_at = ? WHERE fingerprint = ? AND device_id = ?",
+        now,
+        fpr,
+        deviceId,
+      );
+      return { pushUrl: dev.pushUrl, pushKind: dev.pushKind || "webhook" };
+    });
   }
 
   deviceCount(fpr: string): number {
@@ -851,6 +919,11 @@ export class RelaySqliteStore {
       if (!existing) {
         return { ok: false, deviceCount: this.deviceCount(fpr) };
       }
+      this.sql.exec(
+        "UPDATE devices SET push_url = '', push_kind = '', last_push_at = 0 WHERE fingerprint = ? AND device_id = ?",
+        fpr,
+        deviceId,
+      );
       this.sql.exec("DELETE FROM devices WHERE fingerprint = ? AND device_id = ?", fpr, deviceId);
       this.sql.exec("DELETE FROM sessions WHERE fingerprint = ? AND device_id = ?", fpr, deviceId);
       this.sql.exec("DELETE FROM queue WHERE to_fpr = ? AND to_device_id = ?", fpr, deviceId);

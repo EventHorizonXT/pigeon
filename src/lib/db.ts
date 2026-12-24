@@ -34,6 +34,7 @@ import type {
   SecurityPosture,
   SettingEntry,
   SettingsGuardResult,
+  UpdateDownloadResult,
 } from "./types";
 
 export function inTauri(): boolean {
@@ -395,4 +396,25 @@ export const tauri = {
       ...(expectedEpoch !== undefined ? { expectedEpoch } : {}),
       ...(expectedSessionToken !== undefined ? { expectedSessionToken } : {}),
     }),
+
+  sendLocalNotification: (title: string, body: string) =>
+    call<boolean>("core_send_local_notification", { title, body }),
+  updateDownloadAsset: (opts: {
+    downloadId: string;
+    assetUrl: string;
+    expectedSha256: string | null;
+    expectedSize: number;
+    preferMirrors: boolean;
+  }) =>
+    call<UpdateDownloadResult>("core_update_download_asset", {
+      downloadId: opts.downloadId,
+      assetUrl: opts.assetUrl,
+      expectedSha256: opts.expectedSha256,
+      expectedSize: opts.expectedSize,
+      preferMirrors: opts.preferMirrors,
+    }),
+  updateCancelDownload: (downloadId: string) =>
+    call<boolean>("core_update_cancel_download", { downloadId }),
+  updateInstallFile: (path: string, expectedSha256: string) =>
+    call<void>("core_update_install_file", { path, expectedSha256 }),
 };

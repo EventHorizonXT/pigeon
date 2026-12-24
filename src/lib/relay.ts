@@ -5,7 +5,7 @@ import { isValidDeviceId } from "./deviceSync";
 import { normalizeServerTimestampMs } from "./messageOrdering";
 import { signDetachedB64 } from "./pgp";
 import { normalizeRoomHttpUrl } from "./roomInvite";
-import type { RelayDeviceInfo } from "./types";
+import type { PushWebhookKind, RelayDeviceInfo } from "./types";
 
 export type RelayStatus = "disconnected" | "connecting" | "online";
 
@@ -97,6 +97,7 @@ export interface RelayHealthInfo {
   requiresSecret: boolean;
   directoryEnabled?: boolean;
   deviceSyncEnabled?: boolean;
+  pushWakeupEnabled?: boolean;
   limits?: {
     maxBlocks: number;
     maxBlockBytes: number;
@@ -155,6 +156,14 @@ export interface RelayDeviceOpResult {
   error?: string;
 }
 
+export interface RelayPushWebhookResult {
+  ok: boolean;
+  enabled?: boolean;
+  kind?: PushWebhookKind;
+  unsupported?: boolean;
+  error?: string;
+}
+
 export type RelayBundlePublishResult =
   | { status: "confirmed"; generation: number; hash: string }
   | { status: "unsupported"; message: string }
@@ -182,6 +191,7 @@ export interface RelayHandlers {
   onVisibilityState?: (discoverable: boolean | null, directoryEnabled: boolean | null) => void;
   onDeviceSyncState?: (info: { enabled: boolean; deviceId: string | null; deviceCount: number }) => void;
   onDevicesChanged?: (deviceCount: number) => void;
+  onPushWakeupState?: (info: { supported: boolean; enabled: boolean; kind?: PushWebhookKind }) => void;
   onSyncMessage?: (fromDeviceId: string, msgId: string, blocks: string[], queueId?: number) => void;
   onSyncAck?: (msgId: string, delivered: number, queued: number) => void;
 }
@@ -315,12 +325,144 @@ export async function probeRelayEndpoint(
       requiresSecret: data.requires_secret === true,
       ...(typeof data.directory_enabled === "boolean" ? { directoryEnabled: data.directory_enabled } : {}),
       ...(typeof data.device_sync_enabled === "boolean" ? { deviceSyncEnabled: data.device_sync_enabled } : {}),
+      ...(typeof data.push_wakeup_enabled === "boolean" ? { pushWakeupEnabled: data.push_wakeup_enabled } : {}),
       ...(limits ? { limits } : {}),
     };
   } finally {
     if (timer) clearTimeout(timer);
     if (opts?.signal) opts.signal.removeEventListener("abort", onExternalAbort);
   }
+}
+
+const MAX_PUSH_WEBHOOK_URL_LEN = 512;
+
+function isDisallowedPushIpv4(a: number, b: number, c: number, d: number): boolean {
+  if (
+    !Number.isInteger(a) || !Number.isInteger(b) || !Number.isInteger(c) || !Number.isInteger(d) ||
+    a < 0 || a > 255 || b < 0 || b > 255 || c < 0 || c > 255 || d < 0 || d > 255
+  ) {
+    return true;
+  }
+  if (a === 0 || a === 10 || a === 127 || a >= 224) return true;
+  if (a === 100 && b >= 64 && b <= 127) return true;
+  if (a === 169 && b === 254) return true;
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 192 && b === 0 && (c === 0 || c === 2)) return true;
+  if (a === 192 && b === 168) return true;
+  if (a === 198 && (b === 18 || b === 19)) return true;
+  if (a === 198 && b === 51 && c === 100) return true;
+  if (a === 203 && b === 0 && c === 113) return true;
+  return false;
+}
+
+function parsePushIpv4(host: string): [number, number, number, number] | null {
+  const parts = host.split(".");
+  if (parts.length !== 4) return null;
+  const nums: number[] = [];
+  for (const part of parts) {
+    if (!/^\d{1,3}$/.test(part)) return null;
+    nums.push(Number(part));
+  }
+  return [nums[0], nums[1], nums[2], nums[3]];
+}
+
+function parsePushIpv6(raw: string): number[] | null {
+  let host = raw.toLowerCase();
+  if (host.includes("%")) return null;
+  const lastColon = host.lastIndexOf(":");
+  if (lastColon >= 0 && host.slice(lastColon + 1).includes(".")) {
+    const ipv4 = parsePushIpv4(host.slice(lastColon + 1));
+    if (!ipv4) return null;
+    const hi = ((ipv4[0] << 8) | ipv4[1]).toString(16);
+    const lo = ((ipv4[2] << 8) | ipv4[3]).toString(16);
+    host = `${host.slice(0, lastColon + 1)}${hi}:${lo}`;
+  }
+  const dbl = host.split("::");
+  if (dbl.length > 2) return null;
+  const left = dbl[0] ? dbl[0].split(":") : [];
+  const right = dbl.length === 2 && dbl[1] ? dbl[1].split(":") : [];
+  if (dbl.length === 1 && left.length !== 8) return null;
+  const missing = 8 - (left.length + right.length);
+  if (missing < 0) return null;
+  const full = dbl.length === 2 ? [...left, ...Array<string>(missing).fill("0"), ...right] : left;
+  if (full.length !== 8) return null;
+  const out: number[] = [];
+  for (const seg of full) {
+    if (!/^[0-9a-f]{1,4}$/.test(seg)) return null;
+    out.push(Number.parseInt(seg, 16));
+  }
+  return out;
+}
+
+function isDisallowedPushHost(rawHostname: string): boolean {
+  const unwrapped = rawHostname
+    .trim()
+    .toLowerCase()
+    .replace(/^\[|\]$/g, "")
+    .replace(/\.+$/, "");
+  if (!unwrapped) return true;
+  if (
+    unwrapped === "localhost" ||
+    unwrapped.endsWith(".localhost") ||
+    unwrapped.endsWith(".local") ||
+    unwrapped.endsWith(".internal")
+  ) {
+    return true;
+  }
+  if (unwrapped.includes(":")) {
+    const h = parsePushIpv6(unwrapped);
+    if (!h) return true;
+    if (h.every((x) => x === 0)) return true;
+    if (h.slice(0, 7).every((x) => x === 0) && h[7] === 1) return true;
+    const first = h[0];
+    if ((first & 0xfe00) === 0xfc00) return true;
+    if ((first & 0xffc0) === 0xfe80 || (first & 0xffc0) === 0xfec0) return true;
+    if ((first & 0xff00) === 0xff00) return true;
+    if (first === 0x0100 && h[1] === 0 && h[2] === 0 && h[3] === 0) return true;
+    if (first === 0x0064 && h[1] === 0xff9b) return true;
+    if (first === 0x2002) return true;
+    if (first === 0x2001 && (h[1] === 0x0000 || h[1] === 0x0db8)) return true;
+    if (h[0] === 0 && h[1] === 0 && h[2] === 0 && h[3] === 0 && h[4] === 0 && (h[5] === 0xffff || h[5] === 0)) {
+      return true;
+    }
+    return false;
+  }
+  if (/^\d+$/.test(unwrapped) || /^0x[0-9a-f]+$/i.test(unwrapped)) return true;
+  const ipv4 = parsePushIpv4(unwrapped);
+  if (ipv4) return isDisallowedPushIpv4(ipv4[0], ipv4[1], ipv4[2], ipv4[3]);
+  if (/^[0-9.]+$/.test(unwrapped)) return true;
+  return !unwrapped.includes(".") || !/^[a-z0-9.-]{1,253}$/.test(unwrapped);
+}
+
+/** 前端侧与中继严格对齐的零明文推送 Webhook URL 校验（拒绝内网/回环/链路本地/元数据/IPv6 过渡地址与凭据） */
+export function validatePushWebhookUrlClient(
+  rawUrl: string,
+): { ok: true; normalizedUrl: string } | { ok: false; error: string } {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return { ok: false, error: "推送地址不能为空" };
+  if (trimmed.length > MAX_PUSH_WEBHOOK_URL_LEN) {
+    return { ok: false, error: `推送地址长度不能超过 ${MAX_PUSH_WEBHOOK_URL_LEN} 字符` };
+  }
+  if (/[\u0000-\u001f\u007f\s]/.test(trimmed)) {
+    return { ok: false, error: "推送地址包含非法空白或控制字符" };
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return { ok: false, error: "推送地址格式无效" };
+  }
+  if (parsed.protocol !== "https:") {
+    return { ok: false, error: "推送地址仅允许使用 https://" };
+  }
+  if (parsed.username !== "" || parsed.password !== "") {
+    return { ok: false, error: "推送地址不允许包含用户名或密码" };
+  }
+  if (isDisallowedPushHost(parsed.hostname)) {
+    return { ok: false, error: "推送地址禁止指向回环、内网、链路本地或保留地址" };
+  }
+  if (parsed.hash) parsed.hash = "";
+  return { ok: true, normalizedUrl: parsed.toString() };
 }
 
 type PendingAuth = "none" | "resume" | "auth" | "register";
@@ -382,11 +524,20 @@ export class RelayClient {
       timer: ReturnType<typeof setTimeout>;
     }
   >();
+  private pushWebhookWaiters = new Map<
+    string,
+    {
+      connGen: number;
+      resolve: (res: RelayPushWebhookResult) => void;
+      timer: ReturnType<typeof setTimeout>;
+    }
+  >();
 
   url = "";
   status: RelayStatus = "disconnected";
   serverName = "";
   deviceSyncEnabled = false;
+  pushWakeupEnabled = false;
   private nonce = "";
   private connGen = 0;
   private closedByUser = false;
@@ -544,12 +695,19 @@ export class RelayClient {
       clearTimeout(w.timer);
       w.resolve({ ok: false, op: w.op, deviceId: w.deviceId, error: reason });
     }
+    const pendingPush = [...this.pushWebhookWaiters.values()];
+    this.pushWebhookWaiters.clear();
+    for (const w of pendingPush) {
+      clearTimeout(w.timer);
+      w.resolve({ ok: false, error: reason });
+    }
     const pendingKeys = [...this.keyWaiters.values()];
     this.keyWaiters.clear();
     for (const resolveKey of pendingKeys) {
       resolveKey(null);
     }
     this.deviceSyncEnabled = false;
+    this.pushWakeupEnabled = false;
   }
 
   private disconnectInternal() {
@@ -622,6 +780,19 @@ export class RelayClient {
             : 0;
         this.deviceSyncEnabled = syncEnabled;
         this.handlers.onDeviceSyncState?.({ enabled: syncEnabled, deviceId: ackDevId, deviceCount: ackDevCount });
+        const pushSupported = frame["push_wakeup_enabled"] === true;
+        const pushEnabled = frame["push_enabled"] === true;
+        const rawPushKind = frame["push_kind"];
+        const pushKind: PushWebhookKind | undefined =
+          rawPushKind === "bark" || rawPushKind === "ntfy" || rawPushKind === "webhook"
+            ? rawPushKind
+            : undefined;
+        this.pushWakeupEnabled = pushSupported;
+        this.handlers.onPushWakeupState?.({
+          supported: pushSupported,
+          enabled: pushEnabled,
+          ...(pushKind ? { kind: pushKind } : {}),
+        });
         this.setStatus("online", this.serverName);
         this.publishBundleIfNeeded();
         break;
@@ -672,6 +843,19 @@ export class RelayClient {
             : 0;
         this.deviceSyncEnabled = syncEnabled;
         this.handlers.onDeviceSyncState?.({ enabled: syncEnabled, deviceId: ackDevId, deviceCount: ackDevCount });
+        const regPushSupported = frame["push_wakeup_enabled"] === true;
+        const regPushEnabled = frame["push_enabled"] === true;
+        const rawRegPushKind = frame["push_kind"];
+        const regPushKind: PushWebhookKind | undefined =
+          rawRegPushKind === "bark" || rawRegPushKind === "ntfy" || rawRegPushKind === "webhook"
+            ? rawRegPushKind
+            : undefined;
+        this.pushWakeupEnabled = regPushSupported;
+        this.handlers.onPushWakeupState?.({
+          supported: regPushSupported,
+          enabled: regPushEnabled,
+          ...(regPushKind ? { kind: regPushKind } : {}),
+        });
         this.setStatus("online", this.serverName);
         break;
       }
@@ -737,6 +921,25 @@ export class RelayClient {
           ...(typeof frame["device_name"] === "string" ? { deviceName: frame["device_name"] } : {}),
           ...(typeof frame["device_count"] === "number" ? { deviceCount: frame["device_count"] } : {}),
         });
+        break;
+      }
+      case "push_webhook_ok": {
+        const reqId = typeof frame["req_id"] === "string" ? frame["req_id"] : "";
+        if (!reqId) break;
+        const waiter = this.pushWebhookWaiters.get(reqId);
+        if (!waiter || waiter.connGen !== this.connGen) break;
+        this.pushWebhookWaiters.delete(reqId);
+        clearTimeout(waiter.timer);
+        const enabled = frame["enabled"] === true;
+        const rawKind = frame["kind"];
+        const kind: PushWebhookKind | undefined =
+          rawKind === "bark" || rawKind === "ntfy" || rawKind === "webhook" ? rawKind : undefined;
+        this.handlers.onPushWakeupState?.({
+          supported: true,
+          enabled,
+          ...(kind ? { kind } : {}),
+        });
+        waiter.resolve({ ok: true, enabled, ...(kind ? { kind } : {}) });
         break;
       }
       case "sync_message": {
@@ -1025,6 +1228,26 @@ export class RelayClient {
           };
           if (ctx.reqId) resolveOne(ctx.reqId);
           else for (const id of [...this.deviceOpWaiters.keys()]) resolveOne(id);
+          return;
+        }
+        if (rejectedType === "set_push_webhook") {
+          const resolveOne = (id: string) => {
+            const w = this.pushWebhookWaiters.get(id);
+            if (!w || w.connGen !== this.connGen) return;
+            this.pushWebhookWaiters.delete(id);
+            clearTimeout(w.timer);
+            if (isUnsupportedCode && (!ctx.op || messageIndicatesUnsupported)) {
+              w.resolve({
+                ok: false,
+                unsupported: true,
+                error: message || "当前中继版本暂不支持离线唤醒推送",
+              });
+            } else {
+              w.resolve({ ok: false, error: message || code });
+            }
+          };
+          if (ctx.reqId) resolveOne(ctx.reqId);
+          else for (const id of [...this.pushWebhookWaiters.keys()]) resolveOne(id);
           return;
         }
         if (ctx.op === "update_bundle" || code === "bad_bundle") {
@@ -1370,6 +1593,40 @@ export class RelayClient {
         clearTimeout(timer);
         this.deviceOpWaiters.delete(reqId);
         resolve({ ok: false, op: "device_revoke", deviceId, error: "发送请求失败，中继未在线" });
+      }
+    });
+  }
+
+  /** 配置或清除当前设备的零明文离线唤醒推送 Webhook（Bark / ntfy / 通用 Webhook） */
+  setPushWebhook(
+    url: string | null,
+    kind?: PushWebhookKind,
+    opts?: { timeoutMs?: number },
+  ): Promise<RelayPushWebhookResult> {
+    if (!this.ws || this.status !== "online") {
+      return Promise.resolve({ ok: false, error: "中继未连接" });
+    }
+    const gen = this.connGen;
+    const reqId = `push_${Date.now().toString(36)}_${++this.devReqSeq}`;
+    const timeoutMs = opts?.timeoutMs ?? 8000;
+    const cleanUrl = typeof url === "string" ? url.trim() : null;
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        this.pushWebhookWaiters.delete(reqId);
+        resolve({ ok: false, error: "等待中继确认超时，请重试" });
+      }, timeoutMs);
+      this.pushWebhookWaiters.set(reqId, { connGen: gen, resolve, timer });
+      if (
+        !this.sendRaw({
+          type: "set_push_webhook",
+          req_id: reqId,
+          url: cleanUrl || null,
+          ...(kind ? { kind } : {}),
+        })
+      ) {
+        clearTimeout(timer);
+        this.pushWebhookWaiters.delete(reqId);
+        resolve({ ok: false, error: "发送请求失败，中继未在线" });
       }
     });
   }

@@ -3,6 +3,7 @@ mod db;
 mod ipc_wire_contract;
 mod mem_hardening;
 mod profiles;
+mod updater;
 mod vault_keystore;
 
 use vault_keystore::{KeystoreBackendKind, VaultKeystoreManager};
@@ -3428,6 +3429,93 @@ fn core_get_platform_info() -> PlatformInfo {
     }
 }
 
+fn sanitize_notification_field(raw: &str, max_chars: usize, fallback: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>()
+        .trim()
+        .chars()
+        .take(max_chars)
+        .collect();
+    if cleaned.is_empty() {
+        fallback.to_string()
+    } else {
+        cleaned
+    }
+}
+
+#[tauri::command]
+async fn core_update_download_asset<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
+    download_id: String,
+    asset_url: String,
+    expected_sha256: Option<String>,
+    expected_size: u64,
+    prefer_mirrors: bool,
+) -> Result<updater::UpdateDownloadResult, String> {
+    updater::core_update_download_asset_impl(
+        app,
+        download_id,
+        asset_url,
+        expected_sha256,
+        expected_size,
+        prefer_mirrors,
+    )
+    .await
+}
+
+#[tauri::command]
+fn core_update_cancel_download(
+    downloads: tauri::State<updater::UpdateDownloads>,
+    download_id: String,
+) -> Result<bool, String> {
+    updater::core_update_cancel_download_impl(downloads, download_id)
+}
+
+#[tauri::command]
+fn core_update_install_file<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
+    path: String,
+    expected_sha256: String,
+) -> Result<(), String> {
+    updater::core_update_install_file_impl(app, path, expected_sha256)
+}
+
+#[tauri::command]
+async fn core_send_local_notification<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
+    title: String,
+    body: String,
+) -> Result<bool, String> {
+    use tauri_plugin_notification::{NotificationExt, PermissionState};
+    let safe_title = sanitize_notification_field(&title, 64, "密鸽");
+    let safe_body = sanitize_notification_field(&body, 120, "收到一条新的加密消息");
+    tauri::async_runtime::spawn_blocking(move || {
+        let notifier = app.notification();
+        let perm = match notifier.permission_state() {
+            Ok(state) => state,
+            Err(_) => return false,
+        };
+        let effective = match perm {
+            PermissionState::Granted => PermissionState::Granted,
+            PermissionState::Prompt | PermissionState::PromptWithRationale => {
+                match notifier.request_permission() {
+                    Ok(next) => next,
+                    Err(_) => return false,
+                }
+            }
+            PermissionState::Denied => return false,
+        };
+        if effective != PermissionState::Granted {
+            return false;
+        }
+        notifier.builder().title(safe_title).body(safe_body).show().is_ok()
+    })
+    .await
+    .map_err(|e| format!("本地通知任务异常: {e}"))
+}
+
 #[tauri::command]
 fn profile_list(
     vault: tauri::State<ActiveVault>,
@@ -3833,6 +3921,10 @@ macro_rules! pigeon_invoke_handler {
     ($($extra:path),* $(,)?) => {
         tauri::generate_handler![
             core_get_platform_info,
+            core_send_local_notification,
+            core_update_download_asset,
+            core_update_cancel_download,
+            core_update_install_file,
             profile_list,
             profile_create,
             profile_switch,
@@ -3951,6 +4043,7 @@ pub fn run() {
         .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_fs::init())
+        .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_opener::init())
         .setup(move |app| {
             #[cfg(target_os = "android")]
@@ -3963,6 +4056,7 @@ pub fn run() {
             app.manage(PgpSessions::new());
             app.manage(PqSessions::new());
             app.manage(SessionCoordLock::new());
+            app.manage(updater::UpdateDownloads::new());
             Ok(())
         })
         .invoke_handler(pigeon_invoke_handler!(

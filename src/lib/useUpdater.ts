@@ -1,10 +1,23 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { tauri } from "./db";
 import { hasNativeCoreBridge } from "./pgp";
 import {
   APP_VERSION, applyPwaServiceWorkerUpdate, checkForUpdates, checkPwaServiceWorkerUpdate,
-  compareCalVer, getPlatformInfo, type Platform, type Release,
+  compareCalVer, getPlatformInfo, isInAppInstallSupported, type Platform, type Release, type ReleaseAsset,
 } from "./updater";
-import type { AppSettings } from "./types";
+import type { AppSettings, UpdateDownloadResult, UpdateProgressEvent } from "./types";
+
+export interface UpdateDownloadState {
+  status: "idle" | "downloading" | "verifying" | "verified" | "cancelled" | "error";
+  downloadId?: string;
+  assetName?: string;
+  route?: string;
+  downloaded: number;
+  total: number;
+  note?: string;
+  error?: string;
+  result?: UpdateDownloadResult;
+}
 
 type UpdateState = {
   platform?: Platform;
@@ -12,19 +25,29 @@ type UpdateState = {
   release?: Release;
   error?: string;
   waiting?: ServiceWorker;
+  download: UpdateDownloadState;
 };
 
+const IDLE_DOWNLOAD: UpdateDownloadState = { status: "idle", downloaded: 0, total: 0 };
+
 export function useUpdater(enabled: boolean, demo: boolean, settings: AppSettings) {
-  const [state, setState] = useState<UpdateState>({});
+  const [state, setState] = useState<UpdateState>({ download: IDLE_DOWNLOAD });
   const session = useRef<AbortController>();
   const checking = useRef(false);
   const checked = useRef(false);
+  const activeDownloadIdRef = useRef<string | null>(null);
+  const downloadSeqRef = useRef(0);
 
   const reset = useCallback(() => {
+    const activeId = activeDownloadIdRef.current;
+    activeDownloadIdRef.current = null;
+    if (activeId && hasNativeCoreBridge()) {
+      void tauri.updateCancelDownload(activeId).catch(() => {});
+    }
     session.current?.abort();
     session.current = undefined;
     checking.current = checked.current = false;
-    setState({});
+    setState({ download: IDLE_DOWNLOAD });
   }, []);
 
   useEffect(() => {
@@ -40,7 +63,44 @@ export function useUpdater(enabled: boolean, demo: boolean, settings: AppSetting
         if (!registration && !signal.aborted) return navigator.serviceWorker.register("./sw.js");
       }).catch(() => {});
     }
-    return reset;
+    let unlisten: (() => void) | null = null;
+    if (hasNativeCoreBridge()) {
+      void import("@tauri-apps/api/event")
+        .then(({ listen }) =>
+          listen<UpdateProgressEvent>("pigeon:update-download-progress", (ev) => {
+            const p = ev.payload;
+            if (!p || signal.aborted || p.downloadId !== activeDownloadIdRef.current) return;
+            setState((s) => ({
+              ...s,
+              download: {
+                ...s.download,
+                downloadId: p.downloadId,
+                route: p.route,
+                downloaded: p.downloaded,
+                total: p.total,
+                status:
+                  p.stage === "verifying" || p.stage === "verified"
+                    ? "verifying"
+                    : p.stage === "cancelled"
+                      ? "cancelled"
+                      : p.stage === "error"
+                        ? "error"
+                        : "downloading",
+                note: p.note || s.download.note,
+              },
+            }));
+          }),
+        )
+        .then((fn) => {
+          if (signal.aborted) fn();
+          else unlisten = fn;
+        })
+        .catch(() => {});
+    }
+    return () => {
+      if (unlisten) unlisten();
+      reset();
+    };
   }, [enabled, demo, reset]);
 
   const check = useCallback(async () => {
@@ -61,13 +121,106 @@ export function useUpdater(enabled: boolean, demo: boolean, settings: AppSetting
     }
   }, []);
 
+  const downloadAsset = useCallback(
+    async (asset: ReleaseAsset) => {
+      const signal = session.current?.signal;
+      if (!signal || signal.aborted) return;
+      if (!hasNativeCoreBridge() || !isInAppInstallSupported(state.platform)) return;
+      if (activeDownloadIdRef.current) return;
+      const downloadId = `upd_${Date.now().toString(36)}_${++downloadSeqRef.current}`;
+      activeDownloadIdRef.current = downloadId;
+      const preferMirrors =
+        (settings.updateDownloadMode ?? "auto") === "auto" && Boolean(asset.sha256);
+      setState((s) => ({
+        ...s,
+        download: {
+          status: "downloading",
+          downloadId,
+          assetName: asset.name,
+          route: preferMirrors ? "gh-proxy.com" : "github",
+          downloaded: 0,
+          total: asset.size,
+          note: preferMirrors
+            ? "正在通过镜像加速下载并实时校验 SHA-256…"
+            : asset.sha256
+              ? "正在通过 GitHub 直连下载并校验 SHA-256…"
+              : "发布方未提供 SHA-256，已禁用第三方镜像并仅走 GitHub 直连",
+        },
+      }));
+      try {
+        const result = await tauri.updateDownloadAsset({
+          downloadId,
+          assetUrl: asset.url,
+          expectedSha256: asset.sha256 ?? null,
+          expectedSize: asset.size,
+          preferMirrors,
+        });
+        if (signal.aborted || activeDownloadIdRef.current !== downloadId) return;
+        activeDownloadIdRef.current = null;
+        setState((s) => ({
+          ...s,
+          download: {
+            status: "verified",
+            downloadId,
+            assetName: asset.name,
+            route: result.route,
+            downloaded: result.size,
+            total: result.size,
+            note: result.verified
+              ? "SHA-256 本地校验通过（未被篡改）"
+              : "已通过 GitHub 直连下载完成（发布方未提供 SHA-256）",
+            result,
+          },
+        }));
+      } catch (err) {
+        if (signal.aborted || activeDownloadIdRef.current !== downloadId) return;
+        activeDownloadIdRef.current = null;
+        const msg = err instanceof Error ? err.message : String(err);
+        const cancelled = msg.includes("取消");
+        setState((s) => ({
+          ...s,
+          download: {
+            status: cancelled ? "cancelled" : "error",
+            assetName: asset.name,
+            downloaded: 0,
+            total: asset.size,
+            note: cancelled ? "下载已取消并清理临时文件" : undefined,
+            error: cancelled ? undefined : msg,
+          },
+        }));
+      }
+    },
+    [settings.updateDownloadMode, state.platform],
+  );
+
+  const cancelDownload = useCallback(() => {
+    const id = activeDownloadIdRef.current;
+    if (!id) return;
+    void tauri.updateCancelDownload(id).catch(() => {});
+  }, []);
+
+  const installDownloaded = useCallback(async () => {
+    const res = state.download.result;
+    if (!res) return;
+    if (!res.verified) {
+      throw new Error("安装包缺少预期 SHA-256 校验，请从发布页核对后手动安装");
+    }
+    await tauri.updateInstallFile(res.path, res.sha256);
+  }, [state.download.result]);
+
   useEffect(() => {
     if (enabled && !demo && settings.autoCheckUpdates && !checked.current) void check();
   }, [enabled, demo, settings.autoCheckUpdates, check]);
 
   const newer = state.release && compareCalVer(state.release.version, APP_VERSION) > 0 ? state.release : undefined;
   return {
-    ...state, newer, reset, check,
+    ...state,
+    newer,
+    reset,
+    check,
+    downloadAsset,
+    cancelDownload,
+    installDownloaded,
     badge: enabled && !!newer && settings.ignoredUpdateVersion !== newer.version,
     apply() {
       if (state.waiting && session.current) applyPwaServiceWorkerUpdate(state.waiting, session.current.signal);

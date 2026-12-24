@@ -2877,3 +2877,133 @@ async fn queue_enforces_per_recipient_byte_cap_alongside_queue_max() {
 
     let _ = handle.shutdown.send(true);
 }
+
+#[test]
+fn push_wakeup_ssrf_validation_and_zero_plaintext_payloads() {
+    use pigeon_relay::push::{build_wakeup_body_and_headers, validate_push_webhook_url, PushKind};
+
+    let bad_urls = [
+        "http://api.day.app/insecure",
+        "https://user:pass@api.day.app/key",
+        "https://localhost/hook",
+        "https://foo.localhost/hook",
+        "https://box.local/hook",
+        "https://meta.internal/hook",
+        "https://127.0.0.1/hook",
+        "https://10.0.0.1/hook",
+        "https://100.64.0.1/hook",
+        "https://169.254.169.254/latest/meta-data",
+        "https://172.16.0.1/hook",
+        "https://192.168.1.1/hook",
+        "https://224.0.0.1/hook",
+        "https://2130706433/hook",
+        "https://[::1]/hook",
+        "https://[fc00::1]/hook",
+        "https://[fe80::1]/hook",
+        "https://[::ffff:127.0.0.1]/hook",
+        "https://[::ffff:7f00:1]/hook",
+        "https://[64:ff9b::127.0.0.1]/hook",
+        "https://[64:ff9b:1::10.0.0.1]/hook",
+        "https://[2002:7f00:1::]/hook",
+        "https://[2001:0::1]/hook",
+        "https://[2001:db8::1]/hook",
+        "https://[fec0::1]/hook",
+        "https://[100::1]/hook",
+        "https://198.18.0.1/hook",
+        "https://192.0.2.1/hook",
+        "https://localhost./hook",
+    ];
+    for u in bad_urls {
+        assert!(validate_push_webhook_url(u).is_err(), "expected SSRF rejection for {u}");
+    }
+    let too_long = format!("https://api.day.app/{}", "a".repeat(520));
+    assert!(validate_push_webhook_url(&too_long).is_err());
+    assert!(validate_push_webhook_url("https://api.day.app/validkey").is_ok());
+
+    let (_, bark_body, _) = build_wakeup_body_and_headers(PushKind::Bark);
+    let bark_json: serde_json::Value = serde_json::from_str(&bark_body).unwrap();
+    assert_eq!(bark_json, json!({"title": "密鸽", "body": "你有一条新的加密消息", "group": "pigeon"}));
+
+    let (_, ntfy_body, ntfy_headers) = build_wakeup_body_and_headers(PushKind::Ntfy);
+    assert_eq!(ntfy_body, "你有一条新的加密消息");
+    assert!(ntfy_headers.contains(&("Title", "Pigeon")));
+    assert!(ntfy_headers.contains(&("Tags", "lock")));
+
+    let (_, wh_body, _) = build_wakeup_body_and_headers(PushKind::Webhook);
+    let wh_json: serde_json::Value = serde_json::from_str(&wh_body).unwrap();
+    assert_eq!(wh_json, json!({"event": "pigeon_wakeup", "title": "密鸽", "body": "你有一条新的加密消息"}));
+}
+
+#[cfg(feature = "testing")]
+#[tokio::test]
+async fn set_push_webhook_protocol_cooldown_and_revoke_clearing() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = Config {
+        data_dir: dir.path().to_path_buf(),
+        server_name: "PushRelay".into(),
+        ..Config::default()
+    };
+    let state = AppState::new(cfg, Verifier::AcceptAll).unwrap();
+    let handle = serve(state, 0).await.unwrap();
+    let port = handle.port;
+
+    let bob_fpr = "3333333333333333333333333333333333333333";
+
+    // Unbound legacy session cannot register webhook
+    let mut legacy = TestClient::connect(port).await;
+    legacy.send_json(json!({
+        "type": "register", "fingerprint": bob_fpr, "public_key": "PKB", "sig_b64": "dGVzdA=="
+    })).await;
+    let reg_legacy = legacy.expect_type("register_ok").await;
+    assert_eq!(reg_legacy["push_wakeup_enabled"], json!(true));
+    assert_eq!(reg_legacy["push_enabled"], json!(false));
+
+    legacy.send_json(json!({
+        "type": "set_push_webhook", "req_id": "pw_leg", "url": "https://api.day.app/key", "kind": "bark"
+    })).await;
+    let err_leg = legacy.expect_type("error").await;
+    assert_eq!(err_leg["code"], json!("device_required"));
+    assert_eq!(err_leg["op"], json!("set_push_webhook"));
+    assert_eq!(err_leg["req_id"], json!("pw_leg"));
+
+    // Bound device rejects SSRF URL, accepts valid URL, clears on null
+    let mut bob1 = TestClient::connect(port).await;
+    bob1.send_json(json!({
+        "type": "auth", "fingerprint": bob_fpr, "sig_b64": "dGVzdA==",
+        "device_id": "bob_push_dev_01", "device_name": "Bob1"
+    })).await;
+    let _ = bob1.expect_type("auth_ok").await;
+
+    bob1.send_json(json!({
+        "type": "set_push_webhook", "req_id": "pw_bad", "url": "https://127.0.0.1/ssrf", "kind": "webhook"
+    })).await;
+    let err_bad = bob1.expect_type("error").await;
+    assert_eq!(err_bad["code"], json!("bad_push_url"));
+    assert_eq!(err_bad["req_id"], json!("pw_bad"));
+
+    bob1.send_json(json!({
+        "type": "set_push_webhook", "req_id": "pw_ok", "url": "https://api.day.app/mykey", "kind": "bark"
+    })).await;
+    let ok_frame = bob1.expect_type("push_webhook_ok").await;
+    assert_eq!(ok_frame["enabled"], json!(true));
+    assert_eq!(ok_frame["kind"], json!("bark"));
+
+    bob1.send_json(json!({
+        "type": "set_push_webhook", "req_id": "pw_clr", "url": null
+    })).await;
+    let clr_frame = bob1.expect_type("push_webhook_ok").await;
+    assert_eq!(clr_frame["enabled"], json!(false));
+
+    // Cooldown atomicity in store
+    let store = pigeon_relay::store::open(&dir.path().join("relay.db")).unwrap();
+    assert!(store.device_set_push_webhook(bob_fpr, "bob_push_dev_01", "https://api.day.app/mykey", "bark").unwrap());
+    assert!(store.device_claim_push_wakeup(bob_fpr, "bob_push_dev_01", 15_000).unwrap().is_some());
+    assert!(store.device_claim_push_wakeup(bob_fpr, "bob_push_dev_01", 15_000).unwrap().is_none());
+
+    // Revoking device clears row & push config
+    let (revoked, _) = store.device_revoke_atomic(bob_fpr, "bob_push_dev_01").unwrap();
+    assert!(revoked);
+    assert!(store.device_get(bob_fpr, "bob_push_dev_01").unwrap().is_none());
+
+    let _ = handle.shutdown.send(true);
+}

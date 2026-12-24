@@ -182,6 +182,23 @@ export async function checkPwaServiceWorkerUpdate(signal: AbortSignal): Promise<
   return signal.aborted ? null : registration.waiting;
 }
 
+export function isInAppInstallSupported(platform?: Platform): boolean {
+  if (!platform || platform.browser) return false;
+  return (
+    platform.os === "macos" ||
+    platform.os === "windows" ||
+    platform.os === "linux" ||
+    platform.os === "android"
+  );
+}
+
+export function routeDisplayLabel(route?: string): string {
+  if (route === "gh-proxy.com") return "gh-proxy.com 加速";
+  if (route === "ghproxy.net") return "ghproxy.net 加速";
+  if (route === "github") return "GitHub 直连";
+  return route || "";
+}
+
 export function applyPwaServiceWorkerUpdate(worker: ServiceWorker, signal: AbortSignal) {
   if (signal.aborted) return;
   const reload = () => window.location.reload();

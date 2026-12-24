@@ -567,6 +567,13 @@
       "subjectPq": "6f504507af493c57414a22f847e15d33bfb4e89098df53e2ea9036a165bb9551"
     },
     "String": "AQ==",
+    "UpdateDownloadResult": {
+      "path": "/tmp/updates/Pigeon_v26.12.27_test.dmg",
+      "route": "gh-proxy.com",
+      "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "size": 1024,
+      "verified": true
+    },
     "bool": true,
     "u64": 1,
     "usize": 1

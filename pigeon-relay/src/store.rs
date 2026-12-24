@@ -471,6 +471,9 @@ pub struct DeviceRow {
     pub device_name: String,
     pub created_at: i64,
     pub last_seen_at: i64,
+    pub push_url: String,
+    pub push_kind: String,
+    pub last_push_at: i64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -650,6 +653,21 @@ pub fn open(path: &Path) -> Result<Store, String> {
         "queue",
         "kind",
         "ALTER TABLE queue ADD COLUMN kind TEXT NOT NULL DEFAULT 'msg'",
+    )?;
+    ensure_column(
+        "devices",
+        "push_url",
+        "ALTER TABLE devices ADD COLUMN push_url TEXT NOT NULL DEFAULT ''",
+    )?;
+    ensure_column(
+        "devices",
+        "push_kind",
+        "ALTER TABLE devices ADD COLUMN push_kind TEXT NOT NULL DEFAULT ''",
+    )?;
+    ensure_column(
+        "devices",
+        "last_push_at",
+        "ALTER TABLE devices ADD COLUMN last_push_at INTEGER NOT NULL DEFAULT 0",
     )?;
 
     let has_v5_index: bool = tx
@@ -1422,7 +1440,7 @@ impl Store {
         let mut stmt = self
             .0
             .prepare(
-                "SELECT fingerprint, device_id, device_name, created_at, last_seen_at
+                "SELECT fingerprint, device_id, device_name, created_at, last_seen_at, push_url, push_kind, last_push_at
                  FROM devices
                  WHERE fingerprint = ?1
                  ORDER BY last_seen_at DESC, device_id ASC",
@@ -1436,6 +1454,9 @@ impl Store {
                     device_name: r.get(2)?,
                     created_at: r.get(3)?,
                     last_seen_at: r.get(4)?,
+                    push_url: r.get(5)?,
+                    push_kind: r.get(6)?,
+                    last_push_at: r.get(7)?,
                 })
             })
             .map_err(|e| e.to_string())?;
@@ -1449,7 +1470,7 @@ impl Store {
     pub fn device_get(&self, fpr: &str, device_id: &str) -> Result<Option<DeviceRow>, String> {
         self.0
             .query_row(
-                "SELECT fingerprint, device_id, device_name, created_at, last_seen_at
+                "SELECT fingerprint, device_id, device_name, created_at, last_seen_at, push_url, push_kind, last_push_at
                  FROM devices
                  WHERE fingerprint = ?1 AND device_id = ?2",
                 params![fpr, device_id],
@@ -1460,11 +1481,76 @@ impl Store {
                         device_name: r.get(2)?,
                         created_at: r.get(3)?,
                         last_seen_at: r.get(4)?,
+                        push_url: r.get(5)?,
+                        push_kind: r.get(6)?,
+                        last_push_at: r.get(7)?,
                     })
                 },
             )
             .optional()
             .map_err(|e| e.to_string())
+    }
+
+    pub fn device_set_push_webhook(
+        &self,
+        fpr: &str,
+        device_id: &str,
+        push_url: &str,
+        push_kind: &str,
+    ) -> Result<bool, String> {
+        let changed = if push_url.is_empty() {
+            self.0
+                .execute(
+                    "UPDATE devices SET push_url = '', push_kind = '', last_push_at = 0 WHERE fingerprint = ?1 AND device_id = ?2",
+                    params![fpr, device_id],
+                )
+                .map_err(|e| e.to_string())?
+        } else {
+            self.0
+                .execute(
+                    "UPDATE devices SET push_url = ?3, push_kind = ?4 WHERE fingerprint = ?1 AND device_id = ?2",
+                    params![fpr, device_id, push_url, push_kind],
+                )
+                .map_err(|e| e.to_string())?
+        };
+        Ok(changed > 0)
+    }
+
+    /// 原子占位离线唤醒推送冷却窗口（最小 cooldown_ms 毫秒），仅在允许触发时返回目标配置
+    pub fn device_claim_push_wakeup(
+        &self,
+        fpr: &str,
+        device_id: &str,
+        cooldown_ms: i64,
+    ) -> Result<Option<(String, String)>, String> {
+        if device_id.is_empty() {
+            return Ok(None);
+        }
+        let now = now_ms();
+        let tx = self.0.unchecked_transaction().map_err(|e| e.to_string())?;
+        let current: Option<(String, String, i64)> = tx
+            .query_row(
+                "SELECT push_url, push_kind, last_push_at FROM devices WHERE fingerprint = ?1 AND device_id = ?2",
+                params![fpr, device_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        let result = match current {
+            Some((url, kind, last_push_at))
+                if !url.is_empty() && (last_push_at <= 0 || now.saturating_sub(last_push_at) >= cooldown_ms) =>
+            {
+                tx.execute(
+                    "UPDATE devices SET last_push_at = ?3 WHERE fingerprint = ?1 AND device_id = ?2",
+                    params![fpr, device_id, now],
+                )
+                .map_err(|e| e.to_string())?;
+                Some((url, if kind.is_empty() { "webhook".to_string() } else { kind }))
+            }
+            _ => None,
+        };
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(result)
     }
 
     pub fn device_count(&self, fpr: &str) -> Result<usize, String> {
@@ -1581,6 +1667,10 @@ impl Store {
 
     pub fn device_revoke_atomic(&self, fpr: &str, device_id: &str) -> Result<(bool, usize), String> {
         let tx = self.0.unchecked_transaction().map_err(|e| e.to_string())?;
+        let _ = tx.execute(
+            "UPDATE devices SET push_url = '', push_kind = '', last_push_at = 0 WHERE fingerprint = ?1 AND device_id = ?2",
+            params![fpr, device_id],
+        );
         let deleted = tx
             .execute(
                 "DELETE FROM devices WHERE fingerprint = ?1 AND device_id = ?2",

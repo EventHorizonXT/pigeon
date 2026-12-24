@@ -1,8 +1,17 @@
-import React from "react";
+import React, { useState } from "react";
 import { formatFileSize } from "../lib/fileTransfer";
 import { openExternalUrl } from "../lib/platform";
 import { useStore } from "../lib/store";
-import { APP_VERSION, isSecurityRelease, selectPlatformAssets, type ReleaseAsset } from "../lib/updater";
+import {
+  APP_VERSION,
+  isInAppInstallSupported,
+  isSecurityRelease,
+  routeDisplayLabel,
+  selectPlatformAssets,
+  type Platform,
+  type ReleaseAsset,
+} from "../lib/updater";
+import type { UpdateDownloadMode } from "../lib/types";
 import { CopyButton, Icon, Spinner, Switch, primaryBtnCls, secondaryBtnCls } from "./common";
 import { PIGEON_GITHUB_OWNER, PIGEON_GITHUB_REPO, PIGEON_GITHUB_REPO_NAME } from "../lib/roomInvite";
 
@@ -23,8 +32,32 @@ function installTip(name: string) {
   return "下载完成后打开安装程序，按提示安装。";
 }
 
-function Installer({ asset }: { asset: ReleaseAsset }) {
-  const { toast } = useStore();
+function Installer({ asset, platform }: { asset: ReleaseAsset; platform?: Platform }) {
+  const { updates, toast } = useStore();
+  const [installing, setInstalling] = useState(false);
+  const canInApp = isInAppInstallSupported(platform);
+  const dl = updates?.download;
+  const isThisAsset = dl?.assetName === asset.name;
+  const busy = isThisAsset && (dl?.status === "downloading" || dl?.status === "verifying");
+  const verifiedReady = isThisAsset && dl?.status === "verified" && dl?.result?.verified;
+  const unverifiedDone = isThisAsset && dl?.status === "verified" && dl?.result && !dl.result.verified;
+  const pct =
+    dl && dl.total > 0
+      ? Math.min(100, Math.max(0, Math.round((dl.downloaded / dl.total) * 100)))
+      : 0;
+
+  async function handleInstall() {
+    if (!updates?.installDownloaded || installing) return;
+    setInstalling(true);
+    try {
+      await updates.installDownloaded();
+    } catch (e) {
+      toast(e instanceof Error ? e.message : "无法启动安装程序", "error");
+    } finally {
+      setInstalling(false);
+    }
+  }
+
   return (
     <div className="update-installer">
       <strong>{asset.name}</strong> <span className="whitespace-nowrap text-muted">· {formatFileSize(asset.size)}</span>
@@ -36,11 +69,107 @@ function Installer({ asset }: { asset: ReleaseAsset }) {
           </div>
           <code className="text-xs text-body">{asset.sha256}</code>
         </div>
-      ) : <p className="hint">发布方未提供 SHA-256</p>}
+      ) : (
+        <p className="hint text-clay">
+          {canInApp ? "发布方未提供 SHA-256，已禁用第三方镜像并仅走 GitHub 直连。" : "发布方未提供 SHA-256"}
+        </p>
+      )}
       <p className="hint my-2">{installTip(asset.name)}</p>
-      <button className={primaryBtnCls} onClick={() => void openExternalUrl(asset.url).catch(() => toast("无法打开下载链接", "error"))}>
-        下载安装包
-      </button>
+
+      {busy && dl && (
+        <div className="update-progress-box my-2 space-y-1.5" role="status" aria-live="polite">
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+            <span className="update-route-badge">{routeDisplayLabel(dl.route) || "正在连接"}</span>
+            <span className="font-mono text-muted tabular-nums">
+              {formatFileSize(dl.downloaded)} / {formatFileSize(dl.total)} · {pct}%
+            </span>
+          </div>
+          <div
+            className="attachment-progress"
+            role="progressbar"
+            aria-label={dl.status === "verifying" ? "正在校验安装包" : "正在下载安装包"}
+            aria-valuemin={0}
+            aria-valuemax={100}
+            aria-valuenow={pct}
+          >
+            <div className="attachment-progress-bar" style={{ width: `${pct}%` }} />
+          </div>
+          {dl.note && <p className="hint">{dl.note}</p>}
+        </div>
+      )}
+
+      {verifiedReady && (
+        <div className="my-2 flex flex-wrap items-center gap-2" role="status">
+          <span className="update-verified-badge">
+            <Icon name="verified" size={14} />
+            SHA-256 本地校验通过（未被篡改）
+          </span>
+          {dl?.route && <span className="update-route-badge">{routeDisplayLabel(dl.route)}</span>}
+        </div>
+      )}
+
+      {unverifiedDone && dl?.note && (
+        <p className="hint my-2 text-clay" role="status">{dl.note}</p>
+      )}
+
+      {isThisAsset && dl?.status === "cancelled" && dl.note && (
+        <p className="hint my-2" role="status">{dl.note}</p>
+      )}
+
+      {isThisAsset && dl?.status === "error" && dl.error && (
+        <p className="error my-2" role="alert">{dl.error}</p>
+      )}
+
+      <div className="flex flex-wrap items-center gap-2">
+        {canInApp ? (
+          <>
+            {verifiedReady ? (
+              <button
+                type="button"
+                className={primaryBtnCls}
+                disabled={installing}
+                onClick={() => void handleInstall()}
+              >
+                {installing ? <Spinner /> : <Icon name="download" size={15} />}
+                {installing ? "正在启动安装…" : "立即安装"}
+              </button>
+            ) : busy ? (
+              <button
+                type="button"
+                className={secondaryBtnCls}
+                onClick={() => updates?.cancelDownload?.()}
+              >
+                <Icon name="x" size={15} />
+                取消下载
+              </button>
+            ) : (
+              <button
+                type="button"
+                className={primaryBtnCls}
+                onClick={() => void updates?.downloadAsset?.(asset)}
+              >
+                <Icon name="download" size={15} />
+                下载并校验安装包
+              </button>
+            )}
+            <button
+              type="button"
+              className={secondaryBtnCls}
+              onClick={() => void openExternalUrl(asset.url).catch(() => toast("无法打开下载链接", "error"))}
+            >
+              浏览器下载
+            </button>
+          </>
+        ) : (
+          <button
+            type="button"
+            className={primaryBtnCls}
+            onClick={() => void openExternalUrl(asset.url).catch(() => toast("无法打开下载链接", "error"))}
+          >
+            下载安装包
+          </button>
+        )}
+      </div>
     </div>
   );
 }
@@ -51,6 +180,8 @@ export default function UpdatePanel() {
   const { platform, loading, release, error, newer, waiting, badge } = updates;
   const [primary, ...alternates] = newer && platform ? selectPlatformAssets(newer, platform) : [];
   const onSaveError = () => toast("更新设置保存失败，请重试", "error");
+  const canInApp = isInAppInstallSupported(platform);
+  const downloadMode: UpdateDownloadMode = settings.updateDownloadMode ?? "auto";
   return (
     <div className="update-panel">
       <div className="update-row">
@@ -65,13 +196,34 @@ export default function UpdatePanel() {
           {loading ? "正在检查…" : "检查更新"}
         </button>
       </div>
-      <div className="protection-card">
+      <div className="protection-card space-y-3">
         <Switch
           label="解锁后自动检查更新"
           description="仅解锁后向 GitHub Releases 查询最新版本号，不上传任何身份或聊天数据。"
           checked={settings.autoCheckUpdates}
           onChange={(next) => void setSetting("autoCheckUpdates", next).catch(onSaveError)}
         />
+        {canInApp && (
+          <div className="border-t border-line pt-3">
+            <label className="flex flex-wrap items-center justify-between gap-2 text-[0.875rem] font-medium text-ink">
+              <span>安装包下载线路</span>
+              <select
+                aria-label="安装包下载线路"
+                className="input w-auto min-w-44 py-1.5 text-xs"
+                value={downloadMode}
+                onChange={(e) =>
+                  void setSetting("updateDownloadMode", e.target.value as UpdateDownloadMode).catch(onSaveError)
+                }
+              >
+                <option value="auto">自动加速（gh-proxy.com → ghproxy.net → GitHub）</option>
+                <option value="direct">仅 GitHub 直连</option>
+              </select>
+            </label>
+            <p className="mt-1 text-[0.75rem] leading-5 text-muted">
+              镜像仅在存在预期 SHA-256 时启用；下载完成并在本机常量时间校验通过前绝不执行或安装。
+            </p>
+          </div>
+        )}
       </div>
       <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-line bg-linen/60 px-3.5 py-2.5 text-[0.8125rem] text-body">
         <span>开源代码与发行包</span>
@@ -106,10 +258,10 @@ export default function UpdatePanel() {
             {newer.notes.slice(0, 240)}
             {newer.notes.length > 240 && <details><summary>展开其余更新说明</summary>{newer.notes.slice(240)}</details>}
           </div>}
-          {primary ? <Installer asset={primary} /> : <p className="hint">未找到匹配的安装包，请在发布页选择。</p>}
+          {primary ? <Installer asset={primary} platform={platform} /> : <p className="hint">未找到匹配的安装包，请在发布页选择。</p>}
           {alternates.length > 0 && <details>
             <summary>其他安装包（{alternates.length}）</summary>
-            {alternates.map((asset) => <Installer key={asset.name} asset={asset} />)}
+            {alternates.map((asset) => <Installer key={asset.name} asset={asset} platform={platform} />)}
           </details>}
           <div className="update-row">
             <button className={secondaryBtnCls} onClick={() =>

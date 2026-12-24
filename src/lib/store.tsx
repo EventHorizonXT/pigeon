@@ -20,6 +20,7 @@ import {
   type ReplacementContactInput,
   type ReplacementMessageInput,
   type PendingJoinSummary,
+  type PushWebhookKind,
   type RelayDeviceInfo,
   type RoomEndpoint,
   type RoomEndpointRuntime,
@@ -185,11 +186,21 @@ import {
   RelayClient,
   normalizeRelayUrl,
   probeRelayEndpoint,
+  validatePushWebhookUrlClient,
   type RelayDirectoryResult,
   type RelayHealthInfo,
+  type RelayPushWebhookResult,
   type RelayStatus,
   type WebSocketLike,
 } from "./relay";
+import { notifyNewEncryptedMessage } from "./notifications";
+import {
+  MAX_READ_RECEIPT_IDS,
+  canAdvanceToRead,
+  encodeReadReceiptPayload,
+  looksLikeReadReceiptPayload,
+  parseReadReceiptPayload,
+} from "./readReceipts";
 import {
   CONTACT_SYNC_CLOCK_SETTING,
   DEVICE_ID_SETTING,
@@ -270,6 +281,8 @@ export interface ReceiveProgress {
 export interface ReceiveReport {
   addedCount: number;
   duplicates: number;
+  /** 已可靠处理并可 ACK 的端到端控制帧（如已读回执），不计入聊天消息新增数 */
+  controlConsumed?: number;
   noBlocks: boolean;
   progress: ReceiveProgress[];
   errors: string[];
@@ -498,6 +511,11 @@ interface StoreValue {
   relayDevices: RelayDeviceInfo[];
   relayStaleBundleInfo?: { localGen: number; serverGen: number } | null;
   unverifiedImportedGroupIds?: string[];
+  pushWebhookUrl?: string;
+  pushWebhookKind?: PushWebhookKind;
+  pushWakeupSupported?: boolean;
+  pushWakeupEnabledOnServer?: boolean;
+  savePushWebhook?: (url: string | null, kind: PushWebhookKind) => Promise<RelayPushWebhookResult>;
   refreshRelayDevices: () => Promise<RelayDeviceInfo[]>;
   renameRelayDevice: (name: string, targetDeviceId?: string) => Promise<boolean>;
   revokeRelayDevice: (targetDeviceId: string) => Promise<boolean>;
@@ -697,6 +715,46 @@ const RELAY_TOKEN_PREFIX = "pigeon-relay-token:";
 const ROOM_TOKEN_PREFIX = "pigeon-room-token:";
 const ENCRYPTED_TOKENS_KEY = "session_tokens_v1";
 const RELAY_VISIBILITY_SETTING = "relayVisibilityEnc";
+const PUSH_WEBHOOK_SETTING = "pushWebhookEnc";
+const READ_RECEIPT_WATERMARKS_SETTING = "pigeon_read_receipt_watermarks_v1";
+const READ_RECEIPTS_SETTING = "readReceipts";
+const DESKTOP_NOTIFICATIONS_SETTING = "desktopNotifications";
+const UPDATE_DOWNLOAD_MODE_SETTING = "updateDownloadMode";
+
+type ReceiptWatermark = { lastReadCreatedAt: number; lastReadMsgId: number };
+type ReceiptWatermarkMap = Record<string, ReceiptWatermark>;
+
+function isMessageAfterReceiptWatermark(
+  msg: Pick<Message, "id" | "createdAt">,
+  wm: ReceiptWatermark | undefined,
+): boolean {
+  if (!wm || (wm.lastReadCreatedAt <= 0 && wm.lastReadMsgId <= 0)) return true;
+  if (msg.createdAt > wm.lastReadCreatedAt) return true;
+  if (msg.createdAt === wm.lastReadCreatedAt && msg.id > wm.lastReadMsgId) return true;
+  return false;
+}
+
+function parseReceiptWatermarks(raw: string): ReceiptWatermarkMap {
+  const out: ReceiptWatermarkMap = {};
+  try {
+    const obj = JSON.parse(raw) as unknown;
+    if (!obj || typeof obj !== "object" || Array.isArray(obj)) return out;
+    for (const [k, v] of Object.entries(obj as Record<string, unknown>)) {
+      if (!/^\d+$/.test(k) || !v || typeof v !== "object" || Array.isArray(v)) continue;
+      const rec = v as Record<string, unknown>;
+      const ts = typeof rec.lastReadCreatedAt === "number" && Number.isFinite(rec.lastReadCreatedAt) && rec.lastReadCreatedAt >= 0
+        ? Math.floor(rec.lastReadCreatedAt)
+        : 0;
+      const id = typeof rec.lastReadMsgId === "number" && Number.isFinite(rec.lastReadMsgId) && rec.lastReadMsgId >= 0
+        ? Math.floor(rec.lastReadMsgId)
+        : 0;
+      out[k] = { lastReadCreatedAt: ts, lastReadMsgId: id };
+    }
+  } catch {
+    // 损坏时安全回退为空，由既有已读水位重建基线
+  }
+  return out;
+}
 const ROOM_BOUND_GROUP_IDS_SETTING = "room_bound_group_ids_v1";
 const UNVERIFIED_IMPORTED_GROUPS_SETTING = "unverified_imported_groups_v1";
 const HISTORY_RELAY_ACK_TIMEOUT_MS = 15_000;
@@ -881,6 +939,7 @@ function relayDmContextId(fprA: string, fprB: string): string {
 /** P1-11: 按最差投递状态聚合多包结果（failed > partial > queued > sent） */
 function worstDeliveryStatus(a: Message["status"], b: Message["status"]): Message["status"] {
   const rank: Record<Message["status"], number> = {
+    read: 0,
     sent: 0,
     queued: 1,
     partial: 2,
@@ -948,6 +1007,10 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
   const [relayDeviceCount, setRelayDeviceCount] = useState(0);
   const [relayDevices, setRelayDevices] = useState<RelayDeviceInfo[]>([]);
   const [relayStaleBundleInfo, setRelayStaleBundleInfo] = useState<{ localGen: number; serverGen: number } | null>(null);
+  const [pushWebhookUrl, setPushWebhookUrl] = useState("");
+  const [pushWebhookKind, setPushWebhookKind] = useState<PushWebhookKind>("bark");
+  const [pushWakeupSupported, setPushWakeupSupported] = useState(false);
+  const [pushWakeupEnabledOnServer, setPushWakeupEnabledOnServer] = useState(false);
   const [unverifiedImportedGroupIds, setUnverifiedImportedGroupIds] = useState<string[]>([]);
   const [incomingHistorySync, setIncomingHistorySync] = useState<IncomingHistorySyncState | null>(null);
   const [outgoingHistorySync, setOutgoingHistorySync] = useState<OutgoingHistorySyncState | null>(null);
@@ -1074,6 +1137,17 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
   const deviceNameRef = useRef<string>("");
   const relayDeviceSyncEnabledRef = useRef<boolean>(false);
   const relayDeviceCountRef = useRef<number>(0);
+  const relayStatusRef = useRef<RelayStatus>("disconnected");
+  relayStatusRef.current = relayStatus;
+  const currentViewRef = useRef<View>(null);
+  currentViewRef.current = view;
+  const pushWebhookUrlRef = useRef<string>("");
+  const pushWebhookKindRef = useRef<PushWebhookKind>("bark");
+  const serverPushEnabledRef = useRef<boolean>(false);
+  const readReceiptWatermarksRef = useRef<ReceiptWatermarkMap>({});
+  const sentReadReceiptMsgIdsRef = useRef<Set<string>>(new Set());
+  const pendingReadReceiptsRef = useRef<Map<number, Set<string>>>(new Map());
+  const readReceiptTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const settingsRef = useRef<AppSettings>(DEFAULT_SETTINGS);
   settingsRef.current = settings;
   const pendingSyncOutMirrorsRef = useRef<
@@ -2861,6 +2935,11 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       if (!target) return;
       clearTimeout(target.timer);
       sentAcksRef.current.delete(msgId);
+      // 严守状态单调性：若高速已读回执先于 sent_ack 抵达，绝不将 "read" 降级回 "queued"/"sent"
+      if (status === "queued" || status === "sent") {
+        const cur = (messagesRef.current[target.key] ?? []).find((x) => x.id === target.id);
+        if (cur?.status === "read") return;
+      }
       setMessageStatusLocal(target.key, target.id, status);
     },
     [setMessageStatusLocal],
@@ -5384,20 +5463,78 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                 }
 
                 report.addedCount++;
-                setView((v) => {
-                  const open =
-                    (v?.type === "chat" && !targetGroupId && v.contactId === targetContactId) ||
-                    (v?.type === "group" && targetGroupId && v.groupId === targetGroupId);
-                  if (!open) {
-                    toast(
-                      `收到来自「${groupsById.get(targetGroupId ?? "")?.name ?? resolved.contact?.name ?? "联系人"}」的文件：${fileCtrl.name}`,
-                      "info",
-                    );
-                  }
-                  return v;
+                const isOpenFile =
+                  (currentViewRef.current?.type === "chat" && !targetGroupId && currentViewRef.current.contactId === targetContactId) ||
+                  (currentViewRef.current?.type === "group" && targetGroupId && currentViewRef.current.groupId === targetGroupId);
+                if (!isOpenFile) {
+                  toast(
+                    `收到来自「${groupsById.get(targetGroupId ?? "")?.name ?? resolved.contact?.name ?? "联系人"}」的文件：${fileCtrl.name}`,
+                    "info",
+                  );
+                }
+                void notifyNewEncryptedMessage({
+                  convKey: targetGroupId ? `group:${targetGroupId}` : `chat:${targetContactId ?? UNKNOWN_KEY}`,
+                  enabled: settingsRef.current.desktopNotifications !== false,
+                  unlocked: unlockedRef.current,
+                  isActiveOpen: Boolean(isOpenFile),
                 });
                 continue;
               }
+            }
+
+            // Signal 风格端到端加密已读回执控制帧拦截（严禁写入聊天记录或 UnknownView，也不触发通知/自同步；
+            // 先可靠落盘再标记 controlConsumed，确保中继/房间能正常 ACK 且避免 64 槽队头阻塞）
+            if (looksLikeReadReceiptPayload(resolved.text)) {
+              if (!isCallSessionActive()) {
+                throw new Error("会话已锁定或已切换，中止已读回执处理");
+              }
+              await tauri.partialDelete(msgId, callWsEpoch || undefined, callWriteToken ?? undefined);
+              if (!isCallSessionActive()) {
+                throw new Error("会话已锁定或已切换，中止已读回执处理");
+              }
+              setPartials((ps) => ps.filter((p) => p.msgId !== msgId));
+              if (resolved.signatureOk && resolved.verifiedSenderFpr && !groupId && resolved.contact) {
+                const rcpt = parseReadReceiptPayload(resolved.text);
+                if (rcpt) {
+                  const targetKey = String(resolved.contact.id);
+                  const idSet = new Set(rcpt.msgIds);
+                  const existingList = messagesRef.current[targetKey] ?? [];
+                  const toAdvance = existingList.filter(
+                    (m) => m.direction === "out" && idSet.has(m.msgId) && canAdvanceToRead(m.status),
+                  );
+                  if (toAdvance.length > 0) {
+                    const advanceIds = new Set<number>();
+                    for (const item of toAdvance) {
+                      await tauri.messageSetStatus(
+                        item.id,
+                        "read",
+                        callWsEpoch || undefined,
+                        callWriteToken ?? undefined,
+                      );
+                      if (!isCallSessionActive()) {
+                        throw new Error("会话已锁定或已切换，中止已读回执提交");
+                      }
+                      advanceIds.add(item.id);
+                    }
+                    messagesRef.current = {
+                      ...messagesRef.current,
+                      [targetKey]: (messagesRef.current[targetKey] ?? []).map((m) =>
+                        advanceIds.has(m.id) ? { ...m, status: "read" } : m,
+                      ),
+                    };
+                    setMessages((prev) => ({
+                      ...prev,
+                      [targetKey]: (prev[targetKey] ?? []).map((m) =>
+                        advanceIds.has(m.id) ? { ...m, status: "read" } : m,
+                      ),
+                    }));
+                  }
+                }
+              }
+              processedControlIdsRef.current.add(msgId);
+              processedControlIdsRef.current.add(effectiveMsgId);
+              report.controlConsumed = (report.controlConsumed ?? 0) + 1;
+              continue;
             }
 
             if (duplicateInDb) {
@@ -5465,18 +5602,23 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
               continue;
             }
 
-            setView((v) => {
-              const open =
-                (v?.type === "chat" && !targetGroupId && v.contactId === targetContactId) ||
-                (v?.type === "group" && targetGroupId && v.groupId === targetGroupId);
-              if (!open) {
-                toast(
-                  `收到来自「${groupsById.get(targetGroupId ?? "")?.name ?? resolved.contact?.name ?? "未知/待核验发送者"}」的消息`,
-                  resolved.signatureOk ? "info" : "error",
-                );
-              }
-              return v;
-            });
+            const isOpenText =
+              (currentViewRef.current?.type === "chat" && !targetGroupId && currentViewRef.current.contactId === targetContactId) ||
+              (currentViewRef.current?.type === "group" && targetGroupId && currentViewRef.current.groupId === targetGroupId);
+            if (!isOpenText) {
+              toast(
+                `收到来自「${groupsById.get(targetGroupId ?? "")?.name ?? resolved.contact?.name ?? "未知/待核验发送者"}」的消息`,
+                resolved.signatureOk ? "info" : "error",
+              );
+            }
+            if (resolved.signatureOk) {
+              void notifyNewEncryptedMessage({
+                convKey: targetGroupId ? `group:${targetGroupId}` : `chat:${targetContactId ?? UNKNOWN_KEY}`,
+                enabled: settingsRef.current.desktopNotifications !== false,
+                unlocked: unlockedRef.current,
+                isActiveOpen: Boolean(isOpenText),
+              });
+            }
           } catch (e) {
             if (e instanceof MissingSenderKeyError) {
               if (e.kind === "bundle") report.missingSenderBundle = true;
@@ -5654,7 +5796,11 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       // - 永久协议不兼容或不可解析损坏帧（noBlocks / permanentReject）-> 持久化隔离记录到「未知/隔离消息」后再 ACK，防 64 槽队头阻塞且无静默丢信；
       // - 瞬时错误（缺钥、锁屏、磁盘故障、乱序满）-> 绝不 ACK，保留服务端队列等待重试，同时给出可见错误提示。
       if (typeof queueId === "number") {
-        if (report.errors.length === 0 && !report.noBlocks && (report.addedCount > 0 || report.duplicates > 0)) {
+        if (
+          report.errors.length === 0 &&
+          !report.noBlocks &&
+          (report.addedCount > 0 || report.duplicates > 0 || (report.controlConsumed ?? 0) > 0)
+        ) {
           boundClient?.ack([queueId]);
         } else if (report.permanentReject || report.noBlocks) {
           const reason = report.noBlocks
@@ -8556,6 +8702,20 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       setRelayDevices([]);
       setRelayStaleBundleInfo(null);
       staleBundleNotifiedRef.current = null;
+      pushWebhookUrlRef.current = "";
+      pushWebhookKindRef.current = "bark";
+      serverPushEnabledRef.current = false;
+      setPushWebhookUrl("");
+      setPushWebhookKind("bark");
+      setPushWakeupSupported(false);
+      setPushWakeupEnabledOnServer(false);
+      readReceiptWatermarksRef.current = {};
+      sentReadReceiptMsgIdsRef.current.clear();
+      pendingReadReceiptsRef.current.clear();
+      if (readReceiptTimerRef.current) {
+        clearTimeout(readReceiptTimerRef.current);
+        readReceiptTimerRef.current = null;
+      }
       roomBoundDmFprsRef.current.clear();
       persistedRoomBoundDmFprsRef.current.clear();
       roomBoundGroupIdsRef.current.clear();
@@ -9002,6 +9162,16 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
               setRelayError(null);
               toast(`已连接 ${serverName || url}`, "success");
               refreshPresence();
+              if (client.pushWakeupEnabled) {
+                if (pushWebhookUrlRef.current) {
+                  void client
+                    .setPushWebhook(pushWebhookUrlRef.current, pushWebhookKindRef.current)
+                    .catch(() => {});
+                } else if (serverPushEnabledRef.current) {
+                  // 若本机离线清除了推送配置而服务端仍残留旧配置，重连后立即同步清除
+                  void client.setPushWebhook(null).catch(() => {});
+                }
+              }
               if (presenceTimerRef.current) clearInterval(presenceTimerRef.current);
               presenceTimerRef.current = setInterval(() => refreshPresence(), 30_000);
             } else {
@@ -9013,6 +9183,9 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
               setRelayDeviceCount(0);
               setRelayDevices([]);
               setRelayStaleBundleInfo(null);
+              serverPushEnabledRef.current = false;
+              setPushWakeupSupported(false);
+              setPushWakeupEnabledOnServer(false);
               if (presenceTimerRef.current) {
                 clearInterval(presenceTimerRef.current);
                 presenceTimerRef.current = null;
@@ -9070,6 +9243,12 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
             if (!isBoundClientCurrent()) return;
             relayDeviceCountRef.current = count;
             setRelayDeviceCount(count);
+          },
+          onPushWakeupState: ({ supported, enabled }) => {
+            if (!isBoundClientCurrent()) return;
+            serverPushEnabledRef.current = enabled;
+            setPushWakeupSupported(supported);
+            setPushWakeupEnabledOnServer(enabled);
           },
           onSyncAck: (msgId, delivered, queued) => {
             if (!isBoundClientCurrent() || !msgId) return;
@@ -12093,6 +12272,11 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         contactIdRemapRaw,
         syncImgTombstonesRaw,
         readWatermarksRaw,
+        readReceiptWatermarksRaw,
+        readReceiptsRaw,
+        desktopNotificationsRaw,
+        updateDownloadModeRaw,
+        pushWebhookEncRaw,
       ] = await Promise.all([
         tauri.settingsGet("blockSize"),
         tauri.settingsGet("autoLockMins"),
@@ -12118,6 +12302,11 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         tauri.settingsGet("pigeon_contact_id_remap_v1"),
         tauri.settingsGet(SYNC_IMG_TOMBSTONES_SETTING),
         tauri.settingsGet(READ_WATERMARKS_SETTING),
+        tauri.settingsGet(READ_RECEIPT_WATERMARKS_SETTING),
+        tauri.settingsGet(READ_RECEIPTS_SETTING),
+        tauri.settingsGet(DESKTOP_NOTIFICATIONS_SETTING),
+        tauri.settingsGet(UPDATE_DOWNLOAD_MODE_SETTING),
+        tauri.settingsGet(PUSH_WEBHOOK_SETTING),
       ]);
       ensureStillActive();
       const loadedDeviceId = isValidDeviceId(savedDeviceIdRaw) ? savedDeviceIdRaw : generateDeviceId();
@@ -12217,6 +12406,34 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       await hydrateSessionTokens(pqHandle, ensureStillActive);
       ensureStillActive();
 
+      let loadedPushWebhookUrl = "";
+      let loadedPushWebhookKind: PushWebhookKind = "bark";
+      if (pushWebhookEncRaw) {
+        try {
+          const plainPush = await pqSession.decryptLocalStringWithSession(
+            pqHandle,
+            pushWebhookEncRaw,
+            "push-webhook",
+            { allowLegacyPlaintext: false },
+          );
+          ensureStillActive();
+          const parsedPush = JSON.parse(plainPush) as { url?: unknown; kind?: unknown };
+          if (typeof parsedPush?.url === "string") {
+            const checkedPush = validatePushWebhookUrlClient(parsedPush.url);
+            if (checkedPush.ok) {
+              loadedPushWebhookUrl = checkedPush.normalizedUrl;
+            }
+          }
+          if (parsedPush?.kind === "bark" || parsedPush?.kind === "ntfy" || parsedPush?.kind === "webhook") {
+            loadedPushWebhookKind = parsedPush.kind;
+          }
+        } catch (err) {
+          if (err instanceof UnlockCancelledError) throw err;
+          loadedPushWebhookUrl = "";
+          loadedPushWebhookKind = "bark";
+        }
+      }
+
       const nextSettings: AppSettings = {
         blockSize: blockSize ? Number(blockSize) || DEFAULT_SETTINGS.blockSize : DEFAULT_SETTINGS.blockSize,
         autoLockMins: autoLockRaw ? Math.max(0, Number(autoLockRaw) || 0) : 0,
@@ -12224,6 +12441,10 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         ignoredUpdateVersion: ignoredUpdateVersion ?? "",
         lockOnBlur: lockOnBlurRaw === "true" || lockOnBlurRaw === "1",
         syncSmallImages: syncSmallImagesRaw === null ? true : syncSmallImagesRaw !== "false" && syncSmallImagesRaw !== "0",
+        readReceipts: readReceiptsRaw === null ? true : readReceiptsRaw !== "false" && readReceiptsRaw !== "0",
+        desktopNotifications:
+          desktopNotificationsRaw === null ? true : desktopNotificationsRaw !== "false" && desktopNotificationsRaw !== "0",
+        updateDownloadMode: updateDownloadModeRaw === "direct" ? "direct" : "auto",
       };
 
       // 1. 先加载全部会话消息并迁移旧明文正文，同时建立跨会话附件槽位所有权索引（NEW-P0-01, NEW9-P1-01）
@@ -12587,6 +12808,55 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
           }
         }
         nextReadWatermarks = pruned;
+      }
+
+      // 恢复持久化已读回执水位（按联系人记录已发送回执的最高水位；首次升级从既有已读水位初始化，
+      // 防止重新解锁或打开历史聊天时重复向对方洪泛历史已读回执）
+      let nextReadReceiptWatermarks: ReceiptWatermarkMap = {};
+      if (readReceiptWatermarksRaw) {
+        try {
+          const plainRcptWm = await pqSession.decryptLocalStringWithSession(
+            pqHandle,
+            readReceiptWatermarksRaw,
+            "read-receipt-watermarks",
+            { allowLegacyPlaintext: false },
+          );
+          ensureStillActive();
+          const parsedRcptWm = parseReceiptWatermarks(plainRcptWm);
+          for (const c of cs) {
+            const ck = String(c.id);
+            if (parsedRcptWm[ck]) {
+              nextReadReceiptWatermarks[ck] = parsedRcptWm[ck];
+            } else if (nextReadWatermarks[`chat:${c.id}`]) {
+              const rw = nextReadWatermarks[`chat:${c.id}`];
+              nextReadReceiptWatermarks[ck] = {
+                lastReadCreatedAt: rw.lastReadCreatedAt,
+                lastReadMsgId: rw.lastReadMsgId,
+              };
+            }
+          }
+        } catch (err) {
+          if (err instanceof UnlockCancelledError) throw err;
+          for (const c of cs) {
+            const rw = nextReadWatermarks[`chat:${c.id}`];
+            if (rw) {
+              nextReadReceiptWatermarks[String(c.id)] = {
+                lastReadCreatedAt: rw.lastReadCreatedAt,
+                lastReadMsgId: rw.lastReadMsgId,
+              };
+            }
+          }
+        }
+      } else {
+        for (const c of cs) {
+          const rw = nextReadWatermarks[`chat:${c.id}`];
+          if (rw) {
+            nextReadReceiptWatermarks[String(c.id)] = {
+              lastReadCreatedAt: rw.lastReadCreatedAt,
+              lastReadMsgId: rw.lastReadMsgId,
+            };
+          }
+        }
       }
       let loadedCerts: Cert[] = [];
       if (certsRaw) {
@@ -13293,6 +13563,9 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         savedRelaySecret: nextRelaySecret,
         savedRelayHidden: nextRelayHidden,
         savedRelayVisibilityMap: nextRelayVisibilityMap,
+        loadedPushWebhookUrl,
+        loadedPushWebhookKind,
+        nextReadReceiptWatermarks,
         cs,
         gs,
         loadedMessages,
@@ -13336,6 +13609,12 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         st.writeToken = writeToken;
       }
       setSettingsState(prep.nextSettings);
+      pushWebhookUrlRef.current = prep.loadedPushWebhookUrl;
+      pushWebhookKindRef.current = prep.loadedPushWebhookKind;
+      setPushWebhookUrl(prep.loadedPushWebhookUrl);
+      setPushWebhookKind(prep.loadedPushWebhookKind);
+      setPushWakeupSupported(false);
+      setPushWakeupEnabledOnServer(false);
       deviceIdRef.current = prep.deviceId;
       deviceNameRef.current = prep.deviceName;
       setDeviceId(prep.deviceId);
@@ -13359,6 +13638,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       messagesRef.current = prep.loadedMessages;
       setMessages(prep.loadedMessages);
       readWatermarksRef.current = { ...prep.nextReadWatermarks };
+      readReceiptWatermarksRef.current = { ...prep.nextReadReceiptWatermarks };
       readWatermarksReadyRef.current = true;
       setReadWatermarks({ ...prep.nextReadWatermarks });
       setReadWatermarksReady(true);
@@ -14142,6 +14422,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
           unlockedRef.current = true;
           setUnlocked(true);
           readWatermarksRef.current = {};
+          readReceiptWatermarksRef.current = {};
           readWatermarksReadyRef.current = true;
           setReadWatermarks({});
           setReadWatermarksReady(true);
@@ -14432,6 +14713,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
           unlockedRef.current = true;
           setUnlocked(true);
           readWatermarksRef.current = {};
+          readReceiptWatermarksRef.current = {};
           readWatermarksReadyRef.current = true;
           setReadWatermarks({});
           setReadWatermarksReady(true);
@@ -14750,6 +15032,20 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       setRelayDirectoryEnabled(null);
       setRelayVisibilityBusy(false);
       setRelayVisibilityMap({});
+      pushWebhookUrlRef.current = "";
+      pushWebhookKindRef.current = "bark";
+      serverPushEnabledRef.current = false;
+      setPushWebhookUrl("");
+      setPushWebhookKind("bark");
+      setPushWakeupSupported(false);
+      setPushWakeupEnabledOnServer(false);
+      readReceiptWatermarksRef.current = {};
+      sentReadReceiptMsgIdsRef.current.clear();
+      pendingReadReceiptsRef.current.clear();
+      if (readReceiptTimerRef.current) {
+        clearTimeout(readReceiptTimerRef.current);
+        readReceiptTimerRef.current = null;
+      }
       setRelayError(null);
 
       const seed = generateMundaneWorkspaceSeed();
@@ -16501,8 +16797,12 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
     }
 
     if (!isSameRoomSession()) return;
-    // P0-5: 仅在本地可靠落库或确认已去重后才显式 ACK 删除服务端队列项；缺钥/失败绝不 ACK
-    if (queueId && report.errors.length === 0 && (report.addedCount > 0 || report.duplicates > 0)) {
+    // P0-5: 仅在本地可靠落库、确认已去重或可靠消费端到端控制帧（如已读回执）后才显式 ACK 删除服务端队列项；缺钥/失败绝不 ACK
+    if (
+      queueId &&
+      report.errors.length === 0 &&
+      (report.addedCount > 0 || report.duplicates > 0 || (report.controlConsumed ?? 0) > 0)
+    ) {
       await boundMgr?.ack(latestEp.id, [queueId]).catch(() => {});
     } else if (report.errors.length > 0) {
       toast(report.errors[0], "error");
@@ -18348,7 +18648,13 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
 
   const setSetting = useCallback(async (key: keyof AppSettings, value: number | string | boolean) => {
     const epoch = sessionEpochRef.current;
-    if (key === "autoCheckUpdates" || key === "ignoredUpdateVersion") {
+    if (
+      key === "autoCheckUpdates" ||
+      key === "ignoredUpdateVersion" ||
+      key === "readReceipts" ||
+      key === "desktopNotifications" ||
+      key === "updateDownloadMode"
+    ) {
       if (!unlockedRef.current) return;
       await tauri.settingsSet(key, String(value), workspaceEpochRef.current, activeWriteTokenRef.current ?? undefined);
       if (!unlockedRef.current || sessionEpochRef.current !== epoch) return;
@@ -18357,6 +18663,262 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
     }
     setSettingsState((s) => ({ ...s, [key]: value }) as AppSettings);
   }, []);
+
+  const savePushWebhook = useCallback(
+    async (url: string | null, kind: PushWebhookKind): Promise<RelayPushWebhookResult> => {
+      if (!unlockedRef.current || !identityRef.current) {
+        return { ok: false, error: "私钥未解锁" };
+      }
+      const trimmed = typeof url === "string" ? url.trim() : "";
+      let normalizedUrl = "";
+      if (trimmed) {
+        const checked = validatePushWebhookUrlClient(trimmed);
+        if (!checked.ok) {
+          return { ok: false, error: checked.error };
+        }
+        normalizedUrl = checked.normalizedUrl;
+      }
+      const epoch = sessionEpochRef.current;
+      const wsEpoch = workspaceEpochRef.current;
+      const writeToken = activeWriteTokenRef.current;
+      const storedVal = normalizedUrl
+        ? await pqSession.encryptLocalStringWithSession(
+            null,
+            JSON.stringify({ url: normalizedUrl, kind }),
+            "push-webhook",
+          )
+        : "";
+      if (!unlockedRef.current || sessionEpochRef.current !== epoch) {
+        return { ok: false, error: "会话已锁定，操作已取消" };
+      }
+
+      // 若中继当前在线，先经中继校验并确认成功后再落盘，绝不将服务端拒绝的非法地址污染本地存储
+      const client = relayClientRef.current;
+      if (client && client.status === "online") {
+        const res = await client.setPushWebhook(normalizedUrl || null, kind);
+        if (!unlockedRef.current || sessionEpochRef.current !== epoch) {
+          return { ok: false, error: "会话已锁定，操作已取消" };
+        }
+        if (!res.ok) {
+          return res;
+        }
+        await tauri.settingsSet(PUSH_WEBHOOK_SETTING, storedVal, wsEpoch || undefined, writeToken ?? undefined);
+        if (!unlockedRef.current || sessionEpochRef.current !== epoch) {
+          return { ok: false, error: "会话已锁定，操作已取消" };
+        }
+        pushWebhookUrlRef.current = normalizedUrl;
+        pushWebhookKindRef.current = kind;
+        serverPushEnabledRef.current = Boolean(res.enabled);
+        setPushWebhookUrl(normalizedUrl);
+        setPushWebhookKind(kind);
+        setPushWakeupSupported(true);
+        setPushWakeupEnabledOnServer(Boolean(res.enabled));
+        return res;
+      }
+
+      await tauri.settingsSet(PUSH_WEBHOOK_SETTING, storedVal, wsEpoch || undefined, writeToken ?? undefined);
+      if (!unlockedRef.current || sessionEpochRef.current !== epoch) {
+        return { ok: false, error: "会话已锁定，操作已取消" };
+      }
+      pushWebhookUrlRef.current = normalizedUrl;
+      pushWebhookKindRef.current = kind;
+      setPushWebhookUrl(normalizedUrl);
+      setPushWebhookKind(kind);
+      return { ok: true, enabled: Boolean(normalizedUrl), kind };
+    },
+    [],
+  );
+
+  // Signal 风格端到端加密已读回执发送：仅私聊、可见活跃窗口、600ms 去抖批量发送、不产生聊天记录或自同步镜像
+  const sendReadReceiptBatch = useCallback(
+    async (contactId: number, rawMsgIds: string[]) => {
+      if (
+        !unlockedRef.current ||
+        settingsRef.current.readReceipts === false ||
+        !identityRef.current ||
+        identityRevoked(identityRef.current) ||
+        currentViewRef.current?.type !== "chat" ||
+        currentViewRef.current.contactId !== contactId ||
+        (typeof document !== "undefined" && document.visibilityState !== "visible")
+      ) {
+        return;
+      }
+      const contact = contactsRef.current.find((c) => c.id === contactId);
+      if (!contact || !contact.publicKey || !contact.fingerprint) return;
+      const sec = contactSecurity(contact.id);
+      if (sec.revoked) return;
+      const boundEp = endpointForContact(contact.id);
+      const boundOnline = boundEp ? roomRuntimesRef.current[boundEp.id]?.status === "online" : false;
+      const relayOnline = !boundOnline && relayStatusRef.current === "online";
+      if (!boundOnline && !relayOnline) return;
+
+      const myFpr = normalizeFpr(identityRef.current.fingerprint);
+      const peerFpr = normalizeFpr(contact.fingerprint);
+      const inspection = inspectKeyMaterial(contact.publicKey);
+      if (inspection.kind === "invalid" || inspection.kind === "empty") return;
+
+      const startEpoch = sessionEpochRef.current;
+      const startWsEpoch = workspaceEpochRef.current;
+      const startWriteToken = activeWriteTokenRef.current;
+      const sentIds: string[] = [];
+      for (let i = 0; i < rawMsgIds.length; i += MAX_READ_RECEIPT_IDS) {
+        const chunkIds = rawMsgIds.slice(i, i + MAX_READ_RECEIPT_IDS);
+        const receiptMsgId = randomMsgId();
+        const payload = encodeReadReceiptPayload(chunkIds, Date.now());
+        const roomId =
+          boundOnline && boundEp ? roomContextId(boundEp) : relayDmContextId(myFpr, peerFpr);
+        let binary: Uint8Array;
+        try {
+          if (pqMetaRef.current && pqSession.isPqUnlocked() && inspection.kind === "bundle-v2") {
+            const myBundle = myBundleRef.current ?? (await refreshMyBundle());
+            const seal = await pqSession.sealV2WithActive(
+              payload,
+              myFpr,
+              [{ fpr: peerFpr, bundle: inspection.bundle }],
+              {
+                bundle: myBundle,
+                ctx: { roomId, msgId: receiptMsgId, recipients: [peerFpr] },
+                nowMs: Date.now(),
+              },
+            );
+            binary = sealToBytes(seal);
+          } else {
+            const pgpArmor = extractPgpPublicKey(contact.publicKey);
+            if (!pgpArmor) return;
+            const encoded = pgp.encodePgpContext({
+              text: payload,
+              from: myFpr,
+              roomId,
+              msgId: receiptMsgId,
+              recipients: [peerFpr],
+              ts: Date.now(),
+            });
+            binary = await pgp.encryptFor(encoded, pgpArmor);
+          }
+        } catch {
+          return;
+        }
+        if (
+          !unlockedRef.current ||
+          sessionEpochRef.current !== startEpoch ||
+          !settingsRef.current.readReceipts
+        ) {
+          return;
+        }
+        const netLimits =
+          boundOnline && boundEp
+            ? (roomRuntimesRef.current[boundEp.id]?.limits ?? boundEp.limits ?? DEFAULT_NET_LIMITS)
+            : DEFAULT_RELAY_BLOCK_LIMITS;
+        const blocks = splitMessageForNetwork(binary, netLimits, {
+          preferredChunkSize: settingsRef.current.blockSize || DEFAULT_SETTINGS.blockSize,
+          msgId: receiptMsgId,
+        }).map((b) => b.text);
+        let sent = false;
+        if (boundOnline && boundEp && endpointManagerRef.current) {
+          sent = endpointManagerRef.current.send(boundEp.id, receiptMsgId, blocks);
+        } else if (relayOnline && relayClientRef.current) {
+          sent = relayClientRef.current.send(peerFpr, receiptMsgId, blocks);
+        }
+        if (sent) {
+          for (const id of chunkIds) {
+            sentReadReceiptMsgIdsRef.current.add(`${contactId}:${id}`);
+            sentIds.push(id);
+          }
+        }
+      }
+
+      if (sentIds.length > 0 && unlockedRef.current && sessionEpochRef.current === startEpoch) {
+        const sentSet = new Set(sentIds);
+        const list = messagesRef.current[String(contactId)] ?? [];
+        let maxTs = readReceiptWatermarksRef.current[String(contactId)]?.lastReadCreatedAt ?? 0;
+        let maxId = readReceiptWatermarksRef.current[String(contactId)]?.lastReadMsgId ?? 0;
+        for (const m of list) {
+          if (m.direction === "in" && m.msgId && sentSet.has(m.msgId)) {
+            if (m.createdAt > maxTs || (m.createdAt === maxTs && m.id > maxId)) {
+              maxTs = m.createdAt;
+              maxId = m.id;
+            }
+          }
+        }
+        const prevWm = readReceiptWatermarksRef.current[String(contactId)];
+        if (!prevWm || maxTs > prevWm.lastReadCreatedAt || (maxTs === prevWm.lastReadCreatedAt && maxId > prevWm.lastReadMsgId)) {
+          const nextMap: ReceiptWatermarkMap = {
+            ...readReceiptWatermarksRef.current,
+            [String(contactId)]: { lastReadCreatedAt: maxTs, lastReadMsgId: maxId },
+          };
+          readReceiptWatermarksRef.current = nextMap;
+          void persistEncryptedAuxSetting(
+            READ_RECEIPT_WATERMARKS_SETTING,
+            "read-receipt-watermarks",
+            nextMap,
+            { startEpoch, wsEpoch: startWsEpoch, writeToken: startWriteToken },
+          ).catch(() => {});
+        }
+      }
+    },
+    [contactSecurity, endpointForContact, persistEncryptedAuxSetting, refreshMyBundle],
+  );
+
+  useEffect(() => {
+    if (!unlocked || settings.readReceipts === false || view?.type !== "chat") return;
+    const contactId = view.contactId;
+    let active = true;
+    const schedule = () => {
+      if (!active) return;
+      if (typeof document !== "undefined" && document.visibilityState !== "visible") return;
+      const list = messagesRef.current[String(contactId)] ?? [];
+      const wm = readReceiptWatermarksRef.current[String(contactId)];
+      let queued = false;
+      for (const m of list) {
+        if (
+          m.direction === "in" &&
+          m.signatureOk &&
+          m.msgId &&
+          !historySyncedMsgIdsRef.current.has(m.id) &&
+          !sentReadReceiptMsgIdsRef.current.has(`${contactId}:${m.msgId}`) &&
+          isMessageAfterReceiptWatermark(m, wm)
+        ) {
+          let set = pendingReadReceiptsRef.current.get(contactId);
+          if (!set) {
+            set = new Set();
+            pendingReadReceiptsRef.current.set(contactId, set);
+          }
+          set.add(m.msgId);
+          queued = true;
+        }
+      }
+      if (!queued) return;
+      if (readReceiptTimerRef.current) clearTimeout(readReceiptTimerRef.current);
+      readReceiptTimerRef.current = setTimeout(() => {
+        readReceiptTimerRef.current = null;
+        if (!active) return;
+        const batch = pendingReadReceiptsRef.current.get(contactId);
+        if (!batch || batch.size === 0) return;
+        pendingReadReceiptsRef.current.delete(contactId);
+        void sendReadReceiptBatch(contactId, [...batch]);
+      }, 600);
+    };
+    schedule();
+    const onVisibility = () => {
+      if (typeof document !== "undefined" && document.visibilityState === "visible") {
+        schedule();
+      }
+    };
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", onVisibility);
+    }
+    return () => {
+      active = false;
+      if (readReceiptTimerRef.current) {
+        clearTimeout(readReceiptTimerRef.current);
+        readReceiptTimerRef.current = null;
+      }
+      pendingReadReceiptsRef.current.delete(contactId);
+      if (typeof document !== "undefined") {
+        document.removeEventListener("visibilitychange", onVisibility);
+      }
+    };
+  }, [unlocked, settings.readReceipts, view, messages, relayStatus, roomRuntimes, sendReadReceiptBatch]);
 
   const wipeData = useCallback(async () => {
     return withIdentityLock(async () => {
@@ -18414,6 +18976,20 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       setRelayDirectoryEnabled(null);
       setRelayVisibilityBusy(false);
       setRelayVisibilityMap({});
+      pushWebhookUrlRef.current = "";
+      pushWebhookKindRef.current = "bark";
+      serverPushEnabledRef.current = false;
+      setPushWebhookUrl("");
+      setPushWebhookKind("bark");
+      setPushWakeupSupported(false);
+      setPushWakeupEnabledOnServer(false);
+      readReceiptWatermarksRef.current = {};
+      sentReadReceiptMsgIdsRef.current.clear();
+      pendingReadReceiptsRef.current.clear();
+      if (readReceiptTimerRef.current) {
+        clearTimeout(readReceiptTimerRef.current);
+        readReceiptTimerRef.current = null;
+      }
       setRelayError(null);
       broadcastWorkspaceEvent("wipe", "");
       toast("已彻底清空全部本地数据、密钥、附件与会话令牌", "success");
@@ -18459,6 +19035,11 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
     relayDevices,
     relayStaleBundleInfo,
     unverifiedImportedGroupIds,
+    pushWebhookUrl,
+    pushWebhookKind,
+    pushWakeupSupported,
+    pushWakeupEnabledOnServer,
+    savePushWebhook,
     refreshRelayDevices,
     renameRelayDevice,
     revokeRelayDevice,
