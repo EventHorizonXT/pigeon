@@ -2017,6 +2017,61 @@ async fn p1_05_and_p1_13_real_pgp_monotonic_bundle_and_single_transition_auth() 
     assert_eq!(resigned_upd["generation"], json!(1));
     assert_eq!(resigned_upd["hash"], json!(b1_resigned_hash));
 
+    // 跨平台 Armor 排版差异（如 openpgp.js 60 列换行 + Header vs rPGP 64 列换行）同钥同代次登录绝不误报材料冲突
+    let rewrapped_60_pub = {
+        let lines: Vec<&str> = alice.public_key.trim().lines().collect();
+        let begin = lines[0];
+        let end = *lines.last().unwrap();
+        let mut idx = 1usize;
+        while idx < lines.len() - 1 && !lines[idx].trim().is_empty() {
+            idx += 1;
+        }
+        idx += 1;
+        let mut body = String::new();
+        let mut crc = "";
+        for &l in &lines[idx..lines.len() - 1] {
+            let t = l.trim();
+            if t.starts_with('=') {
+                crc = t;
+                break;
+            }
+            body.push_str(t);
+        }
+        let mut out = vec![begin.to_string(), "Comment: openpgp.js-60col".to_string(), String::new()];
+        for chunk in body.as_bytes().chunks(60) {
+            out.push(std::str::from_utf8(chunk).unwrap().to_string());
+        }
+        if !crc.is_empty() {
+            out.push(crc.to_string());
+        }
+        out.push(end.to_string());
+        out.join("\n")
+    };
+    assert_ne!(rewrapped_60_pub, alice.public_key.trim());
+    let (b1_cross_armor_json, _, _) =
+        build_signed_bundle_v2(&rewrapped_60_pub, &alice.private_key, &alice.fingerprint, &kr_gen1);
+    let mut a_cross_armor = TestClient::connect(port).await;
+    let cross_armor_sig = pigeon_core::pgp::sign_detached_with_private_key_b64(
+        format!("pigeon-auth:{}:{}", alice.fingerprint, a_cross_armor.nonce).as_bytes(),
+        &alice.private_key,
+        "",
+    )
+    .unwrap();
+    a_cross_armor
+        .send_json(json!({
+            "type": "auth",
+            "fingerprint": alice.fingerprint,
+            "sig_b64": cross_armor_sig,
+            "bundle": b1_cross_armor_json,
+            "device_id": "alice_cross_armor_ios",
+        }))
+        .await;
+    let cross_armor_ok = a_cross_armor.expect_type("auth_ok").await;
+    assert_eq!(cross_armor_ok["bundle_gen"], json!(1));
+    assert_eq!(cross_armor_ok["bundle_hash"], json!(b1_resigned_hash));
+    drop(a_cross_armor);
+    let _ = a1.expect_type("devices_changed").await;
+
     let sign_keys = pigeon_core::bundle::keyring_sign_keys(&kr_gen1).unwrap();
     let self_rev = pigeon_core::bundle::issue_revocation(
         &pigeon_core::bundle::SignContext {

@@ -537,8 +537,104 @@ function extractCanonicalSet(raw: unknown): string[] {
   return [...set].sort();
 }
 
+/**
+ * 从单块 OpenPGP 公钥 Armor 中提取与排版/包头封装无关的规范公钥材料摘要：
+ * 仅对不可变的主公钥报文体（Tag 6）与规范排序的子公钥报文体（Tag 14）做 SHA-256 摘要，
+ * 消除 openpgp.js（60 列换行 / Armor 头）与 rPGP（64 列换行 / 报文头重编码）之间的伪差异，
+ * 同时仍能严格捕获主钥或任意加密子钥的真实篡改。
+ */
+function extractCanonicalOpenPgpKeyMaterialDigest(armored: string): string | null {
+  const trimmed = armored.trim();
+  if (!trimmed.startsWith("-----BEGIN PGP PUBLIC KEY BLOCK-----")) return null;
+  let bytes: Uint8Array;
+  try {
+    bytes = dearmorSinglePublicKey(trimmed);
+  } catch {
+    return null;
+  }
+  if (bytes.length === 0) return null;
+
+  let offset = 0;
+  let packetCount = 0;
+  let primaryDigest: string | null = null;
+  const subkeyDigests: string[] = [];
+
+  while (offset < bytes.length) {
+    const header = bytes[offset++];
+    if ((header & 0x80) === 0) return null;
+
+    let tag: number;
+    let bodyLen: number;
+    if ((header & 0x40) !== 0) {
+      tag = header & 0x3f;
+      if (offset >= bytes.length) return null;
+      const firstLen = bytes[offset++];
+      if (firstLen < 192) {
+        bodyLen = firstLen;
+      } else if (firstLen <= 223) {
+        if (offset >= bytes.length) return null;
+        bodyLen = ((firstLen - 192) << 8) + bytes[offset++] + 192;
+      } else if (firstLen === 255) {
+        if (offset + 4 > bytes.length) return null;
+        bodyLen =
+          ((bytes[offset] << 24) >>> 0) +
+          (bytes[offset + 1] << 16) +
+          (bytes[offset + 2] << 8) +
+          bytes[offset + 3];
+        offset += 4;
+      } else {
+        return null;
+      }
+    } else {
+      tag = (header >> 2) & 0x0f;
+      const lenType = header & 0x03;
+      if (lenType === 0) {
+        if (offset + 1 > bytes.length) return null;
+        bodyLen = bytes[offset++];
+      } else if (lenType === 1) {
+        if (offset + 2 > bytes.length) return null;
+        bodyLen = (bytes[offset] << 8) + bytes[offset + 1];
+        offset += 2;
+      } else if (lenType === 2) {
+        if (offset + 4 > bytes.length) return null;
+        bodyLen =
+          ((bytes[offset] << 24) >>> 0) +
+          (bytes[offset + 1] << 16) +
+          (bytes[offset + 2] << 8) +
+          bytes[offset + 3];
+        offset += 4;
+      } else {
+        return null;
+      }
+    }
+
+    if (tag === 0 || tag === 5 || tag === 7) return null;
+    if (packetCount === 0) {
+      if (tag !== 6) return null;
+    } else if (!ALLOWED_PUBLIC_KEY_SUBSEQUENT_TAGS.has(tag)) {
+      return null;
+    }
+    if (bodyLen < 0 || offset + bodyLen > bytes.length) return null;
+
+    const body = bytes.subarray(offset, offset + bodyLen);
+    if (tag === 6) {
+      primaryDigest = bytesToHex(sha256(body));
+    } else if (tag === 14) {
+      subkeyDigests.push(bytesToHex(sha256(body)));
+    }
+    offset += bodyLen;
+    packetCount += 1;
+  }
+
+  if (packetCount === 0 || offset !== bytes.length || !primaryDigest) return null;
+  subkeyDigests.sort();
+  const payload = canonicalJson({ primary: primaryDigest, subkeys: subkeyDigests });
+  return `pgp-pk-v1:${bytesToHex(sha256(encoder.encode(payload)))}`;
+}
+
 function computeBundleMaterialHash(obj: Record<string, unknown>): string {
   const core: Record<string, unknown> = {};
+  let pgpCanonicalized = false;
   for (const [k, v] of Object.entries(obj)) {
     if (k === "sigs" || k === "pgpSig" || k === "createdAt" || k === "certs" || k === "revocations") {
       continue;
@@ -546,13 +642,36 @@ function computeBundleMaterialHash(obj: Record<string, unknown>): string {
     if (k === "pgpFpr" && typeof v === "string") {
       core[k] = normalizeFpr(v);
     } else if (k === "pgp" && typeof v === "string") {
-      core[k] = v.replace(/\r\n/g, "\n").trim();
+      const digest = extractCanonicalOpenPgpKeyMaterialDigest(v);
+      if (digest) {
+        core[k] = digest;
+        pgpCanonicalized = true;
+      } else {
+        core[k] = v.replace(/\r\n/g, "\n").trim();
+      }
     } else {
       core[k] = v;
     }
   }
+  // 当 pgp 已规范化为真实主公钥+子公钥报文摘要时，主公钥报文体严格决定 pgpFpr；
+  // 剔除可选 pgpFpr 避免旧版省略 pgpFpr 与新版显式携带 pgpFpr 产生伪冲突
+  if (pgpCanonicalized) {
+    delete core.pgpFpr;
+  }
+  if (core.gen === undefined || core.gen === null) {
+    core.gen = 1;
+  }
   if (!("kemPrevPk" in core)) core.kemPrevPk = null;
   if (!("xPrevPk" in core)) core.xPrevPk = null;
+  if (
+    (core.pqAnchor === undefined || core.pqAnchor === null || core.pqAnchor === "") &&
+    typeof core.edPk === "string" &&
+    core.edPk &&
+    typeof core.mldsaPk === "string" &&
+    core.mldsaPk
+  ) {
+    core.pqAnchor = pqIdentityAnchor({ edPk: core.edPk, mldsaPk: core.mldsaPk });
+  }
   return bytesToHex(sha256(encoder.encode(canonicalJson(core))));
 }
 

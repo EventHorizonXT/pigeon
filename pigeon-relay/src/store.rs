@@ -91,8 +91,180 @@ fn extract_canonical_string_set(val: Option<&serde_json::Value>) -> BTreeSet<Str
     set
 }
 
+fn dearmor_single_public_key_bytes(armored: &str) -> Option<Vec<u8>> {
+    use base64::Engine as _;
+    let normalized = armored.replace("\r\n", "\n").replace('\r', "\n");
+    let lines: Vec<&str> = normalized.trim().split('\n').collect();
+    if lines.len() < 3 {
+        return None;
+    }
+    if lines.first()?.trim() != "-----BEGIN PGP PUBLIC KEY BLOCK-----" {
+        return None;
+    }
+    if lines.last()?.trim() != "-----END PGP PUBLIC KEY BLOCK-----" {
+        return None;
+    }
+    let last_idx = lines.len() - 1;
+    let mut i = 1usize;
+    while i < last_idx && !lines[i].trim().is_empty() {
+        if !lines[i].contains(':') {
+            return None;
+        }
+        i += 1;
+    }
+    if i >= last_idx {
+        return None;
+    }
+    i += 1; // 跳过空行
+    let mut body = String::new();
+    for &raw_line in &lines[i..last_idx] {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            return None;
+        }
+        if line.starts_with('=') {
+            break;
+        }
+        body.push_str(line);
+    }
+    if body.is_empty() {
+        return None;
+    }
+    base64::engine::general_purpose::STANDARD.decode(body).ok()
+}
+
+/// 从单块 OpenPGP 公钥 Armor 提取与排版/包头封装无关的规范公钥材料摘要（与 CF Workers auth.ts 100% 一致）
+fn extract_canonical_openpgp_key_material_digest(armored: &str) -> Option<String> {
+    let trimmed = armored.trim();
+    if !trimmed.starts_with("-----BEGIN PGP PUBLIC KEY BLOCK-----") {
+        return None;
+    }
+    let bytes = dearmor_single_public_key_bytes(trimmed)?;
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut offset = 0usize;
+    let mut packet_count = 0usize;
+    let mut primary_digest: Option<String> = None;
+    let mut subkey_digests: Vec<String> = Vec::new();
+
+    while offset < bytes.len() {
+        let header = bytes[offset];
+        offset += 1;
+        if (header & 0x80) == 0 {
+            return None;
+        }
+        let (tag, body_len): (u8, usize) = if (header & 0x40) != 0 {
+            let tag = header & 0x3f;
+            if offset >= bytes.len() {
+                return None;
+            }
+            let first = bytes[offset] as usize;
+            offset += 1;
+            let len = if first < 192 {
+                first
+            } else if first <= 223 {
+                if offset >= bytes.len() {
+                    return None;
+                }
+                let second = bytes[offset] as usize;
+                offset += 1;
+                ((first - 192) << 8) + second + 192
+            } else if first == 255 {
+                if offset + 4 > bytes.len() {
+                    return None;
+                }
+                let n = u32::from_be_bytes([
+                    bytes[offset],
+                    bytes[offset + 1],
+                    bytes[offset + 2],
+                    bytes[offset + 3],
+                ]) as usize;
+                offset += 4;
+                n
+            } else {
+                return None;
+            };
+            (tag, len)
+        } else {
+            let tag = (header >> 2) & 0x0f;
+            let len_type = header & 0x03;
+            let len = match len_type {
+                0 => {
+                    if offset + 1 > bytes.len() {
+                        return None;
+                    }
+                    let n = bytes[offset] as usize;
+                    offset += 1;
+                    n
+                }
+                1 => {
+                    if offset + 2 > bytes.len() {
+                        return None;
+                    }
+                    let n = u16::from_be_bytes([bytes[offset], bytes[offset + 1]]) as usize;
+                    offset += 2;
+                    n
+                }
+                2 => {
+                    if offset + 4 > bytes.len() {
+                        return None;
+                    }
+                    let n = u32::from_be_bytes([
+                        bytes[offset],
+                        bytes[offset + 1],
+                        bytes[offset + 2],
+                        bytes[offset + 3],
+                    ]) as usize;
+                    offset += 4;
+                    n
+                }
+                _ => return None,
+            };
+            (tag, len)
+        };
+
+        if matches!(tag, 0 | 5 | 7) {
+            return None;
+        }
+        if packet_count == 0 {
+            if tag != 6 {
+                return None;
+            }
+        } else if !matches!(tag, 2 | 13 | 14 | 17) {
+            return None;
+        }
+        let end = offset.checked_add(body_len)?;
+        if end > bytes.len() {
+            return None;
+        }
+        let body = &bytes[offset..end];
+        if tag == 6 {
+            primary_digest = Some(sha256_hex_bytes(body));
+        } else if tag == 14 {
+            subkey_digests.push(sha256_hex_bytes(body));
+        }
+        offset = end;
+        packet_count += 1;
+    }
+
+    if packet_count == 0 || offset != bytes.len() {
+        return None;
+    }
+    let primary = primary_digest?;
+    subkey_digests.sort();
+    let payload = serde_json::json!({
+        "primary": primary,
+        "subkeys": subkey_digests,
+    });
+    let canon = pigeon_core::canonical_json::canonical_json_value(&payload)
+        .unwrap_or_else(|_| payload.to_string());
+    Some(format!("pgp-pk-v1:{}", sha256_hex_bytes(canon.as_bytes())))
+}
+
 fn compute_bundle_material_hash(obj: &serde_json::Map<String, serde_json::Value>) -> String {
     let mut core = serde_json::Map::new();
+    let mut pgp_canonicalized = false;
     for (k, v) in obj {
         match k.as_str() {
             // 排除易变签名与非核心元数据字段
@@ -109,8 +281,13 @@ fn compute_bundle_material_hash(obj: &serde_json::Map<String, serde_json::Value>
             }
             "pgp" => {
                 if let Some(s) = v.as_str() {
-                    let norm = s.replace("\r\n", "\n").trim().to_string();
-                    core.insert(k.clone(), serde_json::Value::String(norm));
+                    if let Some(digest) = extract_canonical_openpgp_key_material_digest(s) {
+                        core.insert(k.clone(), serde_json::Value::String(digest));
+                        pgp_canonicalized = true;
+                    } else {
+                        let norm = s.replace("\r\n", "\n").trim().to_string();
+                        core.insert(k.clone(), serde_json::Value::String(norm));
+                    }
                 } else {
                     core.insert(k.clone(), v.clone());
                 }
@@ -120,11 +297,33 @@ fn compute_bundle_material_hash(obj: &serde_json::Map<String, serde_json::Value>
             }
         }
     }
+    if pgp_canonicalized {
+        core.remove("pgpFpr");
+    }
+    if matches!(core.get("gen"), None | Some(serde_json::Value::Null)) {
+        core.insert("gen".to_string(), serde_json::Value::from(1u64));
+    }
     // 统一缺省可选前代封装公钥字段为 null，避免显式 null 与省略产生伪差异
     core.entry("kemPrevPk".to_string())
         .or_insert(serde_json::Value::Null);
     core.entry("xPrevPk".to_string())
         .or_insert(serde_json::Value::Null);
+    let missing_anchor = match core.get("pqAnchor") {
+        None | Some(serde_json::Value::Null) => true,
+        Some(serde_json::Value::String(s)) => s.is_empty(),
+        _ => false,
+    };
+    if missing_anchor {
+        if let (Some(ed), Some(mldsa)) = (
+            core.get("edPk").and_then(|v| v.as_str()).filter(|s| !s.is_empty()),
+            core.get("mldsaPk").and_then(|v| v.as_str()).filter(|s| !s.is_empty()),
+        ) {
+            core.insert(
+                "pqAnchor".to_string(),
+                serde_json::Value::String(pigeon_core::bundle::pq_identity_anchor(ed, mldsa)),
+            );
+        }
+    }
     let core_val = serde_json::Value::Object(core);
     let canon = pigeon_core::canonical_json::canonical_json_value(&core_val)
         .unwrap_or_else(|_| core_val.to_string());

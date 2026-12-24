@@ -2182,6 +2182,56 @@ describe("Cloudflare Workers Relay (PigeonRelayDO)", () => {
     const upd1Resign = await h.send(a1.ws, { type: "update_bundle", bundle: b1Resigned });
     expect(upd1Resign[0]).toEqual({ type: "bundle_ok", generation: 1, hash: b1ResignedInfo.hash });
 
+    // Cross-platform armor formatting (openpgp.js 60-col vs rPGP 64-col + headers) of identical key MUST NOT false-conflict!
+    const rewrapArmor = (armored: string, width: number, header?: string): string => {
+      const lines = armored.replace(/\r\n/g, "\n").trim().split("\n");
+      const begin = lines[0];
+      const end = lines[lines.length - 1];
+      let idx = 1;
+      while (idx < lines.length - 1 && lines[idx].trim() !== "") idx += 1;
+      idx += 1;
+      const bodyParts: string[] = [];
+      let crc = "";
+      for (; idx < lines.length - 1; idx += 1) {
+        const l = lines[idx].trim();
+        if (l.startsWith("=")) {
+          crc = l;
+          break;
+        }
+        bodyParts.push(l);
+      }
+      const joined = bodyParts.join("");
+      const wrapped: string[] = [];
+      for (let i = 0; i < joined.length; i += width) wrapped.push(joined.slice(i, i + width));
+      return [begin, ...(header ? [header] : []), "", ...wrapped, ...(crc ? [crc] : []), end].join("\n");
+    };
+    const rewrapped64Pub = rewrapArmor(uA.pub, 64, "Comment: rPGP-iOS-rearmor");
+    expect(rewrapped64Pub).not.toBe(uA.pub.trim());
+    const b1CrossArmor = await makeSignedBundle(
+      uA,
+      {
+        pgp: rewrapped64Pub,
+        edPk: b1Parsed.edPk,
+        mldsaPk: b1Parsed.mldsaPk,
+        kemPk: b1Parsed.kemPk,
+        xPk: b1Parsed.xPk,
+        pqFpr: b1Parsed.pqFpr,
+        pqAnchor: b1Parsed.pqAnchor,
+      },
+      { gen: 1, anchor },
+    );
+    const aCrossArmor = await h.openSocket();
+    const authCrossArmor = await h.send(aCrossArmor.ws, {
+      type: "auth",
+      fingerprint: uA.fpr,
+      sig_b64: await signDetachedB64(uA.priv, authPayload("pigeon-auth", uA.fpr, String(aCrossArmor.hello.nonce))),
+      bundle: b1CrossArmor,
+      device_id: "mono_dev_ios_rearmor",
+    });
+    expect(authCrossArmor[0]).toMatchObject({ type: "auth_ok", bundle_gen: 1, bundle_hash: b1ResignedInfo.hash });
+    aCrossArmor.ws.close();
+    a1.ws.drain();
+
     // True same-gen conflicting key material (different kemPk/xPk) STILL rejected on both auth & update_bundle
     const b1TrueConflict = await makeSignedBundle(uA, undefined, { gen: 1, anchor });
     const upd1Conflict = await h.send(a1.ws, { type: "update_bundle", bundle: b1TrueConflict });
