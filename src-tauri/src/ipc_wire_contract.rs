@@ -185,7 +185,7 @@ fn ipc_wire_contract() {
             debugger_attach_blocked: false,
             mlock_supported: true,
             backup_excluded: true,
-            keystore_backend: "file_seal_v1".into(),
+            keystore_backend: "macos_keychain".into(),
         },
     });
     let mut types = json!({"String":"AQ==","u64":1u64,"usize":1usize,"bool":true,"()":(),

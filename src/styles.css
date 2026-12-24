@@ -417,6 +417,25 @@
     background: var(--surface-elevated);
     border: 1px solid var(--border-hairline);
   }
+  .security-posture-badge {
+    display: inline-flex;
+    align-items: center;
+    padding: 1px 7px;
+    border-radius: 999px;
+    font-size: 0.6875rem;
+    font-weight: 600;
+    line-height: 1.4;
+    white-space: nowrap;
+  }
+  .security-posture-badge-ok {
+    background: var(--color-sage);
+    color: var(--color-safe);
+  }
+  .security-posture-badge-warn {
+    background: var(--color-peach);
+    color: var(--color-clay);
+    border: 1px solid var(--border-peach);
+  }
   .onboarding-content {
     width: min(100%, 820px);
     margin: auto;

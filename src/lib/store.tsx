@@ -678,6 +678,7 @@ interface StoreValue {
   profiles: ProfileSummary[];
   activeProfileId: string;
   securityPosture: SecurityPosture | null;
+  refreshSecurityPosture: () => Promise<SecurityPosture | null>;
   switchProfile: (profileId: string) => Promise<void>;
   createProfile: (label?: string) => Promise<ProfileSummary>;
   renameProfileLabel: (profileId: string, label: string) => Promise<ProfileSummary>;
@@ -14151,6 +14152,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
           });
           await ensureDeviceIdentity(sessionEpochRef.current);
           void syncActiveProfileMeta({ label: saved.name, fingerprintPrefix: saved.fingerprint.slice(0, 16) });
+          void refreshSecurityPosture();
           broadcastWorkspaceEvent("identity-changed", workspaceEpochRef.current);
           if (!demoMode && relayUrlRef.current) connectRelay(relayUrlRef.current);
           if (!demoMode && roomEndpointsRef.current.length > 0) connectSavedRoomEndpoints();
@@ -14439,6 +14441,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
             writeToken: backupWriteToken,
           });
           void syncActiveProfileMeta({ label: saved.name, fingerprintPrefix: saved.fingerprint.slice(0, 16) });
+          void refreshSecurityPosture();
           broadcastWorkspaceEvent("identity-changed", workspaceEpochRef.current);
           if (!demoMode && relayUrlRef.current) connectRelay(relayUrlRef.current);
           if (!demoMode && roomEndpointsRef.current.length > 0) connectSavedRoomEndpoints();
@@ -14620,6 +14623,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
           });
           await ensureDeviceIdentity(sessionEpochRef.current);
           void syncActiveProfileMeta({ label: saved.name, fingerprintPrefix: saved.fingerprint.slice(0, 16) });
+          void refreshSecurityPosture();
           broadcastWorkspaceEvent("identity-changed", workspaceEpochRef.current);
           if (!demoMode && relayUrlRef.current) connectRelay(relayUrlRef.current);
           if (!demoMode && roomEndpointsRef.current.length > 0) connectSavedRoomEndpoints();
@@ -14917,6 +14921,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
           label: savedIdentity.name,
           fingerprintPrefix: savedIdentity.fingerprint.slice(0, 16),
         });
+        void refreshSecurityPosture();
         broadcastWorkspaceEvent("identity-changed", latestGate.workspaceEpoch);
       } finally {
         if (!ownerCommitted && decryptedOwner) {
@@ -15274,6 +15279,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
             label: activeId.name,
             fingerprintPrefix: activeId.fingerprint.slice(0, 16),
           });
+          void refreshSecurityPosture();
 
           if (clearCollidingWipeVerifier) {
             toast("检测到历史备用抹除口令与主口令冲突，已安全清除冲突配置并正常解锁", "info");
@@ -18385,6 +18391,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         label: activeProfileIdRef.current === DEFAULT_PROFILE_ID ? "默认身份" : undefined,
         fingerprintPrefix: "",
       });
+      void refreshSecurityPosture();
 
       wipeVerifierRawRef.current = null;
       identityRef.current = null;
@@ -18546,6 +18553,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
     profiles,
     activeProfileId,
     securityPosture,
+    refreshSecurityPosture,
     switchProfile,
     createProfile,
     renameProfileLabel,

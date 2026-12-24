@@ -19,6 +19,9 @@ npm run tauri -- android init || true
 echo "==> 同步并校验 Android 图标资源"
 node scripts/sync-mobile-icons.mjs --android
 
+echo "==> 注入 Android 备份排除与 Keystore 桥接"
+node scripts/patch-android-security.mjs
+
 echo "==> 构建 APK (arm64)"
 npm run tauri -- android build --apk --target aarch64
 

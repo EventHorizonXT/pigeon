@@ -849,7 +849,7 @@ export function createMockTauriDb(): {
           debuggerAttachBlocked: false,
           mlockSupported: true,
           backupExcluded: true,
-          keystoreBackend: "file_seal_v1",
+          keystoreBackend: "macos_keychain",
         };
         return posture;
       }

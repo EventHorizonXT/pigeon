@@ -1206,3 +1206,204 @@ describe("Large-file flow-control & backpressure retries in StoreProvider.sendFi
     expect(counts[1]).toBeGreaterThanOrEqual(10);
   });
 });
+
+describe("Phase 2: SettingsView keystore backend posture badges & honest fallback copy", () => {
+  it("renders distinct hardware/OS keystore badges and honest fallback copy for all 8 backend kinds", async () => {
+    const cases: Array<{
+      backend:
+        | "ios_keychain"
+        | "macos_keychain"
+        | "android_keystore_strongbox"
+        | "android_keystore_tee"
+        | "windows_dpapi"
+        | "linux_secret_service"
+        | "file_fallback_0600"
+        | "web_browser_none";
+      tone: "ok" | "warn";
+      badge: string;
+      text: string;
+      backupExcluded: boolean;
+    }> = [
+      {
+        backend: "ios_keychain",
+        tone: "ok",
+        badge: "系统密钥库",
+        text: "iOS Keychain",
+        backupExcluded: true,
+      },
+      {
+        backend: "macos_keychain",
+        tone: "ok",
+        badge: "系统密钥库",
+        text: "macOS Keychain",
+        backupExcluded: true,
+      },
+      {
+        backend: "android_keystore_strongbox",
+        tone: "ok",
+        badge: "StrongBox 硬件级",
+        text: "StrongBox",
+        backupExcluded: true,
+      },
+      {
+        backend: "android_keystore_tee",
+        tone: "ok",
+        badge: "TEE 硬件级",
+        text: "TEE 可信执行环境",
+        backupExcluded: true,
+      },
+      {
+        backend: "windows_dpapi",
+        tone: "ok",
+        badge: "系统密钥库",
+        text: "Windows DPAPI",
+        backupExcluded: false,
+      },
+      {
+        backend: "linux_secret_service",
+        tone: "ok",
+        badge: "系统密钥库",
+        text: "Linux Secret Service",
+        backupExcluded: false,
+      },
+      {
+        backend: "file_fallback_0600",
+        tone: "warn",
+        badge: "降级文件模式",
+        text: "0600 文件回退",
+        backupExcluded: false,
+      },
+      {
+        backend: "web_browser_none",
+        tone: "warn",
+        badge: "无硬件密钥库",
+        text: "浏览器无硬件密钥库",
+        backupExcluded: false,
+      },
+    ];
+
+    for (const item of cases) {
+      cleanup();
+      localStorage.clear();
+      activeMock = createMockTauriDb();
+      const origInvoke = activeMock.invoke.bind(activeMock);
+      activeMock.invoke = async (cmd, args) => {
+        if (cmd === "security_posture") {
+          return {
+            ramEncryptedCustody: item.backend !== "web_browser_none",
+            kdfDefault: "ARGON2ID",
+            coreDumpDisabled: item.backend !== "web_browser_none",
+            dumpableDisabled: item.backend === "linux_secret_service",
+            debuggerAttachBlocked: false,
+            mlockSupported: item.backend !== "web_browser_none",
+            backupExcluded: item.backupExcluded,
+            keystoreBackend: item.backend,
+          };
+        }
+        return origInvoke(cmd, args);
+      };
+
+      let storeRef!: ReturnType<typeof useStore>;
+      function StoreTap() {
+        storeRef = useStore();
+        return null;
+      }
+
+      render(
+        <StoreProvider>
+          <StoreTap />
+          <AppInner />
+        </StoreProvider>,
+      );
+      await waitFor(() => expect(storeRef?.ready).toBe(true));
+      await act(async () => {
+        await storeRef.createIdentity({
+          name: "PostureUser",
+          email: "posture@example.org",
+          passphrase: "PosturePass#2026",
+          curve: "curve25519",
+        });
+      });
+      act(() => {
+        storeRef.setView({ type: "settings" });
+      });
+
+      await waitFor(() => expect(screen.getByTestId("settings-keystore-badge")).toBeTruthy());
+      const badge = screen.getByTestId("settings-keystore-badge");
+      const panel = screen.getByTestId("settings-security-posture");
+      expect(badge.getAttribute("data-tone")).toBe(item.tone);
+      expect(badge.textContent).toBe(item.badge);
+      expect(panel.textContent).toContain(item.text);
+      if (item.backupExcluded) {
+        expect(panel.textContent).toContain("已排除系统云备份");
+      } else {
+        expect(panel.textContent).not.toContain("已排除系统云备份");
+      }
+    }
+  }, 30000);
+
+  it("P1-4: refreshes securityPosture after createIdentity and opening SettingsView so fallback never shows a stale green badge", async () => {
+    cleanup();
+    localStorage.clear();
+    let liveBackend: "macos_keychain" | "file_fallback_0600" = "macos_keychain";
+    activeMock = createMockTauriDb();
+    const origInvoke = activeMock.invoke.bind(activeMock);
+    activeMock.invoke = async (cmd, args) => {
+      if (cmd === "security_posture") {
+        return {
+          ramEncryptedCustody: true,
+          kdfDefault: "ARGON2ID",
+          coreDumpDisabled: true,
+          dumpableDisabled: false,
+          debuggerAttachBlocked: false,
+          mlockSupported: true,
+          backupExcluded: true,
+          keystoreBackend: liveBackend,
+        };
+      }
+      const res = await origInvoke(cmd, args);
+      if (cmd === "identity_create_if_empty") {
+        // Simulate put/read-back fallback happening during identity creation
+        liveBackend = "file_fallback_0600";
+      }
+      return res;
+    };
+
+    let storeRef!: ReturnType<typeof useStore>;
+    function StoreTap() {
+      storeRef = useStore();
+      return null;
+    }
+
+    render(
+      <StoreProvider>
+        <StoreTap />
+        <AppInner />
+      </StoreProvider>,
+    );
+    await waitFor(() => expect(storeRef?.ready).toBe(true));
+    expect(storeRef.securityPosture?.keystoreBackend).toBe("macos_keychain");
+
+    await act(async () => {
+      await storeRef.createIdentity({
+        name: "FallbackRefreshUser",
+        email: "fr@example.org",
+        passphrase: "FrPass#2026",
+        curve: "curve25519",
+      });
+    });
+
+    // Store must have refreshed securityPosture immediately after createIdentity
+    await waitFor(() => expect(storeRef.securityPosture?.keystoreBackend).toBe("file_fallback_0600"));
+
+    // Navigating to SettingsView must show honest amber warning badge, never stale green!
+    act(() => {
+      storeRef.setView({ type: "settings" });
+    });
+    await waitFor(() => expect(screen.getByTestId("settings-keystore-badge")).toBeTruthy());
+    const badge = screen.getByTestId("settings-keystore-badge");
+    expect(badge.getAttribute("data-tone")).toBe("warn");
+    expect(badge.textContent).toBe("降级文件模式");
+    expect(screen.getByTestId("settings-security-posture").textContent).toContain("0600 文件回退");
+  });
+});

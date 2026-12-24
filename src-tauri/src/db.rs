@@ -2654,6 +2654,38 @@ fn attachments_root(app_dir: &std::path::Path) -> std::path::PathBuf {
 }
 
 pub const VAULT_SEAL_KEY_FILE: &str = ".vault_seal.key";
+pub const VAULT_SEAL_SHREDDING_FILE: &str = ".vault_seal.key.shredding";
+pub const VAULT_SEAL_DPAPI_FILE: &str = ".vault_seal.dpapi";
+pub const VAULT_SEAL_ANDROID_FILE: &str = ".vault_seal.ks";
+
+/// Check whether the profile's `identity` table currently holds any record starting with the exact
+/// case-sensitive `prefix` (uses `substr` rather than `LIKE` to avoid `_` wildcard matching).
+pub(crate) fn has_sealed_identity_records(conn: &Connection, prefix: &str) -> Result<bool, String> {
+    let found: i64 = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM identity WHERE substr(private_key, 1, length(?1)) = ?1 OR substr(pq_keys, 1, length(?1)) = ?1)",
+            params![prefix],
+            |r| r.get(0),
+        )
+        .map_err(|e| format!("检查本地已封装身份记录失败: {e}"))?;
+    Ok(found != 0)
+}
+
+/// Distinguishes pre-commit SQL rollback (must NOT erase OS keystore slot) from post-commit
+/// Stage 1b / Stage 2 partial failures (MUST still erase OS keystore slot).
+#[derive(Debug)]
+pub(crate) enum ShredError {
+    PreCommitRollback(String),
+    PostCommitPartial(String),
+}
+
+impl ShredError {
+    pub(crate) fn into_message(self) -> String {
+        match self {
+            Self::PreCommitRollback(msg) | Self::PostCommitPartial(msg) => msg,
+        }
+    }
+}
 
 fn b64_encode(input: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -2740,6 +2772,7 @@ fn ensure_safe_attachments_root(root: &std::path::Path) -> Result<Option<std::pa
     if !meta.file_type().is_dir() {
         return Err("附件根目录不是常规目录".into());
     }
+    let _ = crate::mem_hardening::apply_ios_file_protection_complete(root);
     let canon = std::fs::canonicalize(root).map_err(|e| format!("解析附件根目录规范路径失败: {e}"))?;
     Ok(Some(canon))
 }
@@ -2760,7 +2793,7 @@ fn ensure_path_inside_root(canon_root: &std::path::Path, path: &std::path::Path)
 }
 
 /// 以 O_NOFOLLOW + inode 核对方式打开常规文件，彻底杜绝 symlink TOCTOU 覆写外部文件（P0-07）
-fn open_write_nofollow_same_inode(
+pub(crate) fn open_write_nofollow_same_inode(
     path: &std::path::Path,
     expected_meta: &std::fs::Metadata,
 ) -> Result<std::fs::File, String> {
@@ -2796,7 +2829,7 @@ fn open_write_nofollow_same_inode(
 }
 
 /// 仅在非符号链接常规文件上执行覆盖并删除；若为符号链接则只删除链接自身绝不跟随（P0-07）
-fn shred_file(path: &std::path::Path) -> Result<(), String> {
+pub(crate) fn shred_file(path: &std::path::Path) -> Result<(), String> {
     use std::io::{Seek, SeekFrom, Write};
     let meta = match std::fs::symlink_metadata(path) {
         Ok(m) => m,
@@ -3319,14 +3352,24 @@ pub fn secure_shred_all(
     app_dir: &std::path::Path,
     expected_epoch: Option<&str>,
 ) -> Result<(), String> {
-    check_shred_expected_epoch(conn, expected_epoch)?;
+    secure_shred_all_detailed(conn, app_dir, expected_epoch).map_err(ShredError::into_message)
+}
+
+pub(crate) fn secure_shred_all_detailed(
+    conn: &Connection,
+    app_dir: &std::path::Path,
+    expected_epoch: Option<&str>,
+) -> Result<(), ShredError> {
+    check_shred_expected_epoch(conn, expected_epoch).map_err(ShredError::PreCommitRollback)?;
     let mut errs: Vec<String> = Vec::new();
 
     // 阶段 1a（R2-P1-03）：单事务原子逻辑清零与删表；将 msg_id = '' 与 sender_fpr = NULL 同步清空避免唯一索引碰撞，
     // 任意失败立即完整回滚并中止，不进入提交后清理阶段（重试可完全恢复）
     let noise = "0".repeat(4096);
-    conn.execute_batch("PRAGMA secure_delete = ON;").map_err(|e| e.to_string())?;
-    conn.execute_batch("BEGIN IMMEDIATE;").map_err(|e| e.to_string())?;
+    conn.execute_batch("PRAGMA secure_delete = ON;")
+        .map_err(|e| ShredError::PreCommitRollback(e.to_string()))?;
+    conn.execute_batch("BEGIN IMMEDIATE;")
+        .map_err(|e| ShredError::PreCommitRollback(e.to_string()))?;
     let tx_res = (|| -> Result<(), String> {
         check_shred_expected_epoch(conn, expected_epoch)?;
         conn.execute(
@@ -3367,11 +3410,14 @@ pub fn secure_shred_all(
     })();
     match tx_res {
         Ok(()) => {
-            conn.execute_batch("COMMIT;").map_err(|e| e.to_string())?;
+            conn.execute_batch("COMMIT;")
+                .map_err(|e| ShredError::PreCommitRollback(e.to_string()))?;
         }
         Err(e) => {
             let _ = conn.execute_batch("ROLLBACK;");
-            return Err(format!("数据库清理阶段失败: {e}"));
+            return Err(ShredError::PreCommitRollback(format!(
+                "数据库清理阶段失败: {e}"
+            )));
         }
     }
 
@@ -3415,28 +3461,35 @@ pub fn secure_shred_all(
             errs.push(format!("移除导出暂存目录失败: {e}"));
         }
     }
-    let seal_key_path = app_dir.join(VAULT_SEAL_KEY_FILE);
-    match std::fs::symlink_metadata(&seal_key_path) {
-        Ok(meta) if meta.file_type().is_symlink() => {
-            if let Err(e) = std::fs::remove_file(&seal_key_path) {
-                errs.push(format!("移除本地封装密钥符号链接失败: {e}"));
+    for seal_name in [
+        VAULT_SEAL_KEY_FILE,
+        VAULT_SEAL_SHREDDING_FILE,
+        VAULT_SEAL_DPAPI_FILE,
+        VAULT_SEAL_ANDROID_FILE,
+    ] {
+        let seal_key_path = app_dir.join(seal_name);
+        match std::fs::symlink_metadata(&seal_key_path) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                if let Err(e) = std::fs::remove_file(&seal_key_path) {
+                    errs.push(format!("移除本地封装密钥符号链接失败 ({seal_name}): {e}"));
+                }
             }
-        }
-        Ok(_) => {
-            if let Err(e) = shred_file(&seal_key_path) {
-                errs.push(format!("清理本地封装密钥失败: {e}"));
+            Ok(_) => {
+                if let Err(e) = shred_file(&seal_key_path) {
+                    errs.push(format!("清理本地封装密钥失败 ({seal_name}): {e}"));
+                }
             }
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => {
-            errs.push(format!("检查本地封装密钥失败: {e}"));
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                errs.push(format!("检查本地封装密钥失败 ({seal_name}): {e}"));
+            }
         }
     }
 
     if errs.is_empty() {
         Ok(())
     } else {
-        Err(errs.join("；"))
+        Err(ShredError::PostCommitPartial(errs.join("；")))
     }
 }
 

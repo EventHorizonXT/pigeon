@@ -172,9 +172,14 @@ pub fn ensure_profile_dir(root_dir: &Path, profile_id: &str) -> Result<(PathBuf,
     std::fs::create_dir_all(root_dir).map_err(|e| format!("创建应用数据根目录失败: {e}"))?;
     reject_symlink(root_dir, "应用数据根目录")?;
     mem_hardening::harden_dir_permissions(root_dir)?;
+    let _ = mem_hardening::apply_ios_file_protection_complete(root_dir);
     let root_excl = mem_hardening::exclude_path_from_backup(root_dir);
     if profile_id == DEFAULT_PROFILE_ID {
         reject_sqlite_symlinks(root_dir)?;
+        let att_dir = root_dir.join("attachments");
+        if att_dir.exists() {
+            let _ = mem_hardening::apply_ios_file_protection_complete(&att_dir);
+        }
         return Ok((root_dir.to_path_buf(), root_excl));
     }
     let profiles_root = root_dir.join(PROFILES_DIR_NAME);
@@ -186,6 +191,7 @@ pub fn ensure_profile_dir(root_dir: &Path, profile_id: &str) -> Result<(PathBuf,
         return Err("安全校验失败：多身份根目录路径类型非法（禁止符号链接或非目录）".into());
     }
     mem_hardening::harden_dir_permissions(&profiles_root)?;
+    let _ = mem_hardening::apply_ios_file_protection_complete(&profiles_root);
     let _ = mem_hardening::exclude_path_from_backup(&profiles_root);
 
     let dir = profiles_root.join(profile_id);
@@ -197,7 +203,12 @@ pub fn ensure_profile_dir(root_dir: &Path, profile_id: &str) -> Result<(PathBuf,
         return Err("安全校验失败：身份档案目录路径类型非法（禁止符号链接或非目录）".into());
     }
     mem_hardening::harden_dir_permissions(&dir)?;
+    let _ = mem_hardening::apply_ios_file_protection_complete(&dir);
     reject_sqlite_symlinks(&dir)?;
+    let att_dir = dir.join("attachments");
+    if att_dir.exists() {
+        let _ = mem_hardening::apply_ios_file_protection_complete(&att_dir);
+    }
     let dir_excl = mem_hardening::exclude_path_from_backup(&dir);
     Ok((dir, dir_excl))
 }

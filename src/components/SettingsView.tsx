@@ -1,7 +1,7 @@
 // 设置页：Apple HIG 5 分组架构（身份与备份 / 锁定与数据保护 / 设备与多端同步 / 高级密码学与传输 / 版本与危险操作）
 import React, { useEffect, useId, useRef, useState } from "react";
 import { useStore } from "../lib/store";
-import { fingerprintGroups } from "../lib/types";
+import { fingerprintGroups, type KeystoreBackendKind } from "../lib/types";
 import {
   Avatar,
   BackButton,
@@ -26,6 +26,69 @@ import {
 import { ALLOWED_FAILED_WIPE_LIMITS } from "../lib/wipeProtection";
 import { APP_VERSION } from "../lib/updater";
 import UpdatePanel from "./UpdatePanel";
+
+function describeKeystoreBackend(
+  backend: KeystoreBackendKind | undefined,
+  backupExcluded: boolean | undefined,
+): { badge: string; tone: "ok" | "warn"; detail: string } {
+  const backupPrefix = backupExcluded ? "已排除系统云备份 · " : "";
+  switch (backend) {
+    case "ios_keychain":
+      return {
+        badge: "系统密钥库",
+        tone: "ok",
+        detail: `${backupPrefix}iOS Keychain（仅解锁且仅限本机）`,
+      };
+    case "macos_keychain":
+      return {
+        badge: "系统密钥库",
+        tone: "ok",
+        detail: `${backupPrefix}macOS Keychain（仅解锁且仅限本机）`,
+      };
+    case "android_keystore_strongbox":
+      return {
+        badge: "StrongBox 硬件级",
+        tone: "ok",
+        detail: `${backupPrefix}Android StrongBox 硬件密钥库（AES-256-GCM）`,
+      };
+    case "android_keystore_tee":
+      return {
+        badge: "TEE 硬件级",
+        tone: "ok",
+        detail: `${backupPrefix}Android TEE 可信执行环境（AES-256-GCM）`,
+      };
+    case "windows_dpapi":
+      return {
+        badge: "系统密钥库",
+        tone: "ok",
+        detail: `${backupPrefix}Windows DPAPI（仅当前用户绑定）`,
+      };
+    case "linux_secret_service":
+      return {
+        badge: "系统密钥库",
+        tone: "ok",
+        detail: `${backupPrefix}Linux Secret Service（桌面密钥环）`,
+      };
+    case "file_fallback_0600":
+      return {
+        badge: "降级文件模式",
+        tone: "warn",
+        detail: `${backupPrefix}本机 0600 文件回退（系统密钥库不可用，建议设置强访问口令）`,
+      };
+    case "web_browser_none":
+      return {
+        badge: "无硬件密钥库",
+        tone: "warn",
+        detail: "浏览器无硬件密钥库（请务必使用强访问口令）",
+      };
+    default:
+      return {
+        badge: "检测中",
+        tone: "warn",
+        detail: "正在检测本机密钥保管库状态",
+      };
+  }
+}
 
 export type SettingsTab = "identity" | "security" | "devices" | "advanced" | "about";
 
@@ -67,6 +130,7 @@ export default function SettingsView({ initialTab }: { initialTab?: SettingsTab 
     relayStaleBundleInfo,
     refreshRelayDevices, renameRelayDevice, revokeRelayDevice, requestHistorySync,
     profiles = [], activeProfileId = "default", securityPosture = null,
+    refreshSecurityPosture,
     switchProfile, createProfile, renameProfileLabel, deleteProfile,
   } = useStore();
   const protection = wipeProtection ?? { hasWipePassphrase: false, failedWipeLimit: 0, failedUnlockCount: 0 };
@@ -163,6 +227,12 @@ export default function SettingsView({ initialTab }: { initialTab?: SettingsTab 
       selectTab(SETTINGS_TABS[SETTINGS_TABS.length - 1].id, true);
     }
   }
+
+  useEffect(() => {
+    if (activeTab === "identity") {
+      void refreshSecurityPosture?.();
+    }
+  }, [activeTab, refreshSecurityPosture]);
 
   useEffect(() => {
     if (!unlocked) {
@@ -653,11 +723,35 @@ export default function SettingsView({ initialTab }: { initialTab?: SettingsTab 
                         </span>
                       </div>
                       <div className="security-posture-item">
-                        <span className="text-[0.75rem] text-muted">密钥保管库与云备份排除</span>
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-[0.75rem] text-muted">密钥保管库与云备份排除</span>
+                          {(() => {
+                            const info = describeKeystoreBackend(
+                              securityPosture?.keystoreBackend,
+                              securityPosture?.backupExcluded,
+                            );
+                            return (
+                              <span
+                                data-testid="settings-keystore-badge"
+                                data-tone={info.tone}
+                                className={
+                                  info.tone === "ok"
+                                    ? "security-posture-badge security-posture-badge-ok"
+                                    : "security-posture-badge security-posture-badge-warn"
+                                }
+                              >
+                                {info.badge}
+                              </span>
+                            );
+                          })()}
+                        </div>
                         <span className="text-[0.8125rem] font-medium text-ink">
-                          {securityPosture?.keystoreBackend === "web_browser_none"
-                            ? "浏览器无硬件密钥库（请务必使用强访问口令）"
-                            : `${securityPosture?.backupExcluded ? "已排除系统云备份 · " : ""}本机封装密钥（${securityPosture?.keystoreBackend ?? "file_seal_v1"}）`}
+                          {
+                            describeKeystoreBackend(
+                              securityPosture?.keystoreBackend,
+                              securityPosture?.backupExcluded,
+                            ).detail
+                          }
                         </span>
                       </div>
                     </div>

@@ -426,6 +426,7 @@ jobs:
         run: |
           npm run tauri -- android init --ci
           node scripts/sync-mobile-icons.mjs --android
+          node scripts/patch-android-security.mjs
           npm run tauri -- android build --apk --target aarch64 --ci
       - name: 对齐、签名并核验签名证书指纹（P1-24）
         env:

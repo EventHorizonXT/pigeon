@@ -3,6 +3,9 @@ mod db;
 mod ipc_wire_contract;
 mod mem_hardening;
 mod profiles;
+mod vault_keystore;
+
+use vault_keystore::{KeystoreBackendKind, VaultKeystoreManager};
 
 use db::{
     AttachmentChunkResult, AttachmentInfo, AttachmentVerifiedMeta, FailedUnlockResult,
@@ -24,6 +27,8 @@ struct ActiveVaultInner {
     active_dir: PathBuf,
     root_backup_excluded: bool,
     backup_excluded: bool,
+    keystore: VaultKeystoreManager,
+    keystore_backend: KeystoreBackendKind,
     conn: rusqlite::Connection,
 }
 
@@ -31,9 +36,21 @@ struct ActiveVault(Mutex<ActiveVaultInner>);
 
 impl ActiveVault {
     fn open_root(root_dir: PathBuf) -> Result<Self, String> {
+        #[cfg(not(test))]
+        let keystore = VaultKeystoreManager::os_default();
+        #[cfg(test)]
+        let keystore = VaultKeystoreManager::file_fallback_only();
+        Self::open_root_with_keystore(root_dir, keystore)
+    }
+
+    fn open_root_with_keystore(
+        root_dir: PathBuf,
+        keystore: VaultKeystoreManager,
+    ) -> Result<Self, String> {
         profiles::reject_symlink(&root_dir, "应用数据根目录")?;
         std::fs::create_dir_all(&root_dir).map_err(|e| format!("创建应用数据目录失败: {e}"))?;
         mem_hardening::harden_dir_permissions(&root_dir)?;
+        let _ = mem_hardening::apply_ios_file_protection_complete(&root_dir);
         let root_excl = mem_hardening::exclude_path_from_backup(&root_dir);
         let reg = profiles::load_or_init_registry(&root_dir)?;
         let (active_dir, dir_excl) =
@@ -41,7 +58,12 @@ impl ActiveVault {
         let db_path = active_dir.join("pigeon.db");
         let conn = db::open(&db_path)?;
         let _ = mem_hardening::harden_file_permissions(&db_path);
-        let backup_excluded = if reg.active_profile_id == profiles::DEFAULT_PROFILE_ID {
+        mem_hardening::apply_ios_file_protection_to_profile_files(&active_dir);
+        let keystore_backend =
+            keystore.probe_or_migrate_backend_kind(&active_dir, &reg.active_profile_id);
+        let backup_excluded = if cfg!(target_os = "android") {
+            true
+        } else if reg.active_profile_id == profiles::DEFAULT_PROFILE_ID {
             root_excl
         } else {
             dir_excl
@@ -52,6 +74,8 @@ impl ActiveVault {
             active_dir,
             root_backup_excluded: root_excl,
             backup_excluded,
+            keystore,
+            keystore_backend,
             conn,
         })))
     }
@@ -64,7 +88,6 @@ const NATIVE_SEALED_KEY_PREFIX: &str = "__PIGEON_NATIVE_SEALED_V1__:";
 const NATIVE_PGP_SEAL_AAD: &[u8] = b"pigeon/native-pgp-seal/v1";
 const LEGACY_NATIVE_PGP_SEAL_AAD: &[u8] = b"pigeon/native-vault-seal/v1";
 const NATIVE_PQ_SEAL_AAD: &[u8] = b"pigeon/native-pq-seal/v1";
-static VAULT_SEAL_LOCK: Mutex<()> = Mutex::new(());
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -83,81 +106,34 @@ struct NativeLockResult {
     pq_session_rev: u64,
 }
 
+#[cfg(test)]
 fn vault_seal_key_path(app_dir: &Path) -> PathBuf {
-    app_dir.join(db::VAULT_SEAL_KEY_FILE)
+    vault_keystore::legacy_seal_key_path(app_dir)
 }
 
+#[cfg(test)]
 fn load_vault_seal_key(app_dir: &Path) -> Result<Option<Zeroizing<[u8; 32]>>, String> {
-    let path = vault_seal_key_path(app_dir);
-    let meta = match std::fs::symlink_metadata(&path) {
-        Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(format!("检查本地封装密钥元信息失败: {e}")),
-    };
-    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-        return Err("本地封装密钥路径类型非法（禁止符号链接或目录）".into());
-    }
-    let bytes = Zeroizing::new(
-        std::fs::read(&path).map_err(|e| format!("读取本地封装密钥失败: {e}"))?,
-    );
-    if bytes.len() != 32 {
-        return Err("本地封装密钥长度损坏".into());
-    }
-    let mut key = Zeroizing::new([0u8; 32]);
-    key.copy_from_slice(&bytes);
-    Ok(Some(key))
+    VaultKeystoreManager::file_fallback_only()
+        .load_existing_seal_key(app_dir, profiles::DEFAULT_PROFILE_ID)
+        .map(|opt| opt.map(|(k, _)| k))
 }
 
-fn load_or_create_vault_seal_key(app_dir: &Path) -> Result<Zeroizing<[u8; 32]>, String> {
-    let _guard = VAULT_SEAL_LOCK
-        .lock()
-        .map_err(|_| "本地封装密钥互斥锁异常".to_string())?;
-    if let Some(existing) = load_vault_seal_key(app_dir)? {
-        return Ok(existing);
-    }
-    let key = pigeon_core::pq::random_array::<32>().map_err(|e| e.to_string())?;
-    let dest = vault_seal_key_path(app_dir);
-    let temp = db::make_atomic_temp_path(&dest)?;
-    let write_res = (|| -> Result<(), String> {
-        let mut opts = std::fs::OpenOptions::new();
-        opts.create_new(true).write(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let mut file = opts
-            .open(&temp)
-            .map_err(|e| format!("创建临时本地封装密钥文件失败: {e}"))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o600))
-                .map_err(|e| format!("设置本地封装密钥仅属主权限失败: {e}"))?;
-        }
-        file.write_all(key.as_slice())
-            .map_err(|e| format!("写入本地封装密钥失败: {e}"))?;
-        file.sync_all()
-            .map_err(|e| format!("同步本地封装密钥失败: {e}"))?;
-        db::commit_atomic_temp(&temp, &dest)?;
-        Ok(())
-    })();
-    if write_res.is_err() {
-        let _ = std::fs::remove_file(&temp);
-    }
-    write_res?;
-    Ok(key)
-}
-
-/// Seal stored native private key armor with the per-install XChaCha20-Poly1305 `.vault_seal.key`
-/// (applies to both passphrase-protected and unprotected native keys so on-disk DB tampering fails
-/// AEAD authentication cleanly as corruption, while `unseal_stored_private_key` retains full
-/// backward compatibility reading legacy v26.12.17 raw/protected armor).
-fn seal_private_key_for_storage(app_dir: &Path, raw_armor: &str) -> Result<String, String> {
+/// Seal stored native private key armor with the per-profile OS keystore-backed 32-byte key
+/// (XChaCha20-Poly1305; applies to both passphrase-protected and unprotected native keys so on-disk
+/// DB tampering fails AEAD authentication cleanly as corruption, while `unseal_stored_private_key`
+/// retains full backward compatibility reading legacy v26.12.17 raw/protected armor).
+fn seal_private_key_for_storage(
+    app_dir: &Path,
+    profile_id: &str,
+    keystore: &VaultKeystoreManager,
+    has_existing_sealed_records: bool,
+    raw_armor: &str,
+) -> Result<(String, Option<KeystoreBackendKind>), String> {
     if raw_armor.starts_with(NATIVE_SEALED_KEY_PREFIX) {
-        return Ok(raw_armor.to_string());
+        return Ok((raw_armor.to_string(), None));
     }
-    let seal_key = load_or_create_vault_seal_key(app_dir)?;
+    let (seal_key, backend_kind) =
+        keystore.load_or_create_seal_key_guarded(app_dir, profile_id, has_existing_sealed_records)?;
     let nonce = pigeon_core::pq::random_array::<24>().map_err(|e| e.to_string())?;
     let ct = pigeon_core::pq::aead_encrypt(
         seal_key.as_slice(),
@@ -169,13 +145,16 @@ fn seal_private_key_for_storage(app_dir: &Path, raw_armor: &str) -> Result<Strin
     let mut payload = Zeroizing::new(Vec::with_capacity(24 + ct.len()));
     payload.extend_from_slice(nonce.as_slice());
     payload.extend_from_slice(&ct);
-    Ok(format!(
-        "{NATIVE_SEALED_KEY_PREFIX}{}",
-        pigeon_core::pgp::encode_b64(&payload)
+    Ok((
+        format!(
+            "{NATIVE_SEALED_KEY_PREFIX}{}",
+            pigeon_core::pgp::encode_b64(&payload)
+        ),
+        Some(backend_kind),
     ))
 }
 
-/// Distinguishes authenticated ciphertext/record corruption (when `.vault_seal.key` is present
+/// Distinguishes authenticated ciphertext/record corruption (when the profile seal key is present
 /// and valid 32 bytes, but the stored `__PIGEON_NATIVE_SEALED_V1__:` record fails decoding or AEAD
 /// verification) from missing/corrupt seal key, DB/IO faults, or session authorization failures (`R3-P2-01`).
 #[derive(Debug)]
@@ -194,24 +173,22 @@ impl StoredKeyError {
 
 fn unseal_stored_private_key(
     app_dir: &Path,
+    profile_id: &str,
+    keystore: &VaultKeystoreManager,
     stored: &str,
-) -> Result<Zeroizing<String>, StoredKeyError> {
+) -> Result<(Zeroizing<String>, Option<KeystoreBackendKind>), StoredKeyError> {
     let Some(b64_part) = stored.strip_prefix(NATIVE_SEALED_KEY_PREFIX) else {
         // Backward-compatible read of v26.12.17 raw/passphrase-protected PGP armor
-        return Ok(Zeroizing::new(stored.to_string()));
+        return Ok((Zeroizing::new(stored.to_string()), None));
     };
-    // Validate `.vault_seal.key` FIRST so missing/short/unreadable seal keys remain Fatal IPC errors,
+    // Validate the seal key FIRST so missing/short/unreadable seal keys remain Fatal IPC errors,
     // cleanly separated from authenticated corruption of the sealed DB record (`R3-P2-01`).
-    let seal_key = {
-        let _guard = VAULT_SEAL_LOCK
-            .lock()
-            .map_err(|_| StoredKeyError::Fatal("本地封装密钥互斥锁异常".to_string()))?;
-        load_vault_seal_key(app_dir)
-            .map_err(StoredKeyError::Fatal)?
-            .ok_or_else(|| {
-                StoredKeyError::Fatal("缺少本地封装密钥，无法解封本地私钥".to_string())
-            })?
-    };
+    let (seal_key, backend_kind) = keystore
+        .load_existing_seal_key(app_dir, profile_id)
+        .map_err(StoredKeyError::Fatal)?
+        .ok_or_else(|| {
+            StoredKeyError::Fatal("缺少本地封装密钥，无法解封本地私钥".to_string())
+        })?;
     let payload = Zeroizing::new(
         pigeon_core::pgp::decode_strict_b64_bounded(
             b64_part,
@@ -258,20 +235,27 @@ fn unseal_stored_private_key(
             ));
         }
     };
-    Ok(text)
+    Ok((text, Some(backend_kind)))
 }
 
-/// Seal stored native PQ keyring JSON with the per-install `.vault_seal.key` under a distinct AAD
-/// (`pigeon/native-pq-seal/v1`) so on-disk tampering fails AEAD cleanly and cross-column swapping
-/// with sealed PGP armor is cryptographically impossible.
-fn seal_pq_keys_for_storage(app_dir: &Path, raw_pq_json: &str) -> Result<String, String> {
+/// Seal stored native PQ keyring JSON with the per-profile OS keystore-backed 32-byte key under
+/// a distinct AAD (`pigeon/native-pq-seal/v1`) so on-disk tampering fails AEAD cleanly and
+/// cross-column swapping with sealed PGP armor is cryptographically impossible.
+fn seal_pq_keys_for_storage(
+    app_dir: &Path,
+    profile_id: &str,
+    keystore: &VaultKeystoreManager,
+    has_existing_sealed_records: bool,
+    raw_pq_json: &str,
+) -> Result<(String, Option<KeystoreBackendKind>), String> {
     if raw_pq_json.starts_with(NATIVE_SEALED_KEY_PREFIX) {
-        return Ok(raw_pq_json.to_string());
+        return Ok((raw_pq_json.to_string(), None));
     }
     if raw_pq_json.len() > pigeon_core::bundle::MAX_KEYRING_STORED_BYTES {
         return Err("PQ 密钥环数据超过本地封装长度上限".into());
     }
-    let seal_key = load_or_create_vault_seal_key(app_dir)?;
+    let (seal_key, backend_kind) =
+        keystore.load_or_create_seal_key_guarded(app_dir, profile_id, has_existing_sealed_records)?;
     let nonce = pigeon_core::pq::random_array::<24>().map_err(|e| e.to_string())?;
     let ct = pigeon_core::pq::aead_encrypt(
         seal_key.as_slice(),
@@ -283,30 +267,31 @@ fn seal_pq_keys_for_storage(app_dir: &Path, raw_pq_json: &str) -> Result<String,
     let mut payload = Zeroizing::new(Vec::with_capacity(24 + ct.len()));
     payload.extend_from_slice(nonce.as_slice());
     payload.extend_from_slice(&ct);
-    Ok(format!(
-        "{NATIVE_SEALED_KEY_PREFIX}{}",
-        pigeon_core::pgp::encode_b64(&payload)
+    Ok((
+        format!(
+            "{NATIVE_SEALED_KEY_PREFIX}{}",
+            pigeon_core::pgp::encode_b64(&payload)
+        ),
+        Some(backend_kind),
     ))
 }
 
 fn unseal_stored_pq_keys(
     app_dir: &Path,
+    profile_id: &str,
+    keystore: &VaultKeystoreManager,
     stored: &str,
-) -> Result<Zeroizing<String>, StoredKeyError> {
+) -> Result<(Zeroizing<String>, Option<KeystoreBackendKind>), StoredKeyError> {
     let Some(b64_part) = stored.strip_prefix(NATIVE_SEALED_KEY_PREFIX) else {
         // Backward-compatible read of legacy v26.12.17 unsealed PQ keyring JSON
-        return Ok(Zeroizing::new(stored.to_string()));
+        return Ok((Zeroizing::new(stored.to_string()), None));
     };
-    let seal_key = {
-        let _guard = VAULT_SEAL_LOCK
-            .lock()
-            .map_err(|_| StoredKeyError::Fatal("本地封装密钥互斥锁异常".to_string()))?;
-        load_vault_seal_key(app_dir)
-            .map_err(StoredKeyError::Fatal)?
-            .ok_or_else(|| {
-                StoredKeyError::Fatal("缺少本地封装密钥，无法解封本地 PQ 密钥环".to_string())
-            })?
-    };
+    let (seal_key, backend_kind) = keystore
+        .load_existing_seal_key(app_dir, profile_id)
+        .map_err(StoredKeyError::Fatal)?
+        .ok_or_else(|| {
+            StoredKeyError::Fatal("缺少本地封装密钥，无法解封本地 PQ 密钥环".to_string())
+        })?;
     let payload = Zeroizing::new(
         pigeon_core::pgp::decode_strict_b64_bounded(
             b64_part,
@@ -345,7 +330,7 @@ fn unseal_stored_pq_keys(
             ));
         }
     };
-    Ok(text)
+    Ok((text, Some(backend_kind)))
 }
 
 fn redact_identity_for_ipc(mut id: db::Identity) -> db::Identity {
@@ -365,18 +350,19 @@ fn redact_identity_for_ipc(mut id: db::Identity) -> db::Identity {
 }
 
 fn prepare_identity_for_storage(
-    conn: &rusqlite::Connection,
-    app_dir: &Path,
+    vault_inner: &mut ActiveVaultInner,
     sessions: &PgpSessions,
     pq_sessions: &PqSessions,
     mut identity: db::Identity,
     expected_renderer_id: Option<&str>,
     expected_lock_gen: Option<u64>,
 ) -> Result<db::Identity, String> {
+    let has_existing_sealed =
+        db::has_sealed_identity_records(&vault_inner.conn, NATIVE_SEALED_KEY_PREFIX)?;
     let mut cached_existing: Option<db::Identity> = None;
     let incoming_pgp = Zeroizing::new(std::mem::take(&mut identity.private_key));
     if incoming_pgp.as_str() == pigeon_core::pgp::STORED_KEY_SENTINEL {
-        let existing = db::identity_get(conn)?
+        let existing = db::identity_get(&vault_inner.conn)?
             .ok_or_else(|| "本地不存在已保存的身份私钥，无法保留占位引用".to_string())?;
         identity.private_key = existing.private_key.clone();
         cached_existing = Some(existing);
@@ -393,7 +379,17 @@ fn prepare_identity_for_storage(
         } else {
             incoming_pgp
         };
-        identity.private_key = seal_private_key_for_storage(app_dir, &resolved_pgp)?;
+        let (sealed_pgp, backend_opt) = seal_private_key_for_storage(
+            &vault_inner.active_dir,
+            &vault_inner.active_profile_id,
+            &vault_inner.keystore,
+            has_existing_sealed,
+            &resolved_pgp,
+        )?;
+        if let Some(kind) = backend_opt {
+            vault_inner.keystore_backend = kind;
+        }
+        identity.private_key = sealed_pgp;
     }
 
     let incoming_pq = identity.pq_keys.take().map(Zeroizing::new);
@@ -403,7 +399,7 @@ fn prepare_identity_for_storage(
         Some(pq_val) if pq_val.as_str() == pigeon_core::pq_session::STORED_PQ_SENTINEL => {
             let existing = match cached_existing {
                 Some(ex) => ex,
-                None => db::identity_get(conn)?.ok_or_else(|| {
+                None => db::identity_get(&vault_inner.conn)?.ok_or_else(|| {
                     "本地不存在已保存的身份，无法保留 PQ 密钥环占位引用".to_string()
                 })?,
             };
@@ -422,16 +418,52 @@ fn prepare_identity_for_storage(
                     expected_lock_gen,
                 )
                 .map_err(|e| e.to_string())?;
-            Some(seal_pq_keys_for_storage(app_dir, &resolved_pq)?)
+            let (sealed_pq, backend_opt) = seal_pq_keys_for_storage(
+                &vault_inner.active_dir,
+                &vault_inner.active_profile_id,
+                &vault_inner.keystore,
+                has_existing_sealed,
+                &resolved_pq,
+            )?;
+            if let Some(kind) = backend_opt {
+                vault_inner.keystore_backend = kind;
+            }
+            Some(sealed_pq)
         }
-        Some(pq_val) => Some(seal_pq_keys_for_storage(app_dir, &pq_val)?),
+        Some(pq_val) => {
+            let (sealed_pq, backend_opt) = seal_pq_keys_for_storage(
+                &vault_inner.active_dir,
+                &vault_inner.active_profile_id,
+                &vault_inner.keystore,
+                has_existing_sealed,
+                &pq_val,
+            )?;
+            if let Some(kind) = backend_opt {
+                vault_inner.keystore_backend = kind;
+            }
+            Some(sealed_pq)
+        }
     };
 
     Ok(identity)
 }
 
+fn update_backend_kind_if_active(
+    vault: &ActiveVault,
+    profile_id: &str,
+    backend_opt: Option<KeystoreBackendKind>,
+) {
+    if let Some(kind) = backend_opt {
+        if let Ok(mut guard) = vault.0.lock() {
+            if guard.active_profile_id == profile_id {
+                guard.keystore_backend = kind;
+            }
+        }
+    }
+}
+
 /// Resolve stored PQ sentinel, pending handle, or caller-supplied PQ JSON for explicit unlock/verify/reprotect
-/// commands after verifying live `(renderer_id, lock_gen)` BEFORE touching SQLite or `.vault_seal.key`.
+/// commands after verifying live `(renderer_id, lock_gen)` BEFORE touching SQLite or OS keystore.
 fn resolve_stored_or_pending_pq_for_auth(
     vault: &ActiveVault,
     pq_sessions: &pigeon_core::pq_session::PqSessionStore,
@@ -443,17 +475,31 @@ fn resolve_stored_or_pending_pq_for_auth(
         .verify_renderer_and_gen(renderer_id, lock_gen)
         .map_err(|e| StoredKeyError::Fatal(e.to_string()))?;
     if pq_ref == pigeon_core::pq_session::STORED_PQ_SENTINEL {
-        let (raw_pq, active_dir) = with_vault(vault, |c, dir| {
-            let stored = db::identity_get(c)?
-                .ok_or_else(|| "本机身份不存在或已被清理".to_string())?;
+        let (raw_pq, active_dir, profile_id, keystore) = {
+            let guard = vault
+                .0
+                .lock()
+                .map_err(|_| StoredKeyError::Fatal("数据库被占用".to_string()))?;
+            let stored = db::identity_get(&guard.conn)
+                .map_err(StoredKeyError::Fatal)?
+                .ok_or_else(|| StoredKeyError::Fatal("本机身份不存在或已被清理".to_string()))?;
             let raw_pq = stored
                 .pq_keys
                 .filter(|s| !s.is_empty())
-                .ok_or_else(|| "本机身份不存在已存储的 PQ 密钥环".to_string())?;
-            Ok((raw_pq, dir.to_path_buf()))
-        })
-        .map_err(StoredKeyError::Fatal)?;
-        return unseal_stored_pq_keys(&active_dir, &raw_pq);
+                .ok_or_else(|| {
+                    StoredKeyError::Fatal("本机身份不存在已存储的 PQ 密钥环".to_string())
+                })?;
+            (
+                raw_pq,
+                guard.active_dir.clone(),
+                guard.active_profile_id.clone(),
+                guard.keystore.clone(),
+            )
+        };
+        let (text, backend_opt) =
+            unseal_stored_pq_keys(&active_dir, &profile_id, &keystore, &raw_pq)?;
+        update_backend_kind_if_active(vault, &profile_id, backend_opt);
+        return Ok(text);
     }
     if pq_ref.starts_with(pigeon_core::pq_session::PENDING_PQ_HANDLE_PREFIX) {
         return pq_sessions
@@ -480,7 +526,7 @@ fn resolve_now_ms(now_ms: Option<i64>) -> Result<i64, String> {
 
 /// Resolve stored identity sentinel, pending handle, or caller-supplied armor ONLY for explicit
 /// unlock/recovery/passphrase-management commands after verifying live `(renderer_id, lock_gen)`
-/// BEFORE touching SQLite or `.vault_seal.key` (`R2-P0-02`).
+/// BEFORE touching SQLite or OS keystore (`R2-P0-02`).
 fn resolve_stored_or_pending_key_for_auth(
     vault: &ActiveVault,
     sessions: &pigeon_core::pgp::PgpSessionStore,
@@ -492,13 +538,25 @@ fn resolve_stored_or_pending_key_for_auth(
         .verify_renderer_and_gen(renderer_id, lock_gen)
         .map_err(|e| StoredKeyError::Fatal(e.to_string()))?;
     if key_ref == pigeon_core::pgp::STORED_KEY_SENTINEL {
-        let (private_key, active_dir) = with_vault(vault, |c, dir| {
-            let stored = db::identity_get(c)?
-                .ok_or_else(|| "本机身份不存在或已被清理".to_string())?;
-            Ok((stored.private_key, dir.to_path_buf()))
-        })
-        .map_err(StoredKeyError::Fatal)?;
-        return unseal_stored_private_key(&active_dir, &private_key);
+        let (private_key, active_dir, profile_id, keystore) = {
+            let guard = vault
+                .0
+                .lock()
+                .map_err(|_| StoredKeyError::Fatal("数据库被占用".to_string()))?;
+            let stored = db::identity_get(&guard.conn)
+                .map_err(StoredKeyError::Fatal)?
+                .ok_or_else(|| StoredKeyError::Fatal("本机身份不存在或已被清理".to_string()))?;
+            (
+                stored.private_key,
+                guard.active_dir.clone(),
+                guard.active_profile_id.clone(),
+                guard.keystore.clone(),
+            )
+        };
+        let (text, backend_opt) =
+            unseal_stored_private_key(&active_dir, &profile_id, &keystore, &private_key)?;
+        update_backend_kind_if_active(vault, &profile_id, backend_opt);
+        return Ok(text);
     }
     if key_ref.starts_with(pigeon_core::pgp::PENDING_KEY_HANDLE_PREFIX) {
         return sessions
@@ -612,6 +670,14 @@ fn with_vault<T>(
     f(&guard.conn, &guard.active_dir)
 }
 
+fn with_vault_mut<T>(
+    vault: &ActiveVault,
+    f: impl FnOnce(&mut ActiveVaultInner) -> Result<T, String>,
+) -> Result<T, String> {
+    let mut guard = vault.0.lock().map_err(|_| "数据库被占用".to_string())?;
+    f(&mut guard)
+}
+
 fn active_dir_clone(vault: &ActiveVault) -> Result<PathBuf, String> {
     let guard = vault.0.lock().map_err(|_| "数据库被占用".to_string())?;
     Ok(guard.active_dir.clone())
@@ -704,17 +770,16 @@ fn identity_save(
     identity: db::Identity,
     expected_epoch: Option<String>,
 ) -> Result<db::Identity, String> {
-    with_vault(&vault, |c, app_dir| {
+    with_vault_mut(&vault, |g| {
         let prepared = prepare_identity_for_storage(
-            c,
-            app_dir,
+            g,
             &pgp_sessions,
             &pq_sessions,
             identity,
             None,
             None,
         )?;
-        let saved = db::identity_save(c, &prepared, expected_epoch.as_deref())?;
+        let saved = db::identity_save(&g.conn, &prepared, expected_epoch.as_deref())?;
         Ok(redact_identity_for_ipc(saved))
     })
 }
@@ -726,17 +791,16 @@ fn identity_create_if_empty(
     pq_sessions: tauri::State<PqSessions>,
     identity: db::Identity,
 ) -> Result<IdentityGuardResult, String> {
-    with_vault(&vault, |c, app_dir| {
+    with_vault_mut(&vault, |g| {
         let prepared = prepare_identity_for_storage(
-            c,
-            app_dir,
+            g,
             &pgp_sessions,
             &pq_sessions,
             identity,
             None,
             None,
         )?;
-        let mut res = db::identity_create_if_empty(c, &prepared)?;
+        let mut res = db::identity_create_if_empty(&g.conn, &prepared)?;
         res.identity = redact_identity_for_ipc(res.identity);
         Ok(res)
     })
@@ -750,17 +814,16 @@ fn identity_update_guarded(
     identity: db::Identity,
     expected_epoch: String,
 ) -> Result<IdentityGuardResult, String> {
-    with_vault(&vault, |c, app_dir| {
+    with_vault_mut(&vault, |g| {
         let prepared = prepare_identity_for_storage(
-            c,
-            app_dir,
+            g,
             &pgp_sessions,
             &pq_sessions,
             identity,
             None,
             None,
         )?;
-        let mut res = db::identity_update_guarded(c, &prepared, &expected_epoch)?;
+        let mut res = db::identity_update_guarded(&g.conn, &prepared, &expected_epoch)?;
         res.identity = redact_identity_for_ipc(res.identity);
         Ok(res)
     })
@@ -774,17 +837,16 @@ fn restore_full_backup_atomic(
     identity: db::Identity,
     settings_entries: Vec<SettingEntry>,
 ) -> Result<IdentityGuardResult, String> {
-    with_vault(&vault, |c, app_dir| {
+    with_vault_mut(&vault, |g| {
         let prepared = prepare_identity_for_storage(
-            c,
-            app_dir,
+            g,
             &pgp_sessions,
             &pq_sessions,
             identity,
             None,
             None,
         )?;
-        let mut res = db::restore_full_backup_atomic(c, &prepared, &settings_entries)?;
+        let mut res = db::restore_full_backup_atomic(&g.conn, &prepared, &settings_entries)?;
         res.identity = redact_identity_for_ipc(res.identity);
         Ok(res)
     })
@@ -804,7 +866,7 @@ fn commit_replacement_workspace_atomic(
     renderer_id: Option<String>,
     lock_gen: Option<u64>,
 ) -> Result<IdentityGuardResult, String> {
-    with_vault(&vault, |c, app_dir| {
+    with_vault_mut(&vault, |g| {
         if let (Some(rid), Some(lg)) = (renderer_id.as_deref(), lock_gen) {
             pgp_sessions
                 .0
@@ -816,8 +878,7 @@ fn commit_replacement_workspace_atomic(
                 .map_err(|e| e.to_string())?;
         }
         let prepared = prepare_identity_for_storage(
-            c,
-            app_dir,
+            g,
             &pgp_sessions,
             &pq_sessions,
             identity,
@@ -825,7 +886,7 @@ fn commit_replacement_workspace_atomic(
             lock_gen,
         )?;
         let mut res = db::commit_replacement_workspace_atomic(
-            c,
+            &g.conn,
             &prepared,
             &settings_entries,
             &contacts,
@@ -1285,6 +1346,20 @@ fn settings_batch_set_guarded(
     })
 }
 
+/// Determine whether a profile holds (or likely holds) its seal key in an OS/hardware keystore
+/// BEFORE SQLite wipe or ActiveVault swap, so locked-at-startup/switch states never misclassify
+/// an OS-keystore-backed profile as `file_fallback_0600` (`R2-P1-1`).
+fn profile_was_os_keystore_backed(
+    conn: &rusqlite::Connection,
+    dir: &Path,
+    cached_backend: KeystoreBackendKind,
+) -> bool {
+    cached_backend.is_hardware_or_os_keystore()
+        || vault_keystore::has_wrapped_blob_on_disk(dir)
+        || (db::has_sealed_identity_records(conn, NATIVE_SEALED_KEY_PREFIX).unwrap_or(false)
+            && !vault_keystore::has_non_zero_legacy_seal_file(dir))
+}
+
 fn execute_atomic_reset_with_pgp_lock(
     vault: &ActiveVault,
     pgp_sessions: &PgpSessions,
@@ -1297,9 +1372,9 @@ fn execute_atomic_reset_with_pgp_lock(
         .0
         .lock()
         .map_err(|_| "原生会话协同锁异常，已中止清理".to_string())?;
-    with_vault(vault, |c, app_dir| {
+    with_vault_mut(vault, |g| {
         // 1. Validate expected_epoch BEFORE touching Rust PGP/PQ sessions (stale epoch aborts cleanly)
-        db::check_shred_expected_epoch(c, expected_epoch)?;
+        db::check_shred_expected_epoch(&g.conn, expected_epoch)?;
         // 2. Atomically revoke all active, staged, and pending PGP & PQ sessions BEFORE any SQL/file mutation (A03 & Phase 4)
         let locked = pgp_sessions
             .0
@@ -1309,13 +1384,43 @@ fn execute_atomic_reset_with_pgp_lock(
             .0
             .sync_lock_all_now(locked.floor)
             .map_err(|e| format!("无法锁定并撤销原生 PQ 会话，已中止清理: {e}"))?;
-        // 3. Execute SQL, attachment, staging, and local seal key cleanup
-        db::secure_shred_all(c, app_dir, None).map_err(|e| {
-            format!(
-                "PARTIAL_CLEANUP_AFTER_PGP_LOCK(floor={},rev={},pq_rev={}): {e}",
-                locked.floor, locked.session_rev, pq_session_rev
-            )
-        })?;
+        // 3. Execute SQL, attachment, staging, and local seal file cleanup.
+        //    P2-3: Distinguish pre-commit SQL rollback (do NOT erase keystore slot!) from
+        //    post-commit Stage 1b/2 partial errors (MUST still erase OS keystore slot and merge errors).
+        let was_os_backed =
+            profile_was_os_keystore_backed(&g.conn, &g.active_dir, g.keystore_backend);
+        let mut post_errs: Vec<String> = Vec::new();
+        match db::secure_shred_all_detailed(&g.conn, &g.active_dir, None) {
+            Ok(()) => {}
+            Err(db::ShredError::PreCommitRollback(e)) => {
+                return Err(format!(
+                    "PARTIAL_CLEANUP_AFTER_PGP_LOCK(floor={},rev={},pq_rev={}): {e}",
+                    locked.floor, locked.session_rev, pq_session_rev
+                ));
+            }
+            Err(db::ShredError::PostCommitPartial(e)) => {
+                post_errs.push(e);
+            }
+        }
+        // 4. Erase the active profile's OS keystore slot strictly AFTER DB shred commits
+        if let Err(ke) = g
+            .keystore
+            .delete_seal_key(&g.active_dir, &g.active_profile_id, was_os_backed)
+        {
+            post_errs.push(ke);
+        }
+        g.keystore_backend = g
+            .keystore
+            .probe_or_migrate_backend_kind(&g.active_dir, &g.active_profile_id);
+        if !post_errs.is_empty() {
+            return Err(format!(
+                "PARTIAL_CLEANUP_AFTER_PGP_LOCK(floor={},rev={},pq_rev={}): {}",
+                locked.floor,
+                locked.session_rev,
+                pq_session_rev,
+                post_errs.join("；")
+            ));
+        }
         Ok(NativeLockResult {
             floor: locked.floor,
             session_rev: locked.session_rev,
@@ -1384,16 +1489,24 @@ fn export_identity_private_key_to_path<R: tauri::Runtime>(
     if dest_path.trim().is_empty() {
         return Err("导出私钥目标路径为空".into());
     }
-    let (stored, active_dir) = with_vault(&vault, |c, dir| {
-        let s = db::identity_get(c)?
+    let (stored, active_dir, profile_id, keystore) = {
+        let guard = vault.0.lock().map_err(|_| "数据库被占用".to_string())?;
+        let s = db::identity_get(&guard.conn)?
             .ok_or_else(|| "本机不存在可导出的身份私钥".to_string())?;
-        Ok((s, dir.to_path_buf()))
-    })?;
+        (
+            s,
+            guard.active_dir.clone(),
+            guard.active_profile_id.clone(),
+            guard.keystore.clone(),
+        )
+    };
     if pigeon_core::bundle::normalize_fpr(&stored.fingerprint) != active_fp {
         return Err("活动解锁会话指纹与本机存储身份不一致，已中止私钥导出".into());
     }
-    let armor = unseal_stored_private_key(&active_dir, &stored.private_key)
-        .map_err(StoredKeyError::into_fatal_string)?;
+    let (armor, backend_opt) =
+        unseal_stored_private_key(&active_dir, &profile_id, &keystore, &stored.private_key)
+            .map_err(StoredKeyError::into_fatal_string)?;
+    update_backend_kind_if_active(&vault, &profile_id, backend_opt);
     if armor.is_empty() {
         return Err("导出私钥内容为空".into());
     }
@@ -2115,16 +2228,25 @@ async fn core_pgp_export_protected_private_key(
         .verify_active_session_fingerprint(&renderer_id, lock_gen, session_rev)
         .map_err(|e| e.to_string())?;
     let resolved = if armored_private_key == pigeon_core::pgp::STORED_KEY_SENTINEL {
-        let (stored, active_dir) = with_vault(&vault, |c, dir| {
-            let s = db::identity_get(c)?
+        let (stored, active_dir, profile_id, keystore) = {
+            let guard = vault.0.lock().map_err(|_| "数据库被占用".to_string())?;
+            let s = db::identity_get(&guard.conn)?
                 .ok_or_else(|| "本机身份不存在或已被清理".to_string())?;
-            Ok((s, dir.to_path_buf()))
-        })?;
+            (
+                s,
+                guard.active_dir.clone(),
+                guard.active_profile_id.clone(),
+                guard.keystore.clone(),
+            )
+        };
         if pigeon_core::bundle::normalize_fpr(&stored.fingerprint) != active_fp {
             return Err("活动解锁会话指纹与本机存储身份不一致，拒绝导出受保护备份私钥".into());
         }
-        match unseal_stored_private_key(&active_dir, &stored.private_key) {
-            Ok(r) => r,
+        match unseal_stored_private_key(&active_dir, &profile_id, &keystore, &stored.private_key) {
+            Ok((r, backend_opt)) => {
+                update_backend_kind_if_active(&vault, &profile_id, backend_opt);
+                r
+            }
             Err(StoredKeyError::AuthenticatedCorruption(reason)) => {
                 return Ok(pigeon_core::pgp::PgpUnlockOutcome::Corrupted { reason });
             }
@@ -3372,6 +3494,7 @@ fn profile_switch(
     let target_db_path = target_dir.join("pigeon.db");
     let new_conn = db::open(&target_db_path)?;
     let _ = mem_hardening::harden_file_permissions(&target_db_path);
+    mem_hardening::apply_ios_file_protection_to_profile_files(&target_dir);
 
     let ts = profiles::now_ms();
     reg.active_profile_id = profile_id.clone();
@@ -3380,13 +3503,19 @@ fn profile_switch(
     }
     profiles::save_registry(&guard.root_dir, &reg)?;
 
+    let target_backend = guard
+        .keystore
+        .probe_or_migrate_backend_kind(&target_dir, &profile_id);
     guard.conn = new_conn;
     guard.active_dir = target_dir;
-    guard.backup_excluded = if profile_id == profiles::DEFAULT_PROFILE_ID {
+    guard.backup_excluded = if cfg!(target_os = "android") {
+        true
+    } else if profile_id == profiles::DEFAULT_PROFILE_ID {
         guard.root_backup_excluded
     } else {
         dir_excl
     };
+    guard.keystore_backend = target_backend;
     guard.active_profile_id = profile_id;
 
     Ok(profiles::ProfileSwitchResult {
@@ -3459,9 +3588,15 @@ fn profile_delete(
         profiles::save_registry(&guard.root_dir, &reg)?;
 
         // P1-03 & R2-P2-03: If target_dir is a symlink, NEVER follow it into db::open or
-        // secure_shred_all; unlink ONLY the symlink itself (with Windows dir-symlink fallback).
+        // secure_shred_all; erase ONLY the keystore slot and unlink ONLY the symlink itself.
         let mut cleanup_errs: Vec<String> = Vec::new();
         if target_is_symlink {
+            if let Err(e) = guard
+                .keystore
+                .delete_keystore_slot_only(&target_dir, &profile_id, false)
+            {
+                cleanup_errs.push(e);
+            }
             if let Err(e) = profiles::unlink_symlink(&target_dir, "档案") {
                 cleanup_errs.push(e);
             }
@@ -3469,9 +3604,15 @@ fn profile_delete(
             match profiles::reject_sqlite_symlinks(&target_dir) {
                 Ok(()) => {
                     let target_db = target_dir.join("pigeon.db");
+                    let mut was_os_backed = vault_keystore::has_wrapped_blob_on_disk(&target_dir);
                     if target_db.exists() {
                         match db::open(&target_db) {
                             Ok(conn) => {
+                                was_os_backed = profile_was_os_keystore_backed(
+                                    &conn,
+                                    &target_dir,
+                                    KeystoreBackendKind::FileFallback0600,
+                                );
                                 if let Err(e) = db::secure_shred_all(&conn, &target_dir, None) {
                                     cleanup_errs.push(format!("安全擦除档案失败: {e}"));
                                 }
@@ -3488,24 +3629,38 @@ fn profile_delete(
                                 }
                             }
                         }
-                        let seal_path = target_dir.join(db::VAULT_SEAL_KEY_FILE);
-                        if let Err(e) = std::fs::remove_file(&seal_path) {
-                            if e.kind() != std::io::ErrorKind::NotFound {
-                                cleanup_errs.push(format!("移除本地封装密钥失败: {e}"));
-                            }
-                        }
+                    }
+                    if let Err(e) =
+                        guard
+                            .keystore
+                            .delete_seal_key(&target_dir, &profile_id, was_os_backed)
+                    {
+                        cleanup_errs.push(e);
                     }
                     if let Err(e) = profiles::remove_sqlite_files(&target_dir) {
                         cleanup_errs.push(format!("移除档案数据库文件失败: {e}"));
                     }
                 }
-                Err(e) => cleanup_errs.push(e),
+                Err(e) => {
+                    if let Err(ke) = guard
+                        .keystore
+                        .delete_keystore_slot_only(&target_dir, &profile_id, false)
+                    {
+                        cleanup_errs.push(ke);
+                    }
+                    cleanup_errs.push(e);
+                }
             }
             if let Err(e) = std::fs::remove_dir_all(&target_dir) {
                 if e.kind() != std::io::ErrorKind::NotFound {
                     cleanup_errs.push(format!("删除档案目录失败: {e}"));
                 }
             }
+        } else if let Err(e) = guard
+            .keystore
+            .delete_keystore_slot_only(&target_dir, &profile_id, false)
+        {
+            cleanup_errs.push(e);
         }
         if !cleanup_errs.is_empty() {
             return Err(format!(
@@ -3560,6 +3715,7 @@ fn profile_delete(
     let next_db_path = next_dir.join("pigeon.db");
     let new_conn = db::open(&next_db_path)?;
     let _ = mem_hardening::harden_file_permissions(&next_db_path);
+    mem_hardening::apply_ios_file_protection_to_profile_files(&next_dir);
 
     // 3) Atomically persist updated profiles.json BEFORE mutating guard or deleting old_dir!
     let ts = profiles::now_ms();
@@ -3575,22 +3731,36 @@ fn profile_delete(
 
     // 4) Swap ActiveVault onto the verified surviving profile (now matching profiles.json on disk)
     let old_dir = guard.active_dir.clone();
+    let old_was_os_backed =
+        profile_was_os_keystore_backed(&guard.conn, &guard.active_dir, guard.keystore_backend);
     let old_conn = std::mem::replace(&mut guard.conn, new_conn);
+    let next_backend = guard
+        .keystore
+        .probe_or_migrate_backend_kind(&next_dir, &next_id);
     guard.active_dir = next_dir;
-    guard.backup_excluded = if next_id == profiles::DEFAULT_PROFILE_ID {
+    guard.backup_excluded = if cfg!(target_os = "android") {
+        true
+    } else if next_id == profiles::DEFAULT_PROFILE_ID {
         guard.root_backup_excluded
     } else {
         next_dir_excl
     };
+    guard.keystore_backend = next_backend;
     guard.active_profile_id = next_id;
 
-    // 5) Shred and remove old_dir (refusing to follow symlinks) and surface any residual errors
+    // 5) Shred and remove old_dir (refusing to follow symlinks) and erase old profile's keystore slot
     let old_is_symlink = std::fs::symlink_metadata(&old_dir)
         .map(|m| m.file_type().is_symlink())
         .unwrap_or(false);
     let mut cleanup_errs: Vec<String> = Vec::new();
     if old_is_symlink {
         drop(old_conn);
+        if let Err(e) = guard
+            .keystore
+            .delete_keystore_slot_only(&old_dir, &profile_id, old_was_os_backed)
+        {
+            cleanup_errs.push(e);
+        }
         if let Err(e) = profiles::unlink_symlink(&old_dir, "旧身份档案") {
             cleanup_errs.push(e);
         }
@@ -3599,6 +3769,12 @@ fn profile_delete(
             cleanup_errs.push(format!("安全擦除旧档案失败: {e}"));
         }
         drop(old_conn);
+        if let Err(e) = guard
+            .keystore
+            .delete_seal_key(&old_dir, &profile_id, old_was_os_backed)
+        {
+            cleanup_errs.push(e);
+        }
         if let Err(e) = profiles::remove_sqlite_files(&old_dir) {
             cleanup_errs.push(format!("移除旧档案数据库文件失败: {e}"));
         }
@@ -3629,14 +3805,27 @@ fn security_posture(
     vault: tauri::State<ActiveVault>,
     hardening: tauri::State<HardeningState>,
 ) -> Result<mem_hardening::SecurityPosture, String> {
-    let backup_excluded = vault
+    let (backup_excluded, keystore_backend) = vault
         .0
         .lock()
-        .map(|g| g.backup_excluded)
-        .unwrap_or(false);
+        .map(|mut g| {
+            // P1-4: Read-only reconciliation (zero interactive keystore prompts): if a non-zero
+            // plaintext `.vault_seal.key` exists on disk without a wrapped blob, never claim a
+            // hardware/OS keystore backend in UI posture.
+            if !g.keystore.is_file_fallback_only()
+                && g.keystore_backend.is_hardware_or_os_keystore()
+                && !vault_keystore::has_wrapped_blob_on_disk(&g.active_dir)
+                && vault_keystore::has_non_zero_legacy_seal_file(&g.active_dir)
+            {
+                g.keystore_backend = KeystoreBackendKind::FileFallback0600;
+            }
+            (g.backup_excluded, g.keystore_backend)
+        })
+        .unwrap_or((false, KeystoreBackendKind::FileFallback0600));
     Ok(mem_hardening::SecurityPosture::from_status(
         hardening.0,
         backup_excluded,
+        keystore_backend.as_str(),
     ))
 }
 
@@ -3764,6 +3953,8 @@ pub fn run() {
         .plugin(tauri_plugin_fs::init())
         .plugin(tauri_plugin_opener::init())
         .setup(move |app| {
+            #[cfg(target_os = "android")]
+            vault_keystore::init_android_bridge(app);
             let dir = app.path().app_data_dir()?;
             let vault = ActiveVault::open_root(dir)?;
             app.manage(vault);
@@ -5704,11 +5895,22 @@ mod tests {
         let raw_pq_col = raw_row.pq_keys.clone().unwrap();
         assert!(raw_pq_col.starts_with(NATIVE_SEALED_KEY_PREFIX));
         assert!(!raw_pq_col.contains("\"edSk\""));
-        let unsealed_pq_json = unseal_stored_pq_keys(&dir, &raw_pq_col).unwrap();
+        let (unsealed_pq_json, _) = unseal_stored_pq_keys(
+            &dir,
+            profiles::DEFAULT_PROFILE_ID,
+            &VaultKeystoreManager::file_fallback_only(),
+            &raw_pq_col,
+        )
+        .unwrap();
         assert!(!unsealed_pq_json.contains("\"edSk\""));
         // Cross-column swap check: trying to unseal sealed PGP key with PQ AAD MUST fail!
         assert!(matches!(
-            unseal_stored_pq_keys(&dir, &raw_row.private_key),
+            unseal_stored_pq_keys(
+                &dir,
+                profiles::DEFAULT_PROFILE_ID,
+                &VaultKeystoreManager::file_fallback_only(),
+                &raw_row.private_key,
+            ),
             Err(StoredKeyError::AuthenticatedCorruption(_))
         ));
 
@@ -6380,11 +6582,11 @@ mod tests {
             .build()
             .unwrap();
 
-        // 1) security_posture reports honest runtime posture
+        // 1) security_posture reports honest runtime posture (file_fallback_0600 in isolated unit test)
         let posture = invoke_mock_ipc(&webview, "security_posture", serde_json::json!({})).unwrap();
         assert_eq!(posture["ramEncryptedCustody"], true);
         assert_eq!(posture["kdfDefault"], "ARGON2ID");
-        assert_eq!(posture["keystoreBackend"], "file_seal_v1");
+        assert_eq!(posture["keystoreBackend"], "file_fallback_0600");
         #[cfg(unix)]
         assert_eq!(posture["coreDumpDisabled"], true);
 
@@ -7095,5 +7297,675 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn phase2_keystore_custody_migration_isolation_and_erasure() {
+        use vault_keystore::test_support::MockKeystoreBackend;
+
+        let dir = std::env::temp_dir().join(format!(
+            "pigeon-phase2-keystore-e2e-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mock = MockKeystoreBackend::new(KeystoreBackendKind::MacosKeychain);
+        let mgr = VaultKeystoreManager::new(Arc::new(mock.clone()));
+        let vault = ActiveVault::open_root_with_keystore(dir.clone(), mgr).unwrap();
+
+        let app = tauri::test::mock_builder()
+            .manage(vault)
+            .manage(HardeningState::default())
+            .manage(ExportStreams::new())
+            .manage(PgpSessions::new())
+            .manage(PqSessions::new())
+            .manage(SessionCoordLock::new())
+            .invoke_handler(pigeon_invoke_handler!())
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .unwrap();
+        let webview = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
+            .build()
+            .unwrap();
+
+        // 1) Fresh profile reports hardware/OS keystore backend and creates NO plaintext .vault_seal.key on disk
+        let posture0 = invoke_mock_ipc(&webview, "security_posture", serde_json::json!({})).unwrap();
+        assert_eq!(posture0["keystoreBackend"], "macos_keychain");
+
+        let init = invoke_mock_ipc(&webview, "core_pgp_init_session", serde_json::json!({})).unwrap();
+        let rid = init["rendererId"].as_str().unwrap().to_string();
+        let gen1 = init["floor"].as_u64().unwrap();
+        let pgp_def = invoke_mock_ipc(
+            &webview,
+            "core_pgp_generate_identity",
+            serde_json::json!({
+                "rendererId": rid, "lockGen": gen1,
+                "name": "KeystoreAlice", "email": "ks@example.org",
+                "passphrase": "KsPass#2026", "curve": "curve25519"
+            }),
+        )
+        .unwrap();
+        let pq_def = invoke_mock_ipc(
+            &webview,
+            "core_pq_create_keyring",
+            serde_json::json!({
+                "rendererId": rid, "lockGen": gen1, "passphrase": "KsPass#2026"
+            }),
+        )
+        .unwrap();
+        let created_def = invoke_mock_ipc(
+            &webview,
+            "identity_create_if_empty",
+            serde_json::json!({
+                "identity": {
+                    "name": "KeystoreAlice", "email": "ks@example.org",
+                    "publicKey": pgp_def["publicKey"], "privateKey": pgp_def["privateKey"],
+                    "fingerprint": pgp_def["fingerprint"], "curve": "curve25519",
+                    "hasPassphrase": true, "pqKeys": pq_def["pendingPqHandle"],
+                    "revokedAt": null, "createdAt": 1700001000
+                }
+            }),
+        )
+        .unwrap();
+        let def_epoch = created_def["workspaceEpoch"].as_str().unwrap().to_string();
+        assert!(
+            !vault_seal_key_path(&dir).exists(),
+            "fresh profile backed by OS keystore must NEVER write plaintext .vault_seal.key"
+        );
+        let def_slot_key = mock
+            .snapshot_slots()
+            .get("default")
+            .copied()
+            .expect("default profile must hold its key in keystore");
+
+        // 2) Crash-recovery: matching leftover .vault_seal.key is cleaned up automatically;
+        //    mismatched .vault_seal.key fails closed with conflict error.
+        std::fs::write(vault_seal_key_path(&dir), def_slot_key).unwrap();
+        let stage_ok = invoke_mock_ipc(
+            &webview,
+            "core_pgp_stage_decrypt",
+            serde_json::json!({
+                "rendererId": rid, "lockGen": gen1, "requestId": "ks-crash-ok",
+                "armoredPrivateKey": pigeon_core::pgp::STORED_KEY_SENTINEL,
+                "passphrase": "KsPass#2026"
+            }),
+        )
+        .unwrap();
+        assert_eq!(stage_ok["status"], "ok");
+        assert!(!vault_seal_key_path(&dir).exists());
+
+        std::fs::write(vault_seal_key_path(&dir), [0xEEu8; 32]).unwrap();
+        let conflict_err = invoke_mock_ipc(
+            &webview,
+            "core_pgp_stage_decrypt",
+            serde_json::json!({
+                "rendererId": rid, "lockGen": gen1, "requestId": "ks-conflict",
+                "armoredPrivateKey": pigeon_core::pgp::STORED_KEY_SENTINEL,
+                "passphrase": "KsPass#2026"
+            }),
+        )
+        .unwrap_err();
+        assert!(conflict_err.contains("冲突"), "unexpected error: {conflict_err}");
+        std::fs::remove_file(vault_seal_key_path(&dir)).unwrap();
+
+        // 3) Create Profile B while keystore is unavailable -> security_posture flips to file_fallback_0600,
+        //    and Profile B gets its own .vault_seal.key strictly inside profiles/<B>/!
+        let prof_b = invoke_mock_ipc(
+            &webview,
+            "profile_create",
+            serde_json::json!({ "label": "WorkFallback" }),
+        )
+        .unwrap();
+        let prof_b_id = prof_b["id"].as_str().unwrap().to_string();
+        let prof_b_dir = dir.join("profiles").join(&prof_b_id);
+
+        mock.set_unavailable(true);
+        let sw_b = invoke_mock_ipc(
+            &webview,
+            "profile_switch",
+            serde_json::json!({ "profileId": prof_b_id, "rendererId": rid }),
+        )
+        .unwrap();
+        let gen2 = sw_b["lockGen"].as_u64().unwrap();
+        let posture_b = invoke_mock_ipc(&webview, "security_posture", serde_json::json!({})).unwrap();
+        assert_eq!(posture_b["keystoreBackend"], "file_fallback_0600");
+
+        let pgp_b = invoke_mock_ipc(
+            &webview,
+            "core_pgp_generate_identity",
+            serde_json::json!({
+                "rendererId": rid, "lockGen": gen2,
+                "name": "WorkBob", "email": "bob@example.org",
+                "passphrase": "BobPass#2026", "curve": "curve25519"
+            }),
+        )
+        .unwrap();
+        let pq_b = invoke_mock_ipc(
+            &webview,
+            "core_pq_create_keyring",
+            serde_json::json!({
+                "rendererId": rid, "lockGen": gen2, "passphrase": "BobPass#2026"
+            }),
+        )
+        .unwrap();
+        invoke_mock_ipc(
+            &webview,
+            "identity_create_if_empty",
+            serde_json::json!({
+                "identity": {
+                    "name": "WorkBob", "email": "bob@example.org",
+                    "publicKey": pgp_b["publicKey"], "privateKey": pgp_b["privateKey"],
+                    "fingerprint": pgp_b["fingerprint"], "curve": "curve25519",
+                    "hasPassphrase": true, "pqKeys": pq_b["pendingPqHandle"],
+                    "revokedAt": null, "createdAt": 1700002000
+                }
+            }),
+        )
+        .unwrap();
+        assert!(vault_seal_key_path(&prof_b_dir).exists());
+        assert!(!vault_seal_key_path(&dir).exists());
+
+        // 4) Failed read-back during Profile B migration preserves .vault_seal.key and reports file_fallback_0600
+        mock.set_unavailable(false);
+        mock.set_tamper_next_read_xor(0xAA);
+        let stage_b_tamper = invoke_mock_ipc(
+            &webview,
+            "core_pgp_stage_decrypt",
+            serde_json::json!({
+                "rendererId": rid, "lockGen": gen2, "requestId": "ks-b-tamper",
+                "armoredPrivateKey": pigeon_core::pgp::STORED_KEY_SENTINEL,
+                "passphrase": "BobPass#2026"
+            }),
+        )
+        .unwrap();
+        assert_eq!(stage_b_tamper["status"], "ok");
+        assert!(vault_seal_key_path(&prof_b_dir).exists());
+        assert_eq!(
+            invoke_mock_ipc(&webview, "security_posture", serde_json::json!({})).unwrap()["keystoreBackend"],
+            "file_fallback_0600"
+        );
+
+        // 5) Normal read-back migrates Profile B cleanly into its own isolated keystore slot and shreds disk file!
+        let stage_b_pq = invoke_mock_ipc(
+            &webview,
+            "core_pq_stage_unprotect",
+            serde_json::json!({
+                "rendererId": rid, "lockGen": gen2, "requestId": "ks-b-migrate-pq",
+                "pqRef": pigeon_core::pq_session::STORED_PQ_SENTINEL,
+                "passphrase": "BobPass#2026"
+            }),
+        )
+        .unwrap();
+        assert_eq!(stage_b_pq["status"], "ok");
+        assert!(!vault_seal_key_path(&prof_b_dir).exists());
+        assert_eq!(
+            invoke_mock_ipc(&webview, "security_posture", serde_json::json!({})).unwrap()["keystoreBackend"],
+            "macos_keychain"
+        );
+        let bob_slot_key = mock.snapshot_slots().get(&prof_b_id).copied().unwrap();
+        assert_ne!(bob_slot_key, def_slot_key, "profiles must use independent seal keys");
+
+        // 6) Deleting Profile B erases ONLY Profile B's keystore slot; "default" remains fully decryptable
+        let del_b = invoke_mock_ipc(
+            &webview,
+            "profile_delete",
+            serde_json::json!({ "profileId": prof_b_id, "rendererId": rid }),
+        )
+        .unwrap();
+        let gen3 = del_b["lockGen"].as_u64().unwrap();
+        assert!(!mock.snapshot_slots().contains_key(&prof_b_id));
+        assert_eq!(mock.snapshot_slots().get("default").copied(), Some(def_slot_key));
+        assert_eq!(
+            invoke_mock_ipc(&webview, "security_posture", serde_json::json!({})).unwrap()["keystoreBackend"],
+            "macos_keychain"
+        );
+        let def_after_del = invoke_mock_ipc(
+            &webview,
+            "core_pgp_stage_decrypt",
+            serde_json::json!({
+                "rendererId": rid, "lockGen": gen3, "requestId": "ks-def-after-del",
+                "armoredPrivateKey": pigeon_core::pgp::STORED_KEY_SENTINEL,
+                "passphrase": "KsPass#2026"
+            }),
+        )
+        .unwrap();
+        assert_eq!(def_after_del["status"], "ok");
+
+        // 7) secure_shred_all with stale expectedEpoch MUST NOT erase keystore slot;
+        //    matching expectedEpoch erases the active profile's keystore slot cleanly.
+        assert!(invoke_mock_ipc(
+            &webview,
+            "secure_shred_all",
+            serde_json::json!({ "expectedEpoch": "stale-epoch-123" }),
+        )
+        .is_err());
+        assert_eq!(mock.snapshot_slots().get("default").copied(), Some(def_slot_key));
+
+        invoke_mock_ipc(
+            &webview,
+            "secure_shred_all",
+            serde_json::json!({ "expectedEpoch": def_epoch }),
+        )
+        .unwrap();
+        assert!(!mock.snapshot_slots().contains_key("default"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn p1_1_temp_unavailable_keystore_blocks_split_brain_mint_on_existing_sealed_vault() {
+        use vault_keystore::test_support::MockKeystoreBackend;
+
+        let dir = std::env::temp_dir().join(format!(
+            "pigeon-p1-1-split-brain-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mock = MockKeystoreBackend::new(KeystoreBackendKind::MacosKeychain);
+        let vault = ActiveVault::open_root_with_keystore(
+            dir.clone(),
+            VaultKeystoreManager::new(Arc::new(mock.clone())),
+        )
+        .unwrap();
+        let app = tauri::test::mock_builder()
+            .manage(vault)
+            .manage(HardeningState::default())
+            .manage(ExportStreams::new())
+            .manage(PgpSessions::new())
+            .manage(PqSessions::new())
+            .manage(SessionCoordLock::new())
+            .invoke_handler(pigeon_invoke_handler!())
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .unwrap();
+        let webview = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
+            .build()
+            .unwrap();
+
+        let init = invoke_mock_ipc(&webview, "core_pgp_init_session", serde_json::json!({})).unwrap();
+        let rid = init["rendererId"].as_str().unwrap().to_string();
+        let gen1 = init["floor"].as_u64().unwrap();
+        let pgp_v1 = invoke_mock_ipc(
+            &webview,
+            "core_pgp_generate_identity",
+            serde_json::json!({
+                "rendererId": rid, "lockGen": gen1,
+                "name": "SplitBrainUser", "email": "sb@example.org",
+                "passphrase": "SbPass#2026", "curve": "curve25519"
+            }),
+        )
+        .unwrap();
+        let created = invoke_mock_ipc(
+            &webview,
+            "identity_create_if_empty",
+            serde_json::json!({
+                "identity": {
+                    "name": "SplitBrainUser", "email": "sb@example.org",
+                    "publicKey": pgp_v1["publicKey"], "privateKey": pgp_v1["privateKey"],
+                    "fingerprint": pgp_v1["fingerprint"], "curve": "curve25519",
+                    "hasPassphrase": true, "pqKeys": null,
+                    "revokedAt": null, "createdAt": 1700003000
+                }
+            }),
+        )
+        .unwrap();
+        let epoch = created["workspaceEpoch"].as_str().unwrap().to_string();
+        let k1 = mock.snapshot_slots().get("default").copied().unwrap();
+
+        // Temporarily lock/disconnect OS keystore and attempt identity_update_guarded adding pqKeys
+        mock.set_unavailable(true);
+        let pq_new = invoke_mock_ipc(
+            &webview,
+            "core_pq_create_keyring",
+            serde_json::json!({
+                "rendererId": rid, "lockGen": gen1, "passphrase": "SbPass#2026"
+            }),
+        )
+        .unwrap();
+        let err = invoke_mock_ipc(
+            &webview,
+            "identity_update_guarded",
+            serde_json::json!({
+                "expectedEpoch": epoch,
+                "identity": {
+                    "name": "SplitBrainUser", "email": "sb@example.org",
+                    "publicKey": pgp_v1["publicKey"],
+                    "privateKey": pigeon_core::pgp::STORED_KEY_SENTINEL,
+                    "fingerprint": pgp_v1["fingerprint"], "curve": "curve25519",
+                    "hasPassphrase": true, "pqKeys": pq_new["pendingPqHandle"],
+                    "revokedAt": null, "createdAt": 1700003000
+                }
+            }),
+        )
+        .unwrap_err();
+        assert!(err.contains("暂时不可用"), "unexpected error: {err}");
+        assert!(
+            !vault_seal_key_path(&dir).exists(),
+            "must NEVER mint conflicting K2 fallback file on an existing sealed vault"
+        );
+
+        // Once keystore returns, original K1 decrypts cleanly with zero conflict!
+        mock.set_unavailable(false);
+        assert_eq!(mock.snapshot_slots().get("default").copied(), Some(k1));
+        let st = invoke_mock_ipc(
+            &webview,
+            "core_pgp_stage_decrypt",
+            serde_json::json!({
+                "rendererId": rid, "lockGen": gen1, "requestId": "sb-recover",
+                "armoredPrivateKey": pigeon_core::pgp::STORED_KEY_SENTINEL,
+                "passphrase": "SbPass#2026"
+            }),
+        )
+        .unwrap();
+        assert_eq!(st["status"], "ok");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn p2_3_post_commit_shred_partial_error_still_erases_os_keystore_slot() {
+        use vault_keystore::test_support::MockKeystoreBackend;
+
+        let dir = std::env::temp_dir().join(format!(
+            "pigeon-p2-3-shred-ks-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mock = MockKeystoreBackend::new(KeystoreBackendKind::MacosKeychain);
+        let vault = ActiveVault::open_root_with_keystore(
+            dir.clone(),
+            VaultKeystoreManager::new(Arc::new(mock.clone())),
+        )
+        .unwrap();
+        let app = tauri::test::mock_builder()
+            .manage(vault)
+            .manage(HardeningState::default())
+            .manage(ExportStreams::new())
+            .manage(PgpSessions::new())
+            .manage(PqSessions::new())
+            .manage(SessionCoordLock::new())
+            .invoke_handler(pigeon_invoke_handler!())
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .unwrap();
+        let webview = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
+            .build()
+            .unwrap();
+
+        let init = invoke_mock_ipc(&webview, "core_pgp_init_session", serde_json::json!({})).unwrap();
+        let rid = init["rendererId"].as_str().unwrap().to_string();
+        let gen1 = init["floor"].as_u64().unwrap();
+        let pgp_gen = invoke_mock_ipc(
+            &webview,
+            "core_pgp_generate_identity",
+            serde_json::json!({
+                "rendererId": rid, "lockGen": gen1,
+                "name": "PartialShred", "email": "ps@example.org",
+                "passphrase": "PsPass#2026", "curve": "curve25519"
+            }),
+        )
+        .unwrap();
+        let created = invoke_mock_ipc(
+            &webview,
+            "identity_create_if_empty",
+            serde_json::json!({
+                "identity": {
+                    "name": "PartialShred", "email": "ps@example.org",
+                    "publicKey": pgp_gen["publicKey"], "privateKey": pgp_gen["privateKey"],
+                    "fingerprint": pgp_gen["fingerprint"], "curve": "curve25519",
+                    "hasPassphrase": true, "pqKeys": null,
+                    "revokedAt": null, "createdAt": 1700004000
+                }
+            }),
+        )
+        .unwrap();
+        let epoch = created["workspaceEpoch"].as_str().unwrap().to_string();
+        let slot_key = mock.snapshot_slots().get("default").copied().unwrap();
+
+        // Pre-commit SQL rollback MUST keep OS keystore slot intact!
+        with_conn(&app.state::<ActiveVault>(), |c| {
+            c.execute_batch("CREATE TRIGGER fail_id_reset BEFORE UPDATE ON identity BEGIN SELECT RAISE(ABORT, 'pre_commit_fault'); END;")
+                .map_err(|e| e.to_string())
+        })
+        .unwrap();
+        let rollback_err = invoke_mock_ipc(
+            &webview,
+            "secure_shred_all",
+            serde_json::json!({ "expectedEpoch": epoch }),
+        )
+        .unwrap_err();
+        assert!(rollback_err.contains("pre_commit_fault"));
+        assert_eq!(mock.snapshot_slots().get("default").copied(), Some(slot_key));
+
+        // Remove SQL trigger; make attachments/locked read-only so Stage 2 fails AFTER SQL COMMIT ->
+        // OS keystore slot MUST still be erased and error merged!
+        with_conn(&app.state::<ActiveVault>(), |c| {
+            c.execute_batch("DROP TRIGGER fail_id_reset;")
+                .map_err(|e| e.to_string())
+        })
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let locked_dir = dir.join("attachments").join("locked");
+            std::fs::create_dir_all(&locked_dir).unwrap();
+            std::fs::write(locked_dir.join("sticky.bin"), b"STICKY").unwrap();
+            std::fs::set_permissions(&locked_dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+
+            let partial_res = invoke_mock_ipc(
+                &webview,
+                "secure_shred_all",
+                serde_json::json!({ "expectedEpoch": epoch }),
+            );
+            let _ = std::fs::set_permissions(&locked_dir, std::fs::Permissions::from_mode(0o700));
+            if unsafe { libc::geteuid() } != 0 {
+                let err = partial_res.unwrap_err();
+                assert!(err.contains("PARTIAL_CLEANUP_AFTER_PGP_LOCK"));
+            }
+            assert!(
+                !mock.snapshot_slots().contains_key("default"),
+                "post-commit Stage 2 partial failure must STILL erase OS keystore slot"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r2_p1_1_locked_at_startup_wipe_and_active_delete_detect_os_keystore_and_fail_loudly() {
+        use vault_keystore::test_support::MockKeystoreBackend;
+
+        let dir = std::env::temp_dir().join(format!(
+            "pigeon-r2-p1-1-locked-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mock = MockKeystoreBackend::new(KeystoreBackendKind::MacosKeychain);
+        let prof_b_id: String;
+        let k_default: [u8; 32];
+        let k_b: [u8; 32];
+
+        // Phase A: Create OS-keystore-backed identities in both "default" and Profile B.
+        {
+            let vault = ActiveVault::open_root_with_keystore(
+                dir.clone(),
+                VaultKeystoreManager::new(Arc::new(mock.clone())),
+            )
+            .unwrap();
+            let app = tauri::test::mock_builder()
+                .manage(vault)
+                .manage(HardeningState::default())
+                .manage(ExportStreams::new())
+                .manage(PgpSessions::new())
+                .manage(PqSessions::new())
+                .manage(SessionCoordLock::new())
+                .invoke_handler(pigeon_invoke_handler!())
+                .build(tauri::test::mock_context(tauri::test::noop_assets()))
+                .unwrap();
+            let webview = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
+                .build()
+                .unwrap();
+            let init =
+                invoke_mock_ipc(&webview, "core_pgp_init_session", serde_json::json!({})).unwrap();
+            let rid = init["rendererId"].as_str().unwrap().to_string();
+            let gen1 = init["floor"].as_u64().unwrap();
+            let pgp_def = invoke_mock_ipc(
+                &webview,
+                "core_pgp_generate_identity",
+                serde_json::json!({
+                    "rendererId": rid, "lockGen": gen1,
+                    "name": "DefOs", "email": "def@example.org",
+                    "passphrase": "DefPass#2026", "curve": "curve25519"
+                }),
+            )
+            .unwrap();
+            invoke_mock_ipc(
+                &webview,
+                "identity_create_if_empty",
+                serde_json::json!({
+                    "identity": {
+                        "name": "DefOs", "email": "def@example.org",
+                        "publicKey": pgp_def["publicKey"], "privateKey": pgp_def["privateKey"],
+                        "fingerprint": pgp_def["fingerprint"], "curve": "curve25519",
+                        "hasPassphrase": true, "pqKeys": null,
+                        "revokedAt": null, "createdAt": 1700005000
+                    }
+                }),
+            )
+            .unwrap();
+
+            let pb = invoke_mock_ipc(
+                &webview,
+                "profile_create",
+                serde_json::json!({ "label": "WorkOs" }),
+            )
+            .unwrap();
+            prof_b_id = pb["id"].as_str().unwrap().to_string();
+            let sw = invoke_mock_ipc(
+                &webview,
+                "profile_switch",
+                serde_json::json!({ "profileId": prof_b_id, "rendererId": rid }),
+            )
+            .unwrap();
+            let gen2 = sw["lockGen"].as_u64().unwrap();
+            let pgp_b = invoke_mock_ipc(
+                &webview,
+                "core_pgp_generate_identity",
+                serde_json::json!({
+                    "rendererId": rid, "lockGen": gen2,
+                    "name": "WorkOs", "email": "work@example.org",
+                    "passphrase": "WorkPass#2026", "curve": "curve25519"
+                }),
+            )
+            .unwrap();
+            invoke_mock_ipc(
+                &webview,
+                "identity_create_if_empty",
+                serde_json::json!({
+                    "identity": {
+                        "name": "WorkOs", "email": "work@example.org",
+                        "publicKey": pgp_b["publicKey"], "privateKey": pgp_b["privateKey"],
+                        "fingerprint": pgp_b["fingerprint"], "curve": "curve25519",
+                        "hasPassphrase": true, "pqKeys": null,
+                        "revokedAt": null, "createdAt": 1700005100
+                    }
+                }),
+            )
+            .unwrap();
+
+            let snap = mock.snapshot_slots();
+            k_default = snap["default"];
+            k_b = snap[&prof_b_id];
+        }
+
+        // Phase B: Reopen while OS keystore is LOCKED/UNAVAILABLE (cached backend = FileFallback0600).
+        mock.set_unavailable(true);
+        mock.set_delete_locked(true);
+        {
+            let vault = ActiveVault::open_root_with_keystore(
+                dir.clone(),
+                VaultKeystoreManager::new(Arc::new(mock.clone())),
+            )
+            .unwrap();
+            let app = tauri::test::mock_builder()
+                .manage(vault)
+                .manage(HardeningState::default())
+                .manage(ExportStreams::new())
+                .manage(PgpSessions::new())
+                .manage(PqSessions::new())
+                .manage(SessionCoordLock::new())
+                .invoke_handler(pigeon_invoke_handler!())
+                .build(tauri::test::mock_context(tauri::test::noop_assets()))
+                .unwrap();
+            let webview = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
+                .build()
+                .unwrap();
+            assert_eq!(
+                invoke_mock_ipc(&webview, "security_posture", serde_json::json!({})).unwrap()
+                    ["keystoreBackend"],
+                "file_fallback_0600"
+            );
+
+            // Active profile_delete on Profile B MUST pass was_os_keystore_backed=true and fail loudly!
+            let del_err = invoke_mock_ipc(
+                &webview,
+                "profile_delete",
+                serde_json::json!({ "profileId": prof_b_id, "rendererId": "r-locked" }),
+            )
+            .unwrap_err();
+            assert!(del_err.contains("locked"), "unexpected error: {del_err}");
+            assert_eq!(mock.snapshot_slots().get(&prof_b_id).copied(), Some(k_b));
+
+            // secure_shred_all on "default" (also cached as FileFallback0600!) MUST pass true and fail loudly!
+            let shred_err = invoke_mock_ipc(
+                &webview,
+                "secure_shred_all",
+                serde_json::json!({}),
+            )
+            .unwrap_err();
+            assert!(shred_err.contains("locked"), "unexpected error: {shred_err}");
+            assert_eq!(mock.snapshot_slots().get("default").copied(), Some(k_default));
+            assert_eq!(
+                mock.delete_calls_with_flags(),
+                vec![(prof_b_id.clone(), true), ("default".to_string(), true)]
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r2_p2_2_has_sealed_identity_records_matches_exact_prefix_not_wildcard() {
+        let conn = db::open(Path::new(":memory:")).unwrap();
+        let fake_wildcard = db::Identity {
+            name: "Wildcard".into(),
+            email: "".into(),
+            public_key: "pub".into(),
+            private_key: "XXPIGEONXNATIVEISEALEDXV1XX:not-sealed".into(),
+            fingerprint: "11".repeat(20),
+            curve: "curve25519".into(),
+            has_passphrase: false,
+            pq_keys: None,
+            revoked_at: None,
+            created_at: 1,
+        };
+        db::identity_create_if_empty(&conn, &fake_wildcard).unwrap();
+        assert!(!db::has_sealed_identity_records(&conn, NATIVE_SEALED_KEY_PREFIX).unwrap());
+
+        let exact = db::Identity {
+            private_key: format!("{NATIVE_SEALED_KEY_PREFIX}YWJj"),
+            ..fake_wildcard
+        };
+        db::identity_save(&conn, &exact, None).unwrap();
+        assert!(db::has_sealed_identity_records(&conn, NATIVE_SEALED_KEY_PREFIX).unwrap());
     }
 }

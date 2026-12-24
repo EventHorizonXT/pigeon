@@ -230,6 +230,16 @@ export interface ProfileDeleteResult {
   lockGen: number;
 }
 
+export type KeystoreBackendKind =
+  | "ios_keychain"
+  | "macos_keychain"
+  | "android_keystore_strongbox"
+  | "android_keystore_tee"
+  | "windows_dpapi"
+  | "linux_secret_service"
+  | "file_fallback_0600"
+  | "web_browser_none";
+
 export interface SecurityPosture {
   ramEncryptedCustody: boolean;
   kdfDefault: string;
@@ -238,7 +248,7 @@ export interface SecurityPosture {
   debuggerAttachBlocked: boolean;
   mlockSupported: boolean;
   backupExcluded: boolean;
-  keystoreBackend: string;
+  keystoreBackend: KeystoreBackendKind;
 }
 
 // ---------- Serverless 单房间端点（Cloudflare Workers / Vercel） ----------

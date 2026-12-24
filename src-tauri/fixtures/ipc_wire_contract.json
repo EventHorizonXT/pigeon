@@ -546,7 +546,7 @@
       "debuggerAttachBlocked": false,
       "dumpableDisabled": false,
       "kdfDefault": "ARGON2ID",
-      "keystoreBackend": "file_seal_v1",
+      "keystoreBackend": "macos_keychain",
       "mlockSupported": true,
       "ramEncryptedCustody": true
     },

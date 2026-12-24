@@ -36,7 +36,11 @@ pub struct SecurityPosture {
 }
 
 impl SecurityPosture {
-    pub fn from_status(status: MemoryHardeningStatus, backup_excluded: bool) -> Self {
+    pub fn from_status(
+        status: MemoryHardeningStatus,
+        backup_excluded: bool,
+        keystore_backend: &str,
+    ) -> Self {
         Self {
             ram_encrypted_custody: true,
             kdf_default: "ARGON2ID".to_string(),
@@ -45,7 +49,7 @@ impl SecurityPosture {
             debugger_attach_blocked: status.debugger_attach_blocked,
             mlock_supported: status.mlock_supported,
             backup_excluded,
-            keystore_backend: "file_seal_v1".to_string(),
+            keystore_backend: keystore_backend.to_string(),
         }
     }
 }
@@ -511,6 +515,97 @@ pub fn exclude_path_from_backup(path: &Path) -> bool {
     }
 }
 
+/// Apply iOS Data Protection `NSFileProtectionComplete` (`PROTECTION_CLASS_A = 1`) via Darwin
+/// `fcntl(fd, F_SETPROTECTIONCLASS, PROTECTION_CLASS_A)` without following symlinks.
+///
+/// Returns `true` when applied on iOS; silently returns `false` on all other platforms.
+pub fn apply_ios_file_protection_complete(path: &Path) -> bool {
+    #[cfg(target_os = "ios")]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+
+        const F_SETPROTECTIONCLASS: libc::c_int = 64;
+        const PROTECTION_CLASS_A: libc::c_int = 1;
+
+        let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) else {
+            return false;
+        };
+        // SAFETY: `c_path` is a NUL-terminated C string; `O_NOFOLLOW` prevents symlink traversal.
+        let fd = unsafe {
+            libc::open(
+                c_path.as_ptr(),
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return false;
+        }
+        // SAFETY: `fd` is a valid open descriptor owned solely by this function.
+        let rc = unsafe { libc::fcntl(fd, F_SETPROTECTIONCLASS, PROTECTION_CLASS_A) };
+        unsafe {
+            libc::close(fd);
+        }
+        rc == 0
+    }
+    #[cfg(not(target_os = "ios"))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+/// Upgrade pre-existing SQLite WAL/SHM files and attachment files inside `profile_dir` to
+/// iOS `NSFileProtectionComplete` (`PROTECTION_CLASS_A`) without following symlinks.
+pub fn apply_ios_file_protection_to_profile_files(profile_dir: &Path) {
+    #[cfg(target_os = "ios")]
+    {
+        fn protect_dir_recursive(dir: &Path) {
+            let Ok(meta) = std::fs::symlink_metadata(dir) else {
+                return;
+            };
+            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                return;
+            }
+            let _ = apply_ios_file_protection_complete(dir);
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                return;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let Ok(emeta) = std::fs::symlink_metadata(&path) else {
+                    continue;
+                };
+                if emeta.file_type().is_symlink() {
+                    continue;
+                }
+                if emeta.file_type().is_dir() {
+                    protect_dir_recursive(&path);
+                } else if emeta.file_type().is_file() {
+                    let _ = apply_ios_file_protection_complete(&path);
+                }
+            }
+        }
+
+        for name in ["pigeon.db", "pigeon.db-wal", "pigeon.db-shm"] {
+            let p = profile_dir.join(name);
+            if let Ok(meta) = std::fs::symlink_metadata(&p) {
+                if !meta.file_type().is_symlink() && meta.file_type().is_file() {
+                    let _ = apply_ios_file_protection_complete(&p);
+                }
+            }
+        }
+        let att_dir = profile_dir.join("attachments");
+        if att_dir.exists() {
+            protect_dir_recursive(&att_dir);
+        }
+    }
+    #[cfg(not(target_os = "ios"))]
+    {
+        let _ = profile_dir;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -593,6 +688,10 @@ mod tests {
         assert!(excluded, "expected Apple backup-exclusion xattr to succeed on macOS");
         #[cfg(not(target_os = "macos"))]
         let _ = excluded;
+
+        let ios_prot = apply_ios_file_protection_complete(&dir);
+        #[cfg(not(target_os = "ios"))]
+        assert!(!ios_prot);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
