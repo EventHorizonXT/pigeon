@@ -370,8 +370,10 @@ describe("Phase 3 Pillar 5 — In-app verified updater UI", () => {
     const downloadAsset = vi.fn();
     const cancelDownload = vi.fn();
     const installDownloaded = vi.fn().mockResolvedValue(undefined);
+    const setSetting = vi.fn().mockResolvedValue(undefined);
     vi.mocked(useStore).mockReturnValue(
       makeStore({
+        setSetting,
         updates: {
           platform: { os: "macos", arch: "aarch64", browser: false },
           release: newerRelease,
@@ -395,8 +397,14 @@ describe("Phase 3 Pillar 5 — In-app verified updater UI", () => {
       }) as unknown as ReturnType<typeof useStore>,
     );
     const { rerender } = render(<UpdatePanel />);
-    expect(screen.getByLabelText("安装包下载线路")).toBeTruthy();
-    expect(screen.getByText("ghproxy.net 加速")).toBeTruthy();
+    const routeSelect = screen.getByLabelText("安装包下载线路") as HTMLSelectElement;
+    expect(routeSelect.value).toBe("gh-proxy.com");
+    expect([...routeSelect.options].map((o) => o.value)).toEqual(["gh-proxy.com", "ghproxy.net", "github"]);
+    fireEvent.change(routeSelect, { target: { value: "ghproxy.net" } });
+    await waitFor(() => expect(setSetting).toHaveBeenCalledWith("updateDownloadMode", "ghproxy.net"));
+    fireEvent.change(routeSelect, { target: { value: "github" } });
+    await waitFor(() => expect(setSetting).toHaveBeenCalledWith("updateDownloadMode", "github"));
+    expect(screen.getByText("ghproxy.net 加速", { selector: ".update-route-badge" })).toBeTruthy();
     expect(screen.getByRole("progressbar")).toBeTruthy();
     expect(screen.getByText(/已丢弃临时文件并切换下一线路/)).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "取消下载" }));

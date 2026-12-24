@@ -5,7 +5,13 @@ import {
   APP_VERSION, applyPwaServiceWorkerUpdate, checkForUpdates, checkPwaServiceWorkerUpdate,
   compareCalVer, getPlatformInfo, isInAppInstallSupported, type Platform, type Release, type ReleaseAsset,
 } from "./updater";
-import type { AppSettings, UpdateDownloadResult, UpdateProgressEvent } from "./types";
+import {
+  normalizeUpdateDownloadMode,
+  type AppSettings,
+  type UpdateDownloadMode,
+  type UpdateDownloadResult,
+  type UpdateProgressEvent,
+} from "./types";
 
 export interface UpdateDownloadState {
   status: "idle" | "downloading" | "verifying" | "verified" | "cancelled" | "error";
@@ -129,22 +135,22 @@ export function useUpdater(enabled: boolean, demo: boolean, settings: AppSetting
       if (activeDownloadIdRef.current) return;
       const downloadId = `upd_${Date.now().toString(36)}_${++downloadSeqRef.current}`;
       activeDownloadIdRef.current = downloadId;
-      const preferMirrors =
-        (settings.updateDownloadMode ?? "auto") === "auto" && Boolean(asset.sha256);
+      const selectedRoute = normalizeUpdateDownloadMode(settings.updateDownloadMode);
+      const effectiveRoute: UpdateDownloadMode = asset.sha256 ? selectedRoute : "github";
       setState((s) => ({
         ...s,
         download: {
           status: "downloading",
           downloadId,
           assetName: asset.name,
-          route: preferMirrors ? "gh-proxy.com" : "github",
+          route: effectiveRoute,
           downloaded: 0,
           total: asset.size,
-          note: preferMirrors
-            ? "正在通过镜像加速下载并实时校验 SHA-256…"
-            : asset.sha256
+          note: !asset.sha256
+            ? "发布方未提供 SHA-256，已禁用第三方镜像并仅走 GitHub 直连"
+            : effectiveRoute === "github"
               ? "正在通过 GitHub 直连下载并校验 SHA-256…"
-              : "发布方未提供 SHA-256，已禁用第三方镜像并仅走 GitHub 直连",
+              : `正在通过 ${effectiveRoute} 加速下载并实时校验 SHA-256（异常时自动回退备用线路）…`,
         },
       }));
       try {
@@ -153,7 +159,7 @@ export function useUpdater(enabled: boolean, demo: boolean, settings: AppSetting
           assetUrl: asset.url,
           expectedSha256: asset.sha256 ?? null,
           expectedSize: asset.size,
-          preferMirrors,
+          preferredRoute: effectiveRoute,
         });
         if (signal.aborted || activeDownloadIdRef.current !== downloadId) return;
         activeDownloadIdRef.current = null;

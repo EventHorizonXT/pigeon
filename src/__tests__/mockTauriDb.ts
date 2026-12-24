@@ -2790,14 +2790,20 @@ export function createMockTauriDb(): {
       }
       case "core_send_local_notification":
         return true;
-      case "core_update_download_asset":
+      case "core_update_download_asset": {
+        const pref = typeof args.preferredRoute === "string" ? args.preferredRoute : "gh-proxy.com";
+        const effectiveRoute =
+          args.expectedSha256 && (pref === "gh-proxy.com" || pref === "ghproxy.net")
+            ? pref
+            : "github";
         return {
           path: `/tmp/updates/Pigeon_mock.dmg`,
           sha256: typeof args.expectedSha256 === "string" && args.expectedSha256 ? args.expectedSha256 : "a".repeat(64),
           size: Number(args.expectedSize ?? 0),
-          route: args.preferMirrors && args.expectedSha256 ? "gh-proxy.com" : "github",
+          route: effectiveRoute,
           verified: Boolean(args.expectedSha256),
         };
+      }
       case "core_update_cancel_download":
         return true;
       case "core_update_install_file":

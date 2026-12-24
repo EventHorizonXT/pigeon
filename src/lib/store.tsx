@@ -6,6 +6,7 @@ import { beginActiveWriteSession, endActiveWriteSession } from "./sessionFence";
 import { onWebDbVersionChange } from "./webDb";
 import {
   DEFAULT_SETTINGS,
+  normalizeUpdateDownloadMode,
   type AppSettings,
   type Contact,
   type FileTransferState,
@@ -12444,7 +12445,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         readReceipts: readReceiptsRaw === null ? true : readReceiptsRaw !== "false" && readReceiptsRaw !== "0",
         desktopNotifications:
           desktopNotificationsRaw === null ? true : desktopNotificationsRaw !== "false" && desktopNotificationsRaw !== "0",
-        updateDownloadMode: updateDownloadModeRaw === "direct" ? "direct" : "auto",
+        updateDownloadMode: normalizeUpdateDownloadMode(updateDownloadModeRaw),
       };
 
       // 1. 先加载全部会话消息并迁移旧明文正文，同时建立跨会话附件槽位所有权索引（NEW-P0-01, NEW9-P1-01）

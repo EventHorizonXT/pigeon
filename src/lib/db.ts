@@ -404,14 +404,14 @@ export const tauri = {
     assetUrl: string;
     expectedSha256: string | null;
     expectedSize: number;
-    preferMirrors: boolean;
+    preferredRoute: "gh-proxy.com" | "ghproxy.net" | "github";
   }) =>
     call<UpdateDownloadResult>("core_update_download_asset", {
       downloadId: opts.downloadId,
       assetUrl: opts.assetUrl,
       expectedSha256: opts.expectedSha256,
       expectedSize: opts.expectedSize,
-      preferMirrors: opts.preferMirrors,
+      preferredRoute: opts.preferredRoute,
     }),
   updateCancelDownload: (downloadId: string) =>
     call<boolean>("core_update_cancel_download", { downloadId }),

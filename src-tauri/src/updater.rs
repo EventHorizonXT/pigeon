@@ -240,35 +240,44 @@ pub fn validate_download_id(raw: &str) -> Result<String, String> {
     Ok(trimmed.to_string())
 }
 
+pub fn validate_preferred_route(raw: &str) -> Result<&'static str, String> {
+    match raw.trim() {
+        "gh-proxy.com" | "auto" => Ok("gh-proxy.com"),
+        "ghproxy.net" => Ok("ghproxy.net"),
+        "github" | "direct" => Ok("github"),
+        _ => Err("下载线路参数无效（仅支持 gh-proxy.com / ghproxy.net / github）".into()),
+    }
+}
+
 pub fn build_download_routes(
     asset_url: &str,
-    prefer_mirrors: bool,
+    preferred_route: &str,
     expected_sha256: Option<&str>,
 ) -> Vec<UpdateRoute> {
-    if prefer_mirrors && expected_sha256.is_some() {
-        vec![
-            UpdateRoute {
-                label: "gh-proxy.com".into(),
-                url: format!("{MIRROR_PREFIX_GH_PROXY_COM}{asset_url}"),
-                strict_github_host: false,
-            },
-            UpdateRoute {
-                label: "ghproxy.net".into(),
-                url: format!("{MIRROR_PREFIX_GHPROXY_NET}{asset_url}"),
-                strict_github_host: false,
-            },
-            UpdateRoute {
-                label: "github".into(),
-                url: asset_url.to_string(),
-                strict_github_host: true,
-            },
-        ]
-    } else {
-        vec![UpdateRoute {
-            label: "github".into(),
-            url: asset_url.to_string(),
-            strict_github_host: true,
-        }]
+    let gh_proxy_com = UpdateRoute {
+        label: "gh-proxy.com".into(),
+        url: format!("{MIRROR_PREFIX_GH_PROXY_COM}{asset_url}"),
+        strict_github_host: false,
+    };
+    let ghproxy_net = UpdateRoute {
+        label: "ghproxy.net".into(),
+        url: format!("{MIRROR_PREFIX_GHPROXY_NET}{asset_url}"),
+        strict_github_host: false,
+    };
+    let github_direct = UpdateRoute {
+        label: "github".into(),
+        url: asset_url.to_string(),
+        strict_github_host: true,
+    };
+
+    if expected_sha256.is_none() {
+        return vec![github_direct];
+    }
+
+    match preferred_route {
+        "gh-proxy.com" => vec![gh_proxy_com, ghproxy_net, github_direct],
+        "ghproxy.net" => vec![ghproxy_net, gh_proxy_com, github_direct],
+        _ => vec![github_direct],
     }
 }
 
@@ -827,15 +836,16 @@ pub async fn core_update_download_asset_impl<R: tauri::Runtime>(
     asset_url: String,
     expected_sha256: Option<String>,
     expected_size: u64,
-    prefer_mirrors: bool,
+    preferred_route: String,
 ) -> Result<UpdateDownloadResult, String> {
     let dl_id = validate_download_id(&download_id)?;
     let (_tag, safe_filename) = validate_asset_url(&asset_url)?;
     let sha = validate_expected_sha256(expected_sha256.as_deref())?;
+    let route_pref = validate_preferred_route(&preferred_route)?;
     if expected_size == 0 || expected_size > MAX_ASSET_BYTES {
         return Err("安装包大小超出允许范围（1 B – 256 MiB）".into());
     }
-    let routes = build_download_routes(&asset_url, prefer_mirrors, sha.as_deref());
+    let routes = build_download_routes(&asset_url, route_pref, sha.as_deref());
     let cache_root = app
         .path()
         .app_cache_dir()
@@ -996,18 +1006,48 @@ mod tests {
     }
 
     #[test]
-    fn route_builder_refuses_mirrors_without_sha256() {
+    fn route_builder_supports_parallel_route_selection_and_refuses_mirrors_without_sha256() {
         let asset = "https://github.com/EventHorizonXT/pigeon/releases/download/v26.12.27/Pigeon_v26.12.27_macos_arm64.dmg";
-        let no_sha = build_download_routes(asset, true, None);
-        assert_eq!(no_sha.len(), 1);
-        assert_eq!(no_sha[0].label, "github");
-        assert!(no_sha[0].strict_github_host);
-
-        let with_sha = build_download_routes(asset, true, Some(&"a".repeat(64)));
+        let sha = "a".repeat(64);
         assert_eq!(
-            with_sha.iter().map(|r| r.label.as_str()).collect::<Vec<_>>(),
+            build_download_routes(asset, "gh-proxy.com", None)
+                .iter()
+                .map(|r| r.label.as_str())
+                .collect::<Vec<_>>(),
+            vec!["github"]
+        );
+        assert_eq!(
+            build_download_routes(asset, "ghproxy.net", None)
+                .iter()
+                .map(|r| r.label.as_str())
+                .collect::<Vec<_>>(),
+            vec!["github"]
+        );
+        assert_eq!(
+            build_download_routes(asset, "gh-proxy.com", Some(&sha))
+                .iter()
+                .map(|r| r.label.as_str())
+                .collect::<Vec<_>>(),
             vec!["gh-proxy.com", "ghproxy.net", "github"]
         );
+        assert_eq!(
+            build_download_routes(asset, "ghproxy.net", Some(&sha))
+                .iter()
+                .map(|r| r.label.as_str())
+                .collect::<Vec<_>>(),
+            vec!["ghproxy.net", "gh-proxy.com", "github"]
+        );
+        assert_eq!(
+            build_download_routes(asset, "github", Some(&sha))
+                .iter()
+                .map(|r| r.label.as_str())
+                .collect::<Vec<_>>(),
+            vec!["github"]
+        );
+        assert_eq!(validate_preferred_route("gh-proxy.com").unwrap(), "gh-proxy.com");
+        assert_eq!(validate_preferred_route("ghproxy.net").unwrap(), "ghproxy.net");
+        assert_eq!(validate_preferred_route("github").unwrap(), "github");
+        assert!(validate_preferred_route("evil.proxy").is_err());
 
         assert!(validate_asset_url(asset).is_ok());
         assert!(validate_asset_url("https://evil.example/EventHorizonXT/pigeon/releases/download/v1.0.0/a.dmg").is_err());

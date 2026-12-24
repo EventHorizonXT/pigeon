@@ -289,7 +289,7 @@ it.each(["Rust serde", "mockTauriDb"])("%s → real native unlock, rotation, sea
     assetUrl: "https://github.com/EventHorizonXT/pigeon/releases/download/v26.12.27/Pigeon_v26.12.27_macos_arm64.dmg",
     expectedSha256: "a".repeat(64),
     expectedSize: 1024,
-    preferMirrors: true,
+    preferredRoute: "gh-proxy.com",
   });
   await tauri.updateCancelDownload("dl_1");
   await tauri.updateInstallFile("/tmp/updates/Pigeon_v26.12.27_test.dmg", "a".repeat(64));

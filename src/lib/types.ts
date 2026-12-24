@@ -76,7 +76,13 @@ export interface PartialMessage {
 }
 
 export type PushWebhookKind = "bark" | "ntfy" | "webhook";
-export type UpdateDownloadMode = "auto" | "direct";
+export type UpdateDownloadMode = "gh-proxy.com" | "ghproxy.net" | "github";
+
+export function normalizeUpdateDownloadMode(raw: unknown): UpdateDownloadMode {
+  if (raw === "ghproxy.net") return "ghproxy.net";
+  if (raw === "github" || raw === "direct") return "github";
+  return "gh-proxy.com";
+}
 
 export interface UpdateDownloadResult {
   path: string;
@@ -108,7 +114,7 @@ export interface AppSettings {
   readReceipts: boolean;
   /** 零明文系统通知 */
   desktopNotifications: boolean;
-  /** 应用内更新下载线路策略："auto"（优先镜像加速 + 强制 SHA-256）| "direct"（仅 GitHub 直连） */
+  /** 应用内更新下载线路："gh-proxy.com"（默认，自动回退）| "ghproxy.net"（自动回退）| "github"（仅直连） */
   updateDownloadMode: UpdateDownloadMode;
   autoCheckUpdates: boolean;
   ignoredUpdateVersion: string;
@@ -121,7 +127,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   syncSmallImages: true,
   readReceipts: true,
   desktopNotifications: true,
-  updateDownloadMode: "auto",
+  updateDownloadMode: "gh-proxy.com",
   autoCheckUpdates: false,
   ignoredUpdateVersion: "",
 };

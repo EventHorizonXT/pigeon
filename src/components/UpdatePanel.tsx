@@ -11,7 +11,7 @@ import {
   type Platform,
   type ReleaseAsset,
 } from "../lib/updater";
-import type { UpdateDownloadMode } from "../lib/types";
+import { normalizeUpdateDownloadMode, type UpdateDownloadMode } from "../lib/types";
 import { CopyButton, Icon, Spinner, Switch, primaryBtnCls, secondaryBtnCls } from "./common";
 import { PIGEON_GITHUB_OWNER, PIGEON_GITHUB_REPO, PIGEON_GITHUB_REPO_NAME } from "../lib/roomInvite";
 
@@ -181,7 +181,7 @@ export default function UpdatePanel() {
   const [primary, ...alternates] = newer && platform ? selectPlatformAssets(newer, platform) : [];
   const onSaveError = () => toast("更新设置保存失败，请重试", "error");
   const canInApp = isInAppInstallSupported(platform);
-  const downloadMode: UpdateDownloadMode = settings.updateDownloadMode ?? "auto";
+  const downloadMode: UpdateDownloadMode = normalizeUpdateDownloadMode(settings.updateDownloadMode);
   return (
     <div className="update-panel">
       <div className="update-row">
@@ -215,12 +215,13 @@ export default function UpdatePanel() {
                   void setSetting("updateDownloadMode", e.target.value as UpdateDownloadMode).catch(onSaveError)
                 }
               >
-                <option value="auto">自动加速（gh-proxy.com → ghproxy.net → GitHub）</option>
-                <option value="direct">仅 GitHub 直连</option>
+                <option value="gh-proxy.com">gh-proxy.com 加速（默认）</option>
+                <option value="ghproxy.net">ghproxy.net 加速</option>
+                <option value="github">GitHub 官方直连</option>
               </select>
             </label>
             <p className="mt-1 text-[0.75rem] leading-5 text-muted">
-              镜像仅在存在预期 SHA-256 时启用；下载完成并在本机常量时间校验通过前绝不执行或安装。
+              三条线路可自由切换，默认使用 gh-proxy.com；所选镜像超时、断流或校验未通过时自动回退备用镜像与 GitHub 直连。镜像仅在存在预期 SHA-256 时启用，本机校验通过前绝不执行或安装。
             </p>
           </div>
         )}

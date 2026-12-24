@@ -3452,7 +3452,7 @@ async fn core_update_download_asset<R: tauri::Runtime>(
     asset_url: String,
     expected_sha256: Option<String>,
     expected_size: u64,
-    prefer_mirrors: bool,
+    preferred_route: String,
 ) -> Result<updater::UpdateDownloadResult, String> {
     updater::core_update_download_asset_impl(
         app,
@@ -3460,7 +3460,7 @@ async fn core_update_download_asset<R: tauri::Runtime>(
         asset_url,
         expected_sha256,
         expected_size,
-        prefer_mirrors,
+        preferred_route,
     )
     .await
 }
