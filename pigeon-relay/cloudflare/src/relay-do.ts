@@ -309,6 +309,7 @@ export class PigeonRelayDO extends DurableObject<CloudflareRelayEnv> {
               msg_id: row.msgId,
               blocks: row.blocks,
               queue_id: row.id,
+              ...(row.createdAt > 0 ? { created_at: row.createdAt } : {}),
             };
       const sent = sendJson(ws, frame);
       if (!sent) break;
@@ -335,6 +336,7 @@ export class PigeonRelayDO extends DurableObject<CloudflareRelayEnv> {
       msgId: string;
       blocks: string[];
       kind?: "msg" | "sync";
+      createdAt?: number;
     },
     now: number,
   ): boolean {
@@ -373,6 +375,7 @@ export class PigeonRelayDO extends DurableObject<CloudflareRelayEnv> {
               msg_id: msg.msgId,
               blocks: msg.blocks,
               queue_id: msg.queueId,
+              ...(typeof msg.createdAt === "number" && msg.createdAt > 0 ? { created_at: msg.createdAt } : {}),
             };
       const sent = sendJson(ws, frame);
       if (!sent) continue;
@@ -1194,6 +1197,7 @@ export class PigeonRelayDO extends DurableObject<CloudflareRelayEnv> {
           msgId,
           blocks,
           kind: "msg",
+          createdAt: pushed.createdAt,
         },
         now,
       );

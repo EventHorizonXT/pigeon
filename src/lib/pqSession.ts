@@ -1189,6 +1189,9 @@ export async function sealV2WithActive(
   recipients: SealRecipientInput[],
   opts?: { bundle?: BundleV2; ctx?: SealContext; nowMs?: number },
 ): Promise<SealV2> {
+  if (opts?.nowMs !== undefined && (typeof opts.nowMs !== "number" || !Number.isSafeInteger(opts.nowMs) || opts.nowMs <= 0)) {
+    throw new Error("无效的时间戳参数 nowMs（必须为正安全整数）");
+  }
   if (hasNativeCoreBridge()) {
     const snap = await requireNativeActivePq();
     const raw = await invoke<unknown>("core_pq_seal_v2", {
@@ -1214,7 +1217,7 @@ export async function sealV2WithActive(
     text,
     { fpr: senderFpr, keyring },
     recipients,
-    { bundle: opts?.bundle, ctx: opts?.ctx },
+    { bundle: opts?.bundle, ctx: opts?.ctx, nowMs: opts?.nowMs },
   );
 }
 

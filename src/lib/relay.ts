@@ -2,6 +2,7 @@
 // 安全模型：服务端不可信，仅转发已加密的密文块；身份 = PGP 指纹，登录 = PGP 私钥签名挑战
 import { sha256 } from "@noble/hashes/sha2.js";
 import { isValidDeviceId } from "./deviceSync";
+import { normalizeServerTimestampMs } from "./messageOrdering";
 import { signDetachedB64 } from "./pgp";
 import { normalizeRoomHttpUrl } from "./roomInvite";
 import type { RelayDeviceInfo } from "./types";
@@ -161,7 +162,14 @@ export type RelayBundlePublishResult =
 
 export interface RelayHandlers {
   onStatus?: (status: RelayStatus, serverName?: string) => void;
-  onMessage?: (from: string, groupId: string | null, msgId: string, blocks: string[], queueId?: number) => void;
+  onMessage?: (
+    from: string,
+    groupId: string | null,
+    msgId: string,
+    blocks: string[],
+    queueId?: number,
+    queuedAt?: number,
+  ) => void;
   onGroupState?: (g: { groupId: string; name: string; creator: string; members: string[] }) => void;
   onPresence?: (online: string[]) => void;
   onSentAck?: (msgId: string, to: string, queued: boolean) => void;
@@ -852,12 +860,14 @@ export class RelayClient {
       case "message": {
         const rawQueueId = frame["queue_id"];
         const queueId = typeof rawQueueId === "number" && Number.isInteger(rawQueueId) ? rawQueueId : undefined;
+        const queuedAt = normalizeServerTimestampMs(frame["created_at"]);
         this.handlers.onMessage?.(
           frame["from"] as string,
           (frame["group_id"] as string | null) ?? null,
           frame["msg_id"] as string,
           (frame["blocks"] as string[]) ?? [],
           queueId,
+          queuedAt,
         );
         break;
       }

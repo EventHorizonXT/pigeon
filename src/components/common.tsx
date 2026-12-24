@@ -67,6 +67,7 @@ const paths: Record<string, React.ReactNode> = {
   ),
   check: <path d="M4 12.5 9.5 18 20 6.5" />,
   shield: <path d="M12 2 20 6v6c0 5-3.5 8.5-8 10-4.5-1.5-8-5-8-10V6z" />,
+  chevronUp: <path d="m18 15-6-6-6 6" />,
   chevronDown: <path d="m6 9 6 6 6-6" />,
   trash: <path d="M4 7h16M9 7V4h6v3m-9 0 1 13h10l1-13M10 11v5M14 11v5" />,
   x: <path d="M6 6l12 12M18 6 6 18" />,

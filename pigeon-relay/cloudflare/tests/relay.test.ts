@@ -2525,4 +2525,81 @@ describe("Cloudflare Workers Relay (PigeonRelayDO)", () => {
       await h.send(s2.ws, { type: "ack", ids: [delivered!.queue_id] });
     }
   });
+
+  it("propagates integer millisecond created_at on both offline flushQueue and live delivery message frames", async () => {
+    const h = createHarness({ RELAY_SECRET: "ts-sec" });
+    const alice = await makeUser("AliceTs");
+    const bob = await makeUser("BobTs");
+
+    const sAlice = await h.openSocket();
+    const rAlice = await h.send(sAlice.ws, {
+      type: "register",
+      fingerprint: alice.fpr,
+      public_key: alice.pub,
+      sig_b64: await signDetachedB64(alice.priv, authPayload("pigeon-register", alice.fpr, String(sAlice.hello.nonce))),
+      secret: "ts-sec",
+      device_id: "cf_ts_alice_01",
+      device_name: "AliceDev",
+    });
+    expect(rAlice[0]).toMatchObject({ type: "register_ok" });
+
+    const sBob1 = await h.openSocket();
+    const rBob1 = await h.send(sBob1.ws, {
+      type: "register",
+      fingerprint: bob.fpr,
+      public_key: bob.pub,
+      sig_b64: await signDetachedB64(bob.priv, authPayload("pigeon-register", bob.fpr, String(sBob1.hello.nonce))),
+      secret: "ts-sec",
+      device_id: "cf_ts_bob_01",
+      device_name: "BobDev",
+    });
+    expect(rBob1[0]).toMatchObject({ type: "register_ok" });
+    const bobToken = String(rBob1[0].token);
+    sBob1.ws.close();
+
+    const beforeQueued = Date.now();
+    const sendQueuedRes = await h.send(sAlice.ws, {
+      type: "send",
+      to: bob.fpr,
+      msg_id: "CF_Q_TS_1",
+      blocks: ["blk-queued"],
+    });
+    const afterQueued = Date.now();
+    expect(sendQueuedRes[0]).toMatchObject({ type: "sent_ack", msg_id: "CF_Q_TS_1", queued: true });
+
+    const sBob2 = await h.openSocket();
+    const resumeFrames = await h.send(sBob2.ws, {
+      type: "resume",
+      token: bobToken,
+      device_id: "cf_ts_bob_01",
+    });
+    const flushedMsg = resumeFrames.find((f) => f.type === "message" && f.msg_id === "CF_Q_TS_1");
+    expect(flushedMsg).toBeDefined();
+    expect(typeof flushedMsg!.created_at).toBe("number");
+    expect(Number.isSafeInteger(flushedMsg!.created_at)).toBe(true);
+    expect(Number(flushedMsg!.created_at)).toBeGreaterThanOrEqual(beforeQueued);
+    expect(Number(flushedMsg!.created_at)).toBeLessThanOrEqual(afterQueued);
+
+    await h.send(sBob2.ws, { type: "ack", ids: [flushedMsg!.queue_id] });
+    sBob2.ws.drain();
+    sAlice.ws.drain();
+
+    const beforeLive = Date.now();
+    const sendLiveRes = await h.send(sAlice.ws, {
+      type: "send",
+      to: bob.fpr,
+      msg_id: "CF_L_TS_2",
+      blocks: ["blk-live"],
+    });
+    const afterLive = Date.now();
+    expect(sendLiveRes[0]).toMatchObject({ type: "sent_ack", msg_id: "CF_L_TS_2", queued: false });
+
+    const liveFrames = sBob2.ws.drain();
+    const liveMsg = liveFrames.find((f) => f.type === "message" && f.msg_id === "CF_L_TS_2");
+    expect(liveMsg).toBeDefined();
+    expect(typeof liveMsg!.created_at).toBe("number");
+    expect(Number.isSafeInteger(liveMsg!.created_at)).toBe(true);
+    expect(Number(liveMsg!.created_at)).toBeGreaterThanOrEqual(beforeLive);
+    expect(Number(liveMsg!.created_at)).toBeLessThanOrEqual(afterLive);
+  });
 });

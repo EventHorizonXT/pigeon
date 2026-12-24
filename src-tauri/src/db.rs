@@ -1761,7 +1761,9 @@ pub fn messages_list(conn: &Connection, contact_id: Option<i64>) -> Result<Vec<M
     match contact_id {
         Some(cid) => {
             let mut stmt = conn
-                .prepare(&format!("SELECT {MSG_COLS} FROM messages WHERE contact_id = ?1 ORDER BY created_at"))
+                .prepare(&format!(
+                    "SELECT {MSG_COLS} FROM messages WHERE contact_id = ?1 ORDER BY created_at ASC, id ASC"
+                ))
                 .map_err(|e| e.to_string())?;
             let rows = stmt
                 .query_map(params![cid], row_message as fn(&Row) -> rusqlite::Result<Message>)
@@ -1770,7 +1772,9 @@ pub fn messages_list(conn: &Connection, contact_id: Option<i64>) -> Result<Vec<M
         }
         None => {
             let mut stmt = conn
-                .prepare(&format!("SELECT {MSG_COLS} FROM messages WHERE contact_id IS NULL AND group_id IS NULL ORDER BY created_at"))
+                .prepare(&format!(
+                    "SELECT {MSG_COLS} FROM messages WHERE contact_id IS NULL AND group_id IS NULL ORDER BY created_at ASC, id ASC"
+                ))
                 .map_err(|e| e.to_string())?;
             let rows = stmt
                 .query_map([], row_message as fn(&Row) -> rusqlite::Result<Message>)
@@ -1783,7 +1787,7 @@ pub fn messages_list(conn: &Connection, contact_id: Option<i64>) -> Result<Vec<M
 pub fn messages_list_by_group(conn: &Connection, group_id: &str) -> Result<Vec<Message>, String> {
     let mut stmt = conn
         .prepare(&format!(
-            "SELECT {MSG_COLS} FROM messages WHERE group_id = ?1 ORDER BY created_at"
+            "SELECT {MSG_COLS} FROM messages WHERE group_id = ?1 ORDER BY created_at ASC, id ASC"
         ))
         .map_err(|e| e.to_string())?;
     let rows = stmt
@@ -4619,5 +4623,153 @@ mod tests {
             settings_get(&conn, "pigeon_sync_img_tombstones_v1").unwrap().as_deref(),
             Some("enc-img-tombstones")
         );
+    }
+
+    #[test]
+    fn messages_list_and_group_order_by_created_at_then_id() {
+        let conn = memory_db();
+        let bob = contact_add(
+            &conn,
+            &Contact {
+                id: 0,
+                name: "Bob".into(),
+                fingerprint: Some("bbbb".into()),
+                public_key: Some("pk".into()),
+                verified: false,
+                created_at: 100,
+            },
+        )
+        .unwrap();
+        group_upsert(
+            &conn,
+            &Group {
+                id: "g_ord".into(),
+                name: "OrderGroup".into(),
+                creator: "aaaa".into(),
+                members: vec!["aaaa".into(), "bbbb".into()],
+                created_at: 100,
+                membership_unverified: false,
+            },
+        )
+        .unwrap();
+
+        // 先插入较晚消息，再插入两条同时间戳较早消息，验证 ORDER BY created_at ASC, id ASC 确定性排序
+        let m_late = message_add(
+            &conn,
+            &Message {
+                id: 0,
+                contact_id: Some(bob.id),
+                group_id: None,
+                direction: "in".into(),
+                body: "late".into(),
+                msg_id: "m_late".into(),
+                blocks: vec![],
+                signature_ok: true,
+                status: "local".into(),
+                sender_fpr: Some("bbbb".into()),
+                channel: Some("relay".into()),
+                created_at: 2_000,
+            },
+        )
+        .unwrap();
+        let m_early_1 = message_add(
+            &conn,
+            &Message {
+                id: 0,
+                contact_id: Some(bob.id),
+                group_id: None,
+                direction: "in".into(),
+                body: "early-1".into(),
+                msg_id: "m_early_1".into(),
+                blocks: vec![],
+                signature_ok: true,
+                status: "local".into(),
+                sender_fpr: Some("bbbb".into()),
+                channel: Some("relay".into()),
+                created_at: 1_000,
+            },
+        )
+        .unwrap();
+        let m_early_2 = message_add(
+            &conn,
+            &Message {
+                id: 0,
+                contact_id: Some(bob.id),
+                group_id: None,
+                direction: "in".into(),
+                body: "early-2".into(),
+                msg_id: "m_early_2".into(),
+                blocks: vec![],
+                signature_ok: true,
+                status: "local".into(),
+                sender_fpr: Some("bbbb".into()),
+                channel: Some("relay".into()),
+                created_at: 1_000,
+            },
+        )
+        .unwrap();
+
+        let dm_rows = messages_list(&conn, Some(bob.id)).unwrap();
+        let dm_ids: Vec<i64> = dm_rows.iter().map(|m| m.id).collect();
+        assert_eq!(dm_ids, vec![m_early_1.id, m_early_2.id, m_late.id]);
+
+        let g_late = message_add(
+            &conn,
+            &Message {
+                id: 0,
+                contact_id: None,
+                group_id: Some("g_ord".into()),
+                direction: "in".into(),
+                body: "g-late".into(),
+                msg_id: "g_late".into(),
+                blocks: vec![],
+                signature_ok: true,
+                status: "local".into(),
+                sender_fpr: Some("bbbb".into()),
+                channel: Some("relay".into()),
+                created_at: 5_000,
+            },
+        )
+        .unwrap();
+        let g_early_1 = message_add(
+            &conn,
+            &Message {
+                id: 0,
+                contact_id: None,
+                group_id: Some("g_ord".into()),
+                direction: "in".into(),
+                body: "g-early-1".into(),
+                msg_id: "g_early_1".into(),
+                blocks: vec![],
+                signature_ok: true,
+                status: "local".into(),
+                sender_fpr: Some("bbbb".into()),
+                channel: Some("relay".into()),
+                created_at: 3_000,
+            },
+        )
+        .unwrap();
+        let g_early_2 = message_add(
+            &conn,
+            &Message {
+                id: 0,
+                contact_id: None,
+                group_id: Some("g_ord".into()),
+                direction: "in".into(),
+                body: "g-early-2".into(),
+                msg_id: "g_early_2".into(),
+                blocks: vec![],
+                signature_ok: true,
+                status: "local".into(),
+                sender_fpr: Some("bbbb".into()),
+                channel: Some("relay".into()),
+                created_at: 3_000,
+            },
+        )
+        .unwrap();
+
+        let grp_rows = messages_list_by_group(&conn, "g_ord").unwrap();
+        let grp_ids: Vec<i64> = grp_rows.iter().map(|m| m.id).collect();
+        assert_eq!(grp_ids, vec![g_early_1.id, g_early_2.id, g_late.id]);
     }
 }

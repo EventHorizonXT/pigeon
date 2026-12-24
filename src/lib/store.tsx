@@ -27,6 +27,22 @@ import {
 } from "./types";
 import { sha256 as nobleSha256 } from "@noble/hashes/sha2.js";
 import * as pgp from "./pgp";
+import {
+  isValidConvKey,
+  maxWatermark,
+  mergeBackfilledUnreadWatermark,
+  normalizeBackfilledUnreadIds,
+  normalizeServerTimestampMs,
+  parseReadWatermarks,
+  resolveInboundMessageTimestamp,
+  serializeReadWatermarks,
+  sortMessagesChronologically,
+  upsertSortedMessage,
+  watermarkForMessages,
+  watermarksEqual,
+  type ReadWatermark,
+  type ReadWatermarkMap,
+} from "./messageOrdering";
 
 /** 专用于标识解锁/工作区准备阶段因会话被锁定而中止，严禁被普通迁移 catch 吞掉（R3-P2-01） */
 class UnlockCancelledError extends Error {
@@ -265,6 +281,7 @@ interface PendingRelayIncomingMessage {
   outerMsgId: string;
   blocks: string[];
   queueId?: number;
+  queuedAt?: number;
   client: RelayClient;
   connGen: number;
   startEpoch: number;
@@ -288,6 +305,7 @@ const UNKNOWN_KEY = "unknown";
 const PENDING_WIPE_RETRY_KEY = "pigeon_pending_wipe_retry";
 const EMPTY_WORKSPACE_SHRED_EPOCH = "__EMPTY__";
 const COMPLETED_CHUNK_KEYS_SETTING = "completed_chunk_keys_v1";
+const READ_WATERMARKS_SETTING = "pigeon_read_watermarks_v1";
 const MAX_COMPLETED_CHUNK_KEYS = 512;
 const SYNC_IMG_TOMBSTONES_SETTING = "pigeon_sync_img_tombstones_v1";
 const SYNC_IMG_TOMBSTONE_TTL_MS = 8 * 24 * 60 * 60 * 1000;
@@ -513,7 +531,7 @@ interface StoreValue {
           sha256?: string;
           streamReadChunk: (idx: number) => Promise<Uint8Array>;
         },
-    opts?: { caption?: string; autoDownloadOffline?: boolean },
+    opts?: { caption?: string; autoDownloadOffline?: boolean; createdAt?: number },
   ) => Promise<{
     fileId: string;
     storageId?: string;
@@ -583,6 +601,13 @@ interface StoreValue {
 
   setSetting: (key: keyof AppSettings, value: number | string | boolean) => Promise<void>;
   wipeData: () => Promise<void>;
+
+  /** 持久化加密的会话已读水位（按 convKey "chat:<id>" / "group:<id>" 索引） */
+  readWatermarks: ReadWatermarkMap;
+  readWatermarksReady: boolean;
+  markConversationRead: (convKey: string, explicitWatermark?: ReadWatermark) => void;
+  recordBackfilledUnread: (convKey: string, msgIds: number[]) => void;
+  isHistorySyncedMessageId: (msgId: number) => boolean;
 }
 
 const StoreCtx = createContext<StoreValue | null>(null);
@@ -1112,10 +1137,19 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
           startEpoch?: number;
           writeToken?: number | null;
           attempt?: number;
+          queuedAt?: number;
         },
       ) => Promise<void>)
     | null
   >(null);
+  const [readWatermarks, setReadWatermarks] = useState<ReadWatermarkMap>({});
+  const [readWatermarksReady, setReadWatermarksReady] = useState<boolean>(false);
+  const readWatermarksRef = useRef<ReadWatermarkMap>({});
+  const readWatermarksReadyRef = useRef<boolean>(false);
+  const readWatermarkWriteChainRef = useRef<Promise<void>>(Promise.resolve());
+  const readWatermarkPendingPersistRef = useRef<boolean>(false);
+  /** 记录本会话通过 pigeon-history-batch 导入的历史消息 ID，避免被误计为离线未读突发 */
+  const historySyncedMsgIdsRef = useRef<Set<number>>(new Set());
   const [myCerts, setMyCerts] = useState<Cert[]>([]);
   const [myRevocations, setMyRevocations] = useState<Revocation[]>([]);
   const myCertsRef = useRef<Cert[]>([]);
@@ -1516,6 +1550,125 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       }
     },
     [isLocalCryptoReady],
+  );
+
+  /** 将单条消息以确定性 (createdAt ASC, id ASC) 顺序同步写入 ref 与 React 状态 */
+  const upsertMessageInState = useCallback((key: string, msg: Message) => {
+    const nextRefList = upsertSortedMessage(messagesRef.current[key] ?? [], msg);
+    messagesRef.current = { ...messagesRef.current, [key]: nextRefList };
+    setMessages((m) => ({
+      ...m,
+      [key]: upsertSortedMessage(m[key] ?? [], msg),
+    }));
+  }, []);
+
+  /** 串行合并持久化加密已读水位，严格受会话代次、写令牌与工作区代次围栏保护，并兼容同解锁会话内的合法工作区代次轮换 */
+  const persistReadWatermarksNow = useCallback(
+    (guard?: { startEpoch: number; wsEpoch?: string; writeToken: number | null }) => {
+      const startEpoch = guard?.startEpoch ?? sessionEpochRef.current;
+      const writeToken = guard ? guard.writeToken : activeWriteTokenRef.current;
+      const isGuardOk = () =>
+        sessionEpochRef.current === startEpoch &&
+        activeWriteTokenRef.current === writeToken &&
+        unlockedRef.current &&
+        isLocalCryptoReady();
+      if (!isGuardOk()) return;
+      readWatermarkPendingPersistRef.current = true;
+      readWatermarkWriteChainRef.current = readWatermarkWriteChainRef.current.then(async () => {
+        if (!readWatermarkPendingPersistRef.current || !isGuardOk()) return;
+        readWatermarkPendingPersistRef.current = false;
+        const snapshot: ReadWatermarkMap = { ...readWatermarksRef.current };
+        try {
+          const enc = await pqSession.encryptLocalStringWithSession(
+            null,
+            serializeReadWatermarks(snapshot),
+            "read-watermarks",
+          );
+          if (!isGuardOk()) return;
+          const usedWsEpoch = workspaceEpochRef.current || guard?.wsEpoch || "";
+          try {
+            await tauri.settingsSet(
+              READ_WATERMARKS_SETTING,
+              enc,
+              usedWsEpoch || undefined,
+              writeToken ?? undefined,
+            );
+          } catch (writeErr) {
+            const errMsg = writeErr instanceof Error ? writeErr.message : String(writeErr);
+            const isEpochMismatch =
+              (writeErr instanceof Error && writeErr.name === "WorkspaceEpochMismatchError") ||
+              /workspaceEpoch|工作区代次|代次已变|身份状态已在其他会话中发生变更|stale_workspace_epoch/i.test(errMsg);
+            if (isEpochMismatch && isGuardOk()) {
+              const freshWsEpoch = workspaceEpochRef.current;
+              if (freshWsEpoch && freshWsEpoch !== usedWsEpoch) {
+                await tauri.settingsSet(
+                  READ_WATERMARKS_SETTING,
+                  enc,
+                  freshWsEpoch,
+                  writeToken ?? undefined,
+                );
+              } else {
+                // 保留脏标记以便同会话刚完成工作区代次提交后立即补写
+                readWatermarkPendingPersistRef.current = true;
+              }
+            } else {
+              throw writeErr;
+            }
+          }
+        } catch {
+          // 锁定、写令牌失效或存储异常时安全放弃，避免跨会话污染
+        }
+      });
+    },
+    [isLocalCryptoReady],
+  );
+
+  const markConversationRead = useCallback(
+    (convKey: string, explicitWatermark?: ReadWatermark) => {
+      if (!unlockedRef.current || !isLocalCryptoReady() || !isValidConvKey(convKey)) return;
+      const msgKey = convKey.startsWith("chat:")
+        ? convKey.slice(5)
+        : convKey.startsWith("group:")
+          ? convKey.slice(6)
+          : null;
+      if (!msgKey) return;
+      const target = explicitWatermark ?? watermarkForMessages(messagesRef.current[msgKey] ?? []);
+      const prev = readWatermarksRef.current[convKey];
+      const next = maxWatermark(prev, target);
+      if (watermarksEqual(prev, next)) return;
+      const updatedMap: ReadWatermarkMap = { ...readWatermarksRef.current, [convKey]: next };
+      readWatermarksRef.current = updatedMap;
+      setReadWatermarks(updatedMap);
+      persistReadWatermarksNow();
+    },
+    [isLocalCryptoReady, persistReadWatermarksNow],
+  );
+
+  const recordBackfilledUnread = useCallback(
+    (convKey: string, msgIds: number[]) => {
+      if (!unlockedRef.current || !isLocalCryptoReady() || !isValidConvKey(convKey) || msgIds.length === 0) return;
+      const prev = readWatermarksRef.current[convKey];
+      const next = mergeBackfilledUnreadWatermark(prev, msgIds);
+      if (watermarksEqual(prev, next)) return;
+      const updatedMap: ReadWatermarkMap = { ...readWatermarksRef.current, [convKey]: next };
+      readWatermarksRef.current = updatedMap;
+      setReadWatermarks(updatedMap);
+      persistReadWatermarksNow();
+    },
+    [isLocalCryptoReady, persistReadWatermarksNow],
+  );
+
+  const isHistorySyncedMessageId = useCallback((msgId: number) => historySyncedMsgIdsRef.current.has(msgId), []);
+
+  const pruneConversationReadWatermark = useCallback(
+    (convKey: string) => {
+      if (!(convKey in readWatermarksRef.current)) return;
+      const { [convKey]: _removed, ...rest } = readWatermarksRef.current;
+      readWatermarksRef.current = rest;
+      setReadWatermarks(rest);
+      persistReadWatermarksNow();
+    },
+    [persistReadWatermarksNow],
   );
 
   const recordRoomBoundDmFpr = useCallback(
@@ -2202,6 +2355,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         const { [groupId]: _removed, ...rest } = m;
         return rest;
       });
+      pruneConversationReadWatermark(`group:${groupId}`);
       await cleanupAttachmentsFromMessages(snapMsgs, { groupId, skipTombstonePersist: true }).catch(() => {});
       return { deleted: true, snapMsgs };
     },
@@ -2209,6 +2363,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       buildEncryptedSyncImgTombstonesEntry,
       cleanupAttachmentsFromMessages,
       collectSyncImageTombstoneKeys,
+      pruneConversationReadWatermark,
       setPersistedSyncImgTombstonesMap,
       syncUnverifiedGroupIdsFromGroups,
       withSyncImgTombstoneWriteLock,
@@ -2460,6 +2615,9 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
     if (dup) {
       dup.attempts = Math.max(dup.attempts, item.attempts);
       dup.needsBundle = dup.needsBundle || item.needsBundle;
+      if (dup.queuedAt === undefined && item.queuedAt !== undefined) {
+        dup.queuedAt = item.queuedAt;
+      }
       return true;
     }
     if (list.length >= MAX_PENDING_RELAY_MESSAGES) {
@@ -2528,6 +2686,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
             startEpoch: e.startEpoch,
             writeToken: e.writeToken,
             attempt: e.attempts + 1,
+            queuedAt: e.queuedAt,
           });
         }
       };
@@ -2581,9 +2740,9 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       pqHandle: pqSession.LocalPqHandle | null = null,
     ): Promise<Record<string, Message[]>> => {
       const out: Record<string, Message[]> = {};
-      for (const c of cs) out[String(c.id)] = await decryptMessageRows(await tauri.messagesList(c.id), pqHandle);
-      for (const g of gs) out[g.id] = await decryptMessageRows(await tauri.messagesListByGroup(g.id), pqHandle);
-      out[UNKNOWN_KEY] = await decryptMessageRows(await tauri.messagesList(null), pqHandle);
+      for (const c of cs) out[String(c.id)] = sortMessagesChronologically(await decryptMessageRows(await tauri.messagesList(c.id), pqHandle));
+      for (const g of gs) out[g.id] = sortMessagesChronologically(await decryptMessageRows(await tauri.messagesListByGroup(g.id), pqHandle));
+      out[UNKNOWN_KEY] = sortMessagesChronologically(await decryptMessageRows(await tauri.messagesList(null), pqHandle));
       return out;
     },
     [decryptMessageRows],
@@ -2774,6 +2933,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       signatureOk: boolean;
       verifiedSenderFpr: string | null;
       signedMsgId: string | null;
+      sentAt: number;
     }> => {
       const startEpoch = sessionEpochRef.current;
       const wsEpoch = workspaceEpochRef.current;
@@ -2930,6 +3090,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         signatureOk: true,
         verifiedSenderFpr: normSealFrom,
         signedMsgId: r.ctx?.msgId ?? null,
+        sentAt: r.ts,
       };
     },
     [
@@ -4218,6 +4379,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         expectedSessionEpoch?: number;
         expectedWriteToken?: number | null;
         channel?: MessageChannel;
+        serverQueuedAt?: number | null;
       } = {},
     ): Promise<ReceiveReport> => {
       const report: ReceiveReport = { addedCount: 0, duplicates: 0, noBlocks: false, progress: [], errors: [] };
@@ -4322,6 +4484,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
               signatureOk: boolean;
               verifiedSenderFpr: string | null;
               signedMsgId: string | null;
+              sentAt: number | null;
             } | null = null;
 
             if (isSealV2(asm.binary) && pqMetaRef.current && identityRef.current) {
@@ -4397,6 +4560,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                   signatureOk: true,
                   verifiedSenderFpr: senderFpr,
                   signedMsgId: decoded.ctx?.msgId ?? null,
+                  sentAt: decoded.ctx?.ts ?? null,
                 };
               } else {
                 // 手动离线粘贴（无网络外层声明）：按上下文联系人优先尝试 PGP 公钥
@@ -4418,6 +4582,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                         signatureOk: true,
                         verifiedSenderFpr: normalizeFpr(c.fingerprint),
                         signedMsgId: decoded.ctx?.msgId ?? null,
+                        sentAt: decoded.ctx?.ts ?? null,
                       };
                       break;
                     }
@@ -4435,6 +4600,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                       signatureOk: false,
                       verifiedSenderFpr: null,
                       signedMsgId: null,
+                      sentAt: null,
                     };
                   } else {
                     const r = await pgp.decryptFrom(asm.binary, null);
@@ -4445,6 +4611,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                       signatureOk: false,
                       verifiedSenderFpr: null,
                       signedMsgId: null,
+                      sentAt: null,
                     };
                   }
                 }
@@ -4884,10 +5051,17 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                       }
                       if (recoveredDbMsg) {
                         const msgToAdd = recoveredDbMsg;
+                        const curRef = messagesRef.current[key] ?? [];
+                        if (!curRef.some((x) => x.id === msgToAdd.id || x.msgId === msgToAdd.msgId)) {
+                          messagesRef.current = {
+                            ...messagesRef.current,
+                            [key]: upsertSortedMessage(curRef, msgToAdd),
+                          };
+                        }
                         setMessages((m) => {
                           const list = m[key] ?? [];
                           if (list.some((x) => x.id === msgToAdd.id || x.msgId === msgToAdd.msgId)) return m;
-                          return { ...m, [key]: [...list, msgToAdd] };
+                          return { ...m, [key]: upsertSortedMessage(list, msgToAdd) };
                         });
                       }
                       incomingFilesRef.current.set(resumeStorageId, resumedState);
@@ -4984,6 +5158,12 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                 if (!isCallSessionActive()) {
                   throw new Error("会话在加密文件消息期间已锁定，中止入库");
                 }
+                const effectiveCreatedAt = resolveInboundMessageTimestamp({
+                  signedTs: resolved.signatureOk ? resolved.sentAt : null,
+                  serverQueuedAt: opts.serverQueuedAt ?? null,
+                  receivedAt: Date.now(),
+                  isNetwork: opts.channel === "relay" || opts.channel === "room",
+                });
                 let savedMsg: Message;
                 try {
                   const insertRes = await tauri.messageAddIfAbsent(
@@ -4998,7 +5178,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                       status: "local",
                       senderFpr: senderNorm,
                       channel: opts.channel ?? "offline",
-                      createdAt: Date.now(),
+                      createdAt: effectiveCreatedAt,
                     },
                     callWsEpoch || undefined,
                     callWriteToken ?? undefined,
@@ -5038,7 +5218,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                   throw new Error("会话在提交文件清单前已锁定，中止状态更新与 ACK");
                 }
                 setPartials((ps) => ps.filter((p) => p.msgId !== msgId));
-                setMessages((m) => ({ ...m, [key]: [...(m[key] ?? []), msg] }));
+                upsertMessageInState(key, msg);
 
                 incomingFilesRef.current.set(storageId, incomingState);
                 updateFileTransfer(storageId, {
@@ -5110,6 +5290,12 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
             if (!isCallSessionActive()) {
               throw new Error("会话已锁定或已切换，中止消息入库");
             }
+            const effectiveCreatedAt = resolveInboundMessageTimestamp({
+              signedTs: resolved.signatureOk ? resolved.sentAt : null,
+              serverQueuedAt: opts.serverQueuedAt ?? null,
+              receivedAt: Date.now(),
+              isNetwork: opts.channel === "relay" || opts.channel === "room",
+            });
             const insertRes = await tauri.messageAddIfAbsent(
               {
                 contactId: targetContactId,
@@ -5123,7 +5309,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                 // 权威归属：仅使用密码学验签后的发送者指纹，绝不盲信网络外层 from（P0-3）
                 senderFpr: resolved.verifiedSenderFpr,
                 channel: opts.channel ?? "offline",
-                createdAt: Date.now(),
+                createdAt: effectiveCreatedAt,
               },
               callWsEpoch || undefined,
               callWriteToken ?? undefined,
@@ -5139,10 +5325,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
             setPartials((ps) => ps.filter((p) => p.msgId !== msgId));
             if (insertRes.inserted) {
               const key = targetGroupId ?? String(targetContactId ?? UNKNOWN_KEY);
-              setMessages((m) => ({
-                ...m,
-                [key]: (m[key] ?? []).some((x) => x.id === msg.id) ? (m[key] ?? []) : [...(m[key] ?? []), msg],
-              }));
+              upsertMessageInState(key, msg);
               report.addedCount++;
             } else {
               report.duplicates++;
@@ -5201,6 +5384,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       retireOwnedOooChunksForManifest,
       toast,
       updateFileTransfer,
+      upsertMessageInState,
       verifyAssembledFileIntegrity,
       wasConvDeletedSince,
     ],
@@ -5224,6 +5408,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         startEpoch?: number;
         writeToken?: number | null;
         attempt?: number;
+        queuedAt?: number;
       },
     ) => {
       // NEW8-P1-01: 投递入口即绑定发起会话代次、写令牌、连接代次与具体 RelayClient 实例，杜绝跨锁屏/重连后旧回调向新 WebSocket 误发 ACK！
@@ -5232,6 +5417,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       const boundClient = binding?.client ?? relayClientRef.current;
       const startConnGen = binding?.connGen ?? boundClient?.getConnectionGen() ?? -1;
       const attempt = binding?.attempt ?? 0;
+      const queuedAt = binding?.queuedAt;
       const isSameSessionAndClient = () =>
         sessionEpochRef.current === startEpoch &&
         activeWriteTokenRef.current === writeToken &&
@@ -5256,6 +5442,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
           outerMsgId,
           blocks,
           queueId,
+          queuedAt,
           client: boundClient,
           connGen: startConnGen,
           startEpoch,
@@ -5293,6 +5480,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
           expectedSessionEpoch: startEpoch,
           expectedWriteToken: writeToken,
           channel: "relay",
+          serverQueuedAt: queuedAt ?? null,
         });
       } else {
         const contact = contactsRef.current.find((c) => normalizeFpr(c.fingerprint) === normFrom);
@@ -5311,6 +5499,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
           expectedSessionEpoch: startEpoch,
           expectedWriteToken: writeToken,
           channel: "relay",
+          serverQueuedAt: queuedAt ?? null,
         });
       }
       // NEW8-P1-01: 异步解析完成后必须复核仍处原会话、仍已解锁且仍为原 RelayClient 实例及连接代次，绝不跨会话/跨连接 ACK 或写隔离消息！
@@ -5356,14 +5545,19 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                     status: "local",
                     senderFpr: null,
                     channel: "relay",
-                    createdAt: Date.now(),
+                    createdAt: resolveInboundMessageTimestamp({
+                      signedTs: null,
+                      serverQueuedAt: queuedAt ?? null,
+                      receivedAt: Date.now(),
+                      isNetwork: true,
+                    }),
                   },
                   workspaceEpochRef.current || undefined,
                   writeToken ?? undefined,
                 );
                 if (!isSameSessionAndClient()) return;
                 const qMsg = { ...savedQ, body: bodyText };
-                setMessages((m) => ({ ...m, [UNKNOWN_KEY]: [...(m[UNKNOWN_KEY] ?? []), qMsg] }));
+                upsertMessageInState(UNKNOWN_KEY, qMsg);
               }
               toast(`已隔离一条异常中继消息：${reason}`, "error");
               boundClient?.ack([queueId]);
@@ -5383,12 +5577,12 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       receivePasteInternal,
       requestRelayKeyLookupOnce,
       toast,
+      upsertMessageInState,
     ],
   );
   handleNetworkMessageRef.current = handleNetworkMessage;
 
   const insertMessageSorted = useCallback((key: string, msg: Message) => {
-    const sortFn = (a: Message, b: Message) => a.createdAt - b.createdAt || a.id - b.id;
     const isSameMsg = (x: Message) => {
       if (x.id === msg.id) return true;
       if (!msg.msgId || x.msgId !== msg.msgId || x.direction !== msg.direction) return false;
@@ -5399,12 +5593,12 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
     };
     const prevList = messagesRef.current[key] ?? [];
     if (prevList.some(isSameMsg)) return;
-    const nextList = [...prevList, msg].sort(sortFn);
+    const nextList = upsertSortedMessage(prevList, msg);
     messagesRef.current = { ...messagesRef.current, [key]: nextList };
     setMessages((m) => {
       const cur = m[key] ?? [];
       if (cur.some(isSameMsg)) return m;
-      return { ...m, [key]: [...cur, msg].sort(sortFn) };
+      return { ...m, [key]: upsertSortedMessage(cur, msg) };
     });
   }, []);
 
@@ -6722,6 +6916,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
               }
 
               // 3. P1-02 & P1-10: 排除独立房间消息，使用持久化层原子去重 messageAddIfAbsent 合并消息
+              const importedByWmConvKey = new Map<string, Message[]>();
               for (const m of hp.messages ?? []) {
                 if (!isRtCurrent()) return;
                 if (m.channel === "room") {
@@ -6806,10 +7001,38 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                 );
                 if (!isRtCurrent()) return;
                 if (insertRes.inserted) {
-                  insertMessageSorted(msgKey, { ...insertRes.message, body: plainBody });
+                  const insertedMsg = { ...insertRes.message, body: plainBody };
+                  historySyncedMsgIdsRef.current.add(insertedMsg.id);
+                  const wmConvKey = targetGroupId ? `group:${targetGroupId}` : targetContactId !== null ? `chat:${targetContactId}` : null;
+                  if (wmConvKey) {
+                    const bucket = importedByWmConvKey.get(wmConvKey) ?? [];
+                    bucket.push(insertedMsg);
+                    importedByWmConvKey.set(wmConvKey, bucket);
+                  }
+                  insertMessageSorted(msgKey, insertedMsg);
                   addedMessages += 1;
                 } else {
                   skippedMessages += 1;
+                }
+              }
+
+              // P2-03: 同步导入的历史批次单调推进基线已读水位（不倒退更高水位、不清除既有回填未读、不误吞更新的实时/排队未读）
+              if (importedByWmConvKey.size > 0 && isRtCurrent()) {
+                let wmChanged = false;
+                const nextWmMap: ReadWatermarkMap = { ...readWatermarksRef.current };
+                for (const [wmConvKey, importedMsgs] of importedByWmConvKey.entries()) {
+                  const batchMax = watermarkForMessages(importedMsgs);
+                  const prev = nextWmMap[wmConvKey];
+                  const merged = maxWatermark(prev, batchMax, { preserveBackfilled: true });
+                  if (!watermarksEqual(prev, merged)) {
+                    nextWmMap[wmConvKey] = merged;
+                    wmChanged = true;
+                  }
+                }
+                if (wmChanged) {
+                  readWatermarksRef.current = nextWmMap;
+                  setReadWatermarks(nextWmMap);
+                  persistReadWatermarksNow({ startEpoch, wsEpoch, writeToken });
                 }
               }
             } catch (err) {
@@ -7001,6 +7224,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       insertMessageSorted,
       isHistoricallyRoomBoundDmFpr,
       isHistoricallyRoomBoundGroupId,
+      persistReadWatermarksNow,
       syncUnverifiedGroupIdsFromGroups,
       withContactClockWriteLock,
       withContactFprLock,
@@ -7378,6 +7602,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                     const { [String(existing.id)]: _removed, ...rest } = m;
                     return rest;
                   });
+                  pruneConversationReadWatermark(`chat:${existing.id}`);
                   setView((v) => (v && v.type === "chat" && v.contactId === existing.id ? null : v));
                   await cleanupAttachmentsFromMessages(snapMsgs, {
                     contactId: existing.id,
@@ -8077,6 +8302,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       insertMessageSorted,
       isLocalCryptoReady,
       persistSyncImgTombstones,
+      pruneConversationReadWatermark,
       refreshMyBundle,
       requestRelayKeyLookupOnce,
       restoreSyncImageCheckpoint,
@@ -8150,6 +8376,10 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       contactsRef.current = [];
       groupsRef.current = [];
       messagesRef.current = {};
+      readWatermarksRef.current = {};
+      readWatermarksReadyRef.current = false;
+      readWatermarkPendingPersistRef.current = false;
+      historySyncedMsgIdsRef.current.clear();
       roomEndpointsRef.current = [];
       roomRuntimesRef.current = {};
       myCertsRef.current = [];
@@ -8158,6 +8388,8 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       setContacts([]);
       setGroups([]);
       setMessages({});
+      setReadWatermarks({});
+      setReadWatermarksReady(false);
       setPartials([]);
       setMyCerts([]);
       setMyRevocations([]);
@@ -8296,6 +8528,9 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         identityRef.current = committedId;
         setIdentity(committedId);
         setGateStatus(latestGate);
+        if (readWatermarkPendingPersistRef.current) {
+          persistReadWatermarksNow();
+        }
         pqMetaRef.current = committedMeta;
         myBundleRef.current = nextBundle;
         broadcastWorkspaceEvent("identity-changed", committedEpoch);
@@ -8339,7 +8574,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
           : "success",
       );
     });
-  }, [broadcastWorkspaceEvent, ensureMyBundlePgpSig, fetchGateStatus, lockInternal, refreshMyBundle, toast, withIdentityLock]);
+  }, [broadcastWorkspaceEvent, ensureMyBundlePgpSig, fetchGateStatus, lockInternal, persistReadWatermarksNow, refreshMyBundle, toast, withIdentityLock]);
 
   const selfRevoke = useCallback(
     async (reason: string) => {
@@ -8706,12 +8941,13 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
               writeToken: connectWriteToken,
             }).catch(() => {});
           },
-          onMessage: (from, groupId, msgId, blocks, queueId) => {
+          onMessage: (from, groupId, msgId, blocks, queueId, queuedAt) => {
             void handleNetworkMessage(from, groupId, msgId, blocks, queueId, {
               client,
               connGen: client.getConnectionGen(),
               startEpoch: connectEpoch,
               writeToken: connectWriteToken,
+              queuedAt,
             });
           },
           onGroupState: (g) => {
@@ -10262,8 +10498,9 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         if (sessionEpochRef.current !== startEpoch) throw new Error("会话已锁定，加入房间操作已中止");
         groupsRef.current = [...groupsRef.current.filter((x) => x.id !== savedGroup.id), savedGroup];
         setGroups(groupsRef.current);
-        const prevMsgs = await decryptMessageRows(await tauri.messagesListByGroup(gid));
+        const prevMsgs = sortMessagesChronologically(await decryptMessageRows(await tauri.messagesListByGroup(gid)));
         if (sessionEpochRef.current !== startEpoch) throw new Error("会话已锁定，加入房间操作已中止");
+        messagesRef.current = { ...messagesRef.current, [gid]: prevMsgs };
         setMessages((m) => ({ ...m, [gid]: prevMsgs }));
       };
 
@@ -10744,7 +10981,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
               await tauri.groupDelete(createdGroupId).catch(() => {});
               throw new Error("会话已锁定，修改房间节点操作已中止");
             }
-            prevGroupMsgs = await decryptMessageRows(await tauri.messagesListByGroup(nextGroupId));
+            prevGroupMsgs = sortMessagesChronologically(await decryptMessageRows(await tauri.messagesListByGroup(nextGroupId)));
             if (!isEditAlive()) {
               await tauri.groupDelete(createdGroupId).catch(() => {});
               throw new Error("会话已锁定，修改房间节点操作已中止");
@@ -10786,6 +11023,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
             : [...groupsRef.current.filter((g) => g.id !== savedGroup!.id), savedGroup];
           setGroups(groupsRef.current);
           if (prevGroupMsgs !== null) {
+            messagesRef.current = { ...messagesRef.current, [nextGroupId!]: prevGroupMsgs! };
             setMessages((m) => ({ ...m, [nextGroupId!]: prevGroupMsgs! }));
           }
         }
@@ -10990,7 +11228,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
               }
               let prevMsgs: Message[];
               try {
-                prevMsgs = await decryptMessageRows(await tauri.messagesListByGroup(groupId));
+                prevMsgs = sortMessagesChronologically(await decryptMessageRows(await tauri.messagesListByGroup(groupId)));
               } catch (err) {
                 await rollbackGroup();
                 throw err;
@@ -11017,6 +11255,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
               setRoomEndpoints(finalList);
               groupsRef.current = [...groupsRef.current.filter((x) => x.id !== savedGroup.id), savedGroup];
               setGroups(groupsRef.current);
+              messagesRef.current = { ...messagesRef.current, [groupId]: prevMsgs };
               setMessages((m) => ({ ...m, [groupId]: prevMsgs }));
               return { endpoint: updated, groupId };
             });
@@ -11692,6 +11931,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         unverifiedImportedGroupsRaw,
         contactIdRemapRaw,
         syncImgTombstonesRaw,
+        readWatermarksRaw,
       ] = await Promise.all([
         tauri.settingsGet("blockSize"),
         tauri.settingsGet("autoLockMins"),
@@ -11716,6 +11956,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         tauri.settingsGet(UNVERIFIED_IMPORTED_GROUPS_SETTING),
         tauri.settingsGet("pigeon_contact_id_remap_v1"),
         tauri.settingsGet(SYNC_IMG_TOMBSTONES_SETTING),
+        tauri.settingsGet(READ_WATERMARKS_SETTING),
       ]);
       ensureStillActive();
       const loadedDeviceId = isValidDeviceId(savedDeviceIdRaw) ? savedDeviceIdRaw : generateDeviceId();
@@ -11841,12 +12082,13 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       let migrationWarnings = 0;
 
       const loadRows = async (rows: Message[], convKey: string, listKey: string): Promise<Message[]> => {
-        const decryptedRows = await decryptMessageRows(rows, pqHandle);
+        const sortedRows = sortMessagesChronologically(rows);
+        const decryptedRows = await decryptMessageRows(sortedRows, pqHandle);
         ensureStillActive();
         const out: Message[] = [];
-        for (let rowIdx = 0; rowIdx < rows.length; rowIdx++) {
+        for (let rowIdx = 0; rowIdx < sortedRows.length; rowIdx++) {
           ensureStillActive();
-          const rawRow = rows[rowIdx];
+          const rawRow = sortedRows[rowIdx];
           const wasPlain = !isLocalEncryptedString(rawRow.body);
           const plainBody = wasPlain ? rawRow.body : decryptedRows[rowIdx].body;
           const att = parseAttachmentMessage(plainBody);
@@ -12122,6 +12364,69 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
 
       const loadedPartials = await tauri.partialList();
       ensureStillActive();
+
+      // 恢复加密会话已读水位；首次升级无记录时将既有历史基线标为已读，避免旧版本消息误亮未读
+      let nextReadWatermarks: ReadWatermarkMap = {};
+      let hasSavedReadWatermarks = false;
+      let readWatermarksCorrupted = false;
+      if (readWatermarksRaw) {
+        try {
+          const plainWm = await pqSession.decryptLocalStringWithSession(
+            pqHandle,
+            readWatermarksRaw,
+            "read-watermarks",
+            { allowLegacyPlaintext: false },
+          );
+          ensureStillActive();
+          nextReadWatermarks = parseReadWatermarks(plainWm);
+          hasSavedReadWatermarks = true;
+        } catch (err) {
+          if (err instanceof UnlockCancelledError) throw err;
+          hasSavedReadWatermarks = false;
+          readWatermarksCorrupted = true;
+        }
+      }
+      const validConvKeys = new Set<string>();
+      for (const c of cs) validConvKeys.add(`chat:${c.id}`);
+      for (const g of gs) validConvKeys.add(`group:${g.id}`);
+      let needsInitialReadWatermarkPersist = false;
+      if (!hasSavedReadWatermarks) {
+        nextReadWatermarks = {};
+        for (const c of cs) {
+          nextReadWatermarks[`chat:${c.id}`] = watermarkForMessages(loadedMessages[String(c.id)] ?? []);
+        }
+        for (const g of gs) {
+          nextReadWatermarks[`group:${g.id}`] = watermarkForMessages(loadedMessages[g.id] ?? []);
+        }
+        needsInitialReadWatermarkPersist = true;
+      } else {
+        // 清理已删除联系人/群聊遗留的水位键，并裁剪已不存在的回填未读消息 ID
+        const pruned: ReadWatermarkMap = {};
+        for (const [k, v] of Object.entries(nextReadWatermarks)) {
+          if (!validConvKeys.has(k)) {
+            needsInitialReadWatermarkPersist = true;
+            continue;
+          }
+          const msgKey = k.startsWith("chat:") ? k.slice(5) : k.slice(6);
+          const convMsgs = loadedMessages[msgKey] ?? [];
+          if (v.backfilledUnreadIds && v.backfilledUnreadIds.length > 0) {
+            const liveInboundIds = new Set(convMsgs.filter((m) => m.direction === "in").map((m) => m.id));
+            const filtered = normalizeBackfilledUnreadIds(
+              v.backfilledUnreadIds.filter((id) => liveInboundIds.has(id)),
+            );
+            const cleaned: ReadWatermark = {
+              lastReadCreatedAt: v.lastReadCreatedAt,
+              lastReadMsgId: v.lastReadMsgId,
+              ...(filtered ? { backfilledUnreadIds: filtered } : {}),
+            };
+            if (!watermarksEqual(v, cleaned)) needsInitialReadWatermarkPersist = true;
+            pruned[k] = cleaned;
+          } else {
+            pruned[k] = v;
+          }
+        }
+        nextReadWatermarks = pruned;
+      }
       let loadedCerts: Cert[] = [];
       if (certsRaw) {
         try {
@@ -12831,6 +13136,9 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         gs,
         loadedMessages,
         loadedPartials,
+        nextReadWatermarks,
+        needsInitialReadWatermarkPersist,
+        readWatermarksCorrupted,
         loadedCerts,
         loadedRevs,
         loadedEndpoints,
@@ -12889,6 +13197,16 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       setGroups(prep.gs);
       messagesRef.current = prep.loadedMessages;
       setMessages(prep.loadedMessages);
+      readWatermarksRef.current = { ...prep.nextReadWatermarks };
+      readWatermarksReadyRef.current = true;
+      setReadWatermarks({ ...prep.nextReadWatermarks });
+      setReadWatermarksReady(true);
+      if (prep.needsInitialReadWatermarkPersist) {
+        persistReadWatermarksNow({ startEpoch, wsEpoch, writeToken });
+      }
+      if (prep.readWatermarksCorrupted) {
+        toast("本地已读进度校验失败，已重置为当前最新位置", "error");
+      }
       setPartials(prep.loadedPartials);
       myCertsRef.current = prep.loadedCerts;
       setMyCerts(prep.loadedCerts);
@@ -13014,7 +13332,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         }
       }
     },
-    [drainBufferedOooForKey, finalizeIncomingTransfer, isSyncImageOwnerAlive, toast, updateFileTransfer, verifyAssembledFileIntegrity, withFileSlotLock],
+    [drainBufferedOooForKey, finalizeIncomingTransfer, isSyncImageOwnerAlive, persistReadWatermarksNow, toast, updateFileTransfer, verifyAssembledFileIntegrity, withFileSlotLock],
   );
 
   const hydrateUnlockedWorkspace = useCallback(
@@ -13472,9 +13790,18 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
           identityRef.current = saved;
           setIdentity(saved);
           setGateStatus(latestGate);
-          activateWriteSession();
+          const createdWriteToken = activateWriteSession();
           unlockedRef.current = true;
           setUnlocked(true);
+          readWatermarksRef.current = {};
+          readWatermarksReadyRef.current = true;
+          setReadWatermarks({});
+          setReadWatermarksReady(true);
+          persistReadWatermarksNow({
+            startEpoch: sessionEpochRef.current,
+            wsEpoch: workspaceEpochRef.current,
+            writeToken: createdWriteToken,
+          });
           await ensureDeviceIdentity(sessionEpochRef.current);
           broadcastWorkspaceEvent("identity-changed", workspaceEpochRef.current);
           if (!demoMode && relayUrlRef.current) connectRelay(relayUrlRef.current);
@@ -13494,7 +13821,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         }
       });
     },
-    [activateWriteSession, broadcastWorkspaceEvent, connectRelay, connectSavedRoomEndpoints, demoMode, ensureMyBundlePgpSig, fetchGateStatus, refreshMyBundle, toast, withIdentityLock],
+    [activateWriteSession, broadcastWorkspaceEvent, connectRelay, connectSavedRoomEndpoints, demoMode, ensureMyBundlePgpSig, fetchGateStatus, persistReadWatermarksNow, refreshMyBundle, toast, withIdentityLock],
   );
 
   const importFullBackup = useCallback(
@@ -13708,9 +14035,18 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
           identityRef.current = saved;
           setIdentity(saved);
           setGateStatus(latestGate);
-          activateWriteSession();
+          const backupWriteToken = activateWriteSession();
           unlockedRef.current = true;
           setUnlocked(true);
+          readWatermarksRef.current = {};
+          readWatermarksReadyRef.current = true;
+          setReadWatermarks({});
+          setReadWatermarksReady(true);
+          persistReadWatermarksNow({
+            startEpoch: sessionEpochRef.current,
+            wsEpoch: workspaceEpochRef.current,
+            writeToken: backupWriteToken,
+          });
           broadcastWorkspaceEvent("identity-changed", workspaceEpochRef.current);
           if (!demoMode && relayUrlRef.current) connectRelay(relayUrlRef.current);
           if (!demoMode && roomEndpointsRef.current.length > 0) connectSavedRoomEndpoints();
@@ -13740,6 +14076,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       demoMode,
       ensureMyBundlePgpSig,
       fetchGateStatus,
+      persistReadWatermarksNow,
       refreshMyBundle,
       toast,
       withIdentityLock,
@@ -13877,9 +14214,18 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
           identityRef.current = saved;
           setIdentity(saved);
           setGateStatus(latestGate);
-          activateWriteSession();
+          const importedWriteToken = activateWriteSession();
           unlockedRef.current = true;
           setUnlocked(true);
+          readWatermarksRef.current = {};
+          readWatermarksReadyRef.current = true;
+          setReadWatermarks({});
+          setReadWatermarksReady(true);
+          persistReadWatermarksNow({
+            startEpoch: sessionEpochRef.current,
+            wsEpoch: workspaceEpochRef.current,
+            writeToken: importedWriteToken,
+          });
           await ensureDeviceIdentity(sessionEpochRef.current);
           broadcastWorkspaceEvent("identity-changed", workspaceEpochRef.current);
           if (!demoMode && relayUrlRef.current) connectRelay(relayUrlRef.current);
@@ -13911,6 +14257,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       ensureMyBundlePgpSig,
       fetchGateStatus,
       importFullBackup,
+      persistReadWatermarksNow,
       refreshMyBundle,
       toast,
       withIdentityLock,
@@ -14736,6 +15083,9 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
           identityRef.current = saved;
           setIdentity(saved);
           setGateStatus(latestGate);
+          if (readWatermarkPendingPersistRef.current) {
+            persistReadWatermarksNow();
+          }
           sessionPassRef.current = newPass;
           broadcastWorkspaceEvent("identity-changed", workspaceEpochRef.current);
           toast(newPass ? "访问口令已更新" : "已移除口令", "success");
@@ -14750,7 +15100,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         }
       });
     },
-    [broadcastWorkspaceEvent, fetchGateStatus, lockInternal, toast, withIdentityLock],
+    [broadcastWorkspaceEvent, fetchGateStatus, lockInternal, persistReadWatermarksNow, toast, withIdentityLock],
   );
 
   const setWipePassphrase = useCallback(
@@ -14805,6 +15155,9 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         if (sessionEpochRef.current !== startEpoch || !unlockedRef.current) return;
         workspaceEpochRef.current = nextEpoch;
         setGateStatus((g) => ({ ...g, workspaceEpoch: nextEpoch }));
+        if (readWatermarkPendingPersistRef.current) {
+          persistReadWatermarksNow();
+        }
         wipeVerifierRawRef.current = verifier;
         const next = { ...wipeProtectionRef.current, hasWipePassphrase: true };
         wipeProtectionRef.current = next;
@@ -14813,7 +15166,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         toast("备用抹除口令已保存", "success");
       });
     },
-    [broadcastWorkspaceEvent, fetchGateStatus, toast, withIdentityLock],
+    [broadcastWorkspaceEvent, fetchGateStatus, persistReadWatermarksNow, toast, withIdentityLock],
   );
 
   const clearWipePassphrase = useCallback(
@@ -14848,6 +15201,9 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         if (sessionEpochRef.current !== startEpoch || !unlockedRef.current) return;
         workspaceEpochRef.current = nextEpoch;
         setGateStatus((g) => ({ ...g, workspaceEpoch: nextEpoch }));
+        if (readWatermarkPendingPersistRef.current) {
+          persistReadWatermarksNow();
+        }
         wipeVerifierRawRef.current = null;
         const next = { ...wipeProtectionRef.current, hasWipePassphrase: false };
         wipeProtectionRef.current = next;
@@ -14856,7 +15212,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         toast("已关闭备用抹除口令", "success");
       });
     },
-    [broadcastWorkspaceEvent, fetchGateStatus, toast, withIdentityLock],
+    [broadcastWorkspaceEvent, fetchGateStatus, persistReadWatermarksNow, toast, withIdentityLock],
   );
 
   const setFailedWipeLimit = useCallback(
@@ -14899,6 +15255,9 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         if (sessionEpochRef.current !== startEpoch || !unlockedRef.current) return;
         workspaceEpochRef.current = nextEpoch;
         setGateStatus((g) => ({ ...g, workspaceEpoch: nextEpoch }));
+        if (readWatermarkPendingPersistRef.current) {
+          persistReadWatermarksNow();
+        }
         const next = { ...wipeProtectionRef.current, failedWipeLimit: clean, failedUnlockCount: 0 };
         wipeProtectionRef.current = next;
         setWipeProtection(next);
@@ -14906,7 +15265,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         toast(clean > 0 ? `已开启连续输错 ${clean} 次自动抹除数据` : "已关闭连续输错自动抹除", "success");
       });
     },
-    [broadcastWorkspaceEvent, fetchGateStatus, toast, withIdentityLock],
+    [broadcastWorkspaceEvent, fetchGateStatus, persistReadWatermarksNow, toast, withIdentityLock],
   );
 
   const addContactByFingerprint = useCallback(
@@ -15289,6 +15648,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         const { [String(id)]: _removed, ...rest } = m;
         return rest;
       });
+      pruneConversationReadWatermark(`chat:${id}`);
       setView((v) => (v && v.type === "chat" && v.contactId === id ? null : v));
       // P1-06 & P1-15 & R3-P2-01 & R5-P2-01: 联系人删除、时钟墓碑与同步图片墓碑均已同事务原子落盘，随后清理磁盘附件与传输检查点
       await cleanupAttachmentsFromMessages(snapMsgs, {
@@ -15314,6 +15674,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       cleanupAttachmentsFromMessages,
       collectSyncImageTombstoneKeys,
       emitSelfSyncPayload,
+      pruneConversationReadWatermark,
       setContactSyncClockMap,
       setPersistedSyncImgTombstonesMap,
       toast,
@@ -15678,7 +16039,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
     from: string,
     outerMsgId: string,
     blocks: string[],
-    _createdAt: number,
+    createdAt: number,
     queueId?: string,
   ) => {
     const startEpoch = sessionEpochRef.current;
@@ -15696,6 +16057,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
     const latestEp = roomEndpointsRef.current.find((x) => x.id === ep.id) ?? ep;
     const normFrom = normalizeFpr(from);
     const roomId = roomContextId(latestEp);
+    const serverQueuedAt = normalizeServerTimestampMs(createdAt) ?? null;
 
     let report: ReceiveReport;
     if (latestEp.mode === "group" && latestEp.groupId) {
@@ -15709,6 +16071,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         expectedSessionEpoch: startEpoch,
         expectedWriteToken: writeToken,
         channel: "room",
+        serverQueuedAt,
       });
     } else {
       recordRoomBoundDmFpr(normFrom);
@@ -15725,6 +16088,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         expectedSessionEpoch: startEpoch,
         expectedWriteToken: writeToken,
         channel: "room",
+        serverQueuedAt,
       });
     }
 
@@ -15749,6 +16113,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       viaRelay: boolean;
       relayTarget: string | null;
       roomEndpointId?: string | null;
+      createdAt?: number;
     }) => {
       const viaNetwork = params.viaRelay || !!params.roomEndpointId;
       const channel: MessageChannel = params.roomEndpointId ? "room" : params.viaRelay ? "relay" : "offline";
@@ -15773,6 +16138,10 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       const blockTexts = drafts.map((b) => b.text);
       // P1-05: 落盘消息正文使用本机数据密钥加密，内存中展示明文
       const encOutBody = await encryptMessageBody(params.text);
+      const effectiveCreatedAt =
+        typeof params.createdAt === "number" && Number.isSafeInteger(params.createdAt) && params.createdAt > 0
+          ? params.createdAt
+          : Date.now();
       const savedMsg = await tauri.messageAdd(
         {
           contactId: params.contactId,
@@ -15786,7 +16155,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
           status: viaNetwork ? "sending" : "local",
           senderFpr: normalizeFpr(identityRef.current?.fingerprint) || null,
           channel,
-          createdAt: Date.now(),
+          createdAt: effectiveCreatedAt,
         },
         workspaceEpochRef.current || undefined,
         activeWriteTokenRef.current ?? undefined,
@@ -15798,11 +16167,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         viaRelay: params.viaRelay,
       });
       const key = params.groupId ?? String(params.contactId);
-      messagesRef.current = {
-        ...messagesRef.current,
-        [key]: [...(messagesRef.current[key] ?? []), msg],
-      };
-      setMessages((m) => ({ ...m, [key]: [...(m[key] ?? []), msg] }));
+      upsertMessageInState(key, msg);
 
       if (params.roomEndpointId) {
         registerPendingAck(params.msgId, key, msg.id);
@@ -15821,11 +16186,16 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       }
       return { viaRelay: viaNetwork, msg };
     },
-    [encryptMessageBody, registerPendingAck, settlePendingAck, settings.blockSize, toast],
+    [encryptMessageBody, registerPendingAck, settlePendingAck, settings.blockSize, toast, upsertMessageInState],
   );
 
-  const sendMessage = useCallback(
-    async (contact: Contact, text: string, preferredEndpointId?: string) => {
+  const sendMessageInternal = useCallback(
+    async (
+      contact: Contact,
+      text: string,
+      preferredEndpointId?: string,
+      opts?: { createdAt?: number },
+    ) => {
       if (!contact.publicKey) throw new Error("该联系人还没有公钥，无法加密");
       if (!unlocked || !identityRef.current) throw new Error("私钥未解锁");
       if (identityRevoked(identityRef.current)) throw new Error("本身份已被吊销，无法发送消息");
@@ -15841,6 +16211,10 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       const myFpr = normalizeFpr(identityRef.current.fingerprint);
       const peerFpr = normalizeFpr(contact.fingerprint);
       const msgId = randomMsgId();
+      const sentAt =
+        typeof opts?.createdAt === "number" && Number.isSafeInteger(opts.createdAt) && opts.createdAt > 0
+          ? opts.createdAt
+          : Date.now();
       // P1-16: 经典中继私聊也绑定稳定的 relay-dm 上下文，防止跨通道重放
       const roomId = boundOnline && boundEp ? roomContextId(boundEp) : legacyOnline ? relayDmContextId(myFpr, peerFpr) : undefined;
 
@@ -15860,6 +16234,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
           {
             bundle: myBundle,
             ctx: { roomId, msgId, recipients: [peerFpr] },
+            nowMs: sentAt,
           },
         );
         binary = sealToBytes(seal);
@@ -15867,7 +16242,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       } else {
         const pgpArmor = extractPgpPublicKey(contact.publicKey);
         if (!pgpArmor) throw new Error("无法提取有效的 PGP 公钥");
-        const encoded = pgp.encodePgpContext({ text, from: myFpr, roomId, msgId, recipients: [peerFpr] });
+        const encoded = pgp.encodePgpContext({ text, from: myFpr, roomId, msgId, recipients: [peerFpr], ts: sentAt });
         binary = await pgp.encryptFor(encoded, pgpArmor);
       }
 
@@ -15881,7 +16256,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
           peerFpr,
           msgId,
           text,
-          createdAt: Date.now(),
+          createdAt: sentAt,
         });
       }
 
@@ -15896,6 +16271,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
           viaRelay: legacyOnline,
           relayTarget: legacyOnline ? peerFpr : null,
           roomEndpointId: boundOnline && boundEp ? boundEp.id : null,
+          createdAt: sentAt,
         });
       } catch (err) {
         pendingSyncOutMirrorsRef.current.delete(msgId);
@@ -15927,7 +16303,13 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         toast("未连接服务器：已生成密文块，请复制发送给对方", "info");
       }
     },
-    [buildMyBundle, contactSecurity, endpointForContact, onlineFprs, persistOutgoing, relayStatus, toast, unlocked],
+    [contactSecurity, endpointForContact, onlineFprs, persistOutgoing, refreshMyBundle, relayStatus, toast, unlocked],
+  );
+
+  const sendMessage = useCallback(
+    (contact: Contact, text: string, preferredEndpointId?: string) =>
+      sendMessageInternal(contact, text, preferredEndpointId),
+    [sendMessageInternal],
   );
 
   const sendGroupMessage = useCallback(
@@ -16013,6 +16395,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       }
 
       const msgId = randomMsgId();
+      const sentAt = Date.now();
       const roomId = boundEp ? roomContextId(boundEp) : `relay-group:${liveGroup.id}`;
 
       assertGroupMembershipStillCurrent();
@@ -16023,6 +16406,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         const seal = await pqSession.sealV2WithActive(text, myFpr, pqRecipients, {
           bundle: myBundle,
           ctx: { roomId, msgId, recipients: activeRecipientFprs },
+          nowMs: sentAt,
         });
         binary = sealToBytes(seal);
       } else if (boundEp) {
@@ -16032,6 +16416,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
           roomId,
           msgId,
           recipients: activeRecipientFprs,
+          ts: sentAt,
         });
         binary = await pgp.encryptForMany(encoded, pgpArmors);
       } else {
@@ -16050,7 +16435,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
           groupId: group.id,
           msgId,
           text,
-          createdAt: Date.now(),
+          createdAt: sentAt,
         });
       }
 
@@ -16065,6 +16450,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
           viaRelay: !boundEp,
           relayTarget: !boundEp ? group.id : null,
           roomEndpointId: boundEp ? boundEp.id : null,
+          createdAt: sentAt,
         });
       } catch (err) {
         pendingSyncOutMirrorsRef.current.delete(msgId);
@@ -16239,7 +16625,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
               sha256: att.sha256,
               streamReadChunk,
             },
-            { caption: att.caption },
+            { caption: att.caption, createdAt: msg.createdAt },
           );
         } finally {
           retryAbort.abort();
@@ -16266,6 +16652,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
           ...messagesRef.current,
           [key]: (messagesRef.current[key] ?? []).filter((x) => x.id !== msg.id),
         };
+        messagesRef.current = nextMessagesMap;
         setMessages((m) => ({
           ...m,
           [key]: (m[key] ?? []).filter((x) => x.id !== msg.id),
@@ -16356,9 +16743,15 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         }
 
         if (!contact) throw new Error("联系人不存在，无法重新签名重发");
-        await sendMessage(contact, msg.body, epOnline && ep ? ep.id : undefined);
+        await sendMessageInternal(contact, msg.body, epOnline && ep ? ep.id : undefined, {
+          createdAt: msg.createdAt,
+        });
         // 清理已替换的失败旧记录，避免会话中出现重复气泡
         await tauri.messageDelete(msg.id).catch(() => {});
+        messagesRef.current = {
+          ...messagesRef.current,
+          [key]: (messagesRef.current[key] ?? []).filter((x) => x.id !== msg.id),
+        };
         setMessages((m) => ({
           ...m,
           [key]: (m[key] ?? []).filter((x) => x.id !== msg.id),
@@ -16366,7 +16759,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         return;
       }
     },
-    [endpointForContact, registerPendingAck, relayStatus, sendMessage, setMessageStatusLocal, settlePendingAck],
+    [endpointForContact, registerPendingAck, relayStatus, sendMessageInternal, setMessageStatusLocal, settlePendingAck],
   );
 
   const clearPartial = useCallback(async (msgId: string) => {
@@ -16526,7 +16919,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
             sha256?: string;
             streamReadChunk: (idx: number) => Promise<Uint8Array>;
           },
-      opts: { caption?: string; autoDownloadOffline?: boolean } = {},
+      opts: { caption?: string; autoDownloadOffline?: boolean; createdAt?: number } = {},
     ): Promise<{
       fileId: string;
       storageId?: string;
@@ -16692,7 +17085,11 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
           ? (roomRuntimesRef.current[boundEp.id]?.limits ?? boundEp.limits ?? DEFAULT_NET_LIMITS)
           : { maxBlocks: 120, maxBlockBytes: 7800, maxBodyBytes: 900_000, syncMaxBytes: 900_000 };
 
-      const sealPayloadText = async (payloadText: string, packetMsgId: string): Promise<Uint8Array> => {
+      const sealPayloadText = async (
+        payloadText: string,
+        packetMsgId: string,
+        nowMs?: number,
+      ): Promise<Uint8Array> => {
         assertLiveGroupStillMatches();
         if (pqMetaRef.current && pqSession.isPqUnlocked() && pqRecipients.length === activeRecipientFprs.length) {
           const myBundle = myBundleRef.current ?? (await refreshMyBundle());
@@ -16700,6 +17097,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
           const seal = await pqSession.sealV2WithActive(payloadText, myFpr, pqRecipients, {
             bundle: myBundle,
             ctx: { roomId, msgId: packetMsgId, recipients: activeRecipientFprs },
+            ...(nowMs !== undefined ? { nowMs } : {}),
           });
           assertLiveGroupStillMatches();
           return sealToBytes(seal);
@@ -16710,6 +17108,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
           roomId,
           msgId: packetMsgId,
           recipients: activeRecipientFprs,
+          ...(nowMs !== undefined ? { ts: nowMs } : {}),
         });
         const out =
           pgpArmors.length === 1
@@ -16830,7 +17229,11 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         };
 
         const manifestMsgId = randomMsgId();
-        const manifestBinary = await sealPayloadText(JSON.stringify(manifest), manifestMsgId);
+        const fileSentAt =
+          typeof opts.createdAt === "number" && Number.isSafeInteger(opts.createdAt) && opts.createdAt > 0
+            ? opts.createdAt
+            : Date.now();
+        const manifestBinary = await sealPayloadText(JSON.stringify(manifest), manifestMsgId, fileSentAt);
         checkAborted();
         const manifestBlocks = splitMessageForNetwork(manifestBinary, netLimits, {
           preferredChunkSize: NET_FILE_BLOCK_SIZE,
@@ -16864,7 +17267,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
             status: "sending",
             senderFpr: myFpr,
             channel: boundOnline && boundEp ? "room" : legacyOnline ? "relay" : "offline",
-            createdAt: Date.now(),
+            createdAt: fileSentAt,
           },
           wsEpoch || undefined,
           writeToken ?? undefined,
@@ -16872,7 +17275,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         const msg: Message = { ...savedMsg, body: descBody };
         msgRecordId = msg.id;
         checkAborted();
-        setMessages((m) => ({ ...m, [msgKey]: [...(m[msgKey] ?? []), msg] }));
+        upsertMessageInState(msgKey, msg);
 
         const sendPacket = async (pktMsgId: string, pktBlocks: string[]): Promise<Message["status"]> => {
           checkAborted();
@@ -17199,6 +17602,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
     [
       contactSecurity,
       emitSelfSyncPayload,
+      upsertMessageInState,
       encryptMessageBody,
       endpointForContact,
       isLocalCryptoReady,
@@ -17620,6 +18024,11 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
     leaveGroup,
     setSetting,
     wipeData,
+    readWatermarks,
+    readWatermarksReady,
+    markConversationRead,
+    recordBackfilledUnread,
+    isHistorySyncedMessageId,
   };
 
   return <StoreCtx.Provider value={value}>{children}</StoreCtx.Provider>;

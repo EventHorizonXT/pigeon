@@ -6,7 +6,7 @@ use std::path::Path;
 
 pub struct Store(pub Connection);
 
-pub type QueuedDeliveryRow = (i64, String, String, Option<String>, String, String, String);
+pub type QueuedDeliveryRow = (i64, String, String, Option<String>, String, String, String, i64);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BundleMeta {
@@ -292,6 +292,7 @@ pub struct QueueBatchPushed {
     pub to_device_id: String,
     pub id: i64,
     pub duplicate: bool,
+    pub created_at: i64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1659,7 +1660,7 @@ impl Store {
         }
 
         enum Plan<'a> {
-            Dup { to_fpr: String, to_device_id: String, id: i64 },
+            Dup { to_fpr: String, to_device_id: String, id: i64, created_at: i64 },
             Insert(&'a QueuePushItem),
         }
         let mut plans = Vec::with_capacity(unique_items.len());
@@ -1676,19 +1677,20 @@ impl Store {
                 params![item.to_fpr, item.to_device_id, now],
             )
             .map_err(|e| e.to_string())?;
-            let existing: Option<i64> = tx
+            let existing: Option<(i64, i64)> = tx
                 .query_row(
-                    "SELECT id FROM queue WHERE to_fpr = ?1 AND to_device_id = ?2 AND from_fpr = ?3 AND kind = ?4 AND msg_id = ?5",
+                    "SELECT id, created_at FROM queue WHERE to_fpr = ?1 AND to_device_id = ?2 AND from_fpr = ?3 AND kind = ?4 AND msg_id = ?5",
                     params![item.to_fpr, item.to_device_id, item.from_fpr, item.kind, item.msg_id],
-                    |r| r.get(0),
+                    |r| Ok((r.get(0)?, r.get(1)?)),
                 )
                 .optional()
                 .map_err(|e| e.to_string())?;
-            if let Some(id) = existing {
+            if let Some((id, created_at)) = existing {
                 plans.push(Plan::Dup {
                     to_fpr: item.to_fpr.clone(),
                     to_device_id: item.to_device_id.clone(),
                     id,
+                    created_at,
                 });
                 *accepted_by_recipient.entry(item.to_fpr.as_str()).or_insert(0) += 1;
                 continue;
@@ -1727,12 +1729,13 @@ impl Store {
         let mut results = Vec::with_capacity(plans.len());
         for plan in plans {
             match plan {
-                Plan::Dup { to_fpr, to_device_id, id } => {
+                Plan::Dup { to_fpr, to_device_id, id, created_at } => {
                     results.push(QueueBatchPushed {
                         to_fpr,
                         to_device_id,
                         id,
                         duplicate: true,
+                        created_at,
                     });
                 }
                 Plan::Insert(item) => {
@@ -1759,6 +1762,7 @@ impl Store {
                         to_device_id: item.to_device_id.clone(),
                         id,
                         duplicate: false,
+                        created_at: now,
                     });
                 }
             }
@@ -1803,7 +1807,7 @@ impl Store {
         let mut stmt = self
             .0
             .prepare(
-                "SELECT id, from_fpr, from_device_id, group_id, msg_id, blocks, kind
+                "SELECT id, from_fpr, from_device_id, group_id, msg_id, blocks, kind, created_at
                  FROM queue
                  WHERE to_fpr = ?1 AND to_device_id = ?2 AND expires_at >= ?3 AND id > ?4
                  ORDER BY id ASC
@@ -1820,6 +1824,7 @@ impl Store {
                     r.get::<_, String>(4)?,
                     r.get::<_, String>(5)?,
                     r.get::<_, String>(6)?,
+                    r.get::<_, i64>(7)?,
                 ))
             })
             .map_err(|e| e.to_string())?;

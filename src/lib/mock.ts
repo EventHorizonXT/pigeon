@@ -292,11 +292,15 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
       return delay(
         s.messages
           .filter((m) => (args.contactId == null ? m.contactId == null && m.groupId == null : m.contactId === args.contactId))
-          .map((m) => ({ ...m, channel: m.channel ?? null })) as unknown as T,
+          .map((m) => ({ ...m, channel: m.channel ?? null }))
+          .sort((a, b) => a.createdAt - b.createdAt || a.id - b.id) as unknown as T,
       );
     case "messages_list_by_group":
       return delay(
-        s.messages.filter((m) => m.groupId === args.groupId).map((m) => ({ ...m, channel: m.channel ?? null })) as unknown as T,
+        s.messages
+          .filter((m) => m.groupId === args.groupId)
+          .map((m) => ({ ...m, channel: m.channel ?? null }))
+          .sort((a, b) => a.createdAt - b.createdAt || a.id - b.id) as unknown as T,
       );
     case "message_add":
     case "message_add_if_absent": {

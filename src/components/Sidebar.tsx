@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from "react";
 import { useStore, type View } from "../lib/store";
 import { Avatar, ContextMenu, Icon, PigeonIcon, roomStatusLabel, type ContextMenuItem } from "./common";
 import { shortTime, type RoomEndpoint } from "../lib/types";
+import { latestChronologicalMessage } from "../lib/messageOrdering";
 import { isImageMime, parseAttachmentMessage } from "../lib/fileTransfer";
 import { buildRoomInvite } from "../lib/roomInvite";
 import { copyText } from "../lib/platform";
@@ -116,7 +117,7 @@ export default function Sidebar({
   }
   for (const group of groups) {
     const history = messages[group.id] ?? [];
-    const last = history[history.length - 1];
+    const last = latestChronologicalMessage(history);
     const sender = last?.direction === "out" ? "你" : contacts.find((c) => c.fingerprint === last?.senderFpr)?.name;
     const convKey = `group:${group.id}`;
     conversations.push({
@@ -133,7 +134,7 @@ export default function Sidebar({
   }
   for (const contact of contacts) {
     const history = messages[String(contact.id)] ?? [];
-    const last = history[history.length - 1];
+    const last = latestChronologicalMessage(history);
     const allDmEndpoints = endpointsForContact(contact.id);
     const activeEndpointId = view?.type === "chat" && view.contactId === contact.id ? view.endpointId : undefined;
     const matching = search && !contact.name.toLowerCase().includes(search)

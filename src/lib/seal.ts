@@ -105,14 +105,22 @@ export function sealV2(
   text: string,
   sender: SealSenderIdentity,
   recipients: SealRecipientInput[],
-  opts?: { bundle?: BundleV2; ctx?: SealContext },
+  opts?: { bundle?: BundleV2; ctx?: SealContext; nowMs?: number },
 ): SealV2 {
   if (recipients.length === 0) throw new Error("没有收件人");
   const from = normalizeFpr(sender.fpr);
   const normCtx = normalizeSealCtx(opts?.ctx);
   const cek = randomBytes(32);
   const nonce = randomBytes(24);
-  const ts = Date.now();
+  let ts: number;
+  if (opts?.nowMs !== undefined) {
+    if (typeof opts.nowMs !== "number" || !Number.isSafeInteger(opts.nowMs) || opts.nowMs <= 0) {
+      throw new Error("无效的时间戳参数 nowMs（必须为正安全整数）");
+    }
+    ts = opts.nowMs;
+  } else {
+    ts = Date.now();
+  }
   const inner = canonicalJson({ text, ts });
   const aad = payloadAad(from, normCtx);
   const ct = aeadEncrypt(cek, nonce, new TextEncoder().encode(inner), aad);

@@ -489,6 +489,7 @@ export default function MessageBubble({
   return (
     <article
       className="message"
+      data-msg-id={message.id}
       data-direction={message.direction}
       data-grouped={groupPosition}
       onContextMenu={onContextMenu}

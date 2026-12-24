@@ -273,6 +273,8 @@ pub enum ServerFrame {
         blocks: Vec<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         queue_id: Option<i64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        created_at: Option<i64>,
     },
     SyncMessage {
         from_device_id: String,
@@ -1480,6 +1482,7 @@ pub fn handle_frame(state: &AppState, ctx: &mut ConnCtx, raw: &str, sink: &Sink)
                     msg_id: msg_id.clone(),
                     blocks: blocks.clone(),
                     queue_id: Some(pushed.id),
+                    created_at: (pushed.created_at > 0).then_some(pushed.created_at),
                 };
                 if state.deliver_live_message(&pushed.to_fpr, &pushed.to_device_id, pushed.id, msg) {
                     live_by_recipient.insert(pushed.to_fpr.clone(), true);
@@ -2192,7 +2195,7 @@ fn flush_queue_locked(
         db.queue_peek_after_dev(fpr, device_id, delivery.last_flushed_id, free_slots)
     };
     if let Ok(messages) = peeked {
-        for (queue_id, from, from_device_id, group_id, msg_id, blocks_json, kind) in messages {
+        for (queue_id, from, from_device_id, group_id, msg_id, blocks_json, kind, created_at) in messages {
             if delivery.in_flight.contains(&queue_id) {
                 continue;
             }
@@ -2211,6 +2214,7 @@ fn flush_queue_locked(
                     msg_id,
                     blocks,
                     queue_id: Some(queue_id),
+                    created_at: (created_at > 0).then_some(created_at),
                 }
             };
             match sink.try_send(Outbound::Frame(frame)) {

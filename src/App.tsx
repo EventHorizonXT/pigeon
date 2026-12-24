@@ -1,6 +1,18 @@
-// 根组件：引导页 / 主布局 / 解锁弹窗 / 单栈模态调度 / 全局快捷键 / 未读计数
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+// 根组件：引导页 / 主布局 / 解锁弹窗 / 单栈模态调度 / 全局快捷键 / 未读计数与未读定位锚点
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { StoreProvider, useStore, type View } from "./lib/store";
+import type { Message } from "./lib/types";
+import {
+  computeUnreadForConversation,
+  isMessageAfterWatermark,
+  maxWatermark,
+  mergeBackfilledUnreadWatermark,
+  watermarkForMessages,
+  watermarksEqual,
+  ZERO_READ_WATERMARK,
+  type ReadWatermarkMap,
+  type UnreadAnchor,
+} from "./lib/messageOrdering";
 import Onboarding from "./components/Onboarding";
 import Sidebar from "./components/Sidebar";
 import ChatView from "./components/ChatView";
@@ -17,6 +29,8 @@ import { BackButton, Icon, PigeonIcon, Spinner, Toasts } from "./components/comm
 import type { ParsedRoomInvite } from "./lib/roomInvite";
 import { BACK_PRIORITY, useBackHandler, useBackNavigationBridge } from "./lib/backNavigation";
 
+const OFFLINE_BURST_AGE_MS = 15_000;
+
 function activeConvKey(view: View): string | null {
   if (!view) return null;
   if (view.type === "chat") return `chat:${view.contactId}`;
@@ -29,11 +43,15 @@ function MainArea({
   onAddContact,
   sidebarCollapsed,
   onExpandSidebar,
+  activeUnreadAnchor,
+  onFollowLatestChange,
 }: {
   onJoin: () => void;
   onAddContact: () => void;
   sidebarCollapsed: boolean;
   onExpandSidebar: () => void;
+  activeUnreadAnchor: UnreadAnchor | null;
+  onFollowLatestChange: (following: boolean) => void;
 }) {
   const { view, contacts, groups, roomEndpoints } = useStore();
   // 仅保存在解锁期间的组件内存中。发送完成时只清空原会话中未被继续编辑的内容。
@@ -61,6 +79,7 @@ function MainArea({
     const contact = contacts.find((c) => c.id === view.contactId);
     if (contact) {
       const key = `c:${contact.id}:${contact.createdAt}`;
+      const convKey = `chat:${contact.id}`;
       return (
         <ChatView
           key={key}
@@ -68,6 +87,8 @@ function MainArea({
           preferredEndpointId={view.endpointId}
           sidebarCollapsed={sidebarCollapsed}
           onExpandSidebar={onExpandSidebar}
+          unreadAnchor={activeUnreadAnchor?.convKey === convKey ? activeUnreadAnchor : null}
+          onFollowLatestChange={onFollowLatestChange}
           {...draftFor(key)}
         />
       );
@@ -77,12 +98,15 @@ function MainArea({
     const group = groups.find((g) => g.id === view.groupId);
     if (group) {
       const key = `g:${group.id}:${group.createdAt}`;
+      const convKey = `group:${group.id}`;
       return (
         <ChatView
           key={key}
           group={group}
           sidebarCollapsed={sidebarCollapsed}
           onExpandSidebar={onExpandSidebar}
+          unreadAnchor={activeUnreadAnchor?.convKey === convKey ? activeUnreadAnchor : null}
+          onFollowLatestChange={onFollowLatestChange}
           {...draftFor(key)}
         />
       );
@@ -123,21 +147,37 @@ function MainArea({
 
 type Panel = "add" | "create" | "server" | { join: Partial<ParsedRoomInvite> } | null;
 
-function AppInner() {
+export function AppInner() {
+  const store = useStore();
   const {
     ready, initState, initError, retryInit, pendingWipeUnbound, dismissStalePendingWipe,
     hasIdentity, unlocked, view, setView, toast, lock,
     contacts, groups, roomEndpoints, messages,
-  } = useStore();
+  } = store;
+  const hasStoreWatermarks =
+    typeof store.markConversationRead === "function" && store.readWatermarks !== undefined;
+  const storeReadWatermarks = store.readWatermarks;
+  const storeReadWatermarksReady = store.readWatermarksReady ?? true;
+  const storeMarkConversationRead = store.markConversationRead;
+  const storeRecordBackfilledUnread = store.recordBackfilledUnread;
+  const storeIsHistorySyncedMessageId = store.isHistorySyncedMessageId;
+
   const [panel, setPanel] = useState<Panel>(null);
   // 单栈 Sheet：在新建房间/添加联系人内打开私人中继时，挂起原 Sheet（不叠加两个打开的 <dialog>）并保留原草稿
   const [serverSubOpen, setServerSubOpen] = useState(false);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const searchInputRef = useRef<HTMLInputElement>(null);
 
-  // 内存态未读计数（仅追踪解锁后各会话已读到的入站消息数；锁屏立即清零）
-  const [seenInbound, setSeenInbound] = useState<Record<string, number>>({});
+  // 未读已读水位（真实环境由 Store 加密持久化；无 Store 持久化字段的模拟单测自动降级至组件内存水位）
+  const [fallbackWatermarks, setFallbackWatermarks] = useState<ReadWatermarkMap>({});
+  const effectiveWatermarks = hasStoreWatermarks ? storeReadWatermarks : fallbackWatermarks;
+  const watermarksReady = hasStoreWatermarks ? storeReadWatermarksReady : true;
+  const [activeUnreadAnchor, setActiveUnreadAnchor] = useState<UnreadAnchor | null>(null);
+  const [isActiveChatFollowingLatest, setIsActiveChatFollowingLatest] = useState(true);
   const initializedUnreadRef = useRef(false);
+  const prevActiveKeyRef = useRef<string | null>(null);
+  const prevMsgIdsByConvRef = useRef<Map<string, Set<number>>>(new Map());
+  const activeVisitUnreadIdsRef = useRef<Set<number>>(new Set());
 
   const close = () => {
     setServerSubOpen(false);
@@ -166,13 +206,18 @@ function AppInner() {
     priority: BACK_PRIORITY.VIEW,
   });
 
-  // P1-02: 锁定或身份清空时立即清除包含邀请链接/口令的弹窗面板状态、设置页记忆与内存态未读计数
+  // P1-02: 锁定或身份清空时立即清除包含邀请链接/口令的弹窗面板状态、设置页记忆与内存态未读锚点
   useEffect(() => {
     if (!unlocked || !hasIdentity) {
       setPanel(null);
       setServerSubOpen(false);
-      setSeenInbound({});
+      setFallbackWatermarks({});
+      setActiveUnreadAnchor(null);
+      setIsActiveChatFollowingLatest(true);
       initializedUnreadRef.current = false;
+      prevActiveKeyRef.current = null;
+      prevMsgIdsByConvRef.current.clear();
+      activeVisitUnreadIdsRef.current.clear();
       try {
         sessionStorage.removeItem("pigeon.settings.lastTab");
       } catch {
@@ -181,52 +226,225 @@ function AppInner() {
     }
   }, [unlocked, hasIdentity]);
 
-  // 计算每个会话当前的入站消息数量
-  const inboundTotals = useMemo(() => {
-    const map: Record<string, number> = {};
+  // 按 convKey 汇总所有活跃会话的消息列表
+  const convMessagesMap = useMemo(() => {
+    const map: Record<string, Message[]> = {};
     if (!unlocked) return map;
     for (const c of contacts) {
-      const list = messages[String(c.id)] ?? [];
-      map[`chat:${c.id}`] = list.reduce((n, m) => n + (m.direction === "in" ? 1 : 0), 0);
+      map[`chat:${c.id}`] = messages[String(c.id)] ?? [];
     }
     for (const g of groups) {
-      const list = messages[g.id] ?? [];
-      map[`group:${g.id}`] = list.reduce((n, m) => n + (m.direction === "in" ? 1 : 0), 0);
+      map[`group:${g.id}`] = messages[g.id] ?? [];
     }
     return map;
   }, [unlocked, contacts, groups, messages]);
 
-  // 首次解锁加载完毕时，将既有历史消息记为已读基准，随后新到达的入站消息计入未读
-  useEffect(() => {
-    if (!unlocked || !ready) return;
+  const markRead = useCallback(
+    (convKey: string, explicitList?: Message[]) => {
+      const list = explicitList ?? convMessagesMap[convKey] ?? [];
+      const wm = watermarkForMessages(list);
+      if (hasStoreWatermarks && storeMarkConversationRead) {
+        storeMarkConversationRead(convKey, wm);
+      } else {
+        setFallbackWatermarks((prev) => {
+          const next = maxWatermark(prev[convKey], wm);
+          if (watermarksEqual(prev[convKey], next)) return prev;
+          return { ...prev, [convKey]: next };
+        });
+      }
+    },
+    [convMessagesMap, hasStoreWatermarks, storeMarkConversationRead],
+  );
+
+  const recordBackfilled = useCallback(
+    (convKey: string, msgIds: number[]) => {
+      if (msgIds.length === 0) return;
+      if (hasStoreWatermarks && storeRecordBackfilledUnread) {
+        storeRecordBackfilledUnread(convKey, msgIds);
+      } else {
+        setFallbackWatermarks((prev) => {
+          const next = mergeBackfilledUnreadWatermark(prev[convKey], msgIds);
+          if (watermarksEqual(prev[convKey], next)) return prev;
+          return { ...prev, [convKey]: next };
+        });
+      }
+    },
+    [hasStoreWatermarks, storeRecordBackfilledUnread],
+  );
+
+  // 同步追踪会话切换、进会话未读定位快照、已打开会话的离线突发消息以及非当前会话的回填未读
+  useLayoutEffect(() => {
+    if (!unlocked || !ready || !watermarksReady) return;
+
+    const curKey = activeConvKey(view);
+
+    // 1. 首次解锁/就绪初始化基线快照
     if (!initializedUnreadRef.current) {
       initializedUnreadRef.current = true;
-      setSeenInbound(inboundTotals);
+      prevActiveKeyRef.current = curKey;
+      const initialIds = new Map<string, Set<number>>();
+      for (const [k, list] of Object.entries(convMessagesMap)) {
+        initialIds.set(k, new Set(list.map((m) => m.id)));
+      }
+      prevMsgIdsByConvRef.current = initialIds;
+
+      if (!hasStoreWatermarks) {
+        const initWm: ReadWatermarkMap = {};
+        for (const [k, list] of Object.entries(convMessagesMap)) {
+          initWm[k] = watermarkForMessages(list);
+        }
+        setFallbackWatermarks(initWm);
+        return;
+      }
+
+      if (curKey && convMessagesMap[curKey]) {
+        const curList = convMessagesMap[curKey];
+        const info = computeUnreadForConversation(curList, effectiveWatermarks[curKey]);
+        if (info.unreadCount > 0 && info.firstUnreadMsgId !== null) {
+          activeVisitUnreadIdsRef.current = new Set(info.unreadIds);
+          setActiveUnreadAnchor({
+            convKey: curKey,
+            firstUnreadMsgId: info.firstUnreadMsgId,
+            unreadCount: info.unreadCount,
+          });
+        } else {
+          activeVisitUnreadIdsRef.current.clear();
+          setActiveUnreadAnchor(null);
+        }
+        markRead(curKey, curList);
+      }
       return;
     }
-    const curKey = activeConvKey(view);
-    if (curKey && inboundTotals[curKey] !== undefined) {
-      setSeenInbound((prev) => (prev[curKey] === inboundTotals[curKey] ? prev : { ...prev, [curKey]: inboundTotals[curKey] }));
-    }
-  }, [unlocked, ready, view, inboundTotals]);
 
-  const markRead = useCallback((convKey: string) => {
-    setSeenInbound((prev) => ({ ...prev, [convKey]: inboundTotals[convKey] ?? 0 }));
-  }, [inboundTotals]);
+    // 2. 对比各会话新增入站消息（排除多端历史同步导入的旧消息，防止误亮未读或弹出未读分隔条）
+    const newlyAddedInboundByConv = new Map<string, Message[]>();
+    const nextIdsMap = new Map<string, Set<number>>();
+    for (const [k, list] of Object.entries(convMessagesMap)) {
+      const prevIds = prevMsgIdsByConvRef.current.get(k);
+      const nextIds = new Set<number>();
+      const addedIn: Message[] = [];
+      for (const m of list) {
+        nextIds.add(m.id);
+        if (
+          m.direction === "in" &&
+          (!prevIds || !prevIds.has(m.id)) &&
+          !storeIsHistorySyncedMessageId?.(m.id)
+        ) {
+          addedIn.push(m);
+        }
+      }
+      nextIdsMap.set(k, nextIds);
+      if (addedIn.length > 0) {
+        newlyAddedInboundByConv.set(k, addedIn);
+      }
+    }
+    prevMsgIdsByConvRef.current = nextIdsMap;
+
+    const switchedConv = curKey !== prevActiveKeyRef.current;
+    prevActiveKeyRef.current = curKey;
+
+    // 3. 切入新会话：先捕获未读定位快照，再将侧栏水位标为已读
+    if (switchedConv) {
+      setIsActiveChatFollowingLatest(true);
+      if (!curKey || !convMessagesMap[curKey]) {
+        activeVisitUnreadIdsRef.current.clear();
+        setActiveUnreadAnchor(null);
+      } else {
+        const curList = convMessagesMap[curKey];
+        const wm = effectiveWatermarks[curKey] ?? ZERO_READ_WATERMARK;
+        const extraSet = new Set<number>();
+        for (const m of newlyAddedInboundByConv.get(curKey) ?? []) {
+          if (!isMessageAfterWatermark(m, wm)) extraSet.add(m.id);
+        }
+        const info = computeUnreadForConversation(curList, wm, extraSet);
+        if (info.unreadCount > 0 && info.firstUnreadMsgId !== null) {
+          activeVisitUnreadIdsRef.current = new Set(info.unreadIds);
+          setActiveUnreadAnchor({
+            convKey: curKey,
+            firstUnreadMsgId: info.firstUnreadMsgId,
+            unreadCount: info.unreadCount,
+          });
+        } else {
+          activeVisitUnreadIdsRef.current.clear();
+          setActiveUnreadAnchor(null);
+        }
+        markRead(curKey, curList);
+      }
+    } else if (curKey && convMessagesMap[curKey]) {
+      // 4. 留在当前会话期间收到离线队列突发消息（createdAt 距今 > 15s）：建立/扩展未读锚点，不静默吞掉
+      const curList = convMessagesMap[curKey];
+      const addedInCur = newlyAddedInboundByConv.get(curKey) ?? [];
+      if (addedInCur.length > 0) {
+        const now = Date.now();
+        const queuedBurst = addedInCur.filter((m) => now - m.createdAt > OFFLINE_BURST_AGE_MS);
+        if (queuedBurst.length > 0) {
+          for (const m of queuedBurst) {
+            activeVisitUnreadIdsRef.current.add(m.id);
+          }
+          const presentIds = new Set<number>();
+          let firstUnreadMsgId: number | null = null;
+          for (const m of curList) {
+            if (activeVisitUnreadIdsRef.current.has(m.id)) {
+              presentIds.add(m.id);
+              if (firstUnreadMsgId === null) firstUnreadMsgId = m.id;
+            }
+          }
+          activeVisitUnreadIdsRef.current = presentIds;
+          if (firstUnreadMsgId !== null && presentIds.size > 0) {
+            setActiveUnreadAnchor({
+              convKey: curKey,
+              firstUnreadMsgId,
+              unreadCount: presentIds.size,
+            });
+          }
+        }
+      }
+      // 仅当用户贴底跟看最新消息时推进当前会话的已读水位；向上翻阅历史期间暂缓推进，以便锁屏重开保留底部未看新消息
+      if (isActiveChatFollowingLatest) {
+        const latestWm = watermarkForMessages(curList);
+        const existingWm = effectiveWatermarks[curKey];
+        if (!watermarksEqual(existingWm, maxWatermark(existingWm, latestWm))) {
+          markRead(curKey, curList);
+        }
+      }
+    }
+
+    // 5. 非当前会话收到早于既有水位的离线回填入站消息时，加密持久化至已读水位回填集合
+    for (const [k, addedIn] of newlyAddedInboundByConv.entries()) {
+      if (k === curKey) continue;
+      const wm = effectiveWatermarks[k] ?? ZERO_READ_WATERMARK;
+      const olderIds = addedIn.filter((m) => !isMessageAfterWatermark(m, wm)).map((m) => m.id);
+      if (olderIds.length > 0) {
+        recordBackfilled(k, olderIds);
+      }
+    }
+  }, [
+    unlocked,
+    ready,
+    watermarksReady,
+    view,
+    convMessagesMap,
+    effectiveWatermarks,
+    hasStoreWatermarks,
+    isActiveChatFollowingLatest,
+    markRead,
+    recordBackfilled,
+    storeIsHistorySyncedMessageId,
+  ]);
 
   const unreadCounts = useMemo(() => {
     const curKey = activeConvKey(view);
     const out: Record<string, number> = {};
-    for (const [k, total] of Object.entries(inboundTotals)) {
+    if (!unlocked || !watermarksReady) return out;
+    for (const [k, list] of Object.entries(convMessagesMap)) {
       if (k === curKey) {
         out[k] = 0;
       } else {
-        const seen = seenInbound[k] ?? total;
-        out[k] = Math.max(0, total - seen);
+        out[k] = computeUnreadForConversation(list, effectiveWatermarks[k]).unreadCount;
       }
     }
     return out;
-  }, [inboundTotals, seenInbound, view]);
+  }, [unlocked, watermarksReady, convMessagesMap, effectiveWatermarks, view]);
 
   // 动态窗口标题（HIG 工具栏规范：反映当前视图，锁屏态不泄露任何会话名）
   useEffect(() => {
@@ -370,6 +588,8 @@ function AppInner() {
             onAddContact={add}
             sidebarCollapsed={sidebarCollapsed}
             onExpandSidebar={() => setSidebarCollapsed(false)}
+            activeUnreadAnchor={activeUnreadAnchor}
+            onFollowLatestChange={setIsActiveChatFollowingLatest}
           />
         </main>
         {panel === "add" && (

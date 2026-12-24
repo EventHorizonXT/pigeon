@@ -49,6 +49,7 @@ export interface QueuedRelayRow {
   msgId: string;
   blocks: string[];
   kind: "msg" | "sync";
+  createdAt: number;
 }
 
 export interface QueuePushItem {
@@ -79,7 +80,7 @@ export type QueuePushResult =
   | { ok: false; reason: "queue_full" };
 
 export type QueueBatchPushResult =
-  | { ok: true; results: Array<{ toFpr: string; toDeviceId: string; id: number; duplicate: boolean }> }
+  | { ok: true; results: Array<{ toFpr: string; toDeviceId: string; id: number; duplicate: boolean; createdAt: number }> }
   | { ok: false; reason: "queue_full"; fullRecipient: string; fullDeviceId: string };
 
 export type AuthCommitOutcome = {
@@ -1062,7 +1063,7 @@ export class RelaySqliteStore {
 
     return this.runTransactionSync(() => {
       const plans: Array<
-        | { kind: "duplicate"; toFpr: string; toDeviceId: string; id: number }
+        | { kind: "duplicate"; toFpr: string; toDeviceId: string; id: number; createdAt: number }
         | { kind: "insert"; item: (typeof dedupedItems)[number]; blocksJson: string; byteSize: number }
       > = [];
       const acceptedByRecipient = new Map<string, number>();
@@ -1082,8 +1083,8 @@ export class RelaySqliteStore {
           now,
         );
         const existing = this.sql
-          .exec<{ id: number }>(
-            "SELECT id FROM queue WHERE to_fpr = ? AND to_device_id = ? AND from_fpr = ? AND kind = ? AND msg_id = ?",
+          .exec<{ id: number; created_at: number }>(
+            "SELECT id, created_at FROM queue WHERE to_fpr = ? AND to_device_id = ? AND from_fpr = ? AND kind = ? AND msg_id = ?",
             item.toFpr,
             item.toDeviceId,
             item.fromFpr,
@@ -1092,7 +1093,13 @@ export class RelaySqliteStore {
           )
           .toArray();
         if (existing.length > 0) {
-          plans.push({ kind: "duplicate", toFpr: item.toFpr, toDeviceId: item.toDeviceId, id: Number(existing[0].id) });
+          plans.push({
+            kind: "duplicate",
+            toFpr: item.toFpr,
+            toDeviceId: item.toDeviceId,
+            id: Number(existing[0].id),
+            createdAt: Number(existing[0].created_at ?? now),
+          });
           acceptedByRecipient.set(item.toFpr, (acceptedByRecipient.get(item.toFpr) ?? 0) + 1);
           continue;
         }
@@ -1135,10 +1142,16 @@ export class RelaySqliteStore {
       }
 
       // 阶段 2：校验通过后在同一事务内一次性插入全部可接收槽位
-      const results: Array<{ toFpr: string; toDeviceId: string; id: number; duplicate: boolean }> = [];
+      const results: Array<{ toFpr: string; toDeviceId: string; id: number; duplicate: boolean; createdAt: number }> = [];
       for (const plan of plans) {
         if (plan.kind === "duplicate") {
-          results.push({ toFpr: plan.toFpr, toDeviceId: plan.toDeviceId, id: plan.id, duplicate: true });
+          results.push({
+            toFpr: plan.toFpr,
+            toDeviceId: plan.toDeviceId,
+            id: plan.id,
+            duplicate: true,
+            createdAt: plan.createdAt,
+          });
           continue;
         }
         this.sql.exec(
@@ -1171,6 +1184,7 @@ export class RelaySqliteStore {
           toDeviceId: plan.item.toDeviceId,
           id: Number(inserted.id),
           duplicate: false,
+          createdAt: plan.item.createdAt,
         });
       }
       return { ok: true, results };
@@ -1212,8 +1226,9 @@ export class RelaySqliteStore {
         msg_id: string;
         blocks: string;
         kind: string;
+        created_at: number;
       }>(
-        `SELECT id, to_device_id, from_fpr, from_device_id, group_id, msg_id, blocks, kind
+        `SELECT id, to_device_id, from_fpr, from_device_id, group_id, msg_id, blocks, kind, created_at
          FROM queue
          WHERE to_fpr = ? AND to_device_id = ? AND expires_at >= ? AND id > ?
          ORDER BY id ASC
@@ -1243,6 +1258,7 @@ export class RelaySqliteStore {
         msgId: r.msg_id,
         blocks,
         kind: r.kind === "sync" ? "sync" : "msg",
+        createdAt: Number(r.created_at ?? 0),
       };
     });
   }

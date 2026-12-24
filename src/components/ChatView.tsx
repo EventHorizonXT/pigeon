@@ -1,8 +1,9 @@
 // 聊天视图：私聊（联系人）与群聊统一组件
 // 头部、消息分组流、写信栏（按在线/离线语境自适应）、宽屏非模态检查器、移动端边缘右滑返回
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useStore, type ReceiveReport } from "../lib/store";
 import { formatDate, type Contact, type Group, type Message } from "../lib/types";
+import { compareMessagesChronologically, type UnreadAnchor } from "../lib/messageOrdering";
 import { Avatar, BackButton, Icon, PigeonIcon, Spinner, roomStatusLabel, transportLabel } from "./common";
 import { InviteButton } from "./RoomWaitingView";
 import { parseContactBundle } from "../lib/km";
@@ -14,8 +15,9 @@ import GroupDetail from "./GroupDetail";
 
 const GROUP_WINDOW_MS = 3 * 60 * 1000;
 
-function computeGroupPositions(items: Message[]): MessageGroupPosition[] {
+function computeGroupPositions(items: Message[], firstUnreadMsgId?: number | null): MessageGroupPosition[] {
   const canCluster = (a: Message, b: Message) => {
+    if (firstUnreadMsgId != null && b.id === firstUnreadMsgId) return false;
     if (a.direction !== b.direction) return false;
     if ((a.senderFpr ?? "") !== (b.senderFpr ?? "")) return false;
     if (Math.abs(b.createdAt - a.createdAt) > GROUP_WINDOW_MS) return false;
@@ -31,6 +33,49 @@ function computeGroupPositions(items: Message[]): MessageGroupPosition[] {
     if (prevSame && nextSame) return "middle";
     return "last";
   });
+}
+
+function getElementTopInScrollContainer(scrollEl: HTMLElement, targetEl: HTMLElement): number | null {
+  const scrollRect = scrollEl.getBoundingClientRect();
+  const targetRect = targetEl.getBoundingClientRect();
+  if (scrollRect.height > 0 || targetRect.height > 0 || targetRect.top !== 0 || scrollRect.top !== 0) {
+    return targetRect.top - scrollRect.top + scrollEl.scrollTop;
+  }
+  if (scrollEl.scrollHeight <= scrollEl.clientHeight + 2 && scrollEl.scrollTop <= 0) {
+    return null;
+  }
+  let top = 0;
+  let node: HTMLElement | null = targetEl;
+  while (node && node !== scrollEl) {
+    top += node.offsetTop;
+    node = node.offsetParent as HTMLElement | null;
+  }
+  if (node === scrollEl || targetEl.offsetTop > 0) {
+    return top;
+  }
+  return null;
+}
+
+function isElementAboveScrollViewport(scrollEl: HTMLElement, targetEl: HTMLElement): boolean {
+  const elTop = getElementTopInScrollContainer(scrollEl, targetEl);
+  if (elTop === null) return false;
+  return elTop < scrollEl.scrollTop;
+}
+
+function captureFirstVisibleMessageAnchor(scrollEl: HTMLElement): { msgId: number; top: number } | null {
+  const nodes = scrollEl.querySelectorAll<HTMLElement>("[data-msg-id]");
+  let fallback: { msgId: number; top: number } | null = null;
+  for (const node of nodes) {
+    const rawId = Number(node.dataset.msgId);
+    if (!Number.isSafeInteger(rawId)) continue;
+    const top = getElementTopInScrollContainer(scrollEl, node);
+    if (top === null) continue;
+    if (top >= scrollEl.scrollTop - 4) {
+      return { msgId: rawId, top };
+    }
+    fallback = { msgId: rawId, top };
+  }
+  return fallback;
 }
 
 function PartialBanner({ contactId, groupId }: { contactId: number | null; groupId: string | null }) {
@@ -70,6 +115,8 @@ interface ChatViewProps {
   setInput: React.Dispatch<React.SetStateAction<string>>;
   sidebarCollapsed?: boolean;
   onExpandSidebar?: () => void;
+  unreadAnchor?: UnreadAnchor | null;
+  onFollowLatestChange?: (following: boolean) => void;
 }
 
 export default function ChatView({
@@ -80,6 +127,8 @@ export default function ChatView({
   setInput,
   sidebarCollapsed = false,
   onExpandSidebar,
+  unreadAnchor = null,
+  onFollowLatestChange,
 }: ChatViewProps) {
   const {
     messages,
@@ -106,6 +155,9 @@ export default function ChatView({
   } = useStore();
 
   const list = contact ? messages[String(contact.id)] ?? [] : group ? messages[group.id] ?? [] : [];
+  const listRef = useRef(list);
+  listRef.current = list;
+  const convKey = contact ? `chat:${contact.id}` : group ? `group:${group.id}` : null;
   const title = contact ? contact.name : group?.name ?? "";
   const [sending, setSending] = useState(false);
   const [pasting, setPasting] = useState(false);
@@ -114,13 +166,56 @@ export default function ChatView({
   const [showDetail, setShowDetail] = useState(false);
   const [cipherMenuOpen, setCipherMenuOpen] = useState(false);
   const scrollRef = useRef<HTMLDivElement>(null);
+  const firstUnreadElRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const offlineInputRef = useRef<HTMLInputElement>(null);
   const cipherMenuRef = useRef<HTMLDivElement>(null);
   const dragDepthRef = useRef(0);
   const swipeStartRef = useRef<{ x: number; y: number } | null>(null);
   const followLatest = useRef(true);
-  const [hasNewMessages, setHasNewMessages] = useState(false);
+  const lastReportedFollowRef = useRef(true);
+  const [belowViewportNewCount, setBelowViewportNewCount] = useState(0);
+  const [unreadJumpDismissed, setUnreadJumpDismissed] = useState(false);
+  const [isFirstUnreadAboveViewport, setIsFirstUnreadAboveViewport] = useState(false);
+  const hasEvaluatedAboveViewportRef = useRef(false);
+  const prevAnchorFirstIdRef = useRef<number | null>(null);
+  const prevScrollStateRef = useRef<{
+    ids: Set<number>;
+    lastId: number | null;
+    lastCreatedAt: number;
+    bottomBaseline: { createdAt: number; id: number } | null;
+    scrollHeight: number;
+    scrollTop: number;
+    anchor: { msgId: number; top: number } | null;
+    initialized: boolean;
+  }>({
+    ids: new Set(),
+    lastId: null,
+    lastCreatedAt: 0,
+    bottomBaseline: null,
+    scrollHeight: 0,
+    scrollTop: 0,
+    anchor: null,
+    initialized: false,
+  });
+
+  const reportFollowLatest = useCallback(
+    (following: boolean) => {
+      followLatest.current = following;
+      if (lastReportedFollowRef.current !== following) {
+        lastReportedFollowRef.current = following;
+        onFollowLatestChange?.(following);
+      }
+    },
+    [onFollowLatestChange],
+  );
+
+  const activeUnreadAnchor = useMemo(() => {
+    if (!unreadAnchor || unreadAnchor.unreadCount <= 0) return null;
+    if (convKey && unreadAnchor.convKey !== convKey) return null;
+    if (!list.some((m) => m.id === unreadAnchor.firstUnreadMsgId)) return null;
+    return unreadAnchor;
+  }, [unreadAnchor, convKey, list]);
 
   // ⌘I 切换详情检查器
   useEffect(() => {
@@ -180,19 +275,170 @@ export default function ChatView({
   const sendAction = onNetwork || group ? "发送" : "生成密文";
   const visiblePartials = partials.filter((p) => p.contextContactId === (contact?.id ?? null));
 
-  function scrollToLatest() {
+  const scrollToLatest = useCallback(() => {
     const scroll = scrollRef.current;
-    if (scroll) scroll.scrollTop = scroll.scrollHeight;
-    followLatest.current = true;
-    setHasNewMessages(false);
-  }
+    if (scroll) {
+      scroll.scrollTop = Math.max(0, scroll.scrollHeight - scroll.clientHeight);
+      prevScrollStateRef.current.scrollHeight = scroll.scrollHeight;
+      prevScrollStateRef.current.scrollTop = scroll.scrollTop;
+      prevScrollStateRef.current.anchor = captureFirstVisibleMessageAnchor(scroll);
+    }
+    const curLast = listRef.current[listRef.current.length - 1] ?? null;
+    prevScrollStateRef.current.bottomBaseline = curLast ? { createdAt: curLast.createdAt, id: curLast.id } : null;
+    reportFollowLatest(true);
+    setBelowViewportNewCount(0);
+  }, [reportFollowLatest]);
 
-  const last = list[list.length - 1];
-  useEffect(() => {
-    if (!last) return;
-    if (followLatest.current || last.direction === "out") scrollToLatest();
-    else setHasNewMessages(true);
-  }, [last?.id, last?.direction]);
+  const evaluateFirstUnreadVisibility = useCallback(() => {
+    const scrollEl = scrollRef.current;
+    const targetEl = firstUnreadElRef.current;
+    if (!scrollEl || !targetEl || !activeUnreadAnchor) {
+      setIsFirstUnreadAboveViewport(false);
+      return;
+    }
+    const above = isElementAboveScrollViewport(scrollEl, targetEl);
+    setIsFirstUnreadAboveViewport(above);
+    if (above) {
+      hasEvaluatedAboveViewportRef.current = true;
+    }
+  }, [activeUnreadAnchor]);
+
+  const jumpToFirstUnread = useCallback(() => {
+    const scrollEl = scrollRef.current;
+    const targetEl = firstUnreadElRef.current;
+    reportFollowLatest(false);
+    setUnreadJumpDismissed(true);
+    setIsFirstUnreadAboveViewport(false);
+    if (!scrollEl || !targetEl) return;
+    const elTop = getElementTopInScrollContainer(scrollEl, targetEl);
+    if (elTop !== null) {
+      const targetScrollTop = Math.max(0, elTop - 12);
+      if (typeof scrollEl.scrollTo === "function") {
+        try {
+          scrollEl.scrollTo({ top: targetScrollTop, behavior: "smooth" });
+        } catch {
+          scrollEl.scrollTop = targetScrollTop;
+        }
+      } else {
+        scrollEl.scrollTop = targetScrollTop;
+      }
+      prevScrollStateRef.current.scrollTop = targetScrollTop;
+      prevScrollStateRef.current.anchor = captureFirstVisibleMessageAnchor(scrollEl);
+    } else if (typeof targetEl.scrollIntoView === "function") {
+      targetEl.scrollIntoView({ behavior: "smooth", block: "start" });
+    }
+  }, [reportFollowLatest]);
+
+  // 当未读定位锚点首次出现或最早未读消息变更为更早消息时重置顶部跳转胶囊状态
+  useLayoutEffect(() => {
+    const nextFirstId = activeUnreadAnchor?.firstUnreadMsgId ?? null;
+    if (nextFirstId !== prevAnchorFirstIdRef.current) {
+      prevAnchorFirstIdRef.current = nextFirstId;
+      setUnreadJumpDismissed(false);
+      hasEvaluatedAboveViewportRef.current = false;
+    }
+    evaluateFirstUnreadVisibility();
+    const raf = typeof requestAnimationFrame === "function" ? requestAnimationFrame(evaluateFirstUnreadVisibility) : 0;
+    return () => {
+      if (raf && typeof cancelAnimationFrame === "function") cancelAnimationFrame(raf);
+    };
+  }, [activeUnreadAnchor?.firstUnreadMsgId, activeUnreadAnchor?.unreadCount, list.length, evaluateFirstUnreadVisibility]);
+
+  // 智能滚动管理：首次进入滚动到底部；回填旧队列消息插入视口上方时保持阅读位置不跳动；底部新消息按跟底状态决定自动滚动或显示底部胶囊
+  useLayoutEffect(() => {
+    const scrollEl = scrollRef.current;
+    const prev = prevScrollStateRef.current;
+    const last = list[list.length - 1] ?? null;
+
+    if (!prev.initialized) {
+      if (list.length > 0) {
+        scrollToLatest();
+        prev.ids = new Set(list.map((m) => m.id));
+        prev.lastId = last?.id ?? null;
+        prev.lastCreatedAt = last?.createdAt ?? 0;
+        prev.bottomBaseline = last ? { createdAt: last.createdAt, id: last.id } : null;
+        prev.scrollHeight = scrollEl?.scrollHeight ?? 0;
+        prev.scrollTop = scrollEl?.scrollTop ?? 0;
+        prev.initialized = true;
+        evaluateFirstUnreadVisibility();
+      }
+      return;
+    }
+
+    const added: Message[] = [];
+    for (const m of list) {
+      if (!prev.ids.has(m.id)) added.push(m);
+    }
+
+    if (added.length > 0) {
+      const appendedAtBottom: Message[] = [];
+      const backfilledAbove: Message[] = [];
+      // 向上翻阅时以离底瞬间的基线 frontier 区分「底部并发新消息」与「上方历史回填」，避免后解码的较早实时新消息被误判为上方回填
+      const frontier = followLatest.current
+        ? prev.lastId !== null
+          ? { createdAt: prev.lastCreatedAt, id: prev.lastId }
+          : null
+        : prev.bottomBaseline;
+      for (const m of added) {
+        if (frontier === null || compareMessagesChronologically(m, frontier) > 0) {
+          appendedAtBottom.push(m);
+        } else {
+          backfilledAbove.push(m);
+        }
+      }
+
+      if (backfilledAbove.length > 0 && !followLatest.current && scrollEl) {
+        // 优先使用锚点消息偏移差补偿，防止同时插入上方回填与底部新消息时把底部高度错误累加进 scrollTop
+        let adjustedByAnchor = false;
+        const prevAnchor = prev.anchor;
+        if (prevAnchor !== null) {
+          const anchorEl = scrollEl.querySelector<HTMLElement>(`[data-msg-id="${prevAnchor.msgId}"]`);
+          if (anchorEl) {
+            const nextTop = getElementTopInScrollContainer(scrollEl, anchorEl);
+            if (nextTop !== null) {
+              const anchorDelta = nextTop - prevAnchor.top;
+              if (anchorDelta !== 0) {
+                scrollEl.scrollTop = Math.max(0, scrollEl.scrollTop + anchorDelta);
+              }
+              adjustedByAnchor = true;
+            }
+          }
+        }
+        if (!adjustedByAnchor && appendedAtBottom.length === 0) {
+          const delta = scrollEl.scrollHeight - prev.scrollHeight;
+          if (delta > 0) {
+            scrollEl.scrollTop += delta;
+          }
+        }
+      }
+
+      if (appendedAtBottom.length > 0) {
+        if (followLatest.current || appendedAtBottom.some((m) => m.direction === "out")) {
+          scrollToLatest();
+        } else {
+          const newInCount = appendedAtBottom.filter((m) => m.direction === "in").length;
+          if (newInCount > 0) {
+            setBelowViewportNewCount((c) => c + newInCount);
+          }
+        }
+      } else if (backfilledAbove.length > 0 && followLatest.current) {
+        scrollToLatest();
+      }
+    }
+
+    prev.ids = new Set(list.map((m) => m.id));
+    prev.lastId = last?.id ?? null;
+    prev.lastCreatedAt = last?.createdAt ?? 0;
+    if (followLatest.current) {
+      prev.bottomBaseline = last ? { createdAt: last.createdAt, id: last.id } : null;
+    }
+    if (scrollEl) {
+      prev.scrollHeight = scrollEl.scrollHeight;
+      prev.scrollTop = scrollEl.scrollTop;
+      prev.anchor = captureFirstVisibleMessageAnchor(scrollEl);
+    }
+    evaluateFirstUnreadVisibility();
+  }, [list, scrollToLatest, evaluateFirstUnreadVisibility]);
 
   const dateGroups = useMemo(() => {
     const groups: { day: string; items: Message[]; positions: MessageGroupPosition[] }[] = [];
@@ -203,10 +449,39 @@ export default function ChatView({
       else groups.push({ day, items: [m], positions: [] });
     }
     for (const g of groups) {
-      g.positions = computeGroupPositions(g.items);
+      g.positions = computeGroupPositions(g.items, activeUnreadAnchor?.firstUnreadMsgId ?? null);
     }
     return groups;
-  }, [list]);
+  }, [list, activeUnreadAnchor?.firstUnreadMsgId]);
+
+  const showUnreadJumpPill =
+    Boolean(activeUnreadAnchor && activeUnreadAnchor.unreadCount > 0) &&
+    !unreadJumpDismissed &&
+    isFirstUnreadAboveViewport;
+
+  function handleMessageScroll(e: React.UIEvent<HTMLDivElement>) {
+    const el = e.currentTarget;
+    const atBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 48;
+    reportFollowLatest(atBottom);
+    if (atBottom) {
+      const curLast = listRef.current[listRef.current.length - 1] ?? null;
+      prevScrollStateRef.current.bottomBaseline = curLast ? { createdAt: curLast.createdAt, id: curLast.id } : null;
+      setBelowViewportNewCount(0);
+    }
+    prevScrollStateRef.current.scrollHeight = el.scrollHeight;
+    prevScrollStateRef.current.scrollTop = el.scrollTop;
+    prevScrollStateRef.current.anchor = captureFirstVisibleMessageAnchor(el);
+
+    if (activeUnreadAnchor && !unreadJumpDismissed && firstUnreadElRef.current) {
+      const above = isElementAboveScrollViewport(el, firstUnreadElRef.current);
+      setIsFirstUnreadAboveViewport(above);
+      if (above) {
+        hasEvaluatedAboveViewportRef.current = true;
+      } else if (hasEvaluatedAboveViewportRef.current) {
+        setUnreadJumpDismissed(true);
+      }
+    }
+  }
 
   function senderName(m: Message): string {
     if (m.direction === "out") return identity?.name?.trim() || "我";
@@ -506,52 +781,87 @@ export default function ChatView({
           )}
         </div>
 
-        <div
-          className="message-scroll"
-          ref={scrollRef}
-          onScroll={({ currentTarget: el }) => {
-            followLatest.current = el.scrollHeight - el.scrollTop - el.clientHeight < 48;
-            if (followLatest.current) setHasNewMessages(false);
-          }}
-        >
-          <div className="message-stream">
-            {list.length === 0 && !visiblePartials.length && (
-              <div className="empty-chat">
-                <PigeonIcon />
-                <h2>{group ? "还没有群消息" : "还没有消息"}</h2>
-                <p className="prose-copy">
-                  {group
-                    ? waitingForPeer
-                      ? endpoint ? "复制邀请链接给其他成员，等他们加入后再发消息。" : "在群组信息中邀请联系人，等他们加入后再发消息。"
-                      : "密鸽会为每位成员加密群消息。"
-                    : onNetwork
-                      ? "在下方写下第一条消息，密鸽会在本机加密后发送。"
-                      : "生成密文后，复制并发给对方。收到回复时，选取「粘贴密文」。"}
-                </p>
-              </div>
-            )}
-            {dateGroups.map(({ day, items, positions }) => (
-              <section key={day}>
-                <h2 className="day-rule">{day}</h2>
-                {items.map((message, idx) => (
-                  <MessageBubble
-                    key={message.id}
-                    message={message}
-                    sender={senderName(message)}
-                    groupPosition={positions[idx]}
-                    isDirectChat={!group}
-                  />
-                ))}
-              </section>
-            ))}
-          </div>
-        </div>
+        <div className="message-viewport">
+          {showUnreadJumpPill && activeUnreadAnchor && (
+            <button
+              type="button"
+              className="floating-scroll-pill unread-jump-pill"
+              data-testid="unread-jump-pill"
+              onClick={jumpToFirstUnread}
+            >
+              <Icon name="chevronUp" size={14} />
+              <span className="tabular-nums">
+                {activeUnreadAnchor.unreadCount > 99 ? "99+" : activeUnreadAnchor.unreadCount} 条未读消息
+              </span>
+            </button>
+          )}
 
-        {hasNewMessages && (
-          <button type="button" className="quiet-action mx-auto mb-2 bg-peach text-clay" onClick={scrollToLatest}>
-            <Icon name="chevronDown" size={16} />查看新消息
-          </button>
-        )}
+          <div
+            className="message-scroll"
+            ref={scrollRef}
+            onScroll={handleMessageScroll}
+          >
+            <div className="message-stream">
+              {list.length === 0 && !visiblePartials.length && (
+                <div className="empty-chat">
+                  <PigeonIcon />
+                  <h2>{group ? "还没有群消息" : "还没有消息"}</h2>
+                  <p className="prose-copy">
+                    {group
+                      ? waitingForPeer
+                        ? endpoint ? "复制邀请链接给其他成员，等他们加入后再发消息。" : "在群组信息中邀请联系人，等他们加入后再发消息。"
+                        : "密鸽会为每位成员加密群消息。"
+                      : onNetwork
+                        ? "在下方写下第一条消息，密鸽会在本机加密后发送。"
+                        : "生成密文后，复制并发给对方。收到回复时，选取「粘贴密文」。"}
+                  </p>
+                </div>
+              )}
+              {dateGroups.map(({ day, items, positions }) => (
+                <section key={day}>
+                  <h2 className="day-rule">{day}</h2>
+                  {items.map((message, idx) => (
+                    <React.Fragment key={message.id}>
+                      {activeUnreadAnchor && message.id === activeUnreadAnchor.firstUnreadMsgId && (
+                        <div
+                          ref={firstUnreadElRef}
+                          className="unread-divider"
+                          data-testid="unread-divider"
+                          role="separator"
+                          aria-label="以下为未读消息"
+                        >
+                          <span>以下为未读消息</span>
+                        </div>
+                      )}
+                      <MessageBubble
+                        message={message}
+                        sender={senderName(message)}
+                        groupPosition={positions[idx]}
+                        isDirectChat={!group}
+                      />
+                    </React.Fragment>
+                  ))}
+                </section>
+              ))}
+            </div>
+          </div>
+
+          {belowViewportNewCount > 0 && (
+            <button
+              type="button"
+              className="floating-scroll-pill new-messages-pill"
+              data-testid="new-messages-pill"
+              onClick={scrollToLatest}
+            >
+              <Icon name="chevronDown" size={14} />
+              <span className="tabular-nums">
+                {belowViewportNewCount > 1
+                  ? `${belowViewportNewCount > 99 ? "99+" : belowViewportNewCount} 条新消息`
+                  : "查看新消息"}
+              </span>
+            </button>
+          )}
+        </div>
         <PartialBanner contactId={contact?.id ?? null} groupId={group?.id ?? null} />
         <div className="composer">
           <textarea

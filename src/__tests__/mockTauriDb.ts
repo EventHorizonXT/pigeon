@@ -966,12 +966,14 @@ export function createMockTauriDb(): {
         const cid = args.contactId as number | null | undefined;
         return db.messages
           .filter((m) => (cid == null ? m.contactId == null && m.groupId == null : m.contactId === cid))
-          .map((m) => ({ ...m, channel: m.channel ?? null }));
+          .map((m) => ({ ...m, channel: m.channel ?? null }))
+          .sort((a, b) => a.createdAt - b.createdAt || a.id - b.id);
       }
       case "messages_list_by_group":
         return db.messages
           .filter((m) => m.groupId === args.groupId)
-          .map((m) => ({ ...m, channel: m.channel ?? null }));
+          .map((m) => ({ ...m, channel: m.channel ?? null }))
+          .sort((a, b) => a.createdAt - b.createdAt || a.id - b.id);
       case "message_add":
       case "message_add_if_absent": {
         if (typeof args.rendererId === "string" && typeof args.lockGen === "number") {

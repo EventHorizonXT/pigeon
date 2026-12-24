@@ -2619,3 +2619,92 @@ async fn p1_01_client_bounded_armored_sync_envelopes_accepted_by_default_rust_li
 
     let _ = handle.shutdown.send(true);
 }
+
+#[cfg(feature = "testing")]
+#[tokio::test]
+async fn relay_message_frames_include_millisecond_created_at_for_queued_and_live() {
+    let (port, _dir, handle) = spawn_server().await;
+
+    let alice_fpr = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let bob_fpr = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    let mut alice = TestClient::connect(port).await;
+    alice.send_json(json!({
+        "type": "register", "fingerprint": alice_fpr, "public_key": "PKA", "sig_b64": "dGVzdA==",
+        "device_id": "alice_dev_ts_01", "device_name": "AliceDev"
+    })).await;
+    let _ = alice.expect_type("register_ok").await;
+
+    // Bob 注册后先下线，验证离线排队后冲刷的 message 帧携带入队毫秒时间戳 created_at
+    let mut bob1 = TestClient::connect(port).await;
+    bob1.send_json(json!({
+        "type": "register", "fingerprint": bob_fpr, "public_key": "PKB", "sig_b64": "dGVzdA==",
+        "device_id": "bob_dev_ts_01", "device_name": "BobDev"
+    })).await;
+    let bob_reg = bob1.expect_type("register_ok").await;
+    let bob_token = bob_reg["token"].as_str().unwrap().to_string();
+    drop(bob1);
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+    let before_queued_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    alice.send_json(json!({
+        "type": "send",
+        "to": bob_fpr,
+        "msg_id": "QMSG_TS_1",
+        "blocks": ["block-queued-1"]
+    })).await;
+    let ack_q = alice.expect_type("sent_ack").await;
+    assert_eq!(ack_q["queued"], json!(true));
+    let after_queued_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+
+    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+
+    let mut bob2 = TestClient::connect(port).await;
+    bob2.send_json(json!({
+        "type": "resume",
+        "token": bob_token,
+        "device_id": "bob_dev_ts_01"
+    })).await;
+    let _ = bob2.expect_type("auth_ok").await;
+    let queued_msg = bob2.expect_type("message").await;
+    assert_eq!(queued_msg["msg_id"], json!("QMSG_TS_1"));
+    let queued_created_at = queued_msg["created_at"].as_i64().expect("queued message must include integer created_at ms");
+    assert!(queued_created_at >= before_queued_ms && queued_created_at <= after_queued_ms);
+    let qid1 = queued_msg["queue_id"].as_i64().unwrap();
+    bob2.send_json(json!({ "type": "ack", "ids": [qid1] })).await;
+    let _ = bob2.expect_type("ack_ok").await;
+    let deliv = alice.expect_type("delivered").await;
+    assert_eq!(deliv["msg_id"], json!("QMSG_TS_1"));
+
+    // 在线实时投递也携带入队毫秒时间戳 created_at
+    let before_live_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    alice.send_json(json!({
+        "type": "send",
+        "to": bob_fpr,
+        "msg_id": "LMSG_TS_2",
+        "blocks": ["block-live-2"]
+    })).await;
+    let ack_l = alice.expect_type("sent_ack").await;
+    assert_eq!(ack_l["queued"], json!(false));
+    let after_live_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+
+    let live_msg = bob2.expect_type("message").await;
+    assert_eq!(live_msg["msg_id"], json!("LMSG_TS_2"));
+    let live_created_at = live_msg["created_at"].as_i64().expect("live message must include integer created_at ms");
+    assert!(live_created_at >= before_live_ms && live_created_at <= after_live_ms);
+    assert!(live_created_at >= queued_created_at);
+
+    let _ = handle.shutdown.send(true);
+}
