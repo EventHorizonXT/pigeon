@@ -1,8 +1,5 @@
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use serde::{Deserialize, Serialize};
-use std::sync::Mutex;
-
-pub struct Db(pub Mutex<Connection>);
 
 pub fn open(path: &std::path::Path) -> Result<Connection, String> {
     let conn = Connection::open(path).map_err(|e| e.to_string())?;
@@ -1903,10 +1900,38 @@ pub fn message_add_if_absent_guarded(
 }
 
 /// 更新消息投递状态（网络发送确认）
+#[cfg(test)]
 pub fn message_set_status(conn: &Connection, id: i64, status: &str) -> Result<(), String> {
-    conn.execute("UPDATE messages SET status = ?1 WHERE id = ?2", params![status, id])
+    message_set_status_guarded(conn, id, status, None)
+}
+
+pub fn message_set_status_guarded(
+    conn: &Connection,
+    id: i64,
+    status: &str,
+    expected_epoch: Option<&str>,
+) -> Result<(), String> {
+    conn.execute_batch("BEGIN IMMEDIATE;")
         .map_err(|e| e.to_string())?;
-    Ok(())
+    let res = (|| -> Result<(), String> {
+        let _ = check_expected_epoch(conn, expected_epoch)?;
+        conn.execute(
+            "UPDATE messages SET status = ?1 WHERE id = ?2",
+            params![status, id],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    })();
+    match res {
+        Ok(()) => {
+            conn.execute_batch("COMMIT;").map_err(|e| e.to_string())?;
+            Ok(())
+        }
+        Err(e) => {
+            let _ = conn.execute_batch("ROLLBACK;");
+            Err(e)
+        }
+    }
 }
 
 /// 原子更新消息正文（用于历史明文消息迁移为静态加密，P1-05）
@@ -1935,10 +1960,29 @@ pub fn message_update_body(
     }
 }
 
-pub fn message_delete(conn: &Connection, id: i64) -> Result<(), String> {
-    conn.execute("DELETE FROM messages WHERE id = ?1", params![id])
+pub fn message_delete_guarded(
+    conn: &Connection,
+    id: i64,
+    expected_epoch: Option<&str>,
+) -> Result<(), String> {
+    conn.execute_batch("BEGIN IMMEDIATE;")
         .map_err(|e| e.to_string())?;
-    Ok(())
+    let res = (|| -> Result<(), String> {
+        let _ = check_expected_epoch(conn, expected_epoch)?;
+        conn.execute("DELETE FROM messages WHERE id = ?1", params![id])
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    })();
+    match res {
+        Ok(()) => {
+            conn.execute_batch("COMMIT;").map_err(|e| e.to_string())?;
+            Ok(())
+        }
+        Err(e) => {
+            let _ = conn.execute_batch("ROLLBACK;");
+            Err(e)
+        }
+    }
 }
 
 // ---------- 群组 ----------
@@ -2108,14 +2152,38 @@ pub fn partial_list(conn: &Connection) -> Result<Vec<PartialMessage>, String> {
     Ok(out)
 }
 
+#[cfg(test)]
 pub fn partial_upsert(conn: &Connection, p: &PartialMessage) -> Result<(), String> {
-    conn.execute(
-        "INSERT INTO partial_messages (msg_id, total, received, context_contact_id, created_at) VALUES (?1, ?2, ?3, ?4, ?5)
-         ON CONFLICT(msg_id) DO UPDATE SET total = ?2, received = ?3, context_contact_id = ?4",
-        params![p.msg_id, p.total, p.received, p.context_contact_id, p.created_at],
-    )
-    .map_err(|e| e.to_string())?;
-    Ok(())
+    partial_upsert_guarded(conn, p, None)
+}
+
+pub fn partial_upsert_guarded(
+    conn: &Connection,
+    p: &PartialMessage,
+    expected_epoch: Option<&str>,
+) -> Result<(), String> {
+    conn.execute_batch("BEGIN IMMEDIATE;")
+        .map_err(|e| e.to_string())?;
+    let res = (|| -> Result<(), String> {
+        let _ = check_expected_epoch(conn, expected_epoch)?;
+        conn.execute(
+            "INSERT INTO partial_messages (msg_id, total, received, context_contact_id, created_at) VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(msg_id) DO UPDATE SET total = ?2, received = ?3, context_contact_id = ?4",
+            params![p.msg_id, p.total, p.received, p.context_contact_id, p.created_at],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    })();
+    match res {
+        Ok(()) => {
+            conn.execute_batch("COMMIT;").map_err(|e| e.to_string())?;
+            Ok(())
+        }
+        Err(e) => {
+            let _ = conn.execute_batch("ROLLBACK;");
+            Err(e)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2219,10 +2287,34 @@ pub fn file_transfer_delete(conn: &Connection, storage_id: &str) -> Result<(), S
     Ok(())
 }
 
+#[cfg(test)]
 pub fn partial_delete(conn: &Connection, msg_id: &str) -> Result<(), String> {
-    conn.execute("DELETE FROM partial_messages WHERE msg_id = ?1", params![msg_id])
+    partial_delete_guarded(conn, msg_id, None)
+}
+
+pub fn partial_delete_guarded(
+    conn: &Connection,
+    msg_id: &str,
+    expected_epoch: Option<&str>,
+) -> Result<(), String> {
+    conn.execute_batch("BEGIN IMMEDIATE;")
         .map_err(|e| e.to_string())?;
-    Ok(())
+    let res = (|| -> Result<(), String> {
+        let _ = check_expected_epoch(conn, expected_epoch)?;
+        conn.execute("DELETE FROM partial_messages WHERE msg_id = ?1", params![msg_id])
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    })();
+    match res {
+        Ok(()) => {
+            conn.execute_batch("COMMIT;").map_err(|e| e.to_string())?;
+            Ok(())
+        }
+        Err(e) => {
+            let _ = conn.execute_batch("ROLLBACK;");
+            Err(e)
+        }
+    }
 }
 
 pub fn settings_get(conn: &Connection, key: &str) -> Result<Option<String>, String> {

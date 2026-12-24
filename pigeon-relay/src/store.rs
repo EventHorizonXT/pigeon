@@ -1839,6 +1839,7 @@ impl Store {
         &self,
         items: &[QueuePushItem],
         queue_max: i64,
+        max_queue_bytes: usize,
         ttl_secs: i64,
         allow_partial_per_recipient: bool,
     ) -> Result<Result<Vec<QueueBatchPushed>, (String, String)>, String> {
@@ -1894,14 +1895,17 @@ impl Store {
                 *accepted_by_recipient.entry(item.to_fpr.as_str()).or_insert(0) += 1;
                 continue;
             }
-            let cnt: i64 = tx
+            let (cnt, used_bytes): (i64, i64) = tx
                 .query_row(
-                    "SELECT COUNT(*) FROM queue WHERE to_fpr = ?1 AND to_device_id = ?2 AND expires_at >= ?3",
+                    "SELECT COUNT(*), COALESCE(SUM(LENGTH(CAST(blocks AS BLOB))), 0) FROM queue WHERE to_fpr = ?1 AND to_device_id = ?2 AND expires_at >= ?3",
                     params![item.to_fpr, item.to_device_id, now],
-                    |r| r.get(0),
+                    |r| Ok((r.get(0)?, r.get(1)?)),
                 )
                 .map_err(|e| e.to_string())?;
-            if cnt >= queue_max {
+            let item_bytes = item.blocks_json.len() as i64;
+            let bytes_exceeded = max_queue_bytes > 0
+                && used_bytes.saturating_add(item_bytes) > max_queue_bytes as i64;
+            if cnt >= queue_max || bytes_exceeded {
                 if !allow_partial_per_recipient {
                     tx.commit().map_err(|e| e.to_string())?;
                     return Ok(Err((item.to_fpr.clone(), item.to_device_id.clone())));

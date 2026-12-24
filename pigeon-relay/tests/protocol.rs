@@ -2763,3 +2763,117 @@ async fn relay_message_frames_include_millisecond_created_at_for_queued_and_live
 
     let _ = handle.shutdown.send(true);
 }
+
+#[cfg(feature = "testing")]
+#[tokio::test]
+async fn send_rate_limited_echoes_op_and_msg_id_and_default_queue_max_supports_large_files() {
+    assert_eq!(Config::default().queue_max, 2000);
+
+    let (port, _dir, handle) = spawn_server().await;
+    let alice_fpr = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let bob_fpr = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    let mut alice = TestClient::connect(port).await;
+    alice.send_json(json!({
+        "type": "register", "fingerprint": alice_fpr, "public_key": "PKA", "sig_b64": "dGVzdA==",
+        "device_id": "alice_dev_rl_01", "device_name": "AliceRL"
+    })).await;
+    let _ = alice.expect_type("register_ok").await;
+
+    let mut bob = TestClient::connect(port).await;
+    bob.send_json(json!({
+        "type": "register", "fingerprint": bob_fpr, "public_key": "PKB", "sig_b64": "dGVzdA==",
+        "device_id": "bob_dev_rl_01", "device_name": "BobRL"
+    })).await;
+    let _ = bob.expect_type("register_ok").await;
+
+    // 同一秒内连发 >30 帧触发 send rate_limited，验证必须返回 op:"send" 与 msg_id
+    let mut saw_rate_limited = false;
+    for i in 0..35 {
+        let mid = format!("RUST_RL_SEND_{i}");
+        alice.send_json(json!({
+            "type": "send",
+            "to": bob_fpr,
+            "msg_id": mid,
+            "blocks": ["b"]
+        })).await;
+        let frame = alice.next_frame().await;
+        if frame["type"] == json!("error") && frame["code"] == json!("rate_limited") {
+            assert_eq!(frame["op"], json!("send"));
+            assert_eq!(frame["msg_id"], json!(mid));
+            saw_rate_limited = true;
+            break;
+        }
+        assert_eq!(frame["type"], json!("sent_ack"));
+    }
+    assert!(saw_rate_limited, "expected send rate_limited error with op/msg_id");
+
+    let _ = handle.shutdown.send(true);
+}
+
+#[cfg(feature = "testing")]
+#[tokio::test]
+async fn queue_enforces_per_recipient_byte_cap_alongside_queue_max() {
+    assert_eq!(Config::default().queue_max, 2000);
+    assert_eq!(Config::default().max_queue_bytes_per_recipient, 64 * 1024 * 1024);
+
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = Config {
+        data_dir: dir.path().to_path_buf(),
+        server_name: "ByteCapRelay".into(),
+        queue_max: 2000,
+        max_queue_bytes_per_recipient: 2048,
+        ..Config::default()
+    };
+    let state = AppState::new(cfg, Verifier::AcceptAll).unwrap();
+    let handle = serve(state, 0).await.unwrap();
+    let port = handle.port;
+
+    let alice_fpr = "1111111111111111111111111111111111111111";
+    let bob_fpr = "2222222222222222222222222222222222222222";
+
+    let mut alice = TestClient::connect(port).await;
+    alice.send_json(json!({
+        "type": "register", "fingerprint": alice_fpr, "public_key": "PKA", "sig_b64": "dGVzdA==",
+        "device_id": "alice_dev_bc_01", "device_name": "AliceBC"
+    })).await;
+    let _ = alice.expect_type("register_ok").await;
+
+    let mut bob = TestClient::connect(port).await;
+    bob.send_json(json!({
+        "type": "register", "fingerprint": bob_fpr, "public_key": "PKB", "sig_b64": "dGVzdA==",
+        "device_id": "bob_dev_bc_01", "device_name": "BobBC"
+    })).await;
+    let _ = bob.expect_type("register_ok").await;
+    // Disconnect Bob so messages remain queued in SQLite
+    drop(bob);
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+    let big_block = "X".repeat(900);
+    // First 2 messages (~904 B JSON each = ~1808 B <= 2048 B) succeed
+    for i in 1..=2 {
+        alice.send_json(json!({
+            "type": "send", "to": bob_fpr, "msg_id": format!("BC_MSG_{i}"), "blocks": [big_block]
+        })).await;
+        let ack = alice.expect_type("sent_ack").await;
+        assert_eq!(ack["queued"], json!(true));
+    }
+
+    // 3rd message pushes recipient queue bytes past 2048 B -> rejected with queue_full even though count=2 < 2000!
+    alice.send_json(json!({
+        "type": "send", "to": bob_fpr, "msg_id": "BC_MSG_3", "blocks": [big_block]
+    })).await;
+    let err = alice.expect_type("error").await;
+    assert_eq!(err["code"], json!("queue_full"));
+    assert_eq!(err["op"], json!("send"));
+    assert_eq!(err["msg_id"], json!("BC_MSG_3"));
+
+    // Idempotent retry of already-queued BC_MSG_2 still succeeds (duplicate check runs before byte cap)
+    alice.send_json(json!({
+        "type": "send", "to": bob_fpr, "msg_id": "BC_MSG_2", "blocks": [big_block]
+    })).await;
+    let dup_ack = alice.expect_type("sent_ack").await;
+    assert_eq!(dup_ack["msg_id"], json!("BC_MSG_2"));
+
+    let _ = handle.shutdown.send(true);
+}

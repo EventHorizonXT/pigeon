@@ -181,8 +181,13 @@ describe("密钥管理系统生命周期（PQ 全链路）", () => {
     const { protectKeyring, unprotectKeyring } = await import("../lib/bundle");
     const kr = createKeyring();
     const enc = await protectKeyring(kr, "StrongPass!2026");
-    const parsedEnc = JSON.parse(enc) as { enc?: string; nonce?: string };
-    expect(parsedEnc.enc).toBe("PBKDF2-SHA256/XChaCha20-Poly1305");
+    const parsedEnc = JSON.parse(enc) as { v?: number; kdf?: string; enc?: string; mKiB?: number; t?: number; p?: number; nonce?: string };
+    expect(parsedEnc.v).toBe(2);
+    expect(parsedEnc.kdf).toBe("ARGON2ID");
+    expect(parsedEnc.enc).toBe("ARGON2ID/XChaCha20-Poly1305");
+    expect(parsedEnc.mKiB).toBe(32_768);
+    expect(parsedEnc.t).toBe(3);
+    expect(parsedEnc.p).toBe(1);
     expect(unb64(parsedEnc.nonce!).length).toBe(24);
     await expect(unprotectKeyring(enc, "")).rejects.toThrow();
     await expect(unprotectKeyring(enc, "WrongPass")).rejects.toThrow();

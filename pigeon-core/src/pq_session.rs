@@ -35,6 +35,7 @@ use crate::local_crypto::{
 };
 use crate::pgp::{decode_strict_b64_bounded, encode_b64};
 use crate::pq::random_array;
+use crate::ram_seal::RamSealedSecret;
 use crate::seal::{
     open_seal_v2, seal_v2, OpenSealOptions, SealContext, SealRecipientInput, SealV2, SealV2Options,
 };
@@ -325,9 +326,60 @@ pub struct BuildBundleRequest {
     pub revocations: Vec<Revocation>,
 }
 
-struct ActivePqEntry {
-    keyring: Arc<OwnedPqKeyring>,
+#[derive(Serialize, Deserialize)]
+struct SealedPqPayload {
+    keyring: PqKeyring,
+    local_dek: [u8; 32],
+}
+
+impl Drop for SealedPqPayload {
+    fn drop(&mut self) {
+        self.keyring.zeroize();
+        self.local_dek.zeroize();
+    }
+}
+
+fn pq_ram_seal_aad(scope: &str, renderer_id: &str, lock_gen: u64, pq_fpr: &str) -> Vec<u8> {
+    format!("pigeon/ram-seal/pq/{scope}/v1:{renderer_id}:{lock_gen}:{pq_fpr}").into_bytes()
+}
+
+fn seal_pq_material(
+    keyring: OwnedPqKeyring,
     local_dek: Zeroizing<[u8; 32]>,
+    renderer_id: &str,
+    lock_gen: u64,
+    pq_fpr: &str,
+) -> Result<Arc<RamSealedSecret>, CoreError> {
+    let payload = SealedPqPayload {
+        keyring: keyring.as_keyring().clone(),
+        local_dek: *local_dek,
+    };
+    drop(keyring);
+    drop(local_dek);
+    let raw = Zeroizing::new(
+        serde_json::to_vec(&payload)
+            .map_err(|e| CoreError::Crypto(format!("serialize RAM-sealed PQ payload: {e}")))?,
+    );
+    drop(payload);
+    let aad = pq_ram_seal_aad("session", renderer_id, lock_gen, pq_fpr);
+    let sealed = RamSealedSecret::seal(raw.as_slice(), &aad)?;
+    drop(raw);
+    Ok(Arc::new(sealed))
+}
+
+fn open_pq_material<T, F>(sealed: &RamSealedSecret, f: F) -> Result<T, CoreError>
+where
+    F: FnOnce(&PqKeyring, &[u8; 32]) -> Result<T, CoreError>,
+{
+    sealed.open_with(|plain| {
+        let payload: SealedPqPayload = serde_json::from_slice(plain)
+            .map_err(|e| CoreError::Crypto(format!("deserialize RAM-sealed PQ payload: {e}")))?;
+        f(&payload.keyring, &payload.local_dek)
+    })
+}
+
+struct ActivePqEntry {
+    sealed: Arc<RamSealedSecret>,
     meta: PqPublicMeta,
     renderer_id: String,
     lock_gen: u64,
@@ -337,8 +389,7 @@ struct ActivePqEntry {
 }
 
 struct StagedPqEntry {
-    keyring: Arc<OwnedPqKeyring>,
-    local_dek: Zeroizing<[u8; 32]>,
+    sealed: Arc<RamSealedSecret>,
     meta: PqPublicMeta,
     renderer_id: String,
     lock_gen: u64,
@@ -347,9 +398,34 @@ struct StagedPqEntry {
 }
 
 struct PendingPqEntry {
-    stored_json: Zeroizing<String>,
+    sealed_json: Arc<RamSealedSecret>,
     renderer_id: String,
     lock_gen: u64,
+}
+
+impl PendingPqEntry {
+    fn seal(
+        stored_json: Zeroizing<String>,
+        renderer_id: &str,
+        lock_gen: u64,
+    ) -> Result<Self, CoreError> {
+        let aad = pq_ram_seal_aad("pending", renderer_id, lock_gen, "json");
+        let sealed = RamSealedSecret::seal(stored_json.as_bytes(), &aad)?;
+        drop(stored_json);
+        Ok(Self {
+            sealed_json: Arc::new(sealed),
+            renderer_id: renderer_id.to_string(),
+            lock_gen,
+        })
+    }
+
+    fn open_json(&self) -> Result<Zeroizing<String>, CoreError> {
+        self.sealed_json.open_with(|plain| {
+            let s = std::str::from_utf8(plain)
+                .map_err(|_| CoreError::Crypto("unsealed pending PQ JSON UTF-8 error".into()))?;
+            Ok(Zeroizing::new(s.to_string()))
+        })
+    }
 }
 
 struct PqSessionInner {
@@ -380,6 +456,7 @@ impl PendingPqIssuanceReservation {
     pub fn commit(mut self, stored_json: Zeroizing<String>) -> Result<String, CoreError> {
         let rand_id: [u8; 16] = *random_array()?;
         let token = format!("{PENDING_PQ_HANDLE_PREFIX}{}", hex::encode(rand_id));
+        let pending_entry = PendingPqEntry::seal(stored_json, &self.renderer_id, self.lock_gen)?;
         let mut guard = self.store.lock_inner()?;
         if !self.finished {
             self.finished = true;
@@ -397,14 +474,7 @@ impl PendingPqIssuanceReservation {
             ));
         }
         guard.max_seen_gen = guard.max_seen_gen.max(self.lock_gen);
-        guard.pending_keys.insert(
-            token.clone(),
-            PendingPqEntry {
-                stored_json,
-                renderer_id: self.renderer_id.clone(),
-                lock_gen: self.lock_gen,
-            },
-        );
+        guard.pending_keys.insert(token.clone(), pending_entry);
         Ok(token)
     }
 }
@@ -430,7 +500,7 @@ pub struct StagePqReservation {
 }
 
 impl StagePqReservation {
-    /// Complete a successful unprotect and insert into `staged` ONLY if still live and not cancelled.
+    /// Complete a successful unprotect and insert into `staged` (RAM-sealed) ONLY if still live and not cancelled.
     pub fn finish_ok(
         mut self,
         keyring: OwnedPqKeyring,
@@ -440,6 +510,13 @@ impl StagePqReservation {
         let rand_id: [u8; 16] = *random_array()?;
         let handle_id = format!("pq_s_{}", hex::encode(rand_id));
         let meta = PqPublicMeta::from_keyring(keyring.as_keyring());
+        let sealed = seal_pq_material(
+            keyring,
+            local_dek,
+            &self.renderer_id,
+            self.lock_gen,
+            &meta.pq_fpr,
+        )?;
         let mut guard = self.store.lock_inner()?;
         let req_key = (self.renderer_id.clone(), self.request_id.clone());
         if !self.finished {
@@ -470,8 +547,7 @@ impl StagePqReservation {
         guard.staged.insert(
             handle_id.clone(),
             StagedPqEntry {
-                keyring: Arc::new(keyring),
-                local_dek,
+                sealed,
                 meta: meta.clone(),
                 renderer_id: self.renderer_id.clone(),
                 lock_gen: self.lock_gen,
@@ -703,7 +779,7 @@ impl PqSessionStore {
         if entry.renderer_id != renderer_id || entry.lock_gen < guard.min_valid_gen {
             return Err(CoreError::InvalidInput("待提交 PQ 句柄不属于当前有效会话".into()));
         }
-        Ok(entry.stored_json.clone())
+        entry.open_json()
     }
 
     /// Resolve a pending PQ handle for the currently active renderer (used by DB write commands).
@@ -739,7 +815,7 @@ impl PqSessionStore {
         if entry.renderer_id != active_rid || entry.lock_gen < guard.min_valid_gen {
             return Err(CoreError::InvalidInput("待提交 PQ 句柄不属于当前活动会话".into()));
         }
-        Ok(entry.stored_json.clone())
+        entry.open_json()
     }
 
     /// Idempotently discard and zeroize a pending PQ handle.
@@ -885,8 +961,7 @@ impl PqSessionStore {
         guard.session_rev = next_rev;
         let meta = entry.meta.clone();
         guard.active = Some(ActivePqEntry {
-            keyring: entry.keyring,
-            local_dek: entry.local_dek,
+            sealed: entry.sealed,
             meta: entry.meta,
             renderer_id: entry.renderer_id,
             lock_gen: entry.lock_gen,
@@ -947,12 +1022,12 @@ impl PqSessionStore {
         }
     }
 
-    fn snapshot_keyring_and_dek(
+    fn snapshot_sealed(
         &self,
         renderer_id: &str,
         lock_gen: u64,
         target: &SessionTarget<'_>,
-    ) -> Result<(Arc<OwnedPqKeyring>, Zeroizing<[u8; 32]>), CoreError> {
+    ) -> Result<Arc<RamSealedSecret>, CoreError> {
         let guard = self.lock_inner()?;
         Self::ensure_active_renderer(&guard, renderer_id)?;
         if lock_gen < guard.min_valid_gen {
@@ -973,7 +1048,7 @@ impl PqSessionStore {
                         "PQ 活动会话代次或修订号不匹配，操作已拒绝".into(),
                     ));
                 }
-                Ok((Arc::clone(&active.keyring), active.local_dek.clone()))
+                Ok(Arc::clone(&active.sealed))
             }
             SessionTarget::Staged(hid) => {
                 let staged = guard.staged.get(hid).ok_or_else(|| {
@@ -984,7 +1059,7 @@ impl PqSessionStore {
                         "PQ 暂存句柄不属于当前有效会话".into(),
                     ));
                 }
-                Ok((Arc::clone(&staged.keyring), staged.local_dek.clone()))
+                Ok(Arc::clone(&staged.sealed))
             }
         }
     }
@@ -1033,7 +1108,7 @@ impl PqSessionStore {
         }
     }
 
-    /// Build and dual-sign a [`BundleV2`] using either the active session or a staged handle.
+    /// Build and dual-sign a [`BundleV2`] using either the active RAM-sealed session or a staged handle.
     pub fn build_bundle_with_session(
         &self,
         renderer_id: &str,
@@ -1043,21 +1118,24 @@ impl PqSessionStore {
         req: &BuildBundleRequest,
     ) -> Result<BundleV2, CoreError> {
         let target = Self::resolve_target(pq_session_rev, handle_id)?;
-        let (kr, _dek) = self.snapshot_keyring_and_dek(renderer_id, lock_gen, &target)?;
-        let bundle = build_bundle(&BundleSource {
-            pgp_public: &req.pgp_public,
-            pgp_fpr: req.pgp_fpr.as_deref(),
-            pgp_sig: req.pgp_sig.as_deref(),
-            gen: req.gen,
-            keyring: kr.as_keyring(),
-            certs: req.certs.clone(),
-            revocations: req.revocations.clone(),
+        let sealed = self.snapshot_sealed(renderer_id, lock_gen, &target)?;
+        let bundle = open_pq_material(&sealed, |kr, _dek| {
+            build_bundle(&BundleSource {
+                pgp_public: &req.pgp_public,
+                pgp_fpr: req.pgp_fpr.as_deref(),
+                pgp_sig: req.pgp_sig.as_deref(),
+                gen: req.gen,
+                keyring: kr,
+                certs: req.certs.clone(),
+                revocations: req.revocations.clone(),
+            })
         })?;
+        drop(sealed);
         self.verify_target_still_valid(renderer_id, lock_gen, &target)?;
         Ok(bundle)
     }
 
-    /// Dual-sign an organization certificate using the active Rust-resident PQ keyring.
+    /// Dual-sign an organization certificate using the active RAM-sealed PQ keyring.
     pub fn sign_cert_with_active(
         &self,
         renderer_id: &str,
@@ -1066,27 +1144,30 @@ impl PqSessionStore {
         req: &SignCertRequest,
     ) -> Result<Cert, CoreError> {
         let target = SessionTarget::Active(pq_session_rev);
-        let (kr, _dek) = self.snapshot_keyring_and_dek(renderer_id, lock_gen, &target)?;
-        let keys = keyring_sign_keys(kr.as_keyring())?;
-        let cert = issue_cert(
-            &SignContext {
-                keys: &keys,
-                issuer_fpr: &req.issuer_fpr,
-            },
-            &IssueCertOptions {
-                org: &req.org,
-                subject: &req.subject,
-                subject_pq: &req.subject_pq,
-                role: req.role,
-                days: req.days,
-            },
-            req.now_ms,
-        )?;
+        let sealed = self.snapshot_sealed(renderer_id, lock_gen, &target)?;
+        let cert = open_pq_material(&sealed, |kr, _dek| {
+            let keys = keyring_sign_keys(kr)?;
+            issue_cert(
+                &SignContext {
+                    keys: &keys,
+                    issuer_fpr: &req.issuer_fpr,
+                },
+                &IssueCertOptions {
+                    org: &req.org,
+                    subject: &req.subject,
+                    subject_pq: &req.subject_pq,
+                    role: req.role,
+                    days: req.days,
+                },
+                req.now_ms,
+            )
+        })?;
+        drop(sealed);
         self.verify_target_still_valid(renderer_id, lock_gen, &target)?;
         Ok(cert)
     }
 
-    /// Dual-sign a key revocation statement using the active Rust-resident PQ keyring.
+    /// Dual-sign a key revocation statement using the active RAM-sealed PQ keyring.
     #[allow(clippy::too_many_arguments)]
     pub fn sign_revocation_with_active(
         &self,
@@ -1099,22 +1180,25 @@ impl PqSessionStore {
         now_ms: i64,
     ) -> Result<Revocation, CoreError> {
         let target = SessionTarget::Active(pq_session_rev);
-        let (kr, _dek) = self.snapshot_keyring_and_dek(renderer_id, lock_gen, &target)?;
-        let keys = keyring_sign_keys(kr.as_keyring())?;
-        let rev = issue_revocation(
-            &SignContext {
-                keys: &keys,
-                issuer_fpr,
-            },
-            subject,
-            reason,
-            now_ms,
-        )?;
+        let sealed = self.snapshot_sealed(renderer_id, lock_gen, &target)?;
+        let rev = open_pq_material(&sealed, |kr, _dek| {
+            let keys = keyring_sign_keys(kr)?;
+            issue_revocation(
+                &SignContext {
+                    keys: &keys,
+                    issuer_fpr,
+                },
+                subject,
+                reason,
+                now_ms,
+            )
+        })?;
+        drop(sealed);
         self.verify_target_still_valid(renderer_id, lock_gen, &target)?;
         Ok(rev)
     }
 
-    /// Seal UTF-8 plaintext into a multi-recipient [`SealV2`] using the active Rust-resident PQ keyring.
+    /// Seal UTF-8 plaintext into a multi-recipient [`SealV2`] using the active RAM-sealed PQ keyring.
     #[allow(clippy::too_many_arguments)]
     pub fn seal_v2_with_active(
         &self,
@@ -1137,7 +1221,7 @@ impl PqSessionStore {
             ));
         }
         let target = SessionTarget::Active(pq_session_rev);
-        let (kr, _dek) = self.snapshot_keyring_and_dek(renderer_id, lock_gen, &target)?;
+        let sealed = self.snapshot_sealed(renderer_id, lock_gen, &target)?;
         let rec_refs: Vec<SealRecipientInput<'_>> = recipients
             .iter()
             .map(|r| SealRecipientInput {
@@ -1145,19 +1229,22 @@ impl PqSessionStore {
                 bundle: &r.bundle,
             })
             .collect();
-        let seal = seal_v2(
-            text,
-            sender_fpr,
-            kr.as_keyring(),
-            &rec_refs,
-            &SealV2Options { bundle, ctx },
-            now_ms,
-        )?;
+        let seal = open_pq_material(&sealed, |kr, _dek| {
+            seal_v2(
+                text,
+                sender_fpr,
+                kr,
+                &rec_refs,
+                &SealV2Options { bundle, ctx },
+                now_ms,
+            )
+        })?;
+        drop(sealed);
         self.verify_target_still_valid(renderer_id, lock_gen, &target)?;
         Ok(seal)
     }
 
-    /// Open a [`SealV2`] envelope using the active Rust-resident PQ keyring (trying current & active retiring epochs).
+    /// Open a [`SealV2`] envelope using the active RAM-sealed PQ keyring (trying current & active retiring epochs).
     #[allow(clippy::too_many_arguments)]
     pub fn open_seal_v2_with_active(
         &self,
@@ -1171,22 +1258,25 @@ impl PqSessionStore {
         opts: &OpenSealWireOptions,
     ) -> Result<SealOpenWireResult, CoreError> {
         let target = SessionTarget::Active(pq_session_rev);
-        let (kr, _dek) = self.snapshot_keyring_and_dek(renderer_id, lock_gen, &target)?;
-        let opened = open_seal_v2(
-            seal,
-            my_fpr,
-            kr.as_keyring(),
-            sender_ed_pk,
-            sender_mldsa_pk,
-            &OpenSealOptions {
-                now_ms: opts.now_ms,
-                expected_from: opts.expected_from.as_deref(),
-                expected_room_id: opts.expected_room_id.as_deref(),
-                expected_msg_id: opts.expected_msg_id.as_deref(),
-                current_sender_bundle_gen: opts.current_sender_bundle_gen,
-                require_recipients: opts.require_recipients,
-            },
-        )?;
+        let sealed = self.snapshot_sealed(renderer_id, lock_gen, &target)?;
+        let opened = open_pq_material(&sealed, |kr, _dek| {
+            open_seal_v2(
+                seal,
+                my_fpr,
+                kr,
+                sender_ed_pk,
+                sender_mldsa_pk,
+                &OpenSealOptions {
+                    now_ms: opts.now_ms,
+                    expected_from: opts.expected_from.as_deref(),
+                    expected_room_id: opts.expected_room_id.as_deref(),
+                    expected_msg_id: opts.expected_msg_id.as_deref(),
+                    current_sender_bundle_gen: opts.current_sender_bundle_gen,
+                    require_recipients: opts.require_recipients,
+                },
+            )
+        })?;
+        drop(sealed);
         self.verify_target_still_valid(renderer_id, lock_gen, &target)?;
         Ok(SealOpenWireResult {
             text: opened.text,
@@ -1201,7 +1291,7 @@ impl PqSessionStore {
     }
 
     /// Atomically stage a KEM epoch rotation from the active session, producing BOTH a pending
-    /// protected DB handle (`__PIGEON_PQ_HANDLE__:<id>`) and a staged live handle (`pq_s_<id>`).
+    /// protected DB handle (`__PIGEON_PQ_HANDLE__:<id>`) and a freshly RAM-sealed staged live handle (`pq_s_<id>`).
     ///
     /// Does NOT mutate `active` until the caller persists to SQLite and calls `commit_staged`.
     #[allow(clippy::too_many_arguments)]
@@ -1216,12 +1306,16 @@ impl PqSessionStore {
         now_ms: i64,
     ) -> Result<PqRotateStageResult, CoreError> {
         let target = SessionTarget::Active(pq_session_rev);
-        let (kr, local_dek) = self.snapshot_keyring_and_dek(renderer_id, lock_gen, &target)?;
+        let sealed = self.snapshot_sealed(renderer_id, lock_gen, &target)?;
         let pending_resv = self.begin_pending_issuance(renderer_id, lock_gen)?;
         let stage_resv = self.begin_stage_unprotect(renderer_id, lock_gen, request_id)?;
 
-        let rotated = OwnedPqKeyring::new(rotate_keyring(kr.as_keyring(), grace_days, now_ms)?);
-        let protected = Zeroizing::new(protect_keyring(rotated.as_keyring(), passphrase)?);
+        let (rotated, local_dek, protected) = open_pq_material(&sealed, |kr, dek| {
+            let rotated = OwnedPqKeyring::new(rotate_keyring(kr, grace_days, now_ms)?);
+            let protected = Zeroizing::new(protect_keyring(rotated.as_keyring(), passphrase)?);
+            Ok((rotated, Zeroizing::new(*dek), protected))
+        })?;
+        drop(sealed);
 
         // Re-verify the active session has not changed/locked before committing reservations
         self.verify_target_still_valid(renderer_id, lock_gen, &target)?;
@@ -1242,7 +1336,7 @@ impl PqSessionStore {
         })
     }
 
-    /// Export ONLY a verified PBKDF2-XChaCha20-Poly1305 encrypted PQ keyring from the active session.
+    /// Export ONLY a verified encrypted PQ keyring (v2 Argon2id + XChaCha20-Poly1305) from the active session.
     /// Rejects locked sessions and backup passphrases shorter than 6 Unicode scalar values.
     pub fn export_protected_keyring_with_active(
         &self,
@@ -1257,8 +1351,11 @@ impl PqSessionStore {
             ));
         }
         let target = SessionTarget::Active(pq_session_rev);
-        let (kr, _dek) = self.snapshot_keyring_and_dek(renderer_id, lock_gen, &target)?;
-        let protected = protect_keyring(kr.as_keyring(), backup_passphrase)?;
+        let sealed = self.snapshot_sealed(renderer_id, lock_gen, &target)?;
+        let protected = open_pq_material(&sealed, |kr, _dek| {
+            protect_keyring(kr, backup_passphrase)
+        })?;
+        drop(sealed);
         if !is_keyring_encrypted(&protected) {
             return Err(CoreError::Crypto("导出受保护 PQ 密钥环未加密，已中止".into()));
         }
@@ -1266,7 +1363,7 @@ impl PqSessionStore {
         Ok(protected)
     }
 
-    /// Encrypt a UTF-8 string using the Rust-resident `localDek` of the active session or staged handle.
+    /// Encrypt a UTF-8 string using the RAM-sealed `localDek` of the active session or staged handle.
     pub fn local_encrypt_string(
         &self,
         renderer_id: &str,
@@ -1280,13 +1377,16 @@ impl PqSessionStore {
             return Err(CoreError::InvalidInput("待加密本地文本超过长度上限".into()));
         }
         let target = Self::resolve_target(pq_session_rev, handle_id)?;
-        let (_kr, dek) = self.snapshot_keyring_and_dek(renderer_id, lock_gen, &target)?;
-        let enc = encrypt_local_string(dek.as_slice(), plain, aad_scope)?;
+        let sealed = self.snapshot_sealed(renderer_id, lock_gen, &target)?;
+        let enc = open_pq_material(&sealed, |_kr, dek| {
+            encrypt_local_string(dek.as_slice(), plain, aad_scope)
+        })?;
+        drop(sealed);
         self.verify_target_still_valid(renderer_id, lock_gen, &target)?;
         Ok(enc)
     }
 
-    /// Decrypt a locally persisted string using the Rust-resident `localDek`.
+    /// Decrypt a locally persisted string using the RAM-sealed `localDek`.
     #[allow(clippy::too_many_arguments)]
     pub fn local_decrypt_string(
         &self,
@@ -1302,13 +1402,11 @@ impl PqSessionStore {
             return Err(CoreError::InvalidInput("待解密本地密文超过长度上限".into()));
         }
         let target = Self::resolve_target(pq_session_rev, handle_id)?;
-        let (_kr, dek) = self.snapshot_keyring_and_dek(renderer_id, lock_gen, &target)?;
-        let plain = decrypt_local_string(
-            Some(dek.as_slice()),
-            stored,
-            aad_scope,
-            allow_legacy_plaintext,
-        )?;
+        let sealed = self.snapshot_sealed(renderer_id, lock_gen, &target)?;
+        let plain = open_pq_material(&sealed, |_kr, dek| {
+            decrypt_local_string(Some(dek.as_slice()), stored, aad_scope, allow_legacy_plaintext)
+        })?;
+        drop(sealed);
         self.verify_target_still_valid(renderer_id, lock_gen, &target)?;
         Ok(plain)
     }
@@ -1333,15 +1431,19 @@ impl PqSessionStore {
             return Err(CoreError::InvalidInput("批量加密总字节数超过上限".into()));
         }
         let target = Self::resolve_target(pq_session_rev, handle_id)?;
-        let (_kr, dek) = self.snapshot_keyring_and_dek(renderer_id, lock_gen, &target)?;
-        let mut out = Vec::with_capacity(items.len());
-        for it in items {
-            out.push(encrypt_local_string(
-                dek.as_slice(),
-                &it.plain,
-                &it.aad_scope,
-            )?);
-        }
+        let sealed = self.snapshot_sealed(renderer_id, lock_gen, &target)?;
+        let out = open_pq_material(&sealed, |_kr, dek| {
+            let mut out = Vec::with_capacity(items.len());
+            for it in items {
+                out.push(encrypt_local_string(
+                    dek.as_slice(),
+                    &it.plain,
+                    &it.aad_scope,
+                )?);
+            }
+            Ok(out)
+        })?;
+        drop(sealed);
         self.verify_target_still_valid(renderer_id, lock_gen, &target)?;
         Ok(out)
     }
@@ -1366,21 +1468,25 @@ impl PqSessionStore {
             return Err(CoreError::InvalidInput("批量解密总字节数超过上限".into()));
         }
         let target = Self::resolve_target(pq_session_rev, handle_id)?;
-        let (_kr, dek) = self.snapshot_keyring_and_dek(renderer_id, lock_gen, &target)?;
-        let mut out = Vec::with_capacity(items.len());
-        for it in items {
-            out.push(decrypt_local_string(
-                Some(dek.as_slice()),
-                &it.stored,
-                &it.aad_scope,
-                it.allow_legacy_plaintext,
-            )?);
-        }
+        let sealed = self.snapshot_sealed(renderer_id, lock_gen, &target)?;
+        let out = open_pq_material(&sealed, |_kr, dek| {
+            let mut out = Vec::with_capacity(items.len());
+            for it in items {
+                out.push(decrypt_local_string(
+                    Some(dek.as_slice()),
+                    &it.stored,
+                    &it.aad_scope,
+                    it.allow_legacy_plaintext,
+                )?);
+            }
+            Ok(out)
+        })?;
+        drop(sealed);
         self.verify_target_still_valid(renderer_id, lock_gen, &target)?;
         Ok(out)
     }
 
-    /// Encrypt a single attachment chunk into a `PGA2` authenticated frame using Rust-resident `localDek`.
+    /// Encrypt a single attachment chunk into a `PGA2` authenticated frame using RAM-sealed `localDek`.
     #[allow(clippy::too_many_arguments)]
     pub fn local_encrypt_attachment_chunk(
         &self,
@@ -1394,7 +1500,7 @@ impl PqSessionStore {
         total_chunks: u32,
     ) -> Result<String, CoreError> {
         let target = Self::resolve_target(pq_session_rev, handle_id)?;
-        let (_kr, dek) = self.snapshot_keyring_and_dek(renderer_id, lock_gen, &target)?;
+        let sealed = self.snapshot_sealed(renderer_id, lock_gen, &target)?;
         let plain_bytes = if plain_b64.is_empty() {
             Zeroizing::new(Vec::new())
         } else {
@@ -1404,19 +1510,22 @@ impl PqSessionStore {
                 MAX_LOCAL_CHUNK_BYTES,
             )?)
         };
-        let frame = encrypt_local_attachment_chunk(
-            dek.as_slice(),
-            storage_id,
-            chunk_idx,
-            plain_bytes.as_slice(),
-            total_chunks,
-        )?;
+        let frame = open_pq_material(&sealed, |_kr, dek| {
+            encrypt_local_attachment_chunk(
+                dek.as_slice(),
+                storage_id,
+                chunk_idx,
+                plain_bytes.as_slice(),
+                total_chunks,
+            )
+        })?;
+        drop(sealed);
         self.verify_target_still_valid(renderer_id, lock_gen, &target)?;
         Ok(encode_b64(&frame))
     }
 
     /// Decrypt and authenticate a single `PGA2`/`PGA1` (or legacy plain) attachment chunk frame
-    /// using Rust-resident `localDek`.
+    /// using RAM-sealed `localDek`.
     #[allow(clippy::too_many_arguments)]
     pub fn local_decrypt_attachment_chunk(
         &self,
@@ -1431,7 +1540,7 @@ impl PqSessionStore {
         expected_total_chunks: Option<u32>,
     ) -> Result<LocalDecryptChunkWireResult, CoreError> {
         let target = Self::resolve_target(pq_session_rev, handle_id)?;
-        let (_kr, dek) = self.snapshot_keyring_and_dek(renderer_id, lock_gen, &target)?;
+        let sealed = self.snapshot_sealed(renderer_id, lock_gen, &target)?;
         let stored_bytes = if stored_b64.is_empty() {
             Vec::new()
         } else {
@@ -1441,16 +1550,19 @@ impl PqSessionStore {
                 MAX_LOCAL_CHUNK_BYTES,
             )?
         };
-        let mut detail = decrypt_local_attachment_chunk_detailed(
-            Some(dek.as_slice()),
-            storage_id,
-            chunk_idx,
-            &stored_bytes,
-            DecryptChunkOptions {
-                require_encrypted,
-                expected_total_chunks,
-            },
-        )?;
+        let mut detail = open_pq_material(&sealed, |_kr, dek| {
+            decrypt_local_attachment_chunk_detailed(
+                Some(dek.as_slice()),
+                storage_id,
+                chunk_idx,
+                &stored_bytes,
+                DecryptChunkOptions {
+                    require_encrypted,
+                    expected_total_chunks,
+                },
+            )
+        })?;
+        drop(sealed);
         let verify_res = self.verify_target_still_valid(renderer_id, lock_gen, &target);
         if let Err(err) = verify_res {
             detail.plain.zeroize();
@@ -1810,5 +1922,51 @@ mod tests {
         assert_eq!(st.staged_count, 0);
         assert_eq!(st.pending_key_count, 0);
         assert!(store.local_encrypt_string(rid, 1, Some(rev2), None, "x", "msg").is_err());
+    }
+
+    #[test]
+    fn pq_session_store_ram_sealed_custody_hides_keyring_and_dek() {
+        let store = Arc::new(PqSessionStore::new());
+        let rid = "pgp_r_fedcba9876543210fedcba9876543210";
+        let rev0 = store.sync_init_session(rid, 1).unwrap();
+
+        let kr = create_keyring(1_700_000_000_000).unwrap();
+        let ed_sk_bytes = kr.ed_sk.clone();
+        let dek = derive_local_dek_from_keyring(&kr).unwrap();
+        let dek_copy = *dek;
+
+        let stage_resv = store.begin_stage_unprotect(rid, 1, "req-ram-1").unwrap();
+        let staged = stage_resv
+            .finish_ok(OwnedPqKeyring::new(kr), dek, false)
+            .unwrap();
+        let committed = store
+            .commit_staged(rid, &staged.handle_id, 1, rev0, "tok-ram")
+            .unwrap();
+
+        // Active entry ciphertext must NOT contain raw edSk Base64 or raw DEK bytes
+        {
+            let guard = store.inner.lock().unwrap();
+            let active = guard.active.as_ref().unwrap();
+            let ct = active.sealed.ciphertext_bytes();
+            assert!(!ct.windows(16).any(|w| w == &ed_sk_bytes.as_bytes()[..16]));
+            assert!(!ct.windows(16).any(|w| w == &dek_copy[..16]));
+            assert!(!ct.windows(6).any(|w| w == b"\"edSk\""));
+        }
+
+        // Session status reads only unsealed metadata without error
+        let status = store.session_status().unwrap();
+        assert!(status.unlocked);
+        assert_eq!(status.meta.unwrap().gen, 1);
+
+        // Lock wipes active entry immediately
+        store.sync_lock_all_now(2).unwrap();
+        let guard = store.inner.lock().unwrap();
+        assert!(guard.active.is_none());
+        assert!(guard.staged.is_empty());
+        assert!(guard.pending_keys.is_empty());
+        drop(guard);
+        assert!(store
+            .local_encrypt_string(rid, 1, Some(committed.pq_session_rev), None, "hi", "msg")
+            .is_err());
     }
 }

@@ -26,6 +26,8 @@ pub struct Config {
     pub queue_ttl_secs: i64,
     /// 单用户离线队列上限（条）
     pub queue_max: i64,
+    /// 单用户离线队列总字节上限（默认 64 MiB，与 Cloudflare Workers 中继对齐）
+    pub max_queue_bytes_per_recipient: usize,
     /// 单条消息密文块上限
     pub max_blocks: usize,
     /// 单个密文块文本上限（字节）
@@ -42,7 +44,8 @@ impl Default for Config {
             server_name: "pigeon-relay".into(),
             data_dir: PathBuf::from("./pigeon-relay-data"),
             queue_ttl_secs: 7 * 24 * 3600,
-            queue_max: 500,
+            queue_max: 2000,
+            max_queue_bytes_per_recipient: 64 * 1024 * 1024,
             max_blocks: 128,
             max_block_bytes: 8192,
             max_group_members: 128,
@@ -750,7 +753,12 @@ pub fn handle_frame(state: &AppState, ctx: &mut ConnCtx, raw: &str, sink: &Sink)
         .and_then(|o| o.get("type"))
         .and_then(|v| v.as_str());
     let env_op = match env_type {
-        Some("directory_list") | Some("device_list") | Some("device_rename") | Some("device_revoke") | Some("sync_send") => env_type,
+        Some("directory_list")
+        | Some("device_list")
+        | Some("device_rename")
+        | Some("device_revoke")
+        | Some("send")
+        | Some("sync_send") => env_type,
         _ => None,
     };
     let env_is_dir = env_type == Some("directory_list");
@@ -764,7 +772,7 @@ pub fn handle_frame(state: &AppState, ctx: &mut ConnCtx, raw: &str, sink: &Sink)
     } else {
         None
     };
-    let env_msg_id = if env_op == Some("sync_send") {
+    let env_msg_id = if matches!(env_op, Some("send") | Some("sync_send")) {
         raw_obj
             .as_ref()
             .and_then(|o| o.get("msg_id"))
@@ -1454,7 +1462,13 @@ pub fn handle_frame(state: &AppState, ctx: &mut ConnCtx, raw: &str, sink: &Sink)
             }
             let pushed_res = {
                 let db = state.0.db.lock().unwrap();
-                db.queue_push_batch_atomic(&items, state.0.config.queue_max, state.0.config.queue_ttl_secs, true)
+                db.queue_push_batch_atomic(
+                    &items,
+                    state.0.config.queue_max,
+                    state.0.config.max_queue_bytes_per_recipient,
+                    state.0.config.queue_ttl_secs,
+                    true,
+                )
             };
             let pushed_rows = match pushed_res {
                 Ok(Ok(rows)) => rows,
@@ -1598,7 +1612,13 @@ pub fn handle_frame(state: &AppState, ctx: &mut ConnCtx, raw: &str, sink: &Sink)
             let allow_partial = target_device_id.is_none() && items.len() >= 2;
             let pushed_res = {
                 let db = state.0.db.lock().unwrap();
-                db.queue_push_batch_atomic(&items, state.0.config.queue_max, state.0.config.queue_ttl_secs, allow_partial)
+                db.queue_push_batch_atomic(
+                    &items,
+                    state.0.config.queue_max,
+                    state.0.config.max_queue_bytes_per_recipient,
+                    state.0.config.queue_ttl_secs,
+                    allow_partial,
+                )
             };
             let pushed_rows = match pushed_res {
                 Ok(Ok(rows)) => rows,

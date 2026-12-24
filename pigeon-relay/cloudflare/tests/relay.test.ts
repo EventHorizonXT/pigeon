@@ -394,7 +394,7 @@ describe("Cloudflare Workers Relay (PigeonRelayDO)", () => {
     expect(cfg.allowedFprs?.size).toBe(2);
     expect(cfg.allowedFprs?.has(alice.fpr)).toBe(true);
     expect(cfg.queueTtlSecs).toBe(60);
-    expect(cfg.queueMax).toBe(5000);
+    expect(cfg.queueMax).toBe(10000);
     expect(cfg.maxQueueBytesPerRecipient).toBe(65536);
     expect(cfg.maxBlocks).toBe(2048);
     expect(cfg.maxBlockBytes).toBe(256);
@@ -2651,5 +2651,73 @@ describe("Cloudflare Workers Relay (PigeonRelayDO)", () => {
     expect(Number.isSafeInteger(liveMsg!.created_at)).toBe(true);
     expect(Number(liveMsg!.created_at)).toBeGreaterThanOrEqual(beforeLive);
     expect(Number(liveMsg!.created_at)).toBeLessThanOrEqual(afterLive);
+  });
+
+  it("supports >36 large file chunks (~20 MiB) under default queue limits and echoes op/msg_id on send rate_limited", async () => {
+    const defaultCfg = parseRelayConfig({ RELAY_SECRET: "bigfile-sec" });
+    expect(defaultCfg.queueMax).toBe(2000);
+    expect(defaultCfg.maxQueueBytesPerRecipient).toBe(64 * 1024 * 1024);
+
+    const h = createHarness({ RELAY_SECRET: "bigfile-sec" });
+    const sAlice = await h.openSocket();
+    await h.send(sAlice.ws, {
+      type: "register",
+      fingerprint: alice.fpr,
+      public_key: alice.pub,
+      sig_b64: await signDetachedB64(alice.priv, authPayload("pigeon-register", alice.fpr, String(sAlice.hello.nonce))),
+      secret: "bigfile-sec",
+      device_id: "cf_big_alice_01",
+    });
+
+    const sBob = await h.openSocket();
+    await h.send(sBob.ws, {
+      type: "register",
+      fingerprint: bob.fpr,
+      public_key: bob.pub,
+      sig_b64: await signDetachedB64(bob.priv, authPayload("pigeon-register", bob.fpr, String(sBob.hello.nonce))),
+      secret: "bigfile-sec",
+      device_id: "cf_big_bob_01",
+    });
+    // Bob 离线：模拟 40 片每片 ~512 KB（约 20.5 MB > 旧 16 MiB 上限）全部成功入队
+    sBob.ws.close();
+    h.sockets.delete(sBob.ws);
+
+    const chunkBlocks = Array.from({ length: 64 }, () => "X".repeat(8000));
+    let clockMs = 1_850_000_000_000;
+    const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => clockMs);
+    try {
+      for (let i = 0; i < 40; i++) {
+        // 每片推进 60ms，贴近客户端节流并避开 30fps 突发限速
+        clockMs += 60;
+        const res = await h.send(sAlice.ws, {
+          type: "send",
+          to: bob.fpr,
+          msg_id: `BIG_CHUNK_${i}`,
+          blocks: chunkBlocks,
+        });
+        expect(res[0]).toMatchObject({ type: "sent_ack", msg_id: `BIG_CHUNK_${i}`, queued: true });
+      }
+
+      // 同一秒内突发超过 30 帧 send 触发 rate_limited 时，必须回显 op:"send" 与 msg_id 供客户端退避重试
+      clockMs += 2000;
+      let rateErr: Record<string, unknown> | undefined;
+      for (let i = 0; i < 35; i++) {
+        const res = await h.send(sAlice.ws, {
+          type: "send",
+          to: bob.fpr,
+          msg_id: `RL_SEND_${i}`,
+          blocks: ["tiny"],
+        });
+        if (res[0]?.code === "rate_limited") {
+          rateErr = res[0];
+          break;
+        }
+      }
+      expect(rateErr).toMatchObject({ type: "error", code: "rate_limited", op: "send" });
+      expect(typeof rateErr?.msg_id).toBe("string");
+      expect(String(rateErr?.msg_id)).toMatch(/^RL_SEND_\d+$/);
+    } finally {
+      nowSpy.mockRestore();
+    }
   });
 });

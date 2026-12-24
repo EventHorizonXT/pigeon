@@ -16,6 +16,7 @@ import {
   type MessageChannel,
   type PartialMessage,
   type PersistedFileTransfer,
+  type ProfileSummary,
   type ReplacementContactInput,
   type ReplacementMessageInput,
   type PendingJoinSummary,
@@ -23,6 +24,7 @@ import {
   type RoomEndpoint,
   type RoomEndpointRuntime,
   type RoomHealthInfo,
+  type SecurityPosture,
   type WipeProtectionStatus,
 } from "./types";
 import { sha256 as nobleSha256 } from "@noble/hashes/sha2.js";
@@ -49,6 +51,21 @@ class UnlockCancelledError extends Error {
   constructor(message = "解锁过程中会话已被锁定，操作已中止") {
     super(message);
     this.name = "UnlockCancelledError";
+  }
+}
+
+/** 标识单次网络分片发送被服务端拒绝或流控失败的带码错误，供 sendFile 识别可重试背压（queue_full / rate_limited） */
+export class PacketSendError extends Error {
+  readonly code?: string;
+  readonly serverMessage?: string;
+  readonly retryable: boolean;
+
+  constructor(message: string, opts?: { code?: string; serverMessage?: string }) {
+    super(message);
+    this.name = "PacketSendError";
+    this.code = opts?.code;
+    this.serverMessage = opts?.serverMessage;
+    this.retryable = opts?.code === "queue_full" || opts?.code === "rate_limited";
   }
 }
 
@@ -91,12 +108,23 @@ import {
   zeroizeBytes,
 } from "./localCrypto";
 import {
+  ARGON2ID_ALG,
+  DEFAULT_ARGON2_M_KIB,
+  DEFAULT_ARGON2_P,
+  DEFAULT_ARGON2_T,
   FAILED_UNLOCK_COUNT_KEY,
   FAILED_WIPE_LIMIT_KEY,
+  MAX_ARGON2_M_KIB,
+  MAX_ARGON2_P,
+  MAX_ARGON2_T,
+  MIN_ARGON2_M_KIB,
+  MIN_ARGON2_P,
+  MIN_ARGON2_T,
   PRIMARY_PASSPHRASE_VERIFIER_KEY,
   WIPE_VERIFIER_KEY,
   createPrimaryPassphraseVerifier,
   createWipeVerifier,
+  deriveArgon2idBytes,
   inspectWipeVerifier,
   parseFailedUnlockCount,
   parseFailedWipeLimit,
@@ -349,6 +377,43 @@ function parsePendingWipeRetry(raw: string): PendingWipeRetryRecord {
     // 兼容旧版纯文本待重试标记
   }
   return { message: raw };
+}
+
+type PendingWipeCheckOutcome =
+  | { status: "clear" }
+  | { status: "unbound"; message: string }
+  | { status: "bound"; message: string };
+
+const UNBOUND_PENDING_WIPE_MESSAGE =
+  "检测到旧版未绑定目标代次或指纹的残留清理标记，为防止误删当前已有身份已暂停自动清理。请点击「忽略旧清理标记并继续打开」恢复进入当前身份。";
+
+function inspectAndPrunePendingWipeRetry(
+  profileId: string,
+  gate: { exists: boolean; workspaceEpoch: string } | null,
+): PendingWipeCheckOutcome {
+  try {
+    if (typeof localStorage === "undefined") return { status: "clear" };
+    const pendingKey = scopedProfileLsKey(PENDING_WIPE_RETRY_KEY, profileId);
+    const pendingRaw = localStorage.getItem(pendingKey);
+    if (!pendingRaw) return { status: "clear" };
+    const rec = parsePendingWipeRetry(pendingRaw);
+    if (
+      gate &&
+      gate.exists &&
+      rec.targetEpoch &&
+      gate.workspaceEpoch &&
+      gate.workspaceEpoch !== rec.targetEpoch
+    ) {
+      localStorage.removeItem(pendingKey);
+      return { status: "clear" };
+    }
+    if (gate && gate.exists && !rec.targetEpoch && !rec.targetFingerprint) {
+      return { status: "unbound", message: UNBOUND_PENDING_WIPE_MESSAGE };
+    }
+    return { status: "bound", message: rec.message };
+  } catch {
+    return { status: "clear" };
+  }
 }
 
 function makeOooChunkKey(chunk: FileChunkPayload): string {
@@ -608,6 +673,15 @@ interface StoreValue {
   markConversationRead: (convKey: string, explicitWatermark?: ReadWatermark) => void;
   recordBackfilledUnread: (convKey: string, msgIds: number[]) => void;
   isHistorySyncedMessageId: (msgId: number) => boolean;
+
+  /* 多身份物理沙箱与本机安全防护态势（严格单活切换） */
+  profiles: ProfileSummary[];
+  activeProfileId: string;
+  securityPosture: SecurityPosture | null;
+  switchProfile: (profileId: string) => Promise<void>;
+  createProfile: (label?: string) => Promise<ProfileSummary>;
+  renameProfileLabel: (profileId: string, label: string) => Promise<ProfileSummary>;
+  deleteProfile: (profileId: string) => Promise<void>;
 }
 
 const StoreCtx = createContext<StoreValue | null>(null);
@@ -627,7 +701,34 @@ const UNVERIFIED_IMPORTED_GROUPS_SETTING = "unverified_imported_groups_v1";
 const HISTORY_RELAY_ACK_TIMEOUT_MS = 15_000;
 const WORKSPACE_SYNC_CHANNEL = "pigeon-workspace-sync-v1";
 const WORKSPACE_SYNC_LS_KEY = "pigeon-workspace-sync-event";
-const MAX_OOO_TOTAL_BYTES = 16 * 1024 * 1024; // 乱序密文分片全局内存上限 16 MiB（P0-09）
+const MAX_OOO_TOTAL_BYTES = 32 * 1024 * 1024; // 乱序密文分片全局内存上限 32 MiB（覆盖单页 64 帧重连突发）
+const DEFAULT_PROFILE_ID = "default";
+
+/** 按 profileId 隔离身份相关的 localStorage 键名；default 保持原键名以零损兼容旧版存储 */
+function scopedProfileLsKey(baseKey: string, profileId: string): string {
+  if (!profileId || profileId === DEFAULT_PROFILE_ID) return baseKey;
+  return `pigeon:${profileId}:${baseKey}`;
+}
+
+function clearProfileScopedLsKeys(profileId: string): void {
+  try {
+    if (typeof localStorage === "undefined") return;
+    if (!profileId || profileId === DEFAULT_PROFILE_ID) {
+      localStorage.removeItem(PENDING_WIPE_RETRY_KEY);
+      localStorage.removeItem(WORKSPACE_SYNC_LS_KEY);
+      return;
+    }
+    const prefix = `pigeon:${profileId}:`;
+    const toRemove: string[] = [];
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i);
+      if (k && k.startsWith(prefix)) toRemove.push(k);
+    }
+    for (const k of toRemove) localStorage.removeItem(k);
+  } catch {
+    // 忽略无 localStorage 环境
+  }
+}
 const BACKUP_MIN_ITERS = 10_000;
 const BACKUP_MAX_ITERS = 1_000_000;
 const tokenKey = (url: string, fpr: string) => `${RELAY_TOKEN_PREFIX}${url}:${fpr}`;
@@ -728,13 +829,19 @@ function decodeRelaySecretRecord(raw: string, expectedCanonicalUrl: string): str
   }
 }
 
-function clearAllStoredTokens(): { ok: boolean; error?: string } {
+function clearAllStoredTokens(profileId = DEFAULT_PROFILE_ID): { ok: boolean; error?: string } {
   try {
     if (typeof localStorage === "undefined") return { ok: true };
     const toRemove: string[] = [];
+    const scopedPrefix = profileId && profileId !== DEFAULT_PROFILE_ID ? `pigeon:${profileId}:` : null;
     for (let i = 0; i < localStorage.length; i++) {
       const k = localStorage.key(i);
-      if (k && (k.startsWith(RELAY_TOKEN_PREFIX) || k.startsWith(ROOM_TOKEN_PREFIX))) {
+      if (!k) continue;
+      if (scopedPrefix) {
+        if (k.startsWith(scopedPrefix) && (k.includes(RELAY_TOKEN_PREFIX) || k.includes(ROOM_TOKEN_PREFIX))) {
+          toRemove.push(k);
+        }
+      } else if (k.startsWith(RELAY_TOKEN_PREFIX) || k.startsWith(ROOM_TOKEN_PREFIX)) {
         toRemove.push(k);
       }
     }
@@ -798,6 +905,13 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
   const [initError, setInitError] = useState<string | null>(null);
   const [pendingWipeUnbound, setPendingWipeUnbound] = useState(false);
   const [initSeq, setInitSeq] = useState(0);
+  const [profiles, setProfiles] = useState<ProfileSummary[]>(() => [
+    { id: DEFAULT_PROFILE_ID, label: "默认身份", fingerprintPrefix: null, createdAt: 0, lastUsedAt: 0 },
+  ]);
+  const [activeProfileId, setActiveProfileId] = useState<string>(DEFAULT_PROFILE_ID);
+  const activeProfileIdRef = useRef<string>(DEFAULT_PROFILE_ID);
+  const [securityPosture, setSecurityPosture] = useState<SecurityPosture | null>(null);
+  const profileSwitchChainRef = useRef<Promise<unknown>>(Promise.resolve());
   const [gateStatus, setGateStatus] = useState<IdentityGateStatus>({
     exists: false,
     hasPassphrase: false,
@@ -1294,9 +1408,15 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
     [],
   );
 
-  /** 跨标签页广播身份变更、锁定与抹除事件（P0-08） */
+  /** 跨标签页广播身份变更、锁定与清理事件（按 activeProfileId 隔离，P0-08） */
   const broadcastWorkspaceEvent = useCallback((kind: "wipe" | "lock" | "identity-changed", epoch = "") => {
-    const payload = { kind, epoch, sender: instanceIdRef.current, at: Date.now() };
+    const payload = {
+      kind,
+      epoch,
+      profileId: activeProfileIdRef.current,
+      sender: instanceIdRef.current,
+      at: Date.now(),
+    };
     try {
       if (typeof BroadcastChannel !== "undefined") {
         const ch = new BroadcastChannel(WORKSPACE_SYNC_CHANNEL);
@@ -1308,7 +1428,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
     }
     try {
       if (typeof localStorage !== "undefined") {
-        localStorage.setItem(WORKSPACE_SYNC_LS_KEY, JSON.stringify(payload));
+        localStorage.setItem(scopedProfileLsKey(WORKSPACE_SYNC_LS_KEY, activeProfileIdRef.current), JSON.stringify(payload));
       }
     } catch {
       // 忽略无 localStorage 环境
@@ -1477,23 +1597,26 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         // 忽略损坏令牌缓存，下次将重新挑战认证
       }
       assertNotCancelled?.();
-      // P1-05: 先把旧版 localStorage 令牌写入加密存储并确认落盘成功，再清除明文键，防止先删后写失败丢令牌
-      try {
-        if (typeof localStorage !== "undefined") {
-          for (let i = 0; i < localStorage.length; i++) {
-            const k = localStorage.key(i);
-            if (k && (k.startsWith(RELAY_TOKEN_PREFIX) || k.startsWith(ROOM_TOKEN_PREFIX))) {
-              const v = localStorage.getItem(k);
-              if (v && !sessionTokensRef.current.has(k)) {
-                sessionTokensRef.current.set(k, v);
-                migrated = true;
+      // P1-02 & P1-05: 仅当当前激活的是默认身份（"default"）时才迁移历史无前缀 localStorage 令牌，
+      // 绝不允许非默认身份窃取或删除默认身份遗留在 localStorage 的旧版令牌；先确认加密落盘再清除明文键
+      if (activeProfileIdRef.current === DEFAULT_PROFILE_ID) {
+        try {
+          if (typeof localStorage !== "undefined") {
+            for (let i = 0; i < localStorage.length; i++) {
+              const k = localStorage.key(i);
+              if (k && (k.startsWith(RELAY_TOKEN_PREFIX) || k.startsWith(ROOM_TOKEN_PREFIX))) {
+                const v = localStorage.getItem(k);
+                if (v && !sessionTokensRef.current.has(k)) {
+                  sessionTokensRef.current.set(k, v);
+                  migrated = true;
+                }
+                legacyKeysToRemove.push(k);
               }
-              legacyKeysToRemove.push(k);
             }
           }
+        } catch {
+          // 忽略
         }
-      } catch {
-        // 忽略
       }
       const canEncrypt = Boolean(pqHandle) || pqSession.isPqUnlocked();
       if (migrated && canEncrypt) {
@@ -2371,7 +2494,10 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
   );
 
   const setMessageStatusLocal = useCallback((key: string, id: number, status: Message["status"]) => {
-    void tauri.messageSetStatus(id, status);
+    const wsEpoch = workspaceEpochRef.current;
+    const writeToken = activeWriteTokenRef.current;
+    if (!unlockedRef.current || writeToken === null) return;
+    void tauri.messageSetStatus(id, status, wsEpoch || undefined, writeToken).catch(() => {});
     messagesRef.current = {
       ...messagesRef.current,
       [key]: (messagesRef.current[key] ?? []).map((x) => (x.id === id ? { ...x, status } : x)),
@@ -2713,13 +2839,19 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
   );
 
   const settlePendingAck = useCallback(
-    (msgId: string, status: Message["status"]) => {
+    (msgId: string, status: Message["status"], errDetail?: { code?: string; message?: string }) => {
       const waiter = packetAckWaitersRef.current.get(msgId);
       if (waiter) {
         clearTimeout(waiter.timer);
         packetAckWaitersRef.current.delete(msgId);
         if (status === "failed") {
-          waiter.reject(new Error("服务端拒绝或投递失败（可能是离线队列已满或网络中断）"));
+          const fallbackMsg = errDetail?.message?.trim() || "服务端拒绝或投递失败（可能是离线队列已满或网络中断）";
+          waiter.reject(
+            new PacketSendError(fallbackMsg, {
+              code: errDetail?.code,
+              serverMessage: errDetail?.message,
+            }),
+          );
         } else {
           waiter.resolve(status);
         }
@@ -4629,7 +4761,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
             // P1-09: 先识别文件控制帧——未通过发送者验签的文件清单/分片严禁落入 UnknownView 或暴露 fileKeyB64！
             if (looksLikeFileControlPayload(resolved.text)) {
               if (!resolved.signatureOk || !resolved.verifiedSenderFpr) {
-                await tauri.partialDelete(msgId);
+                await tauri.partialDelete(msgId, callWsEpoch || undefined, callWriteToken ?? undefined);
                 setPartials((ps) => ps.filter((p) => p.msgId !== msgId));
                 throw new Error("收到未通过发送者验签的加密文件控制帧（请先添加并核验发送者公钥后再导入）");
               }
@@ -4651,7 +4783,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                   if (!isCallSessionActive()) {
                     throw new Error("会话已锁定或已切换，中止重复分片确认");
                   }
-                  await tauri.partialDelete(msgId);
+                  await tauri.partialDelete(msgId, callWsEpoch || undefined, callWriteToken ?? undefined);
                   if (!isCallSessionActive()) {
                     throw new Error("会话已锁定或已切换，中止重复分片确认");
                   }
@@ -4719,7 +4851,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                     }
                     processedControlIdsRef.current.add(effectiveMsgId);
                     processedControlIdsRef.current.add(msgId);
-                    await tauri.partialDelete(msgId);
+                    await tauri.partialDelete(msgId, callWsEpoch || undefined, callWriteToken ?? undefined);
                     if (!isCallSessionActive()) {
                       throw new Error("会话已锁定或已切换，中止已完成分片判重");
                     }
@@ -4847,7 +4979,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                 }
                 processedControlIdsRef.current.add(effectiveMsgId);
                 processedControlIdsRef.current.add(msgId);
-                await tauri.partialDelete(msgId);
+                await tauri.partialDelete(msgId, callWsEpoch || undefined, callWriteToken ?? undefined);
                 if (!isCallSessionActive()) {
                   throw new Error("会话已锁定或已切换，中止文件分片控制帧确认");
                 }
@@ -4942,7 +5074,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                   }
                   report.duplicates++;
                   report.completedFile = true;
-                  await tauri.partialDelete(msgId);
+                  await tauri.partialDelete(msgId, callWsEpoch || undefined, callWriteToken ?? undefined);
                   setPartials((ps) => ps.filter((p) => p.msgId !== msgId));
                   continue;
                 }
@@ -5100,7 +5232,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                     } else {
                       report.addedCount++;
                     }
-                    await tauri.partialDelete(msgId);
+                    await tauri.partialDelete(msgId, callWsEpoch || undefined, callWriteToken ?? undefined);
                     setPartials((ps) => ps.filter((p) => p.msgId !== msgId));
                     continue;
                   }
@@ -5108,7 +5240,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                     throw new Error("会话已锁定或已切换，中止重复清单确认");
                   }
                   report.duplicates++;
-                  await tauri.partialDelete(msgId);
+                  await tauri.partialDelete(msgId, callWsEpoch || undefined, callWriteToken ?? undefined);
                   setPartials((ps) => ps.filter((p) => p.msgId !== msgId));
                   continue;
                 }
@@ -5213,7 +5345,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                 if (!isCallSessionActive() || tombstonedStorageIdsRef.current.has(storageId)) {
                   throw new Error("会话在同步文件消息元信息期间已锁定，中止状态更新与 ACK");
                 }
-                await tauri.partialDelete(msgId);
+                await tauri.partialDelete(msgId, callWsEpoch || undefined, callWriteToken ?? undefined);
                 if (!isCallSessionActive() || tombstonedStorageIdsRef.current.has(storageId)) {
                   throw new Error("会话在提交文件清单前已锁定，中止状态更新与 ACK");
                 }
@@ -5271,7 +5403,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
               if (!isCallSessionActive()) {
                 throw new Error("会话已锁定或已切换，中止重复消息确认");
               }
-              await tauri.partialDelete(msgId);
+              await tauri.partialDelete(msgId, callWsEpoch || undefined, callWriteToken ?? undefined);
               if (!isCallSessionActive()) {
                 throw new Error("会话已锁定或已切换，中止重复消息确认");
               }
@@ -5318,7 +5450,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
               throw new Error("会话已锁定或已切换，中止消息状态提交");
             }
             const msg = { ...insertRes.message, body: resolved.text };
-            await tauri.partialDelete(msgId);
+            await tauri.partialDelete(msgId, callWsEpoch || undefined, callWriteToken ?? undefined);
             if (!isCallSessionActive()) {
               throw new Error("会话已锁定或已切换，中止消息状态提交");
             }
@@ -5361,7 +5493,11 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
             report.errors.push(`消息 ${msgId} 全部密文块校验和损坏，已隔离`);
             continue;
           }
-          await tauri.partialUpsert(upserted);
+          await tauri.partialUpsert(
+            upserted,
+            callWsEpoch || undefined,
+            callWriteToken ?? undefined,
+          );
           setPartials((ps) => [...ps.filter((p) => p.msgId !== msgId), upserted]);
           report.progress.push({
             msgId,
@@ -8203,7 +8339,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                 } catch {
                   zeroizeBytes(candidateState.fileKey);
                   if (insertRes.inserted && isCurrent()) {
-                    await tauri.messageDelete(insertRes.message.id).catch(() => {});
+                    await tauri.messageDelete(insertRes.message.id, wsEpoch || undefined, writeToken ?? undefined).catch(() => {});
                   }
                   persistFailed = true;
                   return;
@@ -8727,15 +8863,27 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
     };
     const salt = randomSeed(16);
     const nonce = randomSeed(24);
-    const iters = 310_000;
-    const key = await deriveBackupKey(backupPassphrase, salt, iters);
-    const ct = aeadEncrypt(key, nonce, new TextEncoder().encode(JSON.stringify(payload)));
+    const mKiB = DEFAULT_ARGON2_M_KIB;
+    const t = DEFAULT_ARGON2_T;
+    const p = DEFAULT_ARGON2_P;
+    const key = deriveArgon2idBytes(backupPassphrase, salt, mKiB, t, p);
+    const plainPayload = new TextEncoder().encode(JSON.stringify(payload));
+    let ct: Uint8Array;
+    try {
+      ct = aeadEncrypt(key, nonce, plainPayload);
+    } finally {
+      key.fill(0);
+      plainPayload.fill(0);
+    }
     return JSON.stringify(
       {
         v: 2,
         kind: "pigeon-full-backup",
-        enc: "PBKDF2-SHA256/XChaCha20-Poly1305",
-        iters,
+        kdf: ARGON2ID_ALG,
+        enc: "ARGON2ID/XChaCha20-Poly1305",
+        mKiB,
+        t,
+        p,
         salt: b64(salt),
         nonce: b64(nonce),
         ct: b64(ct),
@@ -9008,9 +9156,14 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
           onError: (code, message, fatal, ctx) => {
             if (!isBoundClientCurrent()) return;
             if (code === "bad_token") return;
+            let suppressFileBackpressureToast = false;
             if (ctx?.op === "send" && ctx.msgId) {
+              const isActiveFileWaiter = packetAckWaitersRef.current.has(ctx.msgId);
+              if (isActiveFileWaiter && (code === "queue_full" || code === "rate_limited")) {
+                suppressFileBackpressureToast = true;
+              }
               pendingSyncOutMirrorsRef.current.delete(ctx.msgId);
-              settlePendingAck(ctx.msgId, "failed");
+              settlePendingAck(ctx.msgId, "failed", { code, message });
             }
             if (ctx?.op === "sync_send") {
               const friendlySyncErr =
@@ -9100,6 +9253,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                   : ctx?.op === "send"
                     ? "（发送失败）"
                     : "";
+            if (suppressFileBackpressureToast) return;
             if (fatal) {
               setRelayError(text);
               toast(`私人中继：${text}`, "error");
@@ -10341,9 +10495,13 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
             // P1-11: 当部分成员已送达且另有成员仍在服务端排队时，保留 queued 提示而非混同为全部已送达
             settlePendingAck(msgId, queued > 0 ? "queued" : "sent");
           },
-          onSendError: (_endpointId, msgId, _code, message) => {
+          onSendError: (_endpointId, msgId, code, message) => {
             if (!isMgrActive()) return;
-            settlePendingAck(msgId, "failed");
+            const isActiveFileWaiter = packetAckWaitersRef.current.has(msgId);
+            settlePendingAck(msgId, "failed", { code, message });
+            if (isActiveFileWaiter && (code === "queue_full" || code === "rate_limited")) {
+              return;
+            }
             toast(`消息发送失败：${message}`, "error");
           },
           onError: (ep, _code, message, fatal) => {
@@ -11755,7 +11913,8 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
     void (async () => {
       try {
         if (typeof localStorage !== "undefined") {
-          const pending = localStorage.getItem(PENDING_WIPE_RETRY_KEY);
+          const pendingKey = scopedProfileLsKey(PENDING_WIPE_RETRY_KEY, activeProfileIdRef.current);
+          const pending = localStorage.getItem(pendingKey);
           if (pending) {
             setInitState("loading");
             setInitError(null);
@@ -11780,12 +11939,12 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
               currentGate.workspaceEpoch &&
               currentGate.workspaceEpoch !== rec.targetEpoch
             ) {
-              localStorage.removeItem(PENDING_WIPE_RETRY_KEY);
+              localStorage.removeItem(pendingKey);
               toast("检测到本地工作区已更新，已跳过过期清理重试", "info");
             } else {
               let sameIdentity = true;
               if (currentGate.exists && rec.targetFingerprint) {
-                // NEW3-P0-02: 身份读取失败或为空时绝不视作“无法区分而放行抹除”，必须中止并报错留在恢复页
+                // NEW3-P0-02: 身份读取失败或为空时绝不视作“无法区分而放行清理”，必须中止并报错留在恢复页
                 const curId = await tauri.identityGet();
                 if (!curId) {
                   throw new Error("无法核验当前身份指纹，已中止清理重试");
@@ -11795,7 +11954,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                 }
               }
               if (!sameIdentity) {
-                localStorage.removeItem(PENDING_WIPE_RETRY_KEY);
+                localStorage.removeItem(pendingKey);
                 toast("检测到当前身份已变更，已跳过过期清理重试", "info");
               } else {
                 // NEW3-P0-02 & P0-07: 所有重试清理一律携带明确目标守卫——有身份必须带非空 workspaceEpoch，空库必须带 "__EMPTY__" 守卫，绝不调用无守卫清理！
@@ -11805,7 +11964,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                 if (!shredEpoch) {
                   throw new Error("当前工作区缺少可校验代次，已拒绝执行无守卫清理");
                 }
-                const tokenRes = clearAllStoredTokens();
+                const tokenRes = clearAllStoredTokens(activeProfileIdRef.current);
                 const errs: string[] = [];
                 if (!tokenRes.ok && tokenRes.error) errs.push(`令牌清理异常: ${tokenRes.error}`);
                 let epochChanged = false;
@@ -11822,16 +11981,16 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                       errs.push(`回退清空异常: ${e2 instanceof Error ? e2.message : String(e2)}`);
                     }
                   } else {
-                    errs.push(`安全销毁异常: ${msg1}`);
+                    errs.push(`安全清理异常: ${msg1}`);
                   }
                 }
                 if (epochChanged) {
-                  localStorage.removeItem(PENDING_WIPE_RETRY_KEY);
+                  localStorage.removeItem(pendingKey);
                   toast("身份状态已在其他会话更新，已取消过期清理重试", "info");
                 } else if (errs.length > 0) {
                   const errMsg = `数据清理重试仍未通过校验（请检查磁盘权限后重试）：${errs.join("；")}`;
                   localStorage.setItem(
-                    PENDING_WIPE_RETRY_KEY,
+                    pendingKey,
                     JSON.stringify({
                       message: errMsg,
                       targetEpoch: rec.targetEpoch || currentGate.workspaceEpoch || undefined,
@@ -11843,7 +12002,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                   setReady(true);
                   return;
                 } else {
-                  localStorage.removeItem(PENDING_WIPE_RETRY_KEY);
+                  localStorage.removeItem(pendingKey);
                 }
               }
             }
@@ -11866,12 +12025,13 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
   const dismissStalePendingWipe = useCallback(() => {
     try {
       if (typeof localStorage !== "undefined") {
-        const pending = localStorage.getItem(PENDING_WIPE_RETRY_KEY);
+        const pendingKey = scopedProfileLsKey(PENDING_WIPE_RETRY_KEY, activeProfileIdRef.current);
+        const pending = localStorage.getItem(pendingKey);
         if (pending) {
           const rec = parsePendingWipeRetry(pending);
           // 仅允许非破坏性跳过未绑定目标代次与指纹的旧版残留标记
           if (!rec.targetEpoch && !rec.targetFingerprint) {
-            localStorage.removeItem(PENDING_WIPE_RETRY_KEY);
+            localStorage.removeItem(pendingKey);
           }
         }
       }
@@ -12104,7 +12264,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
             } else if (rawRow.direction === "out" && rawRow.status === "sending") {
               // NEW9-P1-01 & R3-P2-01: 锁屏或异常退出时中断在 sending 的外发附件消息，在下次授权解锁时统一收敛为 failed
               ensureStillActive();
-              await tauri.messageSetStatus(rawRow.id, "failed").catch(() => {});
+              await tauri.messageSetStatus(rawRow.id, "failed", wsEpoch || undefined, activeWriteTokenRef.current ?? undefined).catch(() => {});
               ensureStillActive();
               rowStatus = "failed";
             }
@@ -13351,11 +13511,14 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
     [commitPreparedWorkspace, prepareUnlockedWorkspace],
   );
 
-  // P0-08 & NEW-P1-04: 跨标签页状态同步 + IndexedDB versionchange 自动关闭旧句柄并提示刷新
+  // P0-08, P1-01 & NEW-P1-04: 跨标签页状态同步（严格按当前标签页绑定 profileId 隔离）+ IndexedDB versionchange 自动关闭旧句柄
   useEffect(() => {
     const handleSyncMsg = (raw: unknown) => {
-      const ev = raw as { kind?: string; epoch?: string; sender?: string } | null;
+      const ev = raw as { kind?: string; epoch?: string; profileId?: string; sender?: string } | null;
       if (!ev || ev.sender === instanceIdRef.current) return;
+      const evProfileId = typeof ev.profileId === "string" && ev.profileId ? ev.profileId : DEFAULT_PROFILE_ID;
+      const boundProfile = activeProfileIdRef.current;
+      if (evProfileId !== boundProfile) return;
       if (ev.kind === "wipe") {
         lockInternal(false);
         workspaceEpochRef.current = "";
@@ -13364,6 +13527,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         lockInternal(false);
         void fetchGateStatus()
           .then((st) => {
+            if (activeProfileIdRef.current !== boundProfile) return;
             workspaceEpochRef.current = st.workspaceEpoch;
             setGateStatus(st);
           })
@@ -13373,7 +13537,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
 
     const unsubVersionChange = onWebDbVersionChange(() => {
       lockInternal(false);
-      setInitError("检测到新版本密鸽正在升级本地数据库，旧标签页已自动断开连接，请关闭本页或刷新后继续。");
+      setInitError("检测到其他标签页变更了本身份本地数据库，当前连接已安全关闭，请关闭本页或刷新后继续。");
       setInitState("error");
     });
 
@@ -13387,7 +13551,8 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       bc = null;
     }
     const onStorage = (e: StorageEvent) => {
-      if (e.key !== WORKSPACE_SYNC_LS_KEY || !e.newValue) return;
+      const expectedKey = scopedProfileLsKey(WORKSPACE_SYNC_LS_KEY, activeProfileIdRef.current);
+      if (e.key !== expectedKey || !e.newValue) return;
       try {
         handleSyncMsg(JSON.parse(e.newValue));
       } catch {
@@ -13410,42 +13575,224 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
     };
   }, [fetchGateStatus, lockInternal]);
 
+  const refreshProfileRegistry = useCallback(async () => {
+    try {
+      const snap = await tauri.profileList();
+      if (snap && typeof snap.activeProfileId === "string" && Array.isArray(snap.profiles) && snap.profiles.length > 0) {
+        activeProfileIdRef.current = snap.activeProfileId;
+        setActiveProfileId(snap.activeProfileId);
+        setProfiles(snap.profiles);
+        return snap;
+      }
+    } catch {
+      // 兼容精简测试替身未实现 profile_list
+    }
+    return null;
+  }, []);
+
+  const refreshSecurityPosture = useCallback(async () => {
+    try {
+      const posture = await tauri.securityPosture();
+      if (posture && typeof posture.kdfDefault === "string") {
+        setSecurityPosture(posture);
+        return posture;
+      }
+    } catch {
+      // 兼容精简测试替身未实现 security_posture
+    }
+    return null;
+  }, []);
+
+  const syncActiveProfileMeta = useCallback(
+    async (opts: { label?: string; fingerprintPrefix?: string }) => {
+      try {
+        const updated = await tauri.profileUpdateMeta(activeProfileIdRef.current, opts);
+        if (updated && typeof updated.id === "string") {
+          setProfiles((prev) => prev.map((p) => (p.id === updated.id ? updated : p)));
+        }
+      } catch {
+        // 兼容精简测试替身未实现 profile_update_meta
+      }
+    },
+    [],
+  );
+
+  const loadActiveProfileGateSnapshot = useCallback(async () => {
+    const [gate, wipeRaw, failLimitRaw, failCountRaw] = await Promise.all([
+      fetchGateStatus(),
+      tauri.settingsGet(WIPE_VERIFIER_KEY),
+      tauri.settingsGet(FAILED_WIPE_LIMIT_KEY),
+      tauri.settingsGet(FAILED_UNLOCK_COUNT_KEY),
+    ]);
+    workspaceEpochRef.current = gate.workspaceEpoch;
+    setGateStatus(gate);
+    wipeVerifierRawRef.current = wipeRaw;
+    const nextProtection: WipeProtectionStatus = {
+      hasWipePassphrase: !!parseWipeVerifier(wipeRaw),
+      failedWipeLimit: parseFailedWipeLimit(failLimitRaw),
+      failedUnlockCount: parseFailedUnlockCount(failCountRaw),
+    };
+    wipeProtectionRef.current = nextProtection;
+    setWipeProtection(nextProtection);
+    return gate;
+  }, [fetchGateStatus]);
+
+  const enqueueProfileOp = useCallback(<T,>(fn: () => Promise<T>): Promise<T> => {
+    const prev = profileSwitchChainRef.current;
+    const next = prev.catch(() => {}).then(fn);
+    profileSwitchChainRef.current = next;
+    return next;
+  }, []);
+
+  const applyPendingWipeGateForProfile = useCallback(
+    (profileId: string, gate: { exists: boolean; workspaceEpoch: string } | null) => {
+      const outcome = inspectAndPrunePendingWipeRetry(profileId, gate);
+      if (outcome.status === "unbound") {
+        setPendingWipeUnbound(true);
+        setInitError(outcome.message);
+        setInitState("error");
+      } else if (outcome.status === "bound") {
+        setPendingWipeUnbound(false);
+        setInitError(outcome.message);
+        setInitState("error");
+      } else {
+        setPendingWipeUnbound(false);
+        setInitError(null);
+        setInitState("ready");
+      }
+      return outcome;
+    },
+    [],
+  );
+
+  const performStrictProfileSwitch = useCallback(
+    async (targetProfileId: string) => {
+      // 严格单活切换序列：1) 立即锁定断网并清空全部内存态 → 2) 刷新原生锁 → 3) 原子切换物理沙箱 → 4) 同步 lockGen 与原生会话 → 5) 重载目标门禁与待清理标记检查
+      lockInternal(true);
+      await pgp.lockIdentityAsync().catch(() => {});
+      const rid = pgp.getNativeSessionBinding()?.rendererId ?? "";
+      const res = await tauri.profileSwitch(targetProfileId, rid);
+      pgp.syncNativeFloorFromReset(res.lockGen);
+      if (pgp.hasNativeCoreBridge()) {
+        await pgp.initNativeSession(true);
+      }
+      activeProfileIdRef.current = res.activeProfileId;
+      setActiveProfileId(res.activeProfileId);
+      setProfiles(res.profiles);
+      setSettingsState(DEFAULT_SETTINGS);
+      relayUrlRef.current = "";
+      relaySecretRef.current = "";
+      setRelayUrl("");
+      setRelaySecret("");
+      setView(null);
+      const gate = await loadActiveProfileGateSnapshot();
+      // P2-06 & R2-P2-02: 切换至目标档案后统一校验过时/未绑定/已绑定待重试清理标记
+      applyPendingWipeGateForProfile(res.activeProfileId, gate);
+      setReady(true);
+      void refreshSecurityPosture();
+    },
+    [applyPendingWipeGateForProfile, loadActiveProfileGateSnapshot, lockInternal, refreshSecurityPosture],
+  );
+
+  const switchProfile = useCallback(
+    (profileId: string) => enqueueProfileOp(() => performStrictProfileSwitch(profileId)),
+    [enqueueProfileOp, performStrictProfileSwitch],
+  );
+
+  const createProfile = useCallback(
+    (label?: string) =>
+      enqueueProfileOp(async () => {
+        const created = await tauri.profileCreate(label);
+        // P2-06: 档案落盘后立即同步 React 列表状态，避免后续切换异常导致 UI 与磁盘列表不一致
+        setProfiles((prev) => (prev.some((p) => p.id === created.id) ? prev : [...prev, created]));
+        await performStrictProfileSwitch(created.id);
+        return created;
+      }),
+    [enqueueProfileOp, performStrictProfileSwitch],
+  );
+
+  const renameProfileLabel = useCallback(
+    (profileId: string, label: string) =>
+      enqueueProfileOp(async () => {
+        const trimmed = label.trim();
+        if (!trimmed) throw new Error("身份名称不能为空");
+        const updated = await tauri.profileUpdateMeta(profileId, { label: trimmed });
+        setProfiles((prev) => prev.map((p) => (p.id === updated.id ? updated : p)));
+        return updated;
+      }),
+    [enqueueProfileOp],
+  );
+
+  const deleteProfile = useCallback(
+    (profileId: string) =>
+      enqueueProfileOp(async () => {
+        if (profileId === DEFAULT_PROFILE_ID) {
+          throw new Error("默认身份档案受保护，不可直接移除；如需清空该身份数据，请在设置中执行清除本机数据");
+        }
+        const deletingActive = profileId === activeProfileIdRef.current;
+        if (deletingActive) {
+          lockInternal(true);
+          await pgp.lockIdentityAsync().catch(() => {});
+        }
+        const rid = pgp.getNativeSessionBinding()?.rendererId ?? "";
+        const res = await tauri.profileDelete(profileId, rid);
+        clearProfileScopedLsKeys(profileId);
+        clearAllStoredTokens(profileId);
+        activeProfileIdRef.current = res.activeProfileId;
+        setActiveProfileId(res.activeProfileId);
+        setProfiles(res.profiles);
+        if (deletingActive) {
+          pgp.syncNativeFloorFromReset(res.lockGen);
+          if (pgp.hasNativeCoreBridge()) {
+            await pgp.initNativeSession(true);
+          }
+          setSettingsState(DEFAULT_SETTINGS);
+          relayUrlRef.current = "";
+          relaySecretRef.current = "";
+          setRelayUrl("");
+          setRelaySecret("");
+          setView(null);
+          const gate = await loadActiveProfileGateSnapshot();
+          applyPendingWipeGateForProfile(res.activeProfileId, gate);
+          setReady(true);
+          void refreshSecurityPosture();
+        }
+      }),
+    [applyPendingWipeGateForProfile, enqueueProfileOp, loadActiveProfileGateSnapshot, lockInternal, refreshSecurityPosture],
+  );
+
   useEffect(() => {
     let alive = true;
     const bootEpoch = sessionEpochRef.current;
     (async () => {
       try {
-        // P0-07 & NEW3-P0-02 & NEW5-P0-03: 冷启动消费上次中断的待重试清理标记；
-        // 若工作区已切换为新代次身份则自动清除过时标记；若为未绑定目标代次/指纹的旧版纯文本标记且当前存在身份，
-        // 拒绝自动清理并展示非破坏性恢复选项，绝不套用当前代次误删当前身份！
+        await refreshProfileRegistry();
+        void refreshSecurityPosture();
+
+        // P0-07 & NEW3-P0-02 & NEW5-P0-03 & R2-P2-02: 冷启动消费上次中断的待重试清理标记；
+        // 与档案切换/删除回退共享同一套判定逻辑，若工作区已切换为新代次身份则清除过时标记；
+        // 若为未绑定目标代次/指纹的旧版纯文本标记且当前存在身份，拒绝自动清理并展示非破坏性恢复选项；
+        // 若为当前已绑定待清理标记，则保持错误恢复态等待用户重试清理。
         try {
           if (typeof localStorage !== "undefined") {
-            const pendingWipe = localStorage.getItem(PENDING_WIPE_RETRY_KEY);
+            const pendingKey = scopedProfileLsKey(PENDING_WIPE_RETRY_KEY, activeProfileIdRef.current);
+            const pendingWipe = localStorage.getItem(pendingKey);
             if (pendingWipe) {
-              const rec = parsePendingWipeRetry(pendingWipe);
               const probeGate = await fetchGateStatus().catch(() => null);
-              if (
-                probeGate &&
-                probeGate.exists &&
-                rec.targetEpoch &&
-                probeGate.workspaceEpoch &&
-                probeGate.workspaceEpoch !== rec.targetEpoch
-              ) {
-                localStorage.removeItem(PENDING_WIPE_RETRY_KEY);
-                setPendingWipeUnbound(false);
-              } else if (probeGate && probeGate.exists && !rec.targetEpoch && !rec.targetFingerprint) {
+              const wipeOutcome = inspectAndPrunePendingWipeRetry(activeProfileIdRef.current, probeGate);
+              if (wipeOutcome.status === "unbound") {
                 setPendingWipeUnbound(true);
-                setInitError(
-                  "检测到旧版未绑定目标代次或指纹的残留清理标记，为防止误删当前已有身份已暂停自动清理。请点击「忽略旧清理标记并继续打开」恢复进入当前身份。",
-                );
-                setInitState("error");
-                return;
-              } else {
-                setPendingWipeUnbound(false);
-                setInitError(rec.message);
+                setInitError(wipeOutcome.message);
                 setInitState("error");
                 return;
               }
+              if (wipeOutcome.status === "bound") {
+                setPendingWipeUnbound(false);
+                setInitError(wipeOutcome.message);
+                setInitState("error");
+                return;
+              }
+              setPendingWipeUnbound(false);
             } else {
               setPendingWipeUnbound(false);
             }
@@ -13803,6 +14150,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
             writeToken: createdWriteToken,
           });
           await ensureDeviceIdentity(sessionEpochRef.current);
+          void syncActiveProfileMeta({ label: saved.name, fingerprintPrefix: saved.fingerprint.slice(0, 16) });
           broadcastWorkspaceEvent("identity-changed", workspaceEpochRef.current);
           if (!demoMode && relayUrlRef.current) connectRelay(relayUrlRef.current);
           if (!demoMode && roomEndpointsRef.current.length > 0) connectSavedRoomEndpoints();
@@ -13832,8 +14180,12 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         let wrapper: {
           v?: number;
           kind?: string;
+          kdf?: string;
           enc?: string;
           iters?: number;
+          mKiB?: number;
+          t?: number;
+          p?: number;
           salt?: string;
           nonce?: string;
           ct?: string;
@@ -13843,21 +14195,54 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         } catch {
           throw new Error("备份文件不是有效的 JSON");
         }
-        // P1-28: 严格校验外层备份版本、算法、KDF 成本边界与字段字节长度（拒绝缺失 v）
+        // P1-28: 严格校验外层备份版本、算法（支持 Argon2id 与旧版 PBKDF2-SHA256）、KDF 成本边界与字段字节长度
+        const isArgon2Backup = wrapper?.enc === "ARGON2ID/XChaCha20-Poly1305" || wrapper?.kdf === ARGON2ID_ALG;
+        const isPbkdf2Backup =
+          !isArgon2Backup &&
+          (wrapper?.enc === undefined || wrapper?.enc === "PBKDF2-SHA256/XChaCha20-Poly1305") &&
+          (wrapper?.kdf === undefined || wrapper?.kdf === "PBKDF2-SHA256");
         if (
           !wrapper ||
           wrapper.kind !== "pigeon-full-backup" ||
           (wrapper.v !== 1 && wrapper.v !== 2) ||
-          (wrapper.enc !== undefined && wrapper.enc !== "PBKDF2-SHA256/XChaCha20-Poly1305") ||
+          (!isArgon2Backup && !isPbkdf2Backup) ||
+          (isArgon2Backup &&
+            (wrapper.v !== 2 || wrapper.enc !== "ARGON2ID/XChaCha20-Poly1305" || wrapper.kdf !== ARGON2ID_ALG)) ||
           typeof wrapper.salt !== "string" ||
           typeof wrapper.nonce !== "string" ||
           typeof wrapper.ct !== "string"
         ) {
           throw new Error("不是有效的密鸽完整加密身份备份");
         }
-        const iters = wrapper.iters ?? 310_000;
-        if (!Number.isInteger(iters) || iters < BACKUP_MIN_ITERS || iters > BACKUP_MAX_ITERS) {
-          throw new Error("备份 KDF 迭代参数超出安全边界，已拒绝解析");
+        let iters = 310_000;
+        let mKiB = DEFAULT_ARGON2_M_KIB;
+        let tCost = DEFAULT_ARGON2_T;
+        let pCost = DEFAULT_ARGON2_P;
+        if (isArgon2Backup) {
+          if (
+            typeof wrapper.mKiB !== "number" ||
+            !Number.isInteger(wrapper.mKiB) ||
+            wrapper.mKiB < MIN_ARGON2_M_KIB ||
+            wrapper.mKiB > MAX_ARGON2_M_KIB ||
+            typeof wrapper.t !== "number" ||
+            !Number.isInteger(wrapper.t) ||
+            wrapper.t < MIN_ARGON2_T ||
+            wrapper.t > MAX_ARGON2_T ||
+            typeof wrapper.p !== "number" ||
+            !Number.isInteger(wrapper.p) ||
+            wrapper.p < MIN_ARGON2_P ||
+            wrapper.p > MAX_ARGON2_P
+          ) {
+            throw new Error("备份 Argon2id KDF 参数超出安全边界，已拒绝解析");
+          }
+          mKiB = wrapper.mKiB;
+          tCost = wrapper.t;
+          pCost = wrapper.p;
+        } else {
+          iters = wrapper.iters ?? 310_000;
+          if (!Number.isInteger(iters) || iters < BACKUP_MIN_ITERS || iters > BACKUP_MAX_ITERS) {
+            throw new Error("备份 KDF 迭代参数超出安全边界，已拒绝解析");
+          }
         }
         let salt: Uint8Array;
         let nonce: Uint8Array;
@@ -13873,12 +14258,16 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
           throw new Error("备份加密参数长度非法");
         }
 
-        const key = await deriveBackupKey(backupPassphrase, salt, iters);
+        const key = isArgon2Backup
+          ? deriveArgon2idBytes(backupPassphrase, salt, mKiB, tCost, pCost)
+          : await deriveBackupKey(backupPassphrase, salt, iters);
         let plainBytes: Uint8Array;
         try {
           plainBytes = aeadDecrypt(key, nonce, ct);
         } catch {
           throw new Error("备份解密口令错误或备份文件已损坏");
+        } finally {
+          key.fill(0);
         }
         let payload: {
           v?: number;
@@ -13893,6 +14282,8 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
           payload = JSON.parse(new TextDecoder().decode(plainBytes));
         } catch {
           throw new Error("备份明文负载损坏");
+        } finally {
+          plainBytes.fill(0);
         }
         // P1-28: 严格校验解密后明文负载的 v 与 kind，禁止缺失版本字段或跨协议负载
         if (!payload || typeof payload !== "object") {
@@ -14047,6 +14438,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
             wsEpoch: workspaceEpochRef.current,
             writeToken: backupWriteToken,
           });
+          void syncActiveProfileMeta({ label: saved.name, fingerprintPrefix: saved.fingerprint.slice(0, 16) });
           broadcastWorkspaceEvent("identity-changed", workspaceEpochRef.current);
           if (!demoMode && relayUrlRef.current) connectRelay(relayUrlRef.current);
           if (!demoMode && roomEndpointsRef.current.length > 0) connectSavedRoomEndpoints();
@@ -14227,6 +14619,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
             writeToken: importedWriteToken,
           });
           await ensureDeviceIdentity(sessionEpochRef.current);
+          void syncActiveProfileMeta({ label: saved.name, fingerprintPrefix: saved.fingerprint.slice(0, 16) });
           broadcastWorkspaceEvent("identity-changed", workspaceEpochRef.current);
           if (!demoMode && relayUrlRef.current) connectRelay(relayUrlRef.current);
           if (!demoMode && roomEndpointsRef.current.length > 0) connectSavedRoomEndpoints();
@@ -14282,9 +14675,9 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       endpointManagerRef.current = null;
       pendingAddsRef.current.clear();
 
-      // P0-07 & NEW3-P0-02: 先清理全部会话令牌并广播其他窗口失效，再独立执行带代次校验的数据库与附件销毁；
+      // P0-07 & NEW3-P0-02: 先清理全部会话令牌并广播其他窗口失效，再独立执行带代次校验的数据库与附件清理；
       // 严禁回退到无代次保护的 wipeAll()，失败时持久化绑定目标代次与指纹的待重试记录
-      const tokenRes = clearAllStoredTokens();
+      const tokenRes = clearAllStoredTokens(activeProfileIdRef.current);
       broadcastWorkspaceEvent("wipe");
       const shredErrors: string[] = [];
       if (!tokenRes.ok && tokenRes.error) shredErrors.push(`令牌清理异常: ${tokenRes.error}`);
@@ -14293,7 +14686,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       } catch (e1) {
         const msg1 = e1 instanceof Error ? e1.message : String(e1);
         if (/会话中发生变更|epoch/i.test(msg1)) {
-          throw new Error(`自动抹除已取消（身份已在其他窗口发生变更）：${msg1}`);
+          throw new Error(`自动清理已取消（身份已在其他窗口发生变更）：${msg1}`);
         }
         if (/unknown|unsupported|未实现|未知/i.test(msg1)) {
           try {
@@ -14302,16 +14695,17 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
             shredErrors.push(`回退清空异常: ${e2 instanceof Error ? e2.message : String(e2)}`);
           }
         } else {
-          shredErrors.push(`安全销毁异常: ${msg1}`);
+          shredErrors.push(`安全清理异常: ${msg1}`);
         }
       }
+      const pendingKey = scopedProfileLsKey(PENDING_WIPE_RETRY_KEY, activeProfileIdRef.current);
       if (shredErrors.length > 0) {
         // P0-07 & NEW3-P0-02: 清理未完全成功时绝不把门禁置空滑入新建页，而是持久化绑定目标代次/指纹的恢复记录
         const errMsg = `数据清理未完全通过校验（请检查磁盘权限后重试）：${shredErrors.join("；")}`;
         try {
           if (typeof localStorage !== "undefined") {
             localStorage.setItem(
-              PENDING_WIPE_RETRY_KEY,
+              pendingKey,
               JSON.stringify({
                 message: errMsg,
                 targetEpoch: expectedEpoch || undefined,
@@ -14327,7 +14721,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         throw new Error(errMsg);
       }
       try {
-        if (typeof localStorage !== "undefined") localStorage.removeItem(PENDING_WIPE_RETRY_KEY);
+        if (typeof localStorage !== "undefined") localStorage.removeItem(pendingKey);
       } catch {
         // 忽略
       }
@@ -14519,6 +14913,10 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         unlockedRef.current = true;
         setUnlocked(true);
         commitPreparedWorkspace(prep, postLockEpoch, writeToken);
+        void syncActiveProfileMeta({
+          label: savedIdentity.name,
+          fingerprintPrefix: savedIdentity.fingerprint.slice(0, 16),
+        });
         broadcastWorkspaceEvent("identity-changed", latestGate.workspaceEpoch);
       } finally {
         if (!ownerCommitted && decryptedOwner) {
@@ -14872,6 +15270,10 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
           unlockedRef.current = true;
           setUnlocked(true);
           commitPreparedWorkspace(prep, startEpoch, writeToken);
+          void syncActiveProfileMeta({
+            label: activeId.name,
+            fingerprintPrefix: activeId.fingerprint.slice(0, 16),
+          });
 
           if (clearCollidingWipeVerifier) {
             toast("检测到历史备用抹除口令与主口令冲突，已安全清除冲突配置并正常解锁", "info");
@@ -16640,7 +17042,11 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         }
 
         try {
-          await tauri.messageDelete(msg.id);
+          await tauri.messageDelete(
+            msg.id,
+            workspaceEpochRef.current || undefined,
+            activeWriteTokenRef.current ?? undefined,
+          );
         } catch (delErr) {
           toast(
             `新消息已发送，但删除旧消息记录失败，已保留原附件副本防断链：${delErr instanceof Error ? delErr.message : String(delErr)}`,
@@ -16747,7 +17153,9 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
           createdAt: msg.createdAt,
         });
         // 清理已替换的失败旧记录，避免会话中出现重复气泡
-        await tauri.messageDelete(msg.id).catch(() => {});
+        await tauri
+          .messageDelete(msg.id, workspaceEpochRef.current || undefined, activeWriteTokenRef.current ?? undefined)
+          .catch(() => {});
         messagesRef.current = {
           ...messagesRef.current,
           [key]: (messagesRef.current[key] ?? []).filter((x) => x.id !== msg.id),
@@ -16763,7 +17171,11 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
   );
 
   const clearPartial = useCallback(async (msgId: string) => {
-    await tauri.partialDelete(msgId);
+    await tauri.partialDelete(
+      msgId,
+      workspaceEpochRef.current || undefined,
+      activeWriteTokenRef.current ?? undefined,
+    );
     setPartials((ps) => ps.filter((p) => p.msgId !== msgId));
   }, []);
 
@@ -17277,8 +17689,37 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         checkAborted();
         upsertMessageInState(msgKey, msg);
 
-        const sendPacket = async (pktMsgId: string, pktBlocks: string[]): Promise<Message["status"]> => {
+        const abortableSleep = (ms: number): Promise<void> =>
+          new Promise<void>((resolve, reject) => {
+            try {
+              checkAborted();
+            } catch (err) {
+              reject(err);
+              return;
+            }
+            const onAbort = () => {
+              clearTimeout(timer);
+              reject(new Error("已取消上传"));
+            };
+            const timer = setTimeout(() => {
+              abortCtrl.signal.removeEventListener("abort", onAbort);
+              try {
+                checkAborted();
+                resolve();
+              } catch (err) {
+                reject(err);
+              }
+            }, ms);
+            abortCtrl.signal.addEventListener("abort", onAbort, { once: true });
+          });
+
+        const sendPacketOnce = async (pktMsgId: string, pktBlocks: string[]): Promise<Message["status"]> => {
           checkAborted();
+          const useRoom = Boolean(boundOnline && boundEp);
+          const useRelay = !useRoom && Boolean(legacyOnline && relayTarget);
+          if (!useRoom && !useRelay) {
+            return "local";
+          }
           const ackPromise = new Promise<Message["status"]>((resolve, reject) => {
             const onAbort = () => {
               const w = packetAckWaitersRef.current.get(pktMsgId);
@@ -17288,7 +17729,11 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
               }
               reject(new Error("已取消上传"));
             };
-            if (abortCtrl.signal.aborted || sessionEpochRef.current !== startEpoch) {
+            if (
+              abortCtrl.signal.aborted ||
+              sessionEpochRef.current !== startEpoch ||
+              activeWriteTokenRef.current !== writeToken
+            ) {
               reject(new Error("已取消上传"));
               return;
             }
@@ -17312,24 +17757,87 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
           });
           ackPromise.catch(() => {});
 
-          if (boundOnline && boundEp) {
+          if (useRoom && boundEp) {
             const ok = endpointManagerRef.current?.send(boundEp.id, pktMsgId, pktBlocks) ?? false;
             if (!ok) {
               settlePendingAck(pktMsgId, "failed");
               throw new Error("房间连接已断开，文件上传中断");
             }
             return await ackPromise;
+          }
+          const ok = relayClientRef.current?.send(relayTarget!, pktMsgId, pktBlocks) ?? false;
+          if (!ok) {
+            settlePendingAck(pktMsgId, "failed");
+            throw new Error("中继连接已断开，文件上传中断");
+          }
+          return await ackPromise;
+        };
+
+        const RATE_LIMIT_BACKOFF_MS = [350, 700, 1200, 2000, 2500, 3000];
+        const MAX_RATE_LIMIT_RETRIES = 10;
+        const QUEUE_FULL_BACKOFF_MS = [400, 800, 1200, 1800, 2500, 3000];
+        const QUEUE_FULL_WAIT_BUDGET_MS = 45_000;
+
+        const assertTransportStillOnline = () => {
+          if (boundOnline && boundEp) {
+            const rt = roomRuntimesRef.current[boundEp.id];
+            if (!rt || rt.status !== "online") {
+              throw new Error("房间连接已断开，文件上传中断");
+            }
           } else if (legacyOnline && relayTarget) {
-            const ok = relayClientRef.current?.send(relayTarget, pktMsgId, pktBlocks) ?? false;
-            if (!ok) {
-              settlePendingAck(pktMsgId, "failed");
+            if (relayClientRef.current?.status !== "online") {
               throw new Error("中继连接已断开，文件上传中断");
             }
-            const st = await ackPromise;
-            await new Promise((r) => setTimeout(r, 55));
-            return st;
           }
-          return "local";
+        };
+
+        const sendPacket = async (pktMsgId: string, pktBlocks: string[]): Promise<Message["status"]> => {
+          let rateRetries = 0;
+          let queueRetries = 0;
+          let queueWaitedMs = 0;
+
+          while (true) {
+            checkAborted();
+            try {
+              const st = await sendPacketOnce(pktMsgId, pktBlocks);
+              if (boundOnline && boundEp) {
+                await abortableSleep(25);
+              } else if (legacyOnline && relayTarget) {
+                await abortableSleep(55);
+              }
+              return st;
+            } catch (err) {
+              checkAborted();
+              if (!(err instanceof PacketSendError) || !err.retryable) {
+                throw err;
+              }
+              assertTransportStillOnline();
+              if (err.code === "rate_limited") {
+                if (rateRetries >= MAX_RATE_LIMIT_RETRIES) {
+                  throw new Error("发送频率受限，多次退避重试后仍被拒绝，请稍后重试");
+                }
+                const delay = RATE_LIMIT_BACKOFF_MS[Math.min(rateRetries, RATE_LIMIT_BACKOFF_MS.length - 1)];
+                rateRetries += 1;
+                await abortableSleep(delay);
+                assertTransportStillOnline();
+                continue;
+              }
+              if (err.code === "queue_full") {
+                const delay = QUEUE_FULL_BACKOFF_MS[Math.min(queueRetries, QUEUE_FULL_BACKOFF_MS.length - 1)];
+                if (queueWaitedMs + delay > QUEUE_FULL_WAIT_BUDGET_MS) {
+                  throw new Error(
+                    "对方离线队列已满，暂无法继续接收更多分片；请待对方上线同步后再点击重试，或改用离线加密文件传输",
+                  );
+                }
+                queueRetries += 1;
+                queueWaitedMs += delay;
+                await abortableSleep(delay);
+                assertTransportStillOnline();
+                continue;
+              }
+              throw err;
+            }
+          }
         };
 
         if (viaNetwork) {
@@ -17723,7 +18231,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
             await tauri.attachmentDelete(st.storageId, wsEpoch || undefined, writeToken ?? undefined).catch(() => {});
             if (newlyAddedMsg) {
               const added = newlyAddedMsg as { id: number; key: string };
-              await tauri.messageDelete(added.id).catch(() => {});
+              await tauri.messageDelete(added.id, wsEpoch || undefined, writeToken ?? undefined).catch(() => {});
               setMessages((m) => ({
                 ...m,
                 [added.key]: (m[added.key] ?? []).filter((x) => x.id !== added.id),
@@ -17774,7 +18282,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
           await tauri.attachmentDelete(st.storageId, wsEpoch || undefined, writeToken ?? undefined).catch(() => {});
           if (newlyAddedMsg) {
             const added = newlyAddedMsg as { id: number; key: string };
-            await tauri.messageDelete(added.id).catch(() => {});
+            await tauri.messageDelete(added.id, wsEpoch || undefined, writeToken ?? undefined).catch(() => {});
             setMessages((m) => ({
               ...m,
               [added.key]: (m[added.key] ?? []).filter((x) => x.id !== added.id),
@@ -17863,7 +18371,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
           shredErr = null;
         }
       }
-      const tokenClean = clearAllStoredTokens();
+      const tokenClean = clearAllStoredTokens(activeProfileIdRef.current);
       if (shredErr || !tokenClean.ok) {
         const msg = [shredErr, tokenClean.error].filter(Boolean).join("; ");
         setInitError(`数据清空未完全通过校验（请检查磁盘权限后重试）：${msg}`);
@@ -17871,6 +18379,12 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         toast(`清空数据时出现异常：${msg}`, "error");
         throw new Error(`数据清空未完全成功：${msg}`);
       }
+
+      clearProfileScopedLsKeys(activeProfileIdRef.current);
+      void syncActiveProfileMeta({
+        label: activeProfileIdRef.current === DEFAULT_PROFILE_ID ? "默认身份" : undefined,
+        fingerprintPrefix: "",
+      });
 
       wipeVerifierRawRef.current = null;
       identityRef.current = null;
@@ -18029,6 +18543,13 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
     markConversationRead,
     recordBackfilledUnread,
     isHistorySyncedMessageId,
+    profiles,
+    activeProfileId,
+    securityPosture,
+    switchProfile,
+    createProfile,
+    renameProfileLabel,
+    deleteProfile,
   };
 
   return <StoreCtx.Provider value={value}>{children}</StoreCtx.Provider>;

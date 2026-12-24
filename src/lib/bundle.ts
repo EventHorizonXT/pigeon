@@ -1,5 +1,6 @@
 // 密钥束 v2（PQ Bundle）、证书链（上下级）、吊销、安全码 v2、身份锚
 import * as ed from "@noble/curves/ed25519.js";
+import { argon2id } from "@noble/hashes/argon2.js";
 import {
   aeadDecrypt,
   aeadEncrypt,
@@ -801,14 +802,28 @@ export async function safetyNumberV2(
   return groups.join(" ");
 }
 
-// ---------- PQ 私钥落盘保护（口令 → PBKDF2 → XChaCha20-Poly1305） ----------
+// ---------- PQ 私钥落盘保护（默认 v2 Argon2id / 兼容 v1 PBKDF2 → XChaCha20-Poly1305） ----------
 
 const PBKDF2_ITERS = 310_000;
 const MIN_KEYRING_PBKDF2_ITERS = 10_000;
 const MAX_KEYRING_PBKDF2_ITERS = 1_000_000;
+const KEYRING_ARGON2_M_KIB = 32_768;
+const KEYRING_ARGON2_T = 3;
+const KEYRING_ARGON2_P = 1;
+const MIN_KEYRING_ARGON2_M_KIB = 8_192;
+const MAX_KEYRING_ARGON2_M_KIB = 262_144;
+const MIN_KEYRING_ARGON2_T = 1;
+const MAX_KEYRING_ARGON2_T = 16;
+const MIN_KEYRING_ARGON2_P = 1;
+const MAX_KEYRING_ARGON2_P = 4;
 export const MAX_KEYRING_PLAINTEXT_BYTES = 2 * 1024 * 1024;
 export const MAX_KEYRING_STORED_BYTES = 3 * 1024 * 1024;
 export const KEYRING_ENC_ALG = "PBKDF2-SHA256/XChaCha20-Poly1305";
+export const KEYRING_ENC_ALG_V2 = "ARGON2ID/XChaCha20-Poly1305";
+
+export function isSupportedKeyringEncAlg(enc: unknown): boolean {
+  return enc === KEYRING_ENC_ALG || enc === KEYRING_ENC_ALG_V2;
+}
 
 /** 结构化密钥环解封结果（与 `pigeon-core::bundle::UnprotectKeyringOutcome` 严格同构） */
 export type UnprotectKeyringOutcome =
@@ -960,12 +975,75 @@ export function validatePqKeyringStructure(kr: unknown): PqKeyring {
   return obj as PqKeyring;
 }
 
-/** 纯 WebCrypto 密钥环加密实现（供 Web/PWA、跨语言一致性校验与测试替身复用） */
+/** 纯 JS Argon2id v2 密钥环加密实现 */
+export function protectKeyringArgon2idWebCrypto(
+  keyring: PqKeyring,
+  passphrase: string,
+  opts?: { mKiB?: number; t?: number; p?: number },
+): string {
+  validatePqKeyringStructure(keyring);
+  const json = JSON.stringify(keyring);
+  const plainBytes = utf8(json);
+  if (plainBytes.byteLength > MAX_KEYRING_PLAINTEXT_BYTES) {
+    plainBytes.fill(0);
+    throw new KeyringCorruptedError("PQ 密钥数据异常过大");
+  }
+  if (!passphrase) {
+    plainBytes.fill(0);
+    return json;
+  }
+  const mKiB = opts?.mKiB ?? KEYRING_ARGON2_M_KIB;
+  const t = opts?.t ?? KEYRING_ARGON2_T;
+  const p = opts?.p ?? KEYRING_ARGON2_P;
+  if (
+    !Number.isSafeInteger(mKiB) ||
+    mKiB < MIN_KEYRING_ARGON2_M_KIB ||
+    mKiB > MAX_KEYRING_ARGON2_M_KIB ||
+    !Number.isSafeInteger(t) ||
+    t < MIN_KEYRING_ARGON2_T ||
+    t > MAX_KEYRING_ARGON2_T ||
+    !Number.isSafeInteger(p) ||
+    p < MIN_KEYRING_ARGON2_P ||
+    p > MAX_KEYRING_ARGON2_P
+  ) {
+    plainBytes.fill(0);
+    throw new Error("PQ 密钥 Argon2id 参数超出安全边界");
+  }
+  const salt = randomSeed(16);
+  const keyMaterial = argon2idKey(passphrase, salt, mKiB, t, p);
+  const nonce = randomSeed(24);
+  try {
+    const ct = aeadEncrypt(keyMaterial, nonce, plainBytes);
+    const out = JSON.stringify({
+      v: 2,
+      kdf: "ARGON2ID",
+      enc: KEYRING_ENC_ALG_V2,
+      mKiB,
+      t,
+      p,
+      salt: b64(salt),
+      nonce: b64(nonce),
+      ct: b64(ct),
+    });
+    if (utf8(out).byteLength > MAX_KEYRING_STORED_BYTES) {
+      throw new KeyringCorruptedError("PQ 密钥封装数据异常过大");
+    }
+    return out;
+  } finally {
+    keyMaterial.fill(0);
+    plainBytes.fill(0);
+  }
+}
+
+/** 纯 WebCrypto/JS 密钥环加密实现（默认 v2 Argon2id；显式传入 iters 时兼容 v1 PBKDF2-SHA256） */
 export async function protectKeyringWebCrypto(
   keyring: PqKeyring,
   passphrase: string,
-  iters = PBKDF2_ITERS,
+  iters?: number,
 ): Promise<string> {
+  if (iters === undefined) {
+    return protectKeyringArgon2idWebCrypto(keyring, passphrase);
+  }
   validatePqKeyringStructure(keyring);
   const json = JSON.stringify(keyring);
   const plainBytes = utf8(json);
@@ -1008,7 +1086,7 @@ export async function protectKeyringWebCrypto(
   }
 }
 
-/** 纯 WebCrypto 密钥环解封实现（与 `pigeon-core::bundle::unprotect_keyring` 严格逐字节对齐） */
+/** 纯 WebCrypto/JS 密钥环解封实现（支持 v1 PBKDF2 与 v2 Argon2id，与 `pigeon-core::bundle::unprotect_keyring` 严格逐字节对齐） */
 export async function unprotectKeyringWebCrypto(stored: string, passphrase: string): Promise<PqKeyring> {
   if (typeof stored !== "string") {
     throw new KeyringCorruptedError("PQ 密钥数据损坏");
@@ -1033,18 +1111,64 @@ export async function unprotectKeyringWebCrypto(stored: string, passphrase: stri
     }
     return validatePqKeyringStructure(rec);
   }
-  if (rec.enc !== KEYRING_ENC_ALG) {
+
+  let kdfSpec:
+    | { kind: "pbkdf2"; iters: number }
+    | { kind: "argon2id"; mKiB: number; t: number; p: number };
+
+  if (rec.enc === KEYRING_ENC_ALG) {
+    if (rec.v !== undefined && rec.v !== 1) {
+      throw new KeyringCorruptedError("不支持的 PQ 密钥封装版本");
+    }
+    if (rec.kdf !== undefined && rec.kdf !== "PBKDF2-SHA256") {
+      throw new KeyringCorruptedError("不支持的 PQ 密钥派生算法");
+    }
+    const iters = Object.prototype.hasOwnProperty.call(rec, "iters") && rec.iters !== undefined ? rec.iters : PBKDF2_ITERS;
+    if (
+      typeof iters !== "number" ||
+      !Number.isSafeInteger(iters) ||
+      iters < MIN_KEYRING_PBKDF2_ITERS ||
+      iters > MAX_KEYRING_PBKDF2_ITERS
+    ) {
+      throw new KeyringCorruptedError("PQ 密钥迭代参数超出安全边界");
+    }
+    kdfSpec = { kind: "pbkdf2", iters };
+  } else if (rec.enc === KEYRING_ENC_ALG_V2) {
+    if (rec.v !== 2) {
+      throw new KeyringCorruptedError("不支持的 PQ 密钥封装版本");
+    }
+    if (rec.kdf !== "ARGON2ID") {
+      throw new KeyringCorruptedError("不支持的 PQ 密钥派生算法");
+    }
+    if (
+      typeof rec.mKiB !== "number" ||
+      !Number.isSafeInteger(rec.mKiB) ||
+      rec.mKiB < MIN_KEYRING_ARGON2_M_KIB ||
+      rec.mKiB > MAX_KEYRING_ARGON2_M_KIB
+    ) {
+      throw new KeyringCorruptedError("PQ 密钥 Argon2id 内存参数超出安全边界");
+    }
+    if (
+      typeof rec.t !== "number" ||
+      !Number.isSafeInteger(rec.t) ||
+      rec.t < MIN_KEYRING_ARGON2_T ||
+      rec.t > MAX_KEYRING_ARGON2_T
+    ) {
+      throw new KeyringCorruptedError("PQ 密钥 Argon2id 时间参数超出安全边界");
+    }
+    if (
+      typeof rec.p !== "number" ||
+      !Number.isSafeInteger(rec.p) ||
+      rec.p < MIN_KEYRING_ARGON2_P ||
+      rec.p > MAX_KEYRING_ARGON2_P
+    ) {
+      throw new KeyringCorruptedError("PQ 密钥 Argon2id 并行度超出安全边界");
+    }
+    kdfSpec = { kind: "argon2id", mKiB: rec.mKiB, t: rec.t, p: rec.p };
+  } else {
     throw new KeyringCorruptedError("不支持的 PQ 密钥封装算法");
   }
-  const iters = Object.prototype.hasOwnProperty.call(rec, "iters") && rec.iters !== undefined ? rec.iters : PBKDF2_ITERS;
-  if (
-    typeof iters !== "number" ||
-    !Number.isSafeInteger(iters) ||
-    iters < MIN_KEYRING_PBKDF2_ITERS ||
-    iters > MAX_KEYRING_PBKDF2_ITERS
-  ) {
-    throw new KeyringCorruptedError("PQ 密钥迭代参数超出安全边界");
-  }
+
   if (typeof rec.salt !== "string" || typeof rec.nonce !== "string" || typeof rec.ct !== "string") {
     throw new KeyringCorruptedError("PQ 密钥封装字段不完整");
   }
@@ -1067,7 +1191,10 @@ export async function unprotectKeyringWebCrypto(stored: string, passphrase: stri
   if (typeof passphrase !== "string" || !passphrase) {
     throw new KeyringPassphraseError("PQ 私钥受口令保护，请输入口令");
   }
-  const keyMaterial = await pbkdf2Key(passphrase, salt, iters);
+  const keyMaterial =
+    kdfSpec.kind === "argon2id"
+      ? argon2idKey(passphrase, salt, kdfSpec.mKiB, kdfSpec.t, kdfSpec.p)
+      : await pbkdf2Key(passphrase, salt, kdfSpec.iters);
   let plain: Uint8Array;
   try {
     plain = aeadDecrypt(keyMaterial, nonce, ct);
@@ -1110,12 +1237,12 @@ export async function unprotectKeyringDetailedWebCrypto(
   }
 }
 
-/** 口令加密 PQ 私钥环（仅限 Web/PWA；Tauri 原生构建必须通过 Rust 驻留的 pqSession，禁止在 WebView 直接接触裸 PQ 私钥或旁路 IPC） */
+/** 口令加密 PQ 私钥环（仅限 Web/PWA；默认使用 v2 Argon2id；Tauri 原生构建必须通过 Rust 驻留的 pqSession） */
 export async function protectKeyring(keyring: PqKeyring, passphrase: string): Promise<string> {
   if (hasNativeCoreBridge()) {
     throw new Error("Tauri 原生环境禁止在 WebView 直接调用 protectKeyring，请使用 Rust 驻留的 pqSession");
   }
-  return protectKeyringWebCrypto(keyring, passphrase, PBKDF2_ITERS);
+  return protectKeyringWebCrypto(keyring, passphrase);
 }
 
 /** 解封本地存储的 PQ 密钥环（仅限 Web/PWA；Tauri 原生构建必须通过 Rust 驻留的 pqSession，禁止将裸 PQ 私钥返回 WebView） */
@@ -1126,12 +1253,32 @@ export async function unprotectKeyring(stored: string, passphrase: string): Prom
   return unprotectKeyringWebCrypto(stored, passphrase);
 }
 
+function argon2idKey(
+  passphrase: string,
+  salt: Uint8Array,
+  mKiB = KEYRING_ARGON2_M_KIB,
+  t = KEYRING_ARGON2_T,
+  p = KEYRING_ARGON2_P,
+): Uint8Array {
+  const passBytes = utf8(passphrase);
+  try {
+    return argon2id(passBytes, salt, { m: mKiB, t, p, dkLen: 32 });
+  } finally {
+    passBytes.fill(0);
+  }
+}
+
 async function pbkdf2Key(passphrase: string, salt: Uint8Array, iters = PBKDF2_ITERS): Promise<Uint8Array> {
-  const km = await crypto.subtle.importKey("raw", utf8(passphrase) as unknown as ArrayBuffer, "PBKDF2", false, ["deriveBits"]);
-  const bits = await crypto.subtle.deriveBits(
-    { name: "PBKDF2", hash: "SHA-256", salt: salt as unknown as ArrayBuffer, iterations: iters },
-    km,
-    256,
-  );
-  return new Uint8Array(bits);
+  const passBytes = utf8(passphrase);
+  try {
+    const km = await crypto.subtle.importKey("raw", passBytes as unknown as ArrayBuffer, "PBKDF2", false, ["deriveBits"]);
+    const bits = await crypto.subtle.deriveBits(
+      { name: "PBKDF2", hash: "SHA-256", salt: salt as unknown as ArrayBuffer, iterations: iters },
+      km,
+      256,
+    );
+    return new Uint8Array(bits);
+  } finally {
+    passBytes.fill(0);
+  }
 }

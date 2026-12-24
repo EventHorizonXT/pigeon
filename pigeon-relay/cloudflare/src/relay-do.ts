@@ -532,8 +532,8 @@ export class PigeonRelayDO extends DurableObject<CloudflareRelayEnv> {
     const envelopeExtra: Record<string, unknown> =
       safeOp === "directory_list" || safeOp === "device_list" || safeOp === "device_rename" || safeOp === "device_revoke"
         ? { op: safeOp, ...(safeReqId !== undefined ? { req_id: safeReqId } : {}) }
-        : safeOp === "sync_send"
-          ? { op: "sync_send", ...(safeMsgId !== undefined ? { msg_id: safeMsgId } : {}) }
+        : safeOp === "send" || safeOp === "sync_send"
+          ? { op: safeOp, ...(safeMsgId !== undefined ? { msg_id: safeMsgId } : {}) }
           : {};
     if (!this.consumeRateBudget(ws, type === "ack", now)) {
       sendJson(ws, {

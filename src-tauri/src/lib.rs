@@ -1,9 +1,11 @@
 mod db;
 #[cfg(test)]
 mod ipc_wire_contract;
+mod mem_hardening;
+mod profiles;
 
 use db::{
-    AttachmentChunkResult, AttachmentInfo, AttachmentVerifiedMeta, Db, FailedUnlockResult,
+    AttachmentChunkResult, AttachmentInfo, AttachmentVerifiedMeta, FailedUnlockResult,
     IdentityGateStatus, IdentityGuardResult, PartialMessage, PersistedFileTransfer,
     ReplacementContactInput, SettingEntry, SettingsGuardResult,
 };
@@ -16,7 +18,47 @@ use tauri::Manager;
 use tauri_plugin_fs::{FilePath, FsExt, OpenOptions as FsOpenOptions};
 use zeroize::{Zeroize, Zeroizing};
 
-struct AppDataDir(PathBuf);
+struct ActiveVaultInner {
+    root_dir: PathBuf,
+    active_profile_id: String,
+    active_dir: PathBuf,
+    root_backup_excluded: bool,
+    backup_excluded: bool,
+    conn: rusqlite::Connection,
+}
+
+struct ActiveVault(Mutex<ActiveVaultInner>);
+
+impl ActiveVault {
+    fn open_root(root_dir: PathBuf) -> Result<Self, String> {
+        profiles::reject_symlink(&root_dir, "应用数据根目录")?;
+        std::fs::create_dir_all(&root_dir).map_err(|e| format!("创建应用数据目录失败: {e}"))?;
+        mem_hardening::harden_dir_permissions(&root_dir)?;
+        let root_excl = mem_hardening::exclude_path_from_backup(&root_dir);
+        let reg = profiles::load_or_init_registry(&root_dir)?;
+        let (active_dir, dir_excl) =
+            profiles::ensure_profile_dir(&root_dir, &reg.active_profile_id)?;
+        let db_path = active_dir.join("pigeon.db");
+        let conn = db::open(&db_path)?;
+        let _ = mem_hardening::harden_file_permissions(&db_path);
+        let backup_excluded = if reg.active_profile_id == profiles::DEFAULT_PROFILE_ID {
+            root_excl
+        } else {
+            dir_excl
+        };
+        Ok(Self(Mutex::new(ActiveVaultInner {
+            root_dir,
+            active_profile_id: reg.active_profile_id,
+            active_dir,
+            root_backup_excluded: root_excl,
+            backup_excluded,
+            conn,
+        })))
+    }
+}
+
+#[derive(Default)]
+struct HardeningState(mem_hardening::MemoryHardeningStatus);
 
 const NATIVE_SEALED_KEY_PREFIX: &str = "__PIGEON_NATIVE_SEALED_V1__:";
 const NATIVE_PGP_SEAL_AAD: &[u8] = b"pigeon/native-pgp-seal/v1";
@@ -136,6 +178,7 @@ fn seal_private_key_for_storage(app_dir: &Path, raw_armor: &str) -> Result<Strin
 /// Distinguishes authenticated ciphertext/record corruption (when `.vault_seal.key` is present
 /// and valid 32 bytes, but the stored `__PIGEON_NATIVE_SEALED_V1__:` record fails decoding or AEAD
 /// verification) from missing/corrupt seal key, DB/IO faults, or session authorization failures (`R3-P2-01`).
+#[derive(Debug)]
 enum StoredKeyError {
     AuthenticatedCorruption(String),
     Fatal(String),
@@ -390,8 +433,7 @@ fn prepare_identity_for_storage(
 /// Resolve stored PQ sentinel, pending handle, or caller-supplied PQ JSON for explicit unlock/verify/reprotect
 /// commands after verifying live `(renderer_id, lock_gen)` BEFORE touching SQLite or `.vault_seal.key`.
 fn resolve_stored_or_pending_pq_for_auth(
-    db: &Db,
-    app_dir: &Path,
+    vault: &ActiveVault,
     pq_sessions: &pigeon_core::pq_session::PqSessionStore,
     renderer_id: &str,
     lock_gen: u64,
@@ -401,14 +443,17 @@ fn resolve_stored_or_pending_pq_for_auth(
         .verify_renderer_and_gen(renderer_id, lock_gen)
         .map_err(|e| StoredKeyError::Fatal(e.to_string()))?;
     if pq_ref == pigeon_core::pq_session::STORED_PQ_SENTINEL {
-        let stored = with_conn(db, db::identity_get)
-            .map_err(StoredKeyError::Fatal)?
-            .ok_or_else(|| StoredKeyError::Fatal("本机身份不存在或已被清理".to_string()))?;
-        let raw_pq = stored
-            .pq_keys
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| StoredKeyError::Fatal("本机身份不存在已存储的 PQ 密钥环".to_string()))?;
-        return unseal_stored_pq_keys(app_dir, &raw_pq);
+        let (raw_pq, active_dir) = with_vault(vault, |c, dir| {
+            let stored = db::identity_get(c)?
+                .ok_or_else(|| "本机身份不存在或已被清理".to_string())?;
+            let raw_pq = stored
+                .pq_keys
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "本机身份不存在已存储的 PQ 密钥环".to_string())?;
+            Ok((raw_pq, dir.to_path_buf()))
+        })
+        .map_err(StoredKeyError::Fatal)?;
+        return unseal_stored_pq_keys(&active_dir, &raw_pq);
     }
     if pq_ref.starts_with(pigeon_core::pq_session::PENDING_PQ_HANDLE_PREFIX) {
         return pq_sessions
@@ -437,8 +482,7 @@ fn resolve_now_ms(now_ms: Option<i64>) -> Result<i64, String> {
 /// unlock/recovery/passphrase-management commands after verifying live `(renderer_id, lock_gen)`
 /// BEFORE touching SQLite or `.vault_seal.key` (`R2-P0-02`).
 fn resolve_stored_or_pending_key_for_auth(
-    db: &Db,
-    app_dir: &Path,
+    vault: &ActiveVault,
     sessions: &pigeon_core::pgp::PgpSessionStore,
     renderer_id: &str,
     lock_gen: u64,
@@ -448,10 +492,13 @@ fn resolve_stored_or_pending_key_for_auth(
         .verify_renderer_and_gen(renderer_id, lock_gen)
         .map_err(|e| StoredKeyError::Fatal(e.to_string()))?;
     if key_ref == pigeon_core::pgp::STORED_KEY_SENTINEL {
-        let stored = with_conn(db, db::identity_get)
-            .map_err(StoredKeyError::Fatal)?
-            .ok_or_else(|| StoredKeyError::Fatal("本机身份不存在或已被清理".to_string()))?;
-        return unseal_stored_private_key(app_dir, &stored.private_key);
+        let (private_key, active_dir) = with_vault(vault, |c, dir| {
+            let stored = db::identity_get(c)?
+                .ok_or_else(|| "本机身份不存在或已被清理".to_string())?;
+            Ok((stored.private_key, dir.to_path_buf()))
+        })
+        .map_err(StoredKeyError::Fatal)?;
+        return unseal_stored_private_key(&active_dir, &private_key);
     }
     if key_ref.starts_with(pigeon_core::pgp::PENDING_KEY_HANDLE_PREFIX) {
         return sessions
@@ -535,13 +582,39 @@ impl ExportStreams {
             handles: Mutex::new(HashMap::new()),
         }
     }
+
+    fn abort_all(&self) {
+        if let Ok(mut map) = self.handles.lock() {
+            for (_, mut entry) in map.drain() {
+                let _ = entry.file.take();
+                entry.content_uri_dest = None;
+                if let Some(temp) = entry.temp_path.take() {
+                    let _ = std::fs::remove_file(&temp);
+                }
+            }
+        }
+    }
 }
 
-type Conn<'a> = std::sync::MutexGuard<'a, rusqlite::Connection>;
+fn with_conn<T>(
+    vault: &ActiveVault,
+    f: impl FnOnce(&rusqlite::Connection) -> Result<T, String>,
+) -> Result<T, String> {
+    let guard = vault.0.lock().map_err(|_| "数据库被占用".to_string())?;
+    f(&guard.conn)
+}
 
-fn with_conn<T>(db: &Db, f: impl FnOnce(&rusqlite::Connection) -> Result<T, String>) -> Result<T, String> {
-    let conn: Conn = db.0.lock().map_err(|_| "数据库被占用".to_string())?;
-    f(&conn)
+fn with_vault<T>(
+    vault: &ActiveVault,
+    f: impl FnOnce(&rusqlite::Connection, &Path) -> Result<T, String>,
+) -> Result<T, String> {
+    let guard = vault.0.lock().map_err(|_| "数据库被占用".to_string())?;
+    f(&guard.conn, &guard.active_dir)
+}
+
+fn active_dir_clone(vault: &ActiveVault) -> Result<PathBuf, String> {
+    let guard = vault.0.lock().map_err(|_| "数据库被占用".to_string())?;
+    Ok(guard.active_dir.clone())
 }
 
 fn check_expected_epoch_in_tx(
@@ -614,28 +687,27 @@ where
 }
 
 #[tauri::command]
-fn identity_gate_status(db: tauri::State<Db>) -> Result<IdentityGateStatus, String> {
-    with_conn(&db, db::identity_gate_status)
+fn identity_gate_status(vault: tauri::State<ActiveVault>) -> Result<IdentityGateStatus, String> {
+    with_conn(&vault, db::identity_gate_status)
 }
 
 #[tauri::command]
-fn identity_get(db: tauri::State<Db>) -> Result<Option<db::Identity>, String> {
-    with_conn(&db, |c| Ok(db::identity_get(c)?.map(redact_identity_for_ipc)))
+fn identity_get(vault: tauri::State<ActiveVault>) -> Result<Option<db::Identity>, String> {
+    with_conn(&vault, |c| Ok(db::identity_get(c)?.map(redact_identity_for_ipc)))
 }
 
 #[tauri::command]
 fn identity_save(
-    db: tauri::State<Db>,
-    app_dir: tauri::State<AppDataDir>,
+    vault: tauri::State<ActiveVault>,
     pgp_sessions: tauri::State<PgpSessions>,
     pq_sessions: tauri::State<PqSessions>,
     identity: db::Identity,
     expected_epoch: Option<String>,
 ) -> Result<db::Identity, String> {
-    with_conn(&db, |c| {
+    with_vault(&vault, |c, app_dir| {
         let prepared = prepare_identity_for_storage(
             c,
-            &app_dir.0,
+            app_dir,
             &pgp_sessions,
             &pq_sessions,
             identity,
@@ -649,16 +721,15 @@ fn identity_save(
 
 #[tauri::command]
 fn identity_create_if_empty(
-    db: tauri::State<Db>,
-    app_dir: tauri::State<AppDataDir>,
+    vault: tauri::State<ActiveVault>,
     pgp_sessions: tauri::State<PgpSessions>,
     pq_sessions: tauri::State<PqSessions>,
     identity: db::Identity,
 ) -> Result<IdentityGuardResult, String> {
-    with_conn(&db, |c| {
+    with_vault(&vault, |c, app_dir| {
         let prepared = prepare_identity_for_storage(
             c,
-            &app_dir.0,
+            app_dir,
             &pgp_sessions,
             &pq_sessions,
             identity,
@@ -673,17 +744,16 @@ fn identity_create_if_empty(
 
 #[tauri::command]
 fn identity_update_guarded(
-    db: tauri::State<Db>,
-    app_dir: tauri::State<AppDataDir>,
+    vault: tauri::State<ActiveVault>,
     pgp_sessions: tauri::State<PgpSessions>,
     pq_sessions: tauri::State<PqSessions>,
     identity: db::Identity,
     expected_epoch: String,
 ) -> Result<IdentityGuardResult, String> {
-    with_conn(&db, |c| {
+    with_vault(&vault, |c, app_dir| {
         let prepared = prepare_identity_for_storage(
             c,
-            &app_dir.0,
+            app_dir,
             &pgp_sessions,
             &pq_sessions,
             identity,
@@ -698,17 +768,16 @@ fn identity_update_guarded(
 
 #[tauri::command]
 fn restore_full_backup_atomic(
-    db: tauri::State<Db>,
-    app_dir: tauri::State<AppDataDir>,
+    vault: tauri::State<ActiveVault>,
     pgp_sessions: tauri::State<PgpSessions>,
     pq_sessions: tauri::State<PqSessions>,
     identity: db::Identity,
     settings_entries: Vec<SettingEntry>,
 ) -> Result<IdentityGuardResult, String> {
-    with_conn(&db, |c| {
+    with_vault(&vault, |c, app_dir| {
         let prepared = prepare_identity_for_storage(
             c,
-            &app_dir.0,
+            app_dir,
             &pgp_sessions,
             &pq_sessions,
             identity,
@@ -725,8 +794,7 @@ fn restore_full_backup_atomic(
 #[allow(clippy::too_many_arguments)]
 #[tauri::command]
 fn commit_replacement_workspace_atomic(
-    db: tauri::State<Db>,
-    app_dir: tauri::State<AppDataDir>,
+    vault: tauri::State<ActiveVault>,
     pgp_sessions: tauri::State<PgpSessions>,
     pq_sessions: tauri::State<PqSessions>,
     identity: db::Identity,
@@ -736,7 +804,7 @@ fn commit_replacement_workspace_atomic(
     renderer_id: Option<String>,
     lock_gen: Option<u64>,
 ) -> Result<IdentityGuardResult, String> {
-    with_conn(&db, |c| {
+    with_vault(&vault, |c, app_dir| {
         if let (Some(rid), Some(lg)) = (renderer_id.as_deref(), lock_gen) {
             pgp_sessions
                 .0
@@ -749,7 +817,7 @@ fn commit_replacement_workspace_atomic(
         }
         let prepared = prepare_identity_for_storage(
             c,
-            &app_dir.0,
+            app_dir,
             &pgp_sessions,
             &pq_sessions,
             identity,
@@ -770,19 +838,19 @@ fn commit_replacement_workspace_atomic(
 
 #[tauri::command]
 fn failed_unlock_increment(
-    db: tauri::State<Db>,
+    vault: tauri::State<ActiveVault>,
     limit: i64,
     expected_epoch: Option<String>,
 ) -> Result<FailedUnlockResult, String> {
-    with_conn(&db, |c| db::failed_unlock_increment(c, limit, expected_epoch.as_deref()))
+    with_conn(&vault, |c| db::failed_unlock_increment(c, limit, expected_epoch.as_deref()))
 }
 
 #[tauri::command]
 fn failed_unlock_reset(
-    db: tauri::State<Db>,
+    vault: tauri::State<ActiveVault>,
     expected_epoch: Option<String>,
 ) -> Result<SettingsGuardResult, String> {
-    with_conn(&db, |c| db::failed_unlock_reset(c, expected_epoch.as_deref()))
+    with_conn(&vault, |c| db::failed_unlock_reset(c, expected_epoch.as_deref()))
 }
 
 fn check_optional_native_session_guard(
@@ -805,14 +873,14 @@ fn check_optional_native_session_guard(
 }
 
 #[tauri::command]
-fn contacts_list(db: tauri::State<Db>) -> Result<Vec<db::Contact>, String> {
-    with_conn(&db, db::contacts_list)
+fn contacts_list(vault: tauri::State<ActiveVault>) -> Result<Vec<db::Contact>, String> {
+    with_conn(&vault, db::contacts_list)
 }
 
 #[allow(clippy::too_many_arguments)]
 #[tauri::command]
 fn contact_add(
-    db: tauri::State<Db>,
+    vault: tauri::State<ActiveVault>,
     pgp_sessions: tauri::State<PgpSessions>,
     pq_sessions: tauri::State<PqSessions>,
     contact: db::Contact,
@@ -821,7 +889,7 @@ fn contact_add(
     renderer_id: Option<String>,
     lock_gen: Option<u64>,
 ) -> Result<db::Contact, String> {
-    with_conn(&db, |c| {
+    with_conn(&vault, |c| {
         check_optional_native_session_guard(
             &pgp_sessions,
             &pq_sessions,
@@ -835,7 +903,7 @@ fn contact_add(
 #[allow(clippy::too_many_arguments)]
 #[tauri::command]
 fn contact_update(
-    db: tauri::State<Db>,
+    vault: tauri::State<ActiveVault>,
     pgp_sessions: tauri::State<PgpSessions>,
     pq_sessions: tauri::State<PqSessions>,
     contact: db::Contact,
@@ -844,7 +912,7 @@ fn contact_update(
     renderer_id: Option<String>,
     lock_gen: Option<u64>,
 ) -> Result<db::Contact, String> {
-    with_conn(&db, |c| {
+    with_conn(&vault, |c| {
         check_optional_native_session_guard(
             &pgp_sessions,
             &pq_sessions,
@@ -857,7 +925,7 @@ fn contact_update(
 
 #[tauri::command]
 fn contact_delete(
-    db: tauri::State<Db>,
+    vault: tauri::State<ActiveVault>,
     pgp_sessions: tauri::State<PgpSessions>,
     pq_sessions: tauri::State<PqSessions>,
     id: i64,
@@ -865,7 +933,7 @@ fn contact_delete(
     renderer_id: Option<String>,
     lock_gen: Option<u64>,
 ) -> Result<(), String> {
-    with_conn(&db, |c| {
+    with_conn(&vault, |c| {
         check_optional_native_session_guard(
             &pgp_sessions,
             &pq_sessions,
@@ -879,7 +947,7 @@ fn contact_delete(
 #[allow(clippy::too_many_arguments)]
 #[tauri::command]
 fn contact_delete_guarded(
-    db: tauri::State<Db>,
+    vault: tauri::State<ActiveVault>,
     pgp_sessions: tauri::State<PgpSessions>,
     pq_sessions: tauri::State<PqSessions>,
     id: i64,
@@ -890,7 +958,7 @@ fn contact_delete_guarded(
     renderer_id: Option<String>,
     lock_gen: Option<u64>,
 ) -> Result<db::ContactDeleteResult, String> {
-    with_conn(&db, |c| {
+    with_conn(&vault, |c| {
         check_optional_native_session_guard(
             &pgp_sessions,
             &pq_sessions,
@@ -909,13 +977,16 @@ fn contact_delete_guarded(
 }
 
 #[tauri::command]
-fn messages_list(db: tauri::State<Db>, contact_id: Option<i64>) -> Result<Vec<db::Message>, String> {
-    with_conn(&db, |c| db::messages_list(c, contact_id))
+fn messages_list(
+    vault: tauri::State<ActiveVault>,
+    contact_id: Option<i64>,
+) -> Result<Vec<db::Message>, String> {
+    with_conn(&vault, |c| db::messages_list(c, contact_id))
 }
 
 #[tauri::command]
 fn message_add(
-    db: tauri::State<Db>,
+    vault: tauri::State<ActiveVault>,
     pgp_sessions: tauri::State<PgpSessions>,
     pq_sessions: tauri::State<PqSessions>,
     message: db::Message,
@@ -923,7 +994,7 @@ fn message_add(
     renderer_id: Option<String>,
     lock_gen: Option<u64>,
 ) -> Result<db::Message, String> {
-    with_conn(&db, |c| {
+    with_conn(&vault, |c| {
         check_optional_native_session_guard(
             &pgp_sessions,
             &pq_sessions,
@@ -936,7 +1007,7 @@ fn message_add(
 
 #[tauri::command]
 fn message_add_if_absent(
-    db: tauri::State<Db>,
+    vault: tauri::State<ActiveVault>,
     pgp_sessions: tauri::State<PgpSessions>,
     pq_sessions: tauri::State<PqSessions>,
     message: db::Message,
@@ -944,7 +1015,7 @@ fn message_add_if_absent(
     renderer_id: Option<String>,
     lock_gen: Option<u64>,
 ) -> Result<db::MessageInsertResult, String> {
-    with_conn(&db, |c| {
+    with_conn(&vault, |c| {
         check_optional_native_session_guard(
             &pgp_sessions,
             &pq_sessions,
@@ -955,34 +1026,68 @@ fn message_add_if_absent(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 #[tauri::command]
-fn message_set_status(db: tauri::State<Db>, id: i64, status: String) -> Result<(), String> {
-    with_conn(&db, |c| db::message_set_status(c, id, &status))
+fn message_set_status(
+    vault: tauri::State<ActiveVault>,
+    pgp_sessions: tauri::State<PgpSessions>,
+    pq_sessions: tauri::State<PqSessions>,
+    id: i64,
+    status: String,
+    expected_epoch: Option<String>,
+    renderer_id: Option<String>,
+    lock_gen: Option<u64>,
+) -> Result<(), String> {
+    with_conn(&vault, |c| {
+        check_optional_native_session_guard(
+            &pgp_sessions,
+            &pq_sessions,
+            renderer_id.as_deref(),
+            lock_gen,
+        )?;
+        db::message_set_status_guarded(c, id, &status, expected_epoch.as_deref())
+    })
 }
 
 #[tauri::command]
 fn message_update_body(
-    db: tauri::State<Db>,
+    vault: tauri::State<ActiveVault>,
     id: i64,
     body: String,
     expected_epoch: Option<String>,
 ) -> Result<(), String> {
-    with_conn(&db, |c| db::message_update_body(c, id, &body, expected_epoch.as_deref()))
+    with_conn(&vault, |c| db::message_update_body(c, id, &body, expected_epoch.as_deref()))
 }
 
 #[tauri::command]
-fn message_delete(db: tauri::State<Db>, id: i64) -> Result<(), String> {
-    with_conn(&db, |c| db::message_delete(c, id))
+fn message_delete(
+    vault: tauri::State<ActiveVault>,
+    pgp_sessions: tauri::State<PgpSessions>,
+    pq_sessions: tauri::State<PqSessions>,
+    id: i64,
+    expected_epoch: Option<String>,
+    renderer_id: Option<String>,
+    lock_gen: Option<u64>,
+) -> Result<(), String> {
+    with_conn(&vault, |c| {
+        check_optional_native_session_guard(
+            &pgp_sessions,
+            &pq_sessions,
+            renderer_id.as_deref(),
+            lock_gen,
+        )?;
+        db::message_delete_guarded(c, id, expected_epoch.as_deref())
+    })
 }
 
 #[tauri::command]
-fn groups_list(db: tauri::State<Db>) -> Result<Vec<db::Group>, String> {
-    with_conn(&db, db::groups_list)
+fn groups_list(vault: tauri::State<ActiveVault>) -> Result<Vec<db::Group>, String> {
+    with_conn(&vault, db::groups_list)
 }
 
 #[tauri::command]
 fn group_upsert(
-    db: tauri::State<Db>,
+    vault: tauri::State<ActiveVault>,
     pgp_sessions: tauri::State<PgpSessions>,
     pq_sessions: tauri::State<PqSessions>,
     group: db::Group,
@@ -990,7 +1095,7 @@ fn group_upsert(
     renderer_id: Option<String>,
     lock_gen: Option<u64>,
 ) -> Result<db::Group, String> {
-    with_conn(&db, |c| {
+    with_conn(&vault, |c| {
         check_optional_native_session_guard(
             &pgp_sessions,
             &pq_sessions,
@@ -1003,7 +1108,7 @@ fn group_upsert(
 
 #[tauri::command]
 fn group_delete(
-    db: tauri::State<Db>,
+    vault: tauri::State<ActiveVault>,
     pgp_sessions: tauri::State<PgpSessions>,
     pq_sessions: tauri::State<PqSessions>,
     id: String,
@@ -1011,7 +1116,7 @@ fn group_delete(
     renderer_id: Option<String>,
     lock_gen: Option<u64>,
 ) -> Result<(), String> {
-    with_conn(&db, |c| {
+    with_conn(&vault, |c| {
         check_optional_native_session_guard(
             &pgp_sessions,
             &pq_sessions,
@@ -1023,45 +1128,82 @@ fn group_delete(
 }
 
 #[tauri::command]
-fn messages_list_by_group(db: tauri::State<Db>, group_id: String) -> Result<Vec<db::Message>, String> {
-    with_conn(&db, |c| db::messages_list_by_group(c, &group_id))
+fn messages_list_by_group(
+    vault: tauri::State<ActiveVault>,
+    group_id: String,
+) -> Result<Vec<db::Message>, String> {
+    with_conn(&vault, |c| db::messages_list_by_group(c, &group_id))
 }
 
 #[tauri::command]
 fn message_exists_by_msg_id(
-    db: tauri::State<Db>,
+    vault: tauri::State<ActiveVault>,
     msg_id: String,
     sender_fpr: Option<String>,
     group_id: Option<String>,
 ) -> Result<bool, String> {
-    with_conn(&db, |c| {
+    with_conn(&vault, |c| {
         db::message_exists_by_msg_id(c, &msg_id, sender_fpr.as_deref(), group_id.as_deref())
     })
 }
 
 #[tauri::command]
-fn partial_list(db: tauri::State<Db>) -> Result<Vec<PartialMessage>, String> {
-    with_conn(&db, db::partial_list)
+fn partial_list(vault: tauri::State<ActiveVault>) -> Result<Vec<PartialMessage>, String> {
+    with_conn(&vault, db::partial_list)
 }
 
 #[tauri::command]
-fn partial_upsert(db: tauri::State<Db>, partial: PartialMessage) -> Result<(), String> {
-    with_conn(&db, |c| db::partial_upsert(c, &partial))
+fn partial_upsert(
+    vault: tauri::State<ActiveVault>,
+    pgp_sessions: tauri::State<PgpSessions>,
+    pq_sessions: tauri::State<PqSessions>,
+    partial: PartialMessage,
+    expected_epoch: Option<String>,
+    renderer_id: Option<String>,
+    lock_gen: Option<u64>,
+) -> Result<(), String> {
+    with_conn(&vault, |c| {
+        check_optional_native_session_guard(
+            &pgp_sessions,
+            &pq_sessions,
+            renderer_id.as_deref(),
+            lock_gen,
+        )?;
+        db::partial_upsert_guarded(c, &partial, expected_epoch.as_deref())
+    })
 }
 
 #[tauri::command]
-fn partial_delete(db: tauri::State<Db>, msg_id: String) -> Result<(), String> {
-    with_conn(&db, |c| db::partial_delete(c, &msg_id))
+fn partial_delete(
+    vault: tauri::State<ActiveVault>,
+    pgp_sessions: tauri::State<PgpSessions>,
+    pq_sessions: tauri::State<PqSessions>,
+    msg_id: String,
+    expected_epoch: Option<String>,
+    renderer_id: Option<String>,
+    lock_gen: Option<u64>,
+) -> Result<(), String> {
+    with_conn(&vault, |c| {
+        check_optional_native_session_guard(
+            &pgp_sessions,
+            &pq_sessions,
+            renderer_id.as_deref(),
+            lock_gen,
+        )?;
+        db::partial_delete_guarded(c, &msg_id, expected_epoch.as_deref())
+    })
 }
 
 #[tauri::command]
-fn file_transfer_list(db: tauri::State<Db>) -> Result<Vec<PersistedFileTransfer>, String> {
-    with_conn(&db, db::file_transfer_list)
+fn file_transfer_list(
+    vault: tauri::State<ActiveVault>,
+) -> Result<Vec<PersistedFileTransfer>, String> {
+    with_conn(&vault, db::file_transfer_list)
 }
 
 #[tauri::command]
 fn file_transfer_upsert(
-    db: tauri::State<Db>,
+    vault: tauri::State<ActiveVault>,
     pgp_sessions: tauri::State<PgpSessions>,
     pq_sessions: tauri::State<PqSessions>,
     transfer: PersistedFileTransfer,
@@ -1069,7 +1211,7 @@ fn file_transfer_upsert(
     renderer_id: Option<String>,
     lock_gen: Option<u64>,
 ) -> Result<(), String> {
-    with_conn(&db, |c| {
+    with_conn(&vault, |c| {
         check_optional_native_session_guard(
             &pgp_sessions,
             &pq_sessions,
@@ -1082,7 +1224,7 @@ fn file_transfer_upsert(
 
 #[tauri::command]
 fn file_transfer_delete(
-    db: tauri::State<Db>,
+    vault: tauri::State<ActiveVault>,
     pgp_sessions: tauri::State<PgpSessions>,
     pq_sessions: tauri::State<PqSessions>,
     storage_id: String,
@@ -1090,7 +1232,7 @@ fn file_transfer_delete(
     renderer_id: Option<String>,
     lock_gen: Option<u64>,
 ) -> Result<(), String> {
-    with_conn(&db, |c| {
+    with_conn(&vault, |c| {
         check_optional_native_session_guard(
             &pgp_sessions,
             &pq_sessions,
@@ -1103,14 +1245,14 @@ fn file_transfer_delete(
 }
 
 #[tauri::command]
-fn settings_get(db: tauri::State<Db>, key: String) -> Result<Option<String>, String> {
-    with_conn(&db, |c| db::settings_get(c, &key))
+fn settings_get(vault: tauri::State<ActiveVault>, key: String) -> Result<Option<String>, String> {
+    with_conn(&vault, |c| db::settings_get(c, &key))
 }
 
 #[allow(clippy::too_many_arguments)]
 #[tauri::command]
 fn settings_set(
-    db: tauri::State<Db>,
+    vault: tauri::State<ActiveVault>,
     pgp_sessions: tauri::State<PgpSessions>,
     pq_sessions: tauri::State<PqSessions>,
     key: String,
@@ -1119,7 +1261,7 @@ fn settings_set(
     renderer_id: Option<String>,
     lock_gen: Option<u64>,
 ) -> Result<(), String> {
-    with_conn(&db, |c| {
+    with_conn(&vault, |c| {
         check_optional_native_session_guard(
             &pgp_sessions,
             &pq_sessions,
@@ -1133,41 +1275,40 @@ fn settings_set(
 
 #[tauri::command]
 fn settings_batch_set_guarded(
-    db: tauri::State<Db>,
+    vault: tauri::State<ActiveVault>,
     entries: Vec<SettingEntry>,
     expected_epoch: String,
     advance_epoch: bool,
 ) -> Result<SettingsGuardResult, String> {
-    with_conn(&db, |c| db::settings_batch_set_guarded(c, &entries, &expected_epoch, advance_epoch))
+    with_conn(&vault, |c| {
+        db::settings_batch_set_guarded(c, &entries, &expected_epoch, advance_epoch)
+    })
 }
 
 fn execute_atomic_reset_with_pgp_lock(
-    db: &Db,
-    app_dir: &Path,
+    vault: &ActiveVault,
     pgp_sessions: &PgpSessions,
     pq_sessions: &PqSessions,
     coord: &SessionCoordLock,
     expected_epoch: Option<&str>,
 ) -> Result<NativeLockResult, String> {
-    with_conn(db, |c| {
+    // Global lock hierarchy: always acquire SessionCoordLock BEFORE ActiveVault to prevent deadlocks.
+    let _coord_guard = coord
+        .0
+        .lock()
+        .map_err(|_| "原生会话协同锁异常，已中止清理".to_string())?;
+    with_vault(vault, |c, app_dir| {
         // 1. Validate expected_epoch BEFORE touching Rust PGP/PQ sessions (stale epoch aborts cleanly)
         db::check_shred_expected_epoch(c, expected_epoch)?;
         // 2. Atomically revoke all active, staged, and pending PGP & PQ sessions BEFORE any SQL/file mutation (A03 & Phase 4)
-        let (locked, pq_session_rev) = {
-            let _coord_guard = coord
-                .0
-                .lock()
-                .map_err(|_| "原生会话协同锁异常，已中止清理".to_string())?;
-            let locked = pgp_sessions
-                .0
-                .lock_all_now()
-                .map_err(|e| format!("无法锁定并撤销原生 PGP 会话，已中止清理: {e}"))?;
-            let pq_rev = pq_sessions
-                .0
-                .sync_lock_all_now(locked.floor)
-                .map_err(|e| format!("无法锁定并撤销原生 PQ 会话，已中止清理: {e}"))?;
-            (locked, pq_rev)
-        };
+        let locked = pgp_sessions
+            .0
+            .lock_all_now()
+            .map_err(|e| format!("无法锁定并撤销原生 PGP 会话，已中止清理: {e}"))?;
+        let pq_session_rev = pq_sessions
+            .0
+            .sync_lock_all_now(locked.floor)
+            .map_err(|e| format!("无法锁定并撤销原生 PQ 会话，已中止清理: {e}"))?;
         // 3. Execute SQL, attachment, staging, and local seal key cleanup
         db::secure_shred_all(c, app_dir, None).map_err(|e| {
             format!(
@@ -1185,16 +1326,14 @@ fn execute_atomic_reset_with_pgp_lock(
 
 #[tauri::command]
 fn wipe_all(
-    db: tauri::State<Db>,
-    app_dir: tauri::State<AppDataDir>,
+    vault: tauri::State<ActiveVault>,
     pgp_sessions: tauri::State<PgpSessions>,
     pq_sessions: tauri::State<PqSessions>,
     coord: tauri::State<SessionCoordLock>,
     expected_epoch: Option<String>,
 ) -> Result<NativeLockResult, String> {
     execute_atomic_reset_with_pgp_lock(
-        &db,
-        &app_dir.0,
+        &vault,
         &pgp_sessions,
         &pq_sessions,
         &coord,
@@ -1204,16 +1343,14 @@ fn wipe_all(
 
 #[tauri::command]
 fn secure_shred_all(
-    db: tauri::State<Db>,
-    app_dir: tauri::State<AppDataDir>,
+    vault: tauri::State<ActiveVault>,
     pgp_sessions: tauri::State<PgpSessions>,
     pq_sessions: tauri::State<PqSessions>,
     coord: tauri::State<SessionCoordLock>,
     expected_epoch: Option<String>,
 ) -> Result<NativeLockResult, String> {
     execute_atomic_reset_with_pgp_lock(
-        &db,
-        &app_dir.0,
+        &vault,
         &pgp_sessions,
         &pq_sessions,
         &coord,
@@ -1232,8 +1369,7 @@ fn secure_shred_all(
 #[tauri::command]
 fn export_identity_private_key_to_path<R: tauri::Runtime>(
     app: tauri::AppHandle<R>,
-    db: tauri::State<Db>,
-    app_dir: tauri::State<AppDataDir>,
+    vault: tauri::State<ActiveVault>,
     pgp_sessions: tauri::State<PgpSessions>,
     renderer_id: String,
     lock_gen: u64,
@@ -1248,19 +1384,22 @@ fn export_identity_private_key_to_path<R: tauri::Runtime>(
     if dest_path.trim().is_empty() {
         return Err("导出私钥目标路径为空".into());
     }
-    let stored = with_conn(&db, db::identity_get)?
-        .ok_or_else(|| "本机不存在可导出的身份私钥".to_string())?;
+    let (stored, active_dir) = with_vault(&vault, |c, dir| {
+        let s = db::identity_get(c)?
+            .ok_or_else(|| "本机不存在可导出的身份私钥".to_string())?;
+        Ok((s, dir.to_path_buf()))
+    })?;
     if pigeon_core::bundle::normalize_fpr(&stored.fingerprint) != active_fp {
         return Err("活动解锁会话指纹与本机存储身份不一致，已中止私钥导出".into());
     }
-    let armor = unseal_stored_private_key(&app_dir.0, &stored.private_key)
+    let armor = unseal_stored_private_key(&active_dir, &stored.private_key)
         .map_err(StoredKeyError::into_fatal_string)?;
     if armor.is_empty() {
         return Err("导出私钥内容为空".into());
     }
     if db::is_content_uri(&dest_path) {
         tauri::Url::parse(dest_path.trim()).map_err(|e| format!("无效的目标 URI: {e}"))?;
-        let staging_dir = app_dir.0.join(".export_staging");
+        let staging_dir = active_dir.join(".export_staging");
         std::fs::create_dir_all(&staging_dir)
             .map_err(|e| format!("无法创建私钥导出暂存目录: {e}"))?;
         let temp = db::make_atomic_temp_path(&staging_dir.join("key_export.asc"))?;
@@ -1307,7 +1446,7 @@ fn export_identity_private_key_to_path<R: tauri::Runtime>(
         copy_res?;
         return Ok(());
     }
-    db::write_private_text_file_atomic(&dest_path, &app_dir.0, &armor, || {
+    db::write_private_text_file_atomic(&dest_path, &active_dir, &armor, || {
         let fp2 = pgp_sessions
             .0
             .verify_active_session_fingerprint(&renderer_id, lock_gen, session_rev)
@@ -1335,14 +1474,15 @@ fn write_text_file(app: tauri::AppHandle, path: String, contents: String) -> Res
 
 #[tauri::command]
 fn export_stream_open(
-    app_dir: tauri::State<AppDataDir>,
+    vault: tauri::State<ActiveVault>,
     streams: tauri::State<ExportStreams>,
     dest_path: String,
 ) -> Result<u64, String> {
+    let active_dir = active_dir_clone(&vault)?;
     let entry = if db::is_content_uri(&dest_path) {
         // 先校验 URI 语法，随后全程写入应用私有暂存文件，仅在 finish 完整性校验通过后才打开截断 content:// 目标（P1-30）
         tauri::Url::parse(dest_path.trim()).map_err(|e| format!("无效的目标 URI: {e}"))?;
-        let staging_dir = app_dir.0.join(".export_staging");
+        let staging_dir = active_dir.join(".export_staging");
         std::fs::create_dir_all(&staging_dir)
             .map_err(|e| format!("无法创建导出暂存目录: {e}"))?;
         let temp = db::make_atomic_temp_path(&staging_dir.join("content_export.bin"))?;
@@ -1475,8 +1615,7 @@ fn export_stream_abort(streams: tauri::State<ExportStreams>, handle_id: u64) -> 
 #[allow(clippy::too_many_arguments)]
 #[tauri::command]
 fn attachment_put_chunk(
-    db: tauri::State<Db>,
-    app_dir: tauri::State<AppDataDir>,
+    vault: tauri::State<ActiveVault>,
     pgp_sessions: tauri::State<PgpSessions>,
     pq_sessions: tauri::State<PqSessions>,
     file_id: String,
@@ -1486,8 +1625,8 @@ fn attachment_put_chunk(
     renderer_id: Option<String>,
     lock_gen: Option<u64>,
 ) -> Result<(), String> {
-    // NEW-P0-02 & P1-07: 在同一 DB 互斥锁临界区内完成会话代次与工作区代次校验及分片落盘
-    with_conn(&db, |c| {
+    // NEW-P0-02 & P1-07: 在同一 Vault 互斥锁临界区内完成会话代次与工作区代次校验及分片落盘
+    with_vault(&vault, |c, app_dir| {
         check_optional_native_session_guard(
             &pgp_sessions,
             &pq_sessions,
@@ -1495,15 +1634,14 @@ fn attachment_put_chunk(
             lock_gen,
         )?;
         check_expected_epoch_in_tx(c, expected_epoch.as_deref())?;
-        db::attachment_put_chunk(&app_dir.0, &file_id, index, &data_b64)
+        db::attachment_put_chunk(app_dir, &file_id, index, &data_b64)
     })
 }
 
 #[allow(clippy::too_many_arguments)]
 #[tauri::command]
 fn attachment_assemble(
-    db: tauri::State<Db>,
-    app_dir: tauri::State<AppDataDir>,
+    vault: tauri::State<ActiveVault>,
     pgp_sessions: tauri::State<PgpSessions>,
     pq_sessions: tauri::State<PqSessions>,
     file_id: String,
@@ -1512,7 +1650,7 @@ fn attachment_assemble(
     renderer_id: Option<String>,
     lock_gen: Option<u64>,
 ) -> Result<u64, String> {
-    with_conn(&db, |c| {
+    with_vault(&vault, |c, app_dir| {
         check_optional_native_session_guard(
             &pgp_sessions,
             &pq_sessions,
@@ -1520,15 +1658,14 @@ fn attachment_assemble(
             lock_gen,
         )?;
         check_expected_epoch_in_tx(c, expected_epoch.as_deref())?;
-        db::attachment_assemble(&app_dir.0, &file_id, total_chunks)
+        db::attachment_assemble(app_dir, &file_id, total_chunks)
     })
 }
 
 #[allow(clippy::too_many_arguments)]
 #[tauri::command]
 fn attachment_mark_verified(
-    db: tauri::State<Db>,
-    app_dir: tauri::State<AppDataDir>,
+    vault: tauri::State<ActiveVault>,
     pgp_sessions: tauri::State<PgpSessions>,
     pq_sessions: tauri::State<PqSessions>,
     file_id: String,
@@ -1537,7 +1674,7 @@ fn attachment_mark_verified(
     renderer_id: Option<String>,
     lock_gen: Option<u64>,
 ) -> Result<(), String> {
-    with_conn(&db, |c| {
+    with_vault(&vault, |c, app_dir| {
         check_optional_native_session_guard(
             &pgp_sessions,
             &pq_sessions,
@@ -1545,53 +1682,56 @@ fn attachment_mark_verified(
             lock_gen,
         )?;
         check_expected_epoch_in_tx(c, expected_epoch.as_deref())?;
-        db::attachment_mark_verified(&app_dir.0, &file_id, meta.as_ref())
+        db::attachment_mark_verified(app_dir, &file_id, meta.as_ref())
     })
 }
 
 #[tauri::command]
 fn attachment_cleanup_unverified(
-    db: tauri::State<Db>,
-    app_dir: tauri::State<AppDataDir>,
+    vault: tauri::State<ActiveVault>,
     keep_storage_ids: Vec<String>,
     expected_epoch: Option<String>,
 ) -> Result<u64, String> {
-    with_conn(&db, |c| {
+    with_vault(&vault, |c, app_dir| {
         check_expected_epoch_in_tx(c, expected_epoch.as_deref())?;
-        db::attachment_cleanup_unverified(&app_dir.0, &keep_storage_ids)
+        db::attachment_cleanup_unverified(app_dir, &keep_storage_ids)
     })
 }
 
 #[tauri::command]
-fn attachment_info(app_dir: tauri::State<AppDataDir>, file_id: String) -> Result<AttachmentInfo, String> {
-    db::attachment_info(&app_dir.0, &file_id)
+fn attachment_info(vault: tauri::State<ActiveVault>, file_id: String) -> Result<AttachmentInfo, String> {
+    with_vault(&vault, |_c, app_dir| db::attachment_info(app_dir, &file_id))
 }
 
 #[tauri::command]
 fn attachment_read_chunk(
-    app_dir: tauri::State<AppDataDir>,
+    vault: tauri::State<ActiveVault>,
     file_id: String,
     offset: u64,
     length: u64,
 ) -> Result<AttachmentChunkResult, String> {
-    db::attachment_read_chunk(&app_dir.0, &file_id, offset, length)
+    with_vault(&vault, |_c, app_dir| {
+        db::attachment_read_chunk(app_dir, &file_id, offset, length)
+    })
 }
 
 #[tauri::command]
 fn attachment_save_to_path(
     app: tauri::AppHandle,
-    app_dir: tauri::State<AppDataDir>,
+    vault: tauri::State<ActiveVault>,
     file_id: String,
     dest_path: String,
 ) -> Result<u64, String> {
+    let active_dir = active_dir_clone(&vault)?;
     if db::is_content_uri(&dest_path) {
         // 先校验源文件可读再打开并截断文档 URI，避免源缺失破坏目标文档（P1-30）
-        let info = db::attachment_info(&app_dir.0, &file_id)?;
+        let info = db::attachment_info(&active_dir, &file_id)?;
         if !info.exists || !info.verified {
             return Err("本地附件文件不存在或尚未校验完成".into());
         }
-        let mut src = std::fs::File::open(app_dir.0.join("attachments").join(format!("{file_id}.bin")))
-            .map_err(|_| "本地附件文件不存在".to_string())?;
+        let mut src =
+            std::fs::File::open(active_dir.join("attachments").join(format!("{file_id}.bin")))
+                .map_err(|_| "本地附件文件不存在".to_string())?;
         let mut dst = open_content_uri_writer(&app, &dest_path)?;
         let mut buf = vec![0u8; 65_536];
         let mut written: u64 = 0;
@@ -1609,14 +1749,13 @@ fn attachment_save_to_path(
         }
         return Ok(written);
     }
-    db::attachment_save_to_path(&app_dir.0, &file_id, &dest_path)
+    db::attachment_save_to_path(&active_dir, &file_id, &dest_path)
 }
 
 #[allow(clippy::too_many_arguments)]
 #[tauri::command]
 fn attachment_delete(
-    db: tauri::State<Db>,
-    app_dir: tauri::State<AppDataDir>,
+    vault: tauri::State<ActiveVault>,
     pgp_sessions: tauri::State<PgpSessions>,
     pq_sessions: tauri::State<PqSessions>,
     file_id: String,
@@ -1624,7 +1763,7 @@ fn attachment_delete(
     renderer_id: Option<String>,
     lock_gen: Option<u64>,
 ) -> Result<(), String> {
-    with_conn(&db, |c| {
+    with_vault(&vault, |c, app_dir| {
         check_optional_native_session_guard(
             &pgp_sessions,
             &pq_sessions,
@@ -1632,7 +1771,7 @@ fn attachment_delete(
             lock_gen,
         )?;
         check_expected_epoch_in_tx(c, expected_epoch.as_deref())?;
-        db::attachment_delete(&app_dir.0, &file_id)
+        db::attachment_delete(app_dir, &file_id)
     })
 }
 
@@ -1644,9 +1783,9 @@ async fn core_create_wipe_verifier(
     iters: Option<u32>,
 ) -> Result<String, String> {
     let pass = Zeroizing::new(passphrase);
-    let cost = iters.unwrap_or(pigeon_core::kdf::DEFAULT_PBKDF2_ITERS);
-    tauri::async_runtime::spawn_blocking(move || {
-        pigeon_core::kdf::create_wipe_verifier(&pass, cost).map_err(|e| e.to_string())
+    tauri::async_runtime::spawn_blocking(move || match iters {
+        Some(cost) => pigeon_core::kdf::create_wipe_verifier(&pass, cost).map_err(|e| e.to_string()),
+        None => pigeon_core::kdf::create_wipe_verifier_default(&pass).map_err(|e| e.to_string()),
     })
     .await
     .map_err(|e| format!("KDF 计算任务异常中止: {e}"))?
@@ -1672,9 +1811,11 @@ async fn core_create_primary_passphrase_verifier(
     iters: Option<u32>,
 ) -> Result<String, String> {
     let pass = Zeroizing::new(passphrase);
-    let cost = iters.unwrap_or(pigeon_core::kdf::DEFAULT_PBKDF2_ITERS);
-    tauri::async_runtime::spawn_blocking(move || {
-        pigeon_core::kdf::create_primary_passphrase_verifier(&pass, cost).map_err(|e| e.to_string())
+    tauri::async_runtime::spawn_blocking(move || match iters {
+        Some(cost) => pigeon_core::kdf::create_primary_passphrase_verifier(&pass, cost)
+            .map_err(|e| e.to_string()),
+        None => pigeon_core::kdf::create_primary_passphrase_verifier_default(&pass)
+            .map_err(|e| e.to_string()),
     })
     .await
     .map_err(|e| format!("KDF 计算任务异常中止: {e}"))?
@@ -1822,8 +1963,7 @@ async fn core_pgp_binary_private_key_to_armored(
 #[tauri::command]
 async fn core_pgp_import_identity(
     sessions: tauri::State<'_, PgpSessions>,
-    db: tauri::State<'_, Db>,
-    app_dir: tauri::State<'_, AppDataDir>,
+    vault: tauri::State<'_, ActiveVault>,
     renderer_id: String,
     lock_gen: u64,
     armored_private_key: String,
@@ -1834,8 +1974,7 @@ async fn core_pgp_import_identity(
         .begin_pending_issuance(&renderer_id, lock_gen)
         .map_err(|e| e.to_string())?;
     let resolved = match resolve_stored_or_pending_key_for_auth(
-        &db,
-        &app_dir.0,
+        &vault,
         &store,
         &renderer_id,
         lock_gen,
@@ -1872,8 +2011,7 @@ async fn core_pgp_import_identity(
 #[tauri::command]
 async fn core_pgp_verify_passphrase(
     sessions: tauri::State<'_, PgpSessions>,
-    db: tauri::State<'_, Db>,
-    app_dir: tauri::State<'_, AppDataDir>,
+    vault: tauri::State<'_, ActiveVault>,
     renderer_id: String,
     lock_gen: u64,
     armored_private_key: String,
@@ -1881,8 +2019,7 @@ async fn core_pgp_verify_passphrase(
 ) -> Result<pigeon_core::pgp::PgpUnlockOutcome<()>, String> {
     let store = Arc::clone(&sessions.0);
     let resolved = match resolve_stored_or_pending_key_for_auth(
-        &db,
-        &app_dir.0,
+        &vault,
         &store,
         &renderer_id,
         lock_gen,
@@ -1910,8 +2047,7 @@ async fn core_pgp_verify_passphrase(
 #[tauri::command]
 async fn core_pgp_change_passphrase(
     sessions: tauri::State<'_, PgpSessions>,
-    db: tauri::State<'_, Db>,
-    app_dir: tauri::State<'_, AppDataDir>,
+    vault: tauri::State<'_, ActiveVault>,
     renderer_id: String,
     lock_gen: u64,
     armored_private_key: String,
@@ -1923,8 +2059,7 @@ async fn core_pgp_change_passphrase(
         .begin_pending_issuance(&renderer_id, lock_gen)
         .map_err(|e| e.to_string())?;
     let resolved = match resolve_stored_or_pending_key_for_auth(
-        &db,
-        &app_dir.0,
+        &vault,
         &store,
         &renderer_id,
         lock_gen,
@@ -1967,8 +2102,7 @@ async fn core_pgp_change_passphrase(
 #[tauri::command]
 async fn core_pgp_export_protected_private_key(
     sessions: tauri::State<'_, PgpSessions>,
-    db: tauri::State<'_, Db>,
-    app_dir: tauri::State<'_, AppDataDir>,
+    vault: tauri::State<'_, ActiveVault>,
     renderer_id: String,
     lock_gen: u64,
     session_rev: u64,
@@ -1981,12 +2115,15 @@ async fn core_pgp_export_protected_private_key(
         .verify_active_session_fingerprint(&renderer_id, lock_gen, session_rev)
         .map_err(|e| e.to_string())?;
     let resolved = if armored_private_key == pigeon_core::pgp::STORED_KEY_SENTINEL {
-        let stored = with_conn(&db, db::identity_get)?
-            .ok_or_else(|| "本机身份不存在或已被清理".to_string())?;
+        let (stored, active_dir) = with_vault(&vault, |c, dir| {
+            let s = db::identity_get(c)?
+                .ok_or_else(|| "本机身份不存在或已被清理".to_string())?;
+            Ok((s, dir.to_path_buf()))
+        })?;
         if pigeon_core::bundle::normalize_fpr(&stored.fingerprint) != active_fp {
             return Err("活动解锁会话指纹与本机存储身份不一致，拒绝导出受保护备份私钥".into());
         }
-        match unseal_stored_private_key(&app_dir.0, &stored.private_key) {
+        match unseal_stored_private_key(&active_dir, &stored.private_key) {
             Ok(r) => r,
             Err(StoredKeyError::AuthenticatedCorruption(reason)) => {
                 return Ok(pigeon_core::pgp::PgpUnlockOutcome::Corrupted { reason });
@@ -2036,8 +2173,7 @@ async fn core_pgp_discard_pending_key(
 #[tauri::command]
 async fn core_pgp_stage_decrypt(
     sessions: tauri::State<'_, PgpSessions>,
-    db: tauri::State<'_, Db>,
-    app_dir: tauri::State<'_, AppDataDir>,
+    vault: tauri::State<'_, ActiveVault>,
     renderer_id: String,
     armored_private_key: String,
     passphrase: String,
@@ -2050,8 +2186,7 @@ async fn core_pgp_stage_decrypt(
         .begin_stage_decrypt(&renderer_id, lock_gen, &request_id)
         .map_err(|e| e.to_string())?;
     let resolved = match resolve_stored_or_pending_key_for_auth(
-        &db,
-        &app_dir.0,
+        &vault,
         &store,
         &renderer_id,
         lock_gen,
@@ -2527,8 +2662,7 @@ async fn core_pq_discard_pending(
 #[tauri::command]
 async fn core_pq_stage_unprotect(
     pq_sessions: tauri::State<'_, PqSessions>,
-    db: tauri::State<'_, Db>,
-    app_dir: tauri::State<'_, AppDataDir>,
+    vault: tauri::State<'_, ActiveVault>,
     renderer_id: String,
     lock_gen: u64,
     request_id: String,
@@ -2541,8 +2675,7 @@ async fn core_pq_stage_unprotect(
         .begin_stage_unprotect(&renderer_id, lock_gen, &request_id)
         .map_err(|e| e.to_string())?;
     let resolved = match resolve_stored_or_pending_pq_for_auth(
-        &db,
-        &app_dir.0,
+        &vault,
         &store,
         &renderer_id,
         lock_gen,
@@ -2671,8 +2804,7 @@ async fn core_pq_revoke_commit_or_staged(
 #[tauri::command]
 async fn core_pq_verify_passphrase(
     pq_sessions: tauri::State<'_, PqSessions>,
-    db: tauri::State<'_, Db>,
-    app_dir: tauri::State<'_, AppDataDir>,
+    vault: tauri::State<'_, ActiveVault>,
     renderer_id: String,
     lock_gen: u64,
     pq_ref: String,
@@ -2680,8 +2812,7 @@ async fn core_pq_verify_passphrase(
 ) -> Result<pigeon_core::pq_session::PqUnlockOutcome<()>, String> {
     let store = Arc::clone(&pq_sessions.0);
     let resolved = match resolve_stored_or_pending_pq_for_auth(
-        &db,
-        &app_dir.0,
+        &vault,
         &store,
         &renderer_id,
         lock_gen,
@@ -2713,8 +2844,7 @@ async fn core_pq_verify_passphrase(
 #[tauri::command]
 async fn core_pq_reprotect(
     pq_sessions: tauri::State<'_, PqSessions>,
-    db: tauri::State<'_, Db>,
-    app_dir: tauri::State<'_, AppDataDir>,
+    vault: tauri::State<'_, ActiveVault>,
     renderer_id: String,
     lock_gen: u64,
     pq_ref: String,
@@ -2727,8 +2857,7 @@ async fn core_pq_reprotect(
         .begin_pending_issuance(&renderer_id, lock_gen)
         .map_err(|e| e.to_string())?;
     let resolved = match resolve_stored_or_pending_pq_for_auth(
-        &db,
-        &app_dir.0,
+        &vault,
         &store,
         &renderer_id,
         lock_gen,
@@ -3177,10 +3306,350 @@ fn core_get_platform_info() -> PlatformInfo {
     }
 }
 
+#[tauri::command]
+fn profile_list(
+    vault: tauri::State<ActiveVault>,
+) -> Result<profiles::ProfileRegistrySnapshot, String> {
+    let guard = vault.0.lock().map_err(|_| "数据库被占用".to_string())?;
+    let reg = profiles::load_or_init_registry(&guard.root_dir)?;
+    Ok(profiles::ProfileRegistrySnapshot {
+        active_profile_id: reg.active_profile_id,
+        profiles: reg.profiles,
+    })
+}
+
+#[tauri::command]
+fn profile_create(
+    vault: tauri::State<ActiveVault>,
+    label: Option<String>,
+) -> Result<profiles::ProfileSummary, String> {
+    let guard = vault.0.lock().map_err(|_| "数据库被占用".to_string())?;
+    let (_reg, summary) = profiles::create_profile(&guard.root_dir, label.as_deref())?;
+    Ok(summary)
+}
+
+#[allow(clippy::too_many_arguments)]
+#[tauri::command]
+fn profile_switch(
+    vault: tauri::State<ActiveVault>,
+    pgp_sessions: tauri::State<PgpSessions>,
+    pq_sessions: tauri::State<PqSessions>,
+    coord: tauri::State<SessionCoordLock>,
+    streams: tauri::State<ExportStreams>,
+    profile_id: String,
+    renderer_id: String,
+) -> Result<profiles::ProfileSwitchResult, String> {
+    profiles::validate_profile_id(&profile_id)?;
+    if renderer_id.len() > 128 {
+        return Err("渲染进程会话标识长度无效".into());
+    }
+    // Global lock hierarchy: always acquire SessionCoordLock BEFORE ActiveVault.
+    let _coord_guard = coord
+        .0
+        .lock()
+        .map_err(|_| "原生会话协同锁异常，已中止身份切换".to_string())?;
+    let mut guard = vault.0.lock().map_err(|_| "数据库被占用".to_string())?;
+    let mut reg = profiles::load_or_init_registry(&guard.root_dir)?;
+    if !reg.profiles.iter().any(|p| p.id == profile_id) {
+        return Err(format!("目标身份档案不存在: {profile_id}"));
+    }
+
+    // 1. Force-lock BOTH PGP & PQ sessions unconditionally (clears all active/staged/pending secrets and advances lock_gen)
+    let locked = pgp_sessions
+        .0
+        .lock_all_now()
+        .map_err(|e| format!("无法锁定并清理原生 PGP 会话: {e}"))?;
+    let _pq_rev = pq_sessions
+        .0
+        .sync_lock_all_now(locked.floor)
+        .map_err(|e| format!("无法锁定并清理原生 PQ 会话: {e}"))?;
+
+    // 2. Abort & remove all in-flight export streams belonging to the outgoing profile
+    streams.abort_all();
+
+    // 3. Open the target profile's isolated directory and SQLite database atomically
+    let (target_dir, dir_excl) = profiles::ensure_profile_dir(&guard.root_dir, &profile_id)?;
+    let target_db_path = target_dir.join("pigeon.db");
+    let new_conn = db::open(&target_db_path)?;
+    let _ = mem_hardening::harden_file_permissions(&target_db_path);
+
+    let ts = profiles::now_ms();
+    reg.active_profile_id = profile_id.clone();
+    if let Some(entry) = reg.profiles.iter_mut().find(|p| p.id == profile_id) {
+        entry.last_used_at = ts;
+    }
+    profiles::save_registry(&guard.root_dir, &reg)?;
+
+    guard.conn = new_conn;
+    guard.active_dir = target_dir;
+    guard.backup_excluded = if profile_id == profiles::DEFAULT_PROFILE_ID {
+        guard.root_backup_excluded
+    } else {
+        dir_excl
+    };
+    guard.active_profile_id = profile_id;
+
+    Ok(profiles::ProfileSwitchResult {
+        active_profile_id: reg.active_profile_id,
+        profiles: reg.profiles,
+        lock_gen: locked.floor,
+    })
+}
+
+#[tauri::command]
+fn profile_update_meta(
+    vault: tauri::State<ActiveVault>,
+    profile_id: String,
+    label: Option<String>,
+    fingerprint_prefix: Option<String>,
+) -> Result<profiles::ProfileSummary, String> {
+    let guard = vault.0.lock().map_err(|_| "数据库被占用".to_string())?;
+    profiles::update_profile_meta(
+        &guard.root_dir,
+        &profile_id,
+        label.as_deref(),
+        fingerprint_prefix.as_deref(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+#[tauri::command]
+fn profile_delete(
+    vault: tauri::State<ActiveVault>,
+    pgp_sessions: tauri::State<PgpSessions>,
+    pq_sessions: tauri::State<PqSessions>,
+    coord: tauri::State<SessionCoordLock>,
+    streams: tauri::State<ExportStreams>,
+    profile_id: String,
+    renderer_id: String,
+) -> Result<profiles::ProfileDeleteResult, String> {
+    profiles::validate_profile_id(&profile_id)?;
+    if profile_id == profiles::DEFAULT_PROFILE_ID {
+        return Err("默认身份档案受保护，不可直接移除；如需清空该身份数据，请在设置中执行清除本机数据".into());
+    }
+    if renderer_id.len() > 128 {
+        return Err("渲染进程会话标识长度无效".into());
+    }
+    // Global lock hierarchy: always acquire SessionCoordLock BEFORE ActiveVault.
+    let _coord_guard = coord
+        .0
+        .lock()
+        .map_err(|_| "原生会话协同锁异常，已中止移除身份".to_string())?;
+    let mut guard = vault.0.lock().map_err(|_| "数据库被占用".to_string())?;
+    profiles::reject_symlink(&guard.root_dir, "应用数据根目录")?;
+    let profiles_root = guard.root_dir.join(profiles::PROFILES_DIR_NAME);
+    profiles::reject_symlink(&profiles_root, "多身份根目录")?;
+
+    let mut reg = profiles::load_or_init_registry(&guard.root_dir)?;
+    if !reg.profiles.iter().any(|p| p.id == profile_id) {
+        return Err(format!("目标身份档案不存在: {profile_id}"));
+    }
+
+    let deleting_active = guard.active_profile_id == profile_id;
+    let target_dir = profiles::profile_dir(&guard.root_dir, &profile_id)?;
+    let target_is_symlink = std::fs::symlink_metadata(&target_dir)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false);
+
+    if !deleting_active {
+        // Inactive profile removal: never touch active profile sessions or DB!
+        // R2-P2-03: Persist updated profiles.json BEFORE removing target_dir so a registry save
+        // failure never leaves profiles.json pointing at a deleted directory.
+        reg.profiles.retain(|p| p.id != profile_id);
+        profiles::save_registry(&guard.root_dir, &reg)?;
+
+        // P1-03 & R2-P2-03: If target_dir is a symlink, NEVER follow it into db::open or
+        // secure_shred_all; unlink ONLY the symlink itself (with Windows dir-symlink fallback).
+        let mut cleanup_errs: Vec<String> = Vec::new();
+        if target_is_symlink {
+            if let Err(e) = profiles::unlink_symlink(&target_dir, "档案") {
+                cleanup_errs.push(e);
+            }
+        } else if target_dir.exists() {
+            match profiles::reject_sqlite_symlinks(&target_dir) {
+                Ok(()) => {
+                    let target_db = target_dir.join("pigeon.db");
+                    if target_db.exists() {
+                        match db::open(&target_db) {
+                            Ok(conn) => {
+                                if let Err(e) = db::secure_shred_all(&conn, &target_dir, None) {
+                                    cleanup_errs.push(format!("安全擦除档案失败: {e}"));
+                                }
+                                drop(conn);
+                            }
+                            Err(e) => cleanup_errs.push(format!("打开待移除档案数据库失败: {e}")),
+                        }
+                    } else {
+                        for sub in ["attachments", ".export_staging"] {
+                            let p = target_dir.join(sub);
+                            if let Err(e) = std::fs::remove_dir_all(&p) {
+                                if e.kind() != std::io::ErrorKind::NotFound {
+                                    cleanup_errs.push(format!("移除 {sub} 失败: {e}"));
+                                }
+                            }
+                        }
+                        let seal_path = target_dir.join(db::VAULT_SEAL_KEY_FILE);
+                        if let Err(e) = std::fs::remove_file(&seal_path) {
+                            if e.kind() != std::io::ErrorKind::NotFound {
+                                cleanup_errs.push(format!("移除本地封装密钥失败: {e}"));
+                            }
+                        }
+                    }
+                    if let Err(e) = profiles::remove_sqlite_files(&target_dir) {
+                        cleanup_errs.push(format!("移除档案数据库文件失败: {e}"));
+                    }
+                }
+                Err(e) => cleanup_errs.push(e),
+            }
+            if let Err(e) = std::fs::remove_dir_all(&target_dir) {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    cleanup_errs.push(format!("删除档案目录失败: {e}"));
+                }
+            }
+        }
+        if !cleanup_errs.is_empty() {
+            return Err(format!(
+                "身份档案已从索引移除，但清理本地目录残留失败（{}）：{}",
+                target_dir.display(),
+                cleanup_errs.join("；")
+            ));
+        }
+        let current_floor = pgp_sessions
+            .0
+            .session_status()
+            .map(|s| s.min_valid_gen)
+            .unwrap_or(0);
+        return Ok(profiles::ProfileDeleteResult {
+            active_profile_id: reg.active_profile_id,
+            profiles: reg.profiles,
+            lock_gen: current_floor,
+        });
+    }
+
+    // Deleting the currently active (non-default) profile:
+    // P1-04 strict atomic ordering:
+    // 1) Force-lock BOTH PGP & PQ sessions and abort all export streams first.
+    let locked = pgp_sessions
+        .0
+        .lock_all_now()
+        .map_err(|e| format!("无法锁定并清理原生 PGP 会话: {e}"))?;
+    let _pq_rev = pq_sessions
+        .0
+        .sync_lock_all_now(locked.floor)
+        .map_err(|e| format!("无法锁定并清理原生 PQ 会话: {e}"))?;
+    streams.abort_all();
+
+    let mut remaining: Vec<profiles::ProfileSummary> = reg
+        .profiles
+        .iter()
+        .filter(|p| p.id != profile_id)
+        .cloned()
+        .collect();
+    if remaining.is_empty() {
+        return Err("至少需保留默认身份档案，无法移除最后一个身份".into());
+    }
+    // Prefer switching to "default" when present, otherwise first surviving profile.
+    let next_id = remaining
+        .iter()
+        .find(|p| p.id == profiles::DEFAULT_PROFILE_ID)
+        .map(|p| p.id.clone())
+        .unwrap_or_else(|| remaining[0].id.clone());
+
+    // 2) Validate and open next_dir / next_db BEFORE mutating guard or touching old_dir!
+    let (next_dir, next_dir_excl) = profiles::ensure_profile_dir(&guard.root_dir, &next_id)?;
+    let next_db_path = next_dir.join("pigeon.db");
+    let new_conn = db::open(&next_db_path)?;
+    let _ = mem_hardening::harden_file_permissions(&next_db_path);
+
+    // 3) Atomically persist updated profiles.json BEFORE mutating guard or deleting old_dir!
+    let ts = profiles::now_ms();
+    if let Some(entry) = remaining.iter_mut().find(|p| p.id == next_id) {
+        entry.last_used_at = ts;
+    }
+    let next_reg = profiles::ProfileRegistryFile {
+        v: reg.v,
+        active_profile_id: next_id.clone(),
+        profiles: remaining,
+    };
+    profiles::save_registry(&guard.root_dir, &next_reg)?;
+
+    // 4) Swap ActiveVault onto the verified surviving profile (now matching profiles.json on disk)
+    let old_dir = guard.active_dir.clone();
+    let old_conn = std::mem::replace(&mut guard.conn, new_conn);
+    guard.active_dir = next_dir;
+    guard.backup_excluded = if next_id == profiles::DEFAULT_PROFILE_ID {
+        guard.root_backup_excluded
+    } else {
+        next_dir_excl
+    };
+    guard.active_profile_id = next_id;
+
+    // 5) Shred and remove old_dir (refusing to follow symlinks) and surface any residual errors
+    let old_is_symlink = std::fs::symlink_metadata(&old_dir)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false);
+    let mut cleanup_errs: Vec<String> = Vec::new();
+    if old_is_symlink {
+        drop(old_conn);
+        if let Err(e) = profiles::unlink_symlink(&old_dir, "旧身份档案") {
+            cleanup_errs.push(e);
+        }
+    } else {
+        if let Err(e) = db::secure_shred_all(&old_conn, &old_dir, None) {
+            cleanup_errs.push(format!("安全擦除旧档案失败: {e}"));
+        }
+        drop(old_conn);
+        if let Err(e) = profiles::remove_sqlite_files(&old_dir) {
+            cleanup_errs.push(format!("移除旧档案数据库文件失败: {e}"));
+        }
+        if let Err(e) = std::fs::remove_dir_all(&old_dir) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                cleanup_errs.push(format!("删除旧档案目录失败: {e}"));
+            }
+        }
+    }
+    if !cleanup_errs.is_empty() {
+        return Err(format!(
+            "已切换至身份 {}，但清理旧身份目录残留失败（{}）：{}",
+            next_reg.active_profile_id,
+            old_dir.display(),
+            cleanup_errs.join("；")
+        ));
+    }
+
+    Ok(profiles::ProfileDeleteResult {
+        active_profile_id: next_reg.active_profile_id,
+        profiles: next_reg.profiles,
+        lock_gen: locked.floor,
+    })
+}
+
+#[tauri::command]
+fn security_posture(
+    vault: tauri::State<ActiveVault>,
+    hardening: tauri::State<HardeningState>,
+) -> Result<mem_hardening::SecurityPosture, String> {
+    let backup_excluded = vault
+        .0
+        .lock()
+        .map(|g| g.backup_excluded)
+        .unwrap_or(false);
+    Ok(mem_hardening::SecurityPosture::from_status(
+        hardening.0,
+        backup_excluded,
+    ))
+}
+
 macro_rules! pigeon_invoke_handler {
     ($($extra:path),* $(,)?) => {
         tauri::generate_handler![
             core_get_platform_info,
+            profile_list,
+            profile_create,
+            profile_switch,
+            profile_update_meta,
+            profile_delete,
+            security_posture,
             identity_gate_status,
             identity_get,
             identity_save,
@@ -3288,17 +3757,17 @@ macro_rules! pigeon_invoke_handler {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let hardening = mem_hardening::apply_process_hardening();
     tauri::Builder::default()
         .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_fs::init())
         .plugin(tauri_plugin_opener::init())
-        .setup(|app| {
+        .setup(move |app| {
             let dir = app.path().app_data_dir()?;
-            std::fs::create_dir_all(&dir)?;
-            let conn = db::open(&dir.join("pigeon.db"))?;
-            app.manage(Db(Mutex::new(conn)));
-            app.manage(AppDataDir(dir));
+            let vault = ActiveVault::open_root(dir)?;
+            app.manage(vault);
+            app.manage(HardeningState(hardening));
             app.manage(ExportStreams::new());
             app.manage(PgpSessions::new());
             app.manage(PqSessions::new());
@@ -3506,11 +3975,11 @@ mod tests {
                 .as_nanos()
         ));
         std::fs::create_dir_all(&dir).unwrap();
-        let conn = db::open(&dir.join("pigeon.db")).unwrap();
+        let vault = ActiveVault::open_root(dir.clone()).unwrap();
 
         let app = tauri::test::mock_builder()
-            .manage(Db(Mutex::new(conn)))
-            .manage(AppDataDir(dir.clone()))
+            .manage(vault)
+            .manage(HardeningState::default())
             .manage(ExportStreams::new())
             .manage(PgpSessions::new())
             .manage(PqSessions::new())
@@ -3667,7 +4136,9 @@ mod tests {
         .unwrap();
         assert_eq!(empty_pass["status"], "passphrase_mismatch");
 
-        let bad_adj = enc.replace("310000", "309999.9999999999");
+        let bad_adj = enc.replace("32768", "32767.99999999999");
+        let enc_v1 = pigeon_core::bundle::protect_keyring_with_iters(&kr, "NativePass#2026", 310_000).unwrap();
+        let bad_adj_v1 = enc_v1.replace("310000", "309999.9999999999");
         let mut bad_b64_val: serde_json::Value = serde_json::from_str(&enc).unwrap();
         let orig_salt = bad_b64_val["salt"].as_str().unwrap().to_string();
         bad_b64_val["salt"] = serde_json::Value::String(orig_salt.trim_end_matches('=').to_string());
@@ -3678,6 +4149,7 @@ mod tests {
         for (idx, bad_ref) in [
             "{broken".to_string(),
             bad_adj,
+            bad_adj_v1,
             bad_b64_val.to_string(),
             mismatched_json,
         ]
@@ -3766,14 +4238,14 @@ mod tests {
                 .as_nanos()
         ));
         std::fs::create_dir_all(&dir).unwrap();
-        let conn = db::open(&dir.join("pigeon.db")).unwrap();
+        let vault = ActiveVault::open_root(dir.clone()).unwrap();
 
         let sessions = PgpSessions::new();
         let store_ref = Arc::clone(&sessions.0);
 
         let app = tauri::test::mock_builder()
-            .manage(Db(Mutex::new(conn)))
-            .manage(AppDataDir(dir.clone()))
+            .manage(vault)
+            .manage(HardeningState::default())
             .manage(sessions)
             .manage(PqSessions::new())
             .manage(SessionCoordLock::new())
@@ -3912,7 +4384,7 @@ mod tests {
 
         // Inspect raw SQLite row: stored key MUST be sealed at rest (not raw armor!)
         {
-            let raw_id = with_conn(&app.state::<Db>(), db::identity_get)
+            let raw_id = with_conn(&app.state::<ActiveVault>(), db::identity_get)
                 .unwrap()
                 .unwrap();
             assert!(
@@ -4453,8 +4925,8 @@ mod tests {
             }),
         )
         .is_err());
-        assert!(with_conn(&app.state::<Db>(), db::identity_get).unwrap().is_none());
-        assert!(with_conn(&app.state::<Db>(), db::contacts_list).unwrap().is_empty());
+        assert!(with_conn(&app.state::<ActiveVault>(), db::identity_get).unwrap().is_none());
+        assert!(with_conn(&app.state::<ActiveVault>(), db::contacts_list).unwrap().is_empty());
 
         // Valid atomic replacement commit inserts owner + settings + contact + message in one tx!
         let repl_res = invoke_mock_ipc(
@@ -4498,10 +4970,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(repl_res["identity"]["privateKey"], pigeon_core::pgp::STORED_KEY_SENTINEL);
-        assert_eq!(with_conn(&app.state::<Db>(), db::contacts_list).unwrap().len(), 1);
-        let c0_id = with_conn(&app.state::<Db>(), db::contacts_list).unwrap()[0].id;
+        assert_eq!(with_conn(&app.state::<ActiveVault>(), db::contacts_list).unwrap().len(), 1);
+        let c0_id = with_conn(&app.state::<ActiveVault>(), db::contacts_list).unwrap()[0].id;
         assert_eq!(
-            with_conn(&app.state::<Db>(), |c| db::messages_list(c, Some(c0_id)))
+            with_conn(&app.state::<ActiveVault>(), |c| db::messages_list(c, Some(c0_id)))
                 .unwrap()
                 .len(),
             1
@@ -4559,7 +5031,7 @@ mod tests {
             pigeon_core::pgp::CurveId::Curve25519,
         )
         .unwrap();
-        with_conn(&app.state::<Db>(), |c| {
+        with_conn(&app.state::<ActiveVault>(), |c| {
             db::identity_save(
                 c,
                 &db::Identity {
@@ -4661,13 +5133,13 @@ mod tests {
                 .as_nanos()
         ));
         std::fs::create_dir_all(&dir).unwrap();
-        let conn = db::open(&dir.join("pigeon.db")).unwrap();
+        let vault = ActiveVault::open_root(dir.clone()).unwrap();
         let sessions = PgpSessions::new();
         let store_ref = Arc::clone(&sessions.0);
 
         let app = tauri::test::mock_builder()
-            .manage(Db(Mutex::new(conn)))
-            .manage(AppDataDir(dir.clone()))
+            .manage(vault)
+            .manage(HardeningState::default())
             .manage(sessions)
             .manage(PqSessions::new())
             .manage(SessionCoordLock::new())
@@ -4696,7 +5168,7 @@ mod tests {
         let cur_gen = init.floor;
 
         // 1) R3-P1-02: Seed 0 identities + 1 contact + 1 message -> commit_replacement_workspace_atomic MUST reject and leave [0, 1, 1] untouched!
-        let seed_contact = with_conn(&app.state::<Db>(), |c| {
+        let seed_contact = with_conn(&app.state::<ActiveVault>(), |c| {
             let ct = db::contact_add(
                 c,
                 &db::Contact {
@@ -4771,12 +5243,12 @@ mod tests {
         )
         .is_err());
         // Verify [0, 1, 1] completely unchanged!
-        assert!(with_conn(&app.state::<Db>(), db::identity_get).unwrap().is_none());
-        let contacts_after = with_conn(&app.state::<Db>(), db::contacts_list).unwrap();
+        assert!(with_conn(&app.state::<ActiveVault>(), db::identity_get).unwrap().is_none());
+        let contacts_after = with_conn(&app.state::<ActiveVault>(), db::contacts_list).unwrap();
         assert_eq!(contacts_after.len(), 1);
         assert_eq!(contacts_after[0].id, seed_contact.id);
         assert_eq!(
-            with_conn(&app.state::<Db>(), |c| db::messages_list(c, Some(seed_contact.id)))
+            with_conn(&app.state::<ActiveVault>(), |c| db::messages_list(c, Some(seed_contact.id)))
                 .unwrap()
                 .len(),
             1
@@ -4826,7 +5298,7 @@ mod tests {
             .unwrap();
 
             // Flip 1 Base64 char inside the ciphertext region while preserving exact length
-            with_conn(&app.state::<Db>(), |c| {
+            with_conn(&app.state::<ActiveVault>(), |c| {
                 let id = db::identity_get(c)?.unwrap();
                 assert!(id.private_key.starts_with(NATIVE_SEALED_KEY_PREFIX));
                 let mut bytes = id.private_key.into_bytes();
@@ -4943,13 +5415,13 @@ mod tests {
                 .as_nanos()
         ));
         std::fs::create_dir_all(&dir).unwrap();
-        let conn = db::open(&dir.join("pigeon.db")).unwrap();
+        let vault = ActiveVault::open_root(dir.clone()).unwrap();
         let sessions = PgpSessions::new();
         let store_ref = Arc::clone(&sessions.0);
 
         let app = tauri::test::mock_builder()
-            .manage(Db(Mutex::new(conn)))
-            .manage(AppDataDir(dir.clone()))
+            .manage(vault)
+            .manage(HardeningState::default())
             .manage(sessions)
             .manage(PqSessions::new())
             .manage(SessionCoordLock::new())
@@ -5095,15 +5567,15 @@ mod tests {
                 .as_nanos()
         ));
         std::fs::create_dir_all(&dir).unwrap();
-        let conn = db::open(&dir.join("pigeon.db")).unwrap();
+        let vault = ActiveVault::open_root(dir.clone()).unwrap();
 
         let pgp_sessions = PgpSessions::new();
         let pq_sessions = PqSessions::new();
         let pq_ref = Arc::clone(&pq_sessions.0);
 
         let app = tauri::test::mock_builder()
-            .manage(Db(Mutex::new(conn)))
-            .manage(AppDataDir(dir.clone()))
+            .manage(vault)
+            .manage(HardeningState::default())
             .manage(pgp_sessions)
             .manage(pq_sessions)
             .manage(SessionCoordLock::new())
@@ -5228,10 +5700,12 @@ mod tests {
         let ws_epoch = saved_val["workspaceEpoch"].as_str().unwrap().to_string();
 
         // Raw SQLite row MUST be sealed with NATIVE_SEALED_KEY_PREFIX (distinct AAD from PGP!)
-        let raw_row = with_conn(&app.state::<Db>(), db::identity_get).unwrap().unwrap();
+        let raw_row = with_conn(&app.state::<ActiveVault>(), db::identity_get).unwrap().unwrap();
         let raw_pq_col = raw_row.pq_keys.clone().unwrap();
         assert!(raw_pq_col.starts_with(NATIVE_SEALED_KEY_PREFIX));
-        assert!(!raw_pq_col.contains("edSk"));
+        assert!(!raw_pq_col.contains("\"edSk\""));
+        let unsealed_pq_json = unseal_stored_pq_keys(&dir, &raw_pq_col).unwrap();
+        assert!(!unsealed_pq_json.contains("\"edSk\""));
         // Cross-column swap check: trying to unseal sealed PGP key with PQ AAD MUST fail!
         assert!(matches!(
             unseal_stored_pq_keys(&dir, &raw_row.private_key),
@@ -5507,7 +5981,7 @@ mod tests {
         .unwrap();
         assert_eq!(upd["identity"]["privateKey"], pigeon_core::pgp::STORED_KEY_SENTINEL);
         assert_eq!(upd["identity"]["pqKeys"], pigeon_core::pq_session::STORED_PQ_SENTINEL);
-        let raw_after_rot = with_conn(&app.state::<Db>(), db::identity_get).unwrap().unwrap();
+        let raw_after_rot = with_conn(&app.state::<ActiveVault>(), db::identity_get).unwrap().unwrap();
         assert_eq!(raw_after_rot.private_key, raw_row.private_key, "PGP sealed row must stay intact when updating pqKeys");
         assert_ne!(raw_after_rot.pq_keys.as_deref(), Some(raw_pq_col.as_str()), "PQ sealed row must update cleanly");
 
@@ -5605,7 +6079,7 @@ mod tests {
         .is_err());
 
         // 7) Tamper 1 Base64 char in sealed pq_keys -> AuthenticatedCorruption -> Ok(status == "corrupted")!
-        with_conn(&app.state::<Db>(), |c| {
+        with_conn(&app.state::<ActiveVault>(), |c| {
             let id = db::identity_get(c)?.unwrap();
             let mut bytes = id.pq_keys.unwrap().into_bytes();
             let flip_idx = NATIVE_SEALED_KEY_PREFIX.len() + 48;
@@ -5662,11 +6136,11 @@ mod tests {
                 .as_nanos()
         ));
         std::fs::create_dir_all(&dir).unwrap();
-        let conn = db::open(&dir.join("pigeon.db")).unwrap();
+        let vault = ActiveVault::open_root(dir.clone()).unwrap();
 
         let app = tauri::test::mock_builder()
-            .manage(Db(Mutex::new(conn)))
-            .manage(AppDataDir(dir.clone()))
+            .manage(vault)
+            .manage(HardeningState::default())
             .manage(ExportStreams::new())
             .manage(PgpSessions::new())
             .manage(PqSessions::new())
@@ -5733,7 +6207,7 @@ mod tests {
         )
         .unwrap();
 
-        let raw_row = with_conn(&app.state::<Db>(), db::identity_get).unwrap().unwrap();
+        let raw_row = with_conn(&app.state::<ActiveVault>(), db::identity_get).unwrap().unwrap();
         let raw_pgp_col = raw_row.private_key.clone();
         let raw_pq_col = raw_row.pq_keys.clone().unwrap();
         let seal_key = load_vault_seal_key(&dir).unwrap().unwrap();
@@ -5785,7 +6259,7 @@ mod tests {
             "{NATIVE_SEALED_KEY_PREFIX}{}",
             pigeon_core::pgp::encode_b64(&legacy_payload)
         );
-        with_conn(&app.state::<Db>(), |c| {
+        with_conn(&app.state::<ActiveVault>(), |c| {
             c.execute(
                 "UPDATE identity SET private_key = ?1 WHERE id = 1",
                 rusqlite::params![legacy_sealed_pgp],
@@ -5812,7 +6286,7 @@ mod tests {
         //    (a) PQ ciphertext placed into private_key column
         //    (b) New PGP ciphertext placed into pq_keys column
         //    (c) Legacy PGP ciphertext placed into pq_keys column
-        with_conn(&app.state::<Db>(), |c| {
+        with_conn(&app.state::<ActiveVault>(), |c| {
             c.execute(
                 "UPDATE identity SET private_key = ?1, pq_keys = ?2 WHERE id = 1",
                 rusqlite::params![raw_pq_col, raw_pgp_col],
@@ -5849,7 +6323,7 @@ mod tests {
         .unwrap();
         assert_eq!(swap_pq["status"], "corrupted");
 
-        with_conn(&app.state::<Db>(), |c| {
+        with_conn(&app.state::<ActiveVault>(), |c| {
             c.execute(
                 "UPDATE identity SET pq_keys = ?1 WHERE id = 1",
                 rusqlite::params![legacy_sealed_pgp],
@@ -5871,6 +6345,754 @@ mod tests {
         )
         .unwrap();
         assert_eq!(swap_legacy_pq["status"], "corrupted");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn multi_identity_profiles_isolation_lock_gen_switch_delete_and_security_posture() {
+        let dir = std::env::temp_dir().join(format!(
+            "pigeon-multi-profile-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let hardening = mem_hardening::apply_process_hardening();
+        let vault = ActiveVault::open_root(dir.clone()).unwrap();
+        let pgp_sessions = PgpSessions::new();
+        let pq_sessions = PqSessions::new();
+        let pgp_ref = Arc::clone(&pgp_sessions.0);
+        let pq_ref = Arc::clone(&pq_sessions.0);
+
+        let app = tauri::test::mock_builder()
+            .manage(vault)
+            .manage(HardeningState(hardening))
+            .manage(ExportStreams::new())
+            .manage(pgp_sessions)
+            .manage(pq_sessions)
+            .manage(SessionCoordLock::new())
+            .invoke_handler(pigeon_invoke_handler!())
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .unwrap();
+        let webview = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
+            .build()
+            .unwrap();
+
+        // 1) security_posture reports honest runtime posture
+        let posture = invoke_mock_ipc(&webview, "security_posture", serde_json::json!({})).unwrap();
+        assert_eq!(posture["ramEncryptedCustody"], true);
+        assert_eq!(posture["kdfDefault"], "ARGON2ID");
+        assert_eq!(posture["keystoreBackend"], "file_seal_v1");
+        #[cfg(unix)]
+        assert_eq!(posture["coreDumpDisabled"], true);
+
+        // 2) Default Argon2id v2 verifiers when iters is omitted
+        let default_wipe_str = invoke_mock_ipc(
+            &webview,
+            "core_create_wipe_verifier",
+            serde_json::json!({ "passphrase": "AltGuard#2026" }),
+        )
+        .unwrap()
+        .as_str()
+        .unwrap()
+        .to_string();
+        let wipe_v2: serde_json::Value = serde_json::from_str(&default_wipe_str).unwrap();
+        assert_eq!(wipe_v2["v"], 2);
+        assert_eq!(wipe_v2["alg"], "ARGON2ID");
+        assert_eq!(wipe_v2["mKiB"], 32_768);
+        assert_eq!(wipe_v2["t"], 3);
+        assert_eq!(wipe_v2["p"], 1);
+        let verify_v2 = invoke_mock_ipc(
+            &webview,
+            "core_verify_wipe_passphrase",
+            serde_json::json!({ "passphrase": "AltGuard#2026", "storedRaw": default_wipe_str }),
+        )
+        .unwrap();
+        assert_eq!(verify_v2["status"], "match");
+
+        let default_primary_str = invoke_mock_ipc(
+            &webview,
+            "core_create_primary_passphrase_verifier",
+            serde_json::json!({ "passphrase": "MainGuard#2026" }),
+        )
+        .unwrap()
+        .as_str()
+        .unwrap()
+        .to_string();
+        let prim_v2: serde_json::Value = serde_json::from_str(&default_primary_str).unwrap();
+        assert_eq!(prim_v2["v"], 2);
+        assert_eq!(prim_v2["alg"], "ARGON2ID");
+
+        // 3) Path traversal rejected across all profile commands
+        for bad_id in ["../evil", "a/b", "..", "", "BadUpper"] {
+            assert!(invoke_mock_ipc(
+                &webview,
+                "profile_switch",
+                serde_json::json!({ "profileId": bad_id, "rendererId": "r1" }),
+            )
+            .is_err());
+            assert!(invoke_mock_ipc(
+                &webview,
+                "profile_update_meta",
+                serde_json::json!({ "profileId": bad_id, "label": "X" }),
+            )
+            .is_err());
+            assert!(invoke_mock_ipc(
+                &webview,
+                "profile_delete",
+                serde_json::json!({ "profileId": bad_id, "rendererId": "r1" }),
+            )
+            .is_err());
+        }
+
+        // 4) Seed Profile A (default) with unlocked PGP+PQ sessions, contact, attachment, and an open export stream
+        let list0 = invoke_mock_ipc(&webview, "profile_list", serde_json::json!({})).unwrap();
+        assert_eq!(list0["activeProfileId"], "default");
+        assert_eq!(list0["profiles"].as_array().unwrap().len(), 1);
+
+        let init1 = invoke_mock_ipc(&webview, "core_pgp_init_session", serde_json::json!({})).unwrap();
+        let rid1 = init1["rendererId"].as_str().unwrap().to_string();
+        let gen1 = init1["floor"].as_u64().unwrap();
+        let rev1 = init1["sessionRev"].as_u64().unwrap();
+        let pq_rev1 = init1["pqSessionRev"].as_u64().unwrap();
+
+        let gen_a = invoke_mock_ipc(
+            &webview,
+            "core_pgp_generate_identity",
+            serde_json::json!({
+                "rendererId": rid1, "lockGen": gen1,
+                "name": "AliceA", "email": "a@example.com",
+                "passphrase": "PassA#2026", "curve": "curve25519"
+            }),
+        )
+        .unwrap();
+        let pq_a = invoke_mock_ipc(
+            &webview,
+            "core_pq_create_keyring",
+            serde_json::json!({ "rendererId": rid1, "lockGen": gen1, "passphrase": "PassA#2026" }),
+        )
+        .unwrap();
+        invoke_mock_ipc(
+            &webview,
+            "identity_create_if_empty",
+            serde_json::json!({
+                "identity": {
+                    "name": "AliceA", "email": "a@example.com",
+                    "publicKey": gen_a["publicKey"], "privateKey": gen_a["privateKey"],
+                    "fingerprint": gen_a["fingerprint"], "curve": "curve25519",
+                    "hasPassphrase": true, "pqKeys": pq_a["pendingPqHandle"],
+                    "revokedAt": null, "createdAt": 1700000001
+                }
+            }),
+        )
+        .unwrap();
+
+        let st_pgp_a = invoke_mock_ipc(
+            &webview,
+            "core_pgp_stage_decrypt",
+            serde_json::json!({
+                "rendererId": rid1, "lockGen": gen1, "requestId": "stage-a",
+                "armoredPrivateKey": pigeon_core::pgp::STORED_KEY_SENTINEL,
+                "passphrase": "PassA#2026"
+            }),
+        )
+        .unwrap();
+        invoke_mock_ipc(
+            &webview,
+            "core_pgp_commit_staged",
+            serde_json::json!({
+                "rendererId": rid1, "lockGen": gen1,
+                "handleId": st_pgp_a["value"]["handleId"],
+                "expectedSessionRev": rev1, "commitToken": "ct-a"
+            }),
+        )
+        .unwrap();
+        let st_pq_a = invoke_mock_ipc(
+            &webview,
+            "core_pq_stage_unprotect",
+            serde_json::json!({
+                "rendererId": rid1, "lockGen": gen1, "requestId": "pq-a",
+                "pqRef": pigeon_core::pq_session::STORED_PQ_SENTINEL,
+                "passphrase": "PassA#2026"
+            }),
+        )
+        .unwrap();
+        invoke_mock_ipc(
+            &webview,
+            "core_pq_commit_staged",
+            serde_json::json!({
+                "rendererId": rid1, "lockGen": gen1,
+                "handleId": st_pq_a["value"]["handleId"],
+                "expectedPqSessionRev": pq_rev1, "commitToken": "pq-ct-a"
+            }),
+        )
+        .unwrap();
+        assert!(pgp_ref.session_status().unwrap().unlocked);
+        assert!(pq_ref.session_status().unwrap().unlocked);
+
+        // Add contact and verified attachment in Profile A
+        invoke_mock_ipc(
+            &webview,
+            "contact_add",
+            serde_json::json!({
+                "contact": {
+                    "id": 0, "name": "ContactOnlyInA", "publicKey": null,
+                    "fingerprint": "11".repeat(20), "verified": true, "createdAt": 100
+                }
+            }),
+        )
+        .unwrap();
+        let att_id_a = "aaaa1111bbbb2222cccc3333dddd4444";
+        invoke_mock_ipc(
+            &webview,
+            "attachment_put_chunk",
+            serde_json::json!({
+                "fileId": att_id_a, "index": 0,
+                "dataB64": pigeon_core::pgp::encode_b64(b"profile-a-attachment-bytes")
+            }),
+        )
+        .unwrap();
+        invoke_mock_ipc(
+            &webview,
+            "attachment_assemble",
+            serde_json::json!({ "fileId": att_id_a, "totalChunks": 1 }),
+        )
+        .unwrap();
+        invoke_mock_ipc(
+            &webview,
+            "attachment_mark_verified",
+            serde_json::json!({ "fileId": att_id_a }),
+        )
+        .unwrap();
+
+        // Open an export stream in Profile A to verify profile_switch aborts it cleanly
+        let export_dest = dir.join("aborted_export.bin");
+        let stream_id = invoke_mock_ipc(
+            &webview,
+            "export_stream_open",
+            serde_json::json!({ "destPath": export_dest.to_string_lossy() }),
+        )
+        .unwrap()
+        .as_u64()
+        .unwrap();
+
+        // 5) Create Profile B and switch -> sessions locked, lockGen advanced, export stream aborted, zero data from A visible!
+        let prof_b = invoke_mock_ipc(
+            &webview,
+            "profile_create",
+            serde_json::json!({ "label": "工作身份" }),
+        )
+        .unwrap();
+        let prof_b_id = prof_b["id"].as_str().unwrap().to_string();
+        assert!(prof_b_id.starts_with("p_"));
+
+        let sw_b = invoke_mock_ipc(
+            &webview,
+            "profile_switch",
+            serde_json::json!({ "profileId": prof_b_id, "rendererId": rid1 }),
+        )
+        .unwrap();
+        assert_eq!(sw_b["activeProfileId"], prof_b_id);
+        let lock_gen_after_b = sw_b["lockGen"].as_u64().unwrap();
+        assert!(lock_gen_after_b > gen1);
+
+        // Both PGP & PQ sessions must be locked and old export stream closed!
+        assert!(!pgp_ref.session_status().unwrap().unlocked);
+        assert!(!pq_ref.session_status().unwrap().unlocked);
+        assert!(invoke_mock_ipc(
+            &webview,
+            "export_stream_write",
+            serde_json::json!({ "handleId": stream_id, "dataB64": "AQ==" }),
+        )
+        .is_err());
+
+        // Old lock_gen rejected on Profile B
+        assert!(invoke_mock_ipc(
+            &webview,
+            "core_pgp_generate_identity",
+            serde_json::json!({
+                "rendererId": rid1, "lockGen": gen1,
+                "name": "Stale", "email": "", "passphrase": "x", "curve": "curve25519"
+            }),
+        )
+        .is_err());
+
+        // Profile B is completely isolated: no identity, no contacts, no Profile A attachment!
+        assert!(invoke_mock_ipc(&webview, "identity_get", serde_json::json!({}))
+            .unwrap()
+            .is_null());
+        assert_eq!(
+            invoke_mock_ipc(&webview, "contacts_list", serde_json::json!({}))
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .len(),
+            0
+        );
+        let att_in_b = invoke_mock_ipc(
+            &webview,
+            "attachment_info",
+            serde_json::json!({ "fileId": att_id_a }),
+        )
+        .unwrap();
+        assert_eq!(att_in_b["exists"], false);
+
+        // Add data inside Profile B
+        invoke_mock_ipc(
+            &webview,
+            "contact_add",
+            serde_json::json!({
+                "contact": {
+                    "id": 0, "name": "ContactOnlyInB", "publicKey": null,
+                    "fingerprint": "22".repeat(20), "verified": false, "createdAt": 200
+                }
+            }),
+        )
+        .unwrap();
+        let meta_b = invoke_mock_ipc(
+            &webview,
+            "profile_update_meta",
+            serde_json::json!({
+                "profileId": prof_b_id,
+                "label": "工作身份·二",
+                "fingerprintPrefix": "AABBCCDD11223344"
+            }),
+        )
+        .unwrap();
+        assert_eq!(meta_b["label"], "工作身份·二");
+        assert_eq!(meta_b["fingerprintPrefix"], "aabbccdd11223344");
+
+        // 6) Switch back to Profile A -> Profile A data & attachment intact, zero Profile B contacts!
+        let sw_a = invoke_mock_ipc(
+            &webview,
+            "profile_switch",
+            serde_json::json!({ "profileId": "default", "rendererId": rid1 }),
+        )
+        .unwrap();
+        assert_eq!(sw_a["activeProfileId"], "default");
+        assert!(sw_a["lockGen"].as_u64().unwrap() > lock_gen_after_b);
+
+        let contacts_a = invoke_mock_ipc(&webview, "contacts_list", serde_json::json!({})).unwrap();
+        assert_eq!(contacts_a.as_array().unwrap().len(), 1);
+        assert_eq!(contacts_a[0]["name"], "ContactOnlyInA");
+        let att_back_a = invoke_mock_ipc(
+            &webview,
+            "attachment_info",
+            serde_json::json!({ "fileId": att_id_a }),
+        )
+        .unwrap();
+        assert_eq!(att_back_a["exists"], true);
+        assert_eq!(att_back_a["verified"], true);
+
+        // 7) Delete inactive Profile B -> removes profiles/<B> dir, preserves Profile A 100%!
+        let del_b = invoke_mock_ipc(
+            &webview,
+            "profile_delete",
+            serde_json::json!({ "profileId": prof_b_id, "rendererId": rid1 }),
+        )
+        .unwrap();
+        assert_eq!(del_b["activeProfileId"], "default");
+        assert_eq!(del_b["profiles"].as_array().unwrap().len(), 1);
+        assert!(!dir.join("profiles").join(&prof_b_id).exists());
+        assert_eq!(
+            invoke_mock_ipc(&webview, "contacts_list", serde_json::json!({}))
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            invoke_mock_ipc(&webview, "identity_get", serde_json::json!({}))
+                .unwrap()["name"],
+            "AliceA"
+        );
+
+        // 8) Create Profile C, switch to it, then delete active Profile C -> locks & falls back cleanly to default!
+        let prof_c_id = invoke_mock_ipc(
+            &webview,
+            "profile_create",
+            serde_json::json!({ "label": "临时身份" }),
+        )
+        .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        invoke_mock_ipc(
+            &webview,
+            "profile_switch",
+            serde_json::json!({ "profileId": prof_c_id, "rendererId": rid1 }),
+        )
+        .unwrap();
+        let del_c = invoke_mock_ipc(
+            &webview,
+            "profile_delete",
+            serde_json::json!({ "profileId": prof_c_id, "rendererId": rid1 }),
+        )
+        .unwrap();
+        assert_eq!(del_c["activeProfileId"], "default");
+        assert_eq!(del_c["profiles"].as_array().unwrap().len(), 1);
+        assert!(!dir.join("profiles").join(&prof_c_id).exists());
+        assert_eq!(
+            invoke_mock_ipc(&webview, "identity_get", serde_json::json!({}))
+                .unwrap()["name"],
+            "AliceA"
+        );
+
+        // 9) P2-02: "default" profile is protected and CANNOT be deleted even when another profile exists!
+        let prof_d_id = invoke_mock_ipc(
+            &webview,
+            "profile_create",
+            serde_json::json!({ "label": "副身份" }),
+        )
+        .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(invoke_mock_ipc(
+            &webview,
+            "profile_delete",
+            serde_json::json!({ "profileId": "default", "rendererId": rid1 }),
+        )
+        .is_err());
+
+        // 10) P2-01: message_set_status / message_delete / partial_upsert / partial_delete reject stale lock_gen & expected_epoch!
+        let msg_row = invoke_mock_ipc(
+            &webview,
+            "message_add",
+            serde_json::json!({
+                "message": {
+                    "id": 0, "contactId": null, "groupId": null, "direction": "out",
+                    "body": "fence-test", "msgId": "M_FENCE_1", "blocks": [],
+                    "signatureOk": true, "status": "sending", "senderFpr": null,
+                    "channel": "relay", "createdAt": 500
+                }
+            }),
+        )
+        .unwrap();
+        let msg_row_id = msg_row["id"].as_i64().unwrap();
+        assert!(invoke_mock_ipc(
+            &webview,
+            "message_set_status",
+            serde_json::json!({
+                "id": msg_row_id, "status": "sent",
+                "rendererId": rid1, "lockGen": gen1
+            }),
+        )
+        .is_err());
+        assert!(invoke_mock_ipc(
+            &webview,
+            "message_delete",
+            serde_json::json!({
+                "id": msg_row_id,
+                "expectedEpoch": "stale-wrong-epoch"
+            }),
+        )
+        .is_err());
+        assert!(invoke_mock_ipc(
+            &webview,
+            "partial_upsert",
+            serde_json::json!({
+                "partial": {
+                    "msgId": "P_FENCE_1", "total": 2, "received": "{}",
+                    "contextContactId": null, "createdAt": 500
+                },
+                "rendererId": rid1, "lockGen": gen1
+            }),
+        )
+        .is_err());
+        assert!(invoke_mock_ipc(
+            &webview,
+            "partial_delete",
+            serde_json::json!({
+                "msgId": "P_FENCE_1",
+                "expectedEpoch": "stale-wrong-epoch"
+            }),
+        )
+        .is_err());
+
+        // 11) P1-03: Symlink outside-victim probe — replacing profiles/<D> with symlink MUST NOT touch victim files!
+        #[cfg(unix)]
+        {
+            let victim_dir = std::env::temp_dir().join(format!(
+                "pigeon-symlink-victim-{}",
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            std::fs::create_dir_all(victim_dir.join("attachments")).unwrap();
+            let victim_secret = victim_dir.join("attachments").join("secret.txt");
+            let victim_db = victim_dir.join("pigeon.db");
+            let victim_seal = victim_dir.join(db::VAULT_SEAL_KEY_FILE);
+            std::fs::write(&victim_secret, b"MUST_SURVIVE").unwrap();
+            let vc = db::open(&victim_db).unwrap();
+            drop(vc);
+            std::fs::write(&victim_seal, [9u8; 32]).unwrap();
+
+            let prof_d_dir = dir.join("profiles").join(&prof_d_id);
+            std::fs::remove_dir_all(&prof_d_dir).unwrap();
+            std::os::unix::fs::symlink(&victim_dir, &prof_d_dir).unwrap();
+
+            // profile_switch into a symlinked profile must fail closed
+            assert!(invoke_mock_ipc(
+                &webview,
+                "profile_switch",
+                serde_json::json!({ "profileId": prof_d_id, "rendererId": rid1 }),
+            )
+            .is_err());
+
+            // profile_delete on a symlinked profile unlinks ONLY the symlink and leaves external victim 100% intact!
+            let del_sym = invoke_mock_ipc(
+                &webview,
+                "profile_delete",
+                serde_json::json!({ "profileId": prof_d_id, "rendererId": rid1 }),
+            )
+            .unwrap();
+            assert_eq!(del_sym["profiles"].as_array().unwrap().len(), 1);
+            assert!(std::fs::symlink_metadata(&prof_d_dir).is_err());
+            assert_eq!(std::fs::read(&victim_secret).unwrap(), b"MUST_SURVIVE");
+            assert!(victim_db.exists());
+            assert!(victim_seal.exists());
+
+            let _ = std::fs::remove_dir_all(&victim_dir);
+        }
+
+        // 12) P1-04: Active profile_delete failure atomicity — if opening surviving next_dir fails
+        //     (e.g. default pigeon.db replaced with a symlink/dir), old active profile dir & vault MUST remain intact!
+        #[cfg(unix)]
+        {
+            let prof_e_id = invoke_mock_ipc(
+                &webview,
+                "profile_create",
+                serde_json::json!({ "label": "原子性校验身份" }),
+            )
+            .unwrap()["id"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            invoke_mock_ipc(
+                &webview,
+                "profile_switch",
+                serde_json::json!({ "profileId": prof_e_id, "rendererId": rid1 }),
+            )
+            .unwrap();
+            invoke_mock_ipc(
+                &webview,
+                "contact_add",
+                serde_json::json!({
+                    "contact": {
+                        "id": 0, "name": "SurvivesFailedDelete", "publicKey": null,
+                        "fingerprint": "33".repeat(20), "verified": false, "createdAt": 300
+                    }
+                }),
+            )
+            .unwrap();
+            let prof_e_dir = dir.join("profiles").join(&prof_e_id);
+            let default_db = dir.join("pigeon.db");
+            let saved_default_db = dir.join("pigeon.db.bak_test");
+            std::fs::rename(&default_db, &saved_default_db).unwrap();
+            // Inject symlink at default pigeon.db so ensure_profile_dir("default") rejects opening surviving profile
+            std::os::unix::fs::symlink(&saved_default_db, &default_db).unwrap();
+
+            assert!(invoke_mock_ipc(
+                &webview,
+                "profile_delete",
+                serde_json::json!({ "profileId": prof_e_id, "rendererId": rid1 }),
+            )
+            .is_err());
+
+            // Active profile E and its DB/contact MUST survive completely untouched!
+            assert!(prof_e_dir.is_dir());
+            let contacts_e =
+                invoke_mock_ipc(&webview, "contacts_list", serde_json::json!({})).unwrap();
+            assert_eq!(contacts_e.as_array().unwrap().len(), 1);
+            assert_eq!(contacts_e[0]["name"], "SurvivesFailedDelete");
+            let reg_after_err =
+                invoke_mock_ipc(&webview, "profile_list", serde_json::json!({})).unwrap();
+            assert_eq!(reg_after_err["activeProfileId"], prof_e_id);
+
+            // Restore default DB and clean up E normally
+            std::fs::remove_file(&default_db).unwrap();
+            std::fs::rename(&saved_default_db, &default_db).unwrap();
+            let del_e = invoke_mock_ipc(
+                &webview,
+                "profile_delete",
+                serde_json::json!({ "profileId": prof_e_id, "rendererId": rid1 }),
+            )
+            .unwrap();
+            assert_eq!(del_e["activeProfileId"], "default");
+            assert!(!prof_e_dir.exists());
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn first_boot_rejects_symlinked_sqlite_before_open_or_registry_create() {
+        let base = std::env::temp_dir().join(format!(
+            "pigeon-r2-p1-02-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let root_dir = base.join("root");
+        std::fs::create_dir_all(&root_dir).unwrap();
+        let victim_db = base.join("victim.db");
+        std::fs::write(&victim_db, b"").unwrap();
+        std::os::unix::fs::symlink(&victim_db, root_dir.join("pigeon.db")).unwrap();
+
+        let err = ActiveVault::open_root(root_dir.clone())
+            .err()
+            .expect("ActiveVault::open_root must reject symlinked pigeon.db on first boot");
+        assert!(err.contains("符号链接"));
+        assert_eq!(std::fs::metadata(&victim_db).unwrap().len(), 0);
+        assert!(!root_dir.join(profiles::PROFILES_REGISTRY_FILE).exists());
+
+        // Also reject symlinked WAL sidecar on fresh boot
+        std::fs::remove_file(root_dir.join("pigeon.db")).unwrap();
+        let victim_wal = base.join("victim.db-wal");
+        std::fs::write(&victim_wal, b"").unwrap();
+        std::os::unix::fs::symlink(&victim_wal, root_dir.join("pigeon.db-wal")).unwrap();
+        let err_wal = ActiveVault::open_root(root_dir.clone())
+            .err()
+            .expect("ActiveVault::open_root must reject symlinked pigeon.db-wal on first boot");
+        assert!(err_wal.contains("符号链接"));
+        assert_eq!(std::fs::metadata(&victim_wal).unwrap().len(), 0);
+        assert!(!root_dir.join(profiles::PROFILES_REGISTRY_FILE).exists());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn profile_delete_surfaces_cleanup_errors_and_persists_inactive_registry_first() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "pigeon-r2-p2-03-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let vault = ActiveVault::open_root(dir.clone()).unwrap();
+        let app = tauri::test::mock_builder()
+            .manage(vault)
+            .manage(HardeningState(mem_hardening::MemoryHardeningStatus::default()))
+            .manage(ExportStreams::new())
+            .manage(PgpSessions::new())
+            .manage(PqSessions::new())
+            .manage(SessionCoordLock::new())
+            .invoke_handler(pigeon_invoke_handler!())
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .unwrap();
+        let webview = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
+            .build()
+            .unwrap();
+        let rid = invoke_mock_ipc(&webview, "core_pgp_init_session", serde_json::json!({}))
+            .unwrap()["rendererId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // 1) Inactive profile_delete: locked subdir causes cleanup Err, yet profiles.json is ALREADY updated!
+        let inactive_id = invoke_mock_ipc(
+            &webview,
+            "profile_create",
+            serde_json::json!({ "label": "待删非激活" }),
+        )
+        .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let inactive_locked_dir = dir
+            .join("profiles")
+            .join(&inactive_id)
+            .join("attachments")
+            .join("locked");
+        std::fs::create_dir_all(&inactive_locked_dir).unwrap();
+        std::fs::write(inactive_locked_dir.join("residual.bin"), b"KEEP").unwrap();
+        std::fs::set_permissions(&inactive_locked_dir, std::fs::Permissions::from_mode(0o500))
+            .unwrap();
+
+        let inactive_res = invoke_mock_ipc(
+            &webview,
+            "profile_delete",
+            serde_json::json!({ "profileId": inactive_id, "rendererId": rid }),
+        );
+        // Restore permissions before assertions so temp dir cleanup always succeeds
+        let is_err = inactive_res.is_err();
+        let _ = std::fs::set_permissions(
+            &inactive_locked_dir,
+            std::fs::Permissions::from_mode(0o700),
+        );
+        let reg_after_inactive =
+            invoke_mock_ipc(&webview, "profile_list", serde_json::json!({})).unwrap();
+        assert_eq!(
+            reg_after_inactive["profiles"].as_array().unwrap().len(),
+            1,
+            "registry must already drop inactive profile before target_dir cleanup"
+        );
+        // On non-root Unix, removing residual.bin inside 0500 dir fails and MUST be surfaced as Err
+        if unsafe { libc::geteuid() } != 0 {
+            assert!(is_err, "inactive profile_delete must surface residual cleanup failure");
+            assert!(inactive_res
+                .unwrap_err()
+                .contains("清理本地目录残留失败"));
+        }
+
+        // 2) Active profile_delete: locked subdir in old_dir surfaces Err while ActiveVault & profiles.json align on default
+        let active_id = invoke_mock_ipc(
+            &webview,
+            "profile_create",
+            serde_json::json!({ "label": "待删激活" }),
+        )
+        .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        invoke_mock_ipc(
+            &webview,
+            "profile_switch",
+            serde_json::json!({ "profileId": active_id, "rendererId": rid }),
+        )
+        .unwrap();
+        let active_locked_dir = dir
+            .join("profiles")
+            .join(&active_id)
+            .join("attachments")
+            .join("locked");
+        std::fs::create_dir_all(&active_locked_dir).unwrap();
+        std::fs::write(active_locked_dir.join("residual.bin"), b"KEEP").unwrap();
+        std::fs::set_permissions(&active_locked_dir, std::fs::Permissions::from_mode(0o500))
+            .unwrap();
+
+        let active_res = invoke_mock_ipc(
+            &webview,
+            "profile_delete",
+            serde_json::json!({ "profileId": active_id, "rendererId": rid }),
+        );
+        let active_is_err = active_res.is_err();
+        let _ = std::fs::set_permissions(
+            &active_locked_dir,
+            std::fs::Permissions::from_mode(0o700),
+        );
+        let reg_after_active =
+            invoke_mock_ipc(&webview, "profile_list", serde_json::json!({})).unwrap();
+        assert_eq!(reg_after_active["activeProfileId"], "default");
+        assert_eq!(reg_after_active["profiles"].as_array().unwrap().len(), 1);
+        if unsafe { libc::geteuid() } != 0 {
+            assert!(active_is_err, "active profile_delete must surface residual cleanup failure");
+            assert!(active_res
+                .unwrap_err()
+                .contains("清理旧身份目录残留失败"));
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

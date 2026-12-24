@@ -13,7 +13,12 @@ import type {
   Message,
   PartialMessage,
   PersistedFileTransfer,
+  ProfileDeleteResult,
+  ProfileRegistrySnapshot,
+  ProfileSummary,
+  ProfileSwitchResult,
   ReplacementContactInput,
+  SecurityPosture,
   SettingEntry,
 } from "./types";
 import { pqIdentityAnchor } from "./bundle";
@@ -23,6 +28,157 @@ import { FAILED_UNLOCK_COUNT_KEY, FAILED_WIPE_LIMIT_KEY, parseFailedWipeLimit } 
 
 const DB_NAME = "pigeon-secure-db-v1";
 const DB_VERSION = 5;
+const PROFILES_LS_KEY = "pigeon_profiles_v1";
+const DEFAULT_PROFILE_ID = "default";
+const DEFAULT_PROFILE_LABEL = "默认身份";
+const MAX_PROFILES = 16;
+const PROFILE_ID_RE = /^[a-z0-9][a-z0-9_-]{0,47}$/;
+
+interface WebProfileRegistryFile {
+  v: 1;
+  activeProfileId: string;
+  profiles: ProfileSummary[];
+}
+
+let inMemoryRegistry: WebProfileRegistryFile | null = null;
+/** P1-01: 按当前标签页固定绑定档案 ID，绝不因其他标签页改写共享 localStorage 而静默重定向本页 IndexedDB */
+let boundProfileId: string | null = null;
+let webLockGen = 1;
+
+function validateWebProfileId(id: string): string {
+  if (typeof id !== "string" || !PROFILE_ID_RE.test(id)) {
+    throw new Error("身份档案 ID 格式无效");
+  }
+  return id;
+}
+
+function sanitizeWebProfileLabel(raw: unknown, fallback: string): string {
+  const trimmed = typeof raw === "string" ? raw.trim() : "";
+  return trimmed ? trimmed.slice(0, 64) : fallback;
+}
+
+function sanitizeWebFingerprintPrefix(raw: string): string | null {
+  const clean = raw.replace(/[^0-9a-fA-F]/g, "").slice(0, 16).toLowerCase();
+  return clean || null;
+}
+
+function dbNameForProfile(profileId: string): string {
+  validateWebProfileId(profileId);
+  return profileId === DEFAULT_PROFILE_ID ? DB_NAME : `${DB_NAME}:${profileId}`;
+}
+
+function defaultWebRegistry(): WebProfileRegistryFile {
+  const ts = Date.now();
+  return {
+    v: 1,
+    activeProfileId: DEFAULT_PROFILE_ID,
+    profiles: [
+      {
+        id: DEFAULT_PROFILE_ID,
+        label: DEFAULT_PROFILE_LABEL,
+        fingerprintPrefix: null,
+        createdAt: ts,
+        lastUsedAt: ts,
+      },
+    ],
+  };
+}
+
+function loadWebProfileRegistry(): WebProfileRegistryFile {
+  try {
+    if (typeof localStorage !== "undefined") {
+      const raw = localStorage.getItem(PROFILES_LS_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw) as Partial<WebProfileRegistryFile>;
+        if (
+          parsed &&
+          parsed.v === 1 &&
+          typeof parsed.activeProfileId === "string" &&
+          PROFILE_ID_RE.test(parsed.activeProfileId) &&
+          Array.isArray(parsed.profiles) &&
+          parsed.profiles.length > 0 &&
+          parsed.profiles.length <= MAX_PROFILES &&
+          parsed.profiles.every((p) => p && typeof p.id === "string" && PROFILE_ID_RE.test(p.id)) &&
+          parsed.profiles.some((p) => p.id === parsed.activeProfileId)
+        ) {
+          const normalized: WebProfileRegistryFile = {
+            v: 1,
+            activeProfileId: parsed.activeProfileId,
+            profiles: parsed.profiles.map((p) => ({
+              id: p.id,
+              label: sanitizeWebProfileLabel(p.label, DEFAULT_PROFILE_LABEL),
+              fingerprintPrefix:
+                typeof p.fingerprintPrefix === "string" ? sanitizeWebFingerprintPrefix(p.fingerprintPrefix) : null,
+              createdAt: typeof p.createdAt === "number" ? p.createdAt : Date.now(),
+              lastUsedAt: typeof p.lastUsedAt === "number" ? p.lastUsedAt : Date.now(),
+            })),
+          };
+          inMemoryRegistry = normalized;
+          return normalized;
+        }
+      }
+    }
+  } catch {
+    // fallback to inMemoryRegistry / default
+  }
+  if (!inMemoryRegistry) {
+    inMemoryRegistry = defaultWebRegistry();
+    saveWebProfileRegistry(inMemoryRegistry);
+  }
+  return inMemoryRegistry;
+}
+
+function saveWebProfileRegistry(reg: WebProfileRegistryFile): void {
+  inMemoryRegistry = {
+    v: 1,
+    activeProfileId: reg.activeProfileId,
+    profiles: reg.profiles.map((p) => ({ ...p })),
+  };
+  try {
+    if (typeof localStorage !== "undefined") {
+      localStorage.setItem(PROFILES_LS_KEY, JSON.stringify(inMemoryRegistry));
+    }
+  } catch {
+    // 忽略无 localStorage 或受限环境
+  }
+}
+
+function ensureBoundProfileId(): string {
+  if (boundProfileId !== null) {
+    return boundProfileId;
+  }
+  const initial = loadWebProfileRegistry().activeProfileId;
+  boundProfileId = initial;
+  return initial;
+}
+
+export function getActiveWebProfileId(): string {
+  return ensureBoundProfileId();
+}
+
+async function closeActiveDb(): Promise<void> {
+  const prev = dbPromise;
+  dbPromise = null;
+  activeDbName = null;
+  if (!prev) return;
+  try {
+    const db = await prev;
+    db.close();
+  } catch {
+    // 忽略已失败连接
+  }
+}
+
+async function deleteIndexedDbByName(name: string): Promise<void> {
+  if (typeof indexedDB === "undefined") return;
+  await new Promise<void>((resolve, reject) => {
+    const req = indexedDB.deleteDatabase(name);
+    req.onsuccess = () => resolve();
+    req.onerror = () => reject(req.error ?? new Error("删除本地 IndexedDB 失败"));
+    req.onblocked = () =>
+      reject(new Error("该身份正在其他标签页中打开，请先关闭其他标签页后再移除"));
+  });
+}
 
 const WEB_V5_DEDUP_MIGRATED_META_KEY = "web_v5_dedup_migrated_v1";
 const CONTACT_ID_REMAP_META_KEY = "setting:pigeon_contact_id_remap_v1";
@@ -153,27 +309,47 @@ function findChunkIndex(prefixSums: number[], offset: number): number {
 }
 
 let dbPromise: Promise<IDBDatabase> | null = null;
+let activeDbName: string | null = null;
 const OPEN_BLOCKED_TIMEOUT_MS = 4000;
 
 function openDb(): Promise<IDBDatabase> {
   if (typeof indexedDB === "undefined") {
     return Promise.reject(new Error("当前浏览器环境不支持 IndexedDB，无法持久化保存密钥与消息"));
   }
+  const currentProfileId = ensureBoundProfileId();
+  const reg = loadWebProfileRegistry();
+  if (!reg.profiles.some((p) => p.id === currentProfileId)) {
+    void closeActiveDb();
+    return Promise.reject(
+      new Error("当前标签页绑定的身份档案已在其他标签页中被移除，已中止访问以防跨身份写入"),
+    );
+  }
+  const targetDbName = dbNameForProfile(currentProfileId);
+  if (dbPromise && activeDbName !== targetDbName) {
+    const stale = dbPromise;
+    dbPromise = null;
+    activeDbName = null;
+    void stale.then((d) => d.close()).catch(() => {});
+  }
   if (!dbPromise) {
+    activeDbName = targetDbName;
     dbPromise = new Promise<IDBDatabase>((resolve, reject) => {
       let settled = false;
       const finishReject = (err: Error) => {
         if (settled) return;
         settled = true;
         clearTimeout(blockedTimer);
-        dbPromise = null;
+        if (activeDbName === targetDbName) {
+          dbPromise = null;
+          activeDbName = null;
+        }
         reject(err);
       };
       const blockedTimer = setTimeout(() => {
         finishReject(new DatabaseUpgradeBlockedError());
       }, OPEN_BLOCKED_TIMEOUT_MS);
 
-      const req = indexedDB.open(DB_NAME, DB_VERSION);
+      const req = indexedDB.open(targetDbName, DB_VERSION);
       req.onblocked = () => {
         finishReject(new DatabaseUpgradeBlockedError());
       };
@@ -247,7 +423,7 @@ function openDb(): Promise<IDBDatabase> {
         settled = true;
         clearTimeout(blockedTimer);
         const db = req.result;
-        // 旧标签页监听 versionchange，主动关闭句柄让新版本升级立即完成（NEW-P1-04）
+        // 旧标签页监听 versionchange（含跨标签页升级或删库），主动关闭句柄让变更立即完成（NEW-P1-04, R2-P2-04）
         db.onversionchange = () => {
           try {
             db.close();
@@ -682,6 +858,9 @@ export async function resetWebDbConnection(): Promise<void> {
     }
     dbPromise = null;
   }
+  activeDbName = null;
+  boundProfileId = null;
+  inMemoryRegistry = null;
 }
 
 function reqPromise<T>(req: IDBRequest<T>): Promise<T> {
@@ -780,6 +959,137 @@ async function writeGateMeta(gateStore: IDBObjectStore, gate: WebGateMeta): Prom
 
 export async function webDbInvoke<T>(cmd: string, args: Record<string, unknown> = {}): Promise<T> {
   switch (cmd) {
+    case "profile_list": {
+      const reg = loadWebProfileRegistry();
+      const currentBound = ensureBoundProfileId();
+      const activeId = reg.profiles.some((p) => p.id === currentBound)
+        ? currentBound
+        : reg.activeProfileId;
+      const snap: ProfileRegistrySnapshot = {
+        activeProfileId: activeId,
+        profiles: reg.profiles.map((p) => ({ ...p })),
+      };
+      return snap as unknown as T;
+    }
+    case "profile_create": {
+      const reg = loadWebProfileRegistry();
+      if (reg.profiles.length >= MAX_PROFILES) {
+        throw new Error(`最多支持同时保存 ${MAX_PROFILES} 个本地身份档案`);
+      }
+      const randBytes = new Uint8Array(6);
+      if (typeof crypto !== "undefined" && typeof crypto.getRandomValues === "function") {
+        crypto.getRandomValues(randBytes);
+      } else {
+        for (let i = 0; i < randBytes.length; i++) randBytes[i] = Math.floor(Math.random() * 256);
+      }
+      let hex = "";
+      for (const b of randBytes) hex += b.toString(16).padStart(2, "0");
+      const id = `p_${hex}`;
+      const ts = Date.now();
+      const summary: ProfileSummary = {
+        id,
+        label: sanitizeWebProfileLabel(args.label, `身份 ${reg.profiles.length + 1}`),
+        fingerprintPrefix: null,
+        createdAt: ts,
+        lastUsedAt: ts,
+      };
+      reg.profiles.push(summary);
+      saveWebProfileRegistry(reg);
+      return { ...summary } as unknown as T;
+    }
+    case "profile_switch": {
+      const targetId = validateWebProfileId(String(args.profileId ?? ""));
+      const reg = loadWebProfileRegistry();
+      const found = reg.profiles.find((p) => p.id === targetId);
+      if (!found) throw new Error(`目标身份档案不存在: ${targetId}`);
+      await closeActiveDb();
+      boundProfileId = targetId;
+      reg.activeProfileId = targetId;
+      found.lastUsedAt = Date.now();
+      saveWebProfileRegistry(reg);
+      webLockGen += 1;
+      const res: ProfileSwitchResult = {
+        activeProfileId: boundProfileId,
+        profiles: reg.profiles.map((p) => ({ ...p })),
+        lockGen: webLockGen,
+      };
+      return res as unknown as T;
+    }
+    case "profile_update_meta": {
+      const targetId = validateWebProfileId(String(args.profileId ?? ""));
+      const reg = loadWebProfileRegistry();
+      const found = reg.profiles.find((p) => p.id === targetId);
+      if (!found) throw new Error(`身份档案不存在: ${targetId}`);
+      if (typeof args.label === "string" && args.label.trim()) {
+        found.label = sanitizeWebProfileLabel(args.label, found.label);
+      }
+      if (typeof args.fingerprintPrefix === "string") {
+        found.fingerprintPrefix = sanitizeWebFingerprintPrefix(args.fingerprintPrefix);
+      }
+      saveWebProfileRegistry(reg);
+      return { ...found } as unknown as T;
+    }
+    case "profile_delete": {
+      const targetId = validateWebProfileId(String(args.profileId ?? ""));
+      if (targetId === DEFAULT_PROFILE_ID) {
+        throw new Error("默认身份档案受保护，不可直接移除；如需清空该身份数据，请在设置中执行清除本机数据");
+      }
+      const reg = loadWebProfileRegistry();
+      if (!reg.profiles.some((p) => p.id === targetId)) {
+        throw new Error(`目标身份档案不存在: ${targetId}`);
+      }
+      const currentBound = ensureBoundProfileId();
+      const deletingBound = currentBound === targetId;
+      const targetDbName = dbNameForProfile(targetId);
+      if (deletingBound) {
+        await closeActiveDb();
+      }
+      // P1-01: 先完整删除目标 IndexedDB（若被其他标签页占用则直接拒绝且不改写注册表），再提交注册表更新
+      await deleteIndexedDbByName(targetDbName);
+
+      // R2-P2-04: 异步删除完成后重新读取最新注册表，避免覆盖并发标签页在等待期间的新增/重命名更新
+      const freshReg = loadWebProfileRegistry();
+      const remaining = freshReg.profiles.filter((p) => p.id !== targetId);
+      if (remaining.length === 0) {
+        throw new Error("至少需保留默认身份档案，无法移除最后一个身份");
+      }
+      const ts = Date.now();
+      const nextFallbackId =
+        remaining.find((p) => p.id === DEFAULT_PROFILE_ID)?.id ?? remaining[0].id;
+      freshReg.profiles = remaining;
+      if (deletingBound) {
+        boundProfileId = nextFallbackId;
+        webLockGen += 1;
+      }
+      if (
+        freshReg.activeProfileId === targetId ||
+        !remaining.some((p) => p.id === freshReg.activeProfileId)
+      ) {
+        freshReg.activeProfileId = nextFallbackId;
+        const nextEntry = remaining.find((p) => p.id === nextFallbackId);
+        if (nextEntry) nextEntry.lastUsedAt = ts;
+      }
+      saveWebProfileRegistry(freshReg);
+      const res: ProfileDeleteResult = {
+        activeProfileId: boundProfileId ?? freshReg.activeProfileId,
+        profiles: freshReg.profiles.map((p) => ({ ...p })),
+        lockGen: webLockGen,
+      };
+      return res as unknown as T;
+    }
+    case "security_posture": {
+      const posture: SecurityPosture = {
+        ramEncryptedCustody: false,
+        kdfDefault: "ARGON2ID",
+        coreDumpDisabled: false,
+        dumpableDisabled: false,
+        debuggerAttachBlocked: false,
+        mlockSupported: false,
+        backupExcluded: false,
+        keystoreBackend: "web_browser_none",
+      };
+      return posture as unknown as T;
+    }
     case "identity_gate_status": {
       // 仅读取轻量 gate_meta 仓，锁屏前绝不把完整私钥记录读入 JS 内存（P1-01）
       const gate = await runTx([STORE_GATE], "readonly", (tx) =>
@@ -1255,7 +1565,13 @@ export async function webDbInvoke<T>(cmd: string, args: Record<string, unknown> 
     case "message_set_status": {
       const id = Number(args.id);
       const status = args.status as Message["status"];
-      await runTx([STORE_MESSAGES], "readwrite", async (tx) => {
+      const expectedEpoch = typeof args.expectedEpoch === "string" ? args.expectedEpoch : undefined;
+      const expectedSessionToken =
+        typeof args.expectedSessionToken === "number" ? args.expectedSessionToken : undefined;
+      assertActiveWriteSession(expectedSessionToken);
+      await runTx([STORE_META, STORE_MESSAGES], "readwrite", async (tx) => {
+        await assertExpectedEpoch(tx.objectStore(STORE_META), expectedEpoch);
+        assertSessionOrAbort(tx, expectedSessionToken);
         const store = tx.objectStore(STORE_MESSAGES);
         const existing = await reqPromise<Message | undefined>(store.get(id));
         if (existing) {
@@ -1280,7 +1596,13 @@ export async function webDbInvoke<T>(cmd: string, args: Record<string, unknown> 
     }
     case "message_delete": {
       const id = Number(args.id);
-      await runTx([STORE_MESSAGES], "readwrite", async (tx) => {
+      const expectedEpoch = typeof args.expectedEpoch === "string" ? args.expectedEpoch : undefined;
+      const expectedSessionToken =
+        typeof args.expectedSessionToken === "number" ? args.expectedSessionToken : undefined;
+      assertActiveWriteSession(expectedSessionToken);
+      await runTx([STORE_META, STORE_MESSAGES], "readwrite", async (tx) => {
+        await assertExpectedEpoch(tx.objectStore(STORE_META), expectedEpoch);
+        assertSessionOrAbort(tx, expectedSessionToken);
         await reqPromise(tx.objectStore(STORE_MESSAGES).delete(id));
       });
       return null as unknown as T;
@@ -1350,14 +1672,26 @@ export async function webDbInvoke<T>(cmd: string, args: Record<string, unknown> 
     }
     case "partial_upsert": {
       const p = { ...(args.partial as PartialMessage) };
-      await runTx([STORE_PARTIALS], "readwrite", async (tx) => {
+      const expectedEpoch = typeof args.expectedEpoch === "string" ? args.expectedEpoch : undefined;
+      const expectedSessionToken =
+        typeof args.expectedSessionToken === "number" ? args.expectedSessionToken : undefined;
+      assertActiveWriteSession(expectedSessionToken);
+      await runTx([STORE_META, STORE_PARTIALS], "readwrite", async (tx) => {
+        await assertExpectedEpoch(tx.objectStore(STORE_META), expectedEpoch);
+        assertSessionOrAbort(tx, expectedSessionToken);
         await reqPromise(tx.objectStore(STORE_PARTIALS).put(p));
       });
       return null as unknown as T;
     }
     case "partial_delete": {
       const msgId = String(args.msgId ?? "");
-      await runTx([STORE_PARTIALS], "readwrite", async (tx) => {
+      const expectedEpoch = typeof args.expectedEpoch === "string" ? args.expectedEpoch : undefined;
+      const expectedSessionToken =
+        typeof args.expectedSessionToken === "number" ? args.expectedSessionToken : undefined;
+      assertActiveWriteSession(expectedSessionToken);
+      await runTx([STORE_META, STORE_PARTIALS], "readwrite", async (tx) => {
+        await assertExpectedEpoch(tx.objectStore(STORE_META), expectedEpoch);
+        assertSessionOrAbort(tx, expectedSessionToken);
         await reqPromise(tx.objectStore(STORE_PARTIALS).delete(msgId));
       });
       return null as unknown as T;

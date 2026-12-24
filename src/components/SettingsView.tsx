@@ -66,6 +66,8 @@ export default function SettingsView({ initialTab }: { initialTab?: SettingsTab 
     deviceId, deviceName, relayStatus, relayDeviceSyncEnabled, relayDeviceCount, relayDevices,
     relayStaleBundleInfo,
     refreshRelayDevices, renameRelayDevice, revokeRelayDevice, requestHistorySync,
+    profiles = [], activeProfileId = "default", securityPosture = null,
+    switchProfile, createProfile, renameProfileLabel, deleteProfile,
   } = useStore();
   const protection = wipeProtection ?? { hasWipePassphrase: false, failedWipeLimit: 0, failedUnlockCount: 0 };
   const safeDeviceName = deviceName ?? "";
@@ -113,6 +115,27 @@ export default function SettingsView({ initialTab }: { initialTab?: SettingsTab 
   const [backingUp, setBackingUp] = useState(false);
   const [backupPass, setBackupPass] = useState("");
   const [backupError, setBackupError] = useState("");
+  const [editingProfileId, setEditingProfileId] = useState<string | null>(null);
+  const [profileLabelDraft, setProfileLabelDraft] = useState("");
+  const [savingProfileLabel, setSavingProfileLabel] = useState(false);
+  const [creatingProfile, setCreatingProfile] = useState(false);
+  const [deleteProfileTarget, setDeleteProfileTarget] = useState<{ id: string; label: string; isActive: boolean } | null>(null);
+
+  useEffect(() => {
+    const onTabEvent = (event: Event) => {
+      const next = (event as CustomEvent<SettingsTab>).detail;
+      if (next && SETTINGS_TABS.some((t) => t.id === next)) {
+        setActiveTab(next);
+        try {
+          sessionStorage.setItem(LAST_TAB_KEY, next);
+        } catch {
+          // 忽略
+        }
+      }
+    };
+    window.addEventListener("pigeon:settings-tab", onTabEvent);
+    return () => window.removeEventListener("pigeon:settings-tab", onTabEvent);
+  }, []);
 
   function selectTab(next: SettingsTab, focus = false) {
     setActiveTab(next);
@@ -432,6 +455,214 @@ export default function SettingsView({ initialTab }: { initialTab?: SettingsTab 
                     </button>
                   </div>
                 </details>
+              </Section>
+
+              <Section title="多身份与本机安全状态">
+                <div className="space-y-4" data-testid="settings-multi-identity-security">
+                  <div className="protection-card space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <div className="text-[0.875rem] font-semibold text-ink">本机多身份档案（严格单活隔离）</div>
+                        <p className="mt-0.5 text-[0.75rem] leading-5 text-muted">
+                          每个身份使用独立数据库与附件沙箱；切换身份前会立即断网、锁定并清零当前内存密钥。
+                        </p>
+                      </div>
+                      {typeof createProfile === "function" && (
+                        <button
+                          type="button"
+                          className={secondaryBtnCls}
+                          data-testid="settings-add-profile-btn"
+                          disabled={creatingProfile}
+                          onClick={async () => {
+                            if (creatingProfile) return;
+                            setCreatingProfile(true);
+                            try {
+                              await createProfile();
+                            } catch (e) {
+                              toast(String(e).replace(/^Error:\s*/, ""), "error");
+                            } finally {
+                              setCreatingProfile(false);
+                            }
+                          }}
+                        >
+                          <Icon name="plus" size={14} />
+                          {creatingProfile ? "创建中…" : "添加新身份"}
+                        </button>
+                      )}
+                    </div>
+
+                    <div className="divide-y divide-line rounded-xl border border-line bg-surface">
+                      {profiles.map((p) => {
+                        const isActive = p.id === activeProfileId;
+                        const isEditing = editingProfileId === p.id;
+                        return (
+                          <div
+                            key={p.id}
+                            className="flex flex-wrap items-center gap-3 px-3.5 py-2.5"
+                            data-testid={`settings-profile-row-${p.id}`}
+                          >
+                            <Avatar name={p.label} size={32} />
+                            <div className="min-w-0 flex-1">
+                              {isEditing ? (
+                                <form
+                                  className="flex flex-wrap items-center gap-2"
+                                  onSubmit={async (e) => {
+                                    e.preventDefault();
+                                    if (!renameProfileLabel || !profileLabelDraft.trim() || savingProfileLabel) return;
+                                    setSavingProfileLabel(true);
+                                    try {
+                                      await renameProfileLabel(p.id, profileLabelDraft.trim());
+                                      setEditingProfileId(null);
+                                      toast("身份名称已更新", "success");
+                                    } catch (err) {
+                                      toast(String(err).replace(/^Error:\s*/, ""), "error");
+                                    } finally {
+                                      setSavingProfileLabel(false);
+                                    }
+                                  }}
+                                >
+                                  <input
+                                    type="text"
+                                    className={inputCls + " h-8 w-44 text-[0.8125rem]"}
+                                    aria-label="新身份标签"
+                                    maxLength={64}
+                                    value={profileLabelDraft}
+                                    onChange={(e) => setProfileLabelDraft(e.target.value)}
+                                  />
+                                  <button type="submit" className={primaryBtnCls + " h-8 px-2.5 text-xs"} disabled={savingProfileLabel || !profileLabelDraft.trim()}>
+                                    保存
+                                  </button>
+                                  <button type="button" className={secondaryBtnCls + " h-8 px-2.5 text-xs"} onClick={() => setEditingProfileId(null)}>
+                                    取消
+                                  </button>
+                                </form>
+                              ) : (
+                                <>
+                                  <div className="flex items-center gap-2">
+                                    <span className="truncate text-[0.875rem] font-medium text-ink">{p.label}</span>
+                                    {isActive && (
+                                      <span className="rounded-full bg-peach px-2 py-0.5 text-[0.6875rem] font-medium text-clay">
+                                        当前
+                                      </span>
+                                    )}
+                                  </div>
+                                  <div className="font-mono text-[0.72rem] text-muted">
+                                    {p.fingerprintPrefix ? p.fingerprintPrefix.slice(0, 12).toUpperCase() : "未初始化密钥"}
+                                  </div>
+                                </>
+                              )}
+                            </div>
+                            {!isEditing && (
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                {!isActive && typeof switchProfile === "function" && (
+                                  <button
+                                    type="button"
+                                    className={secondaryBtnCls + " h-8 px-2.5 text-xs"}
+                                    data-testid={`settings-switch-profile-${p.id}`}
+                                    onClick={async () => {
+                                      try {
+                                        await switchProfile(p.id);
+                                      } catch (e) {
+                                        toast(String(e).replace(/^Error:\s*/, ""), "error");
+                                      }
+                                    }}
+                                  >
+                                    切换
+                                  </button>
+                                )}
+                                {typeof renameProfileLabel === "function" && (
+                                  <button
+                                    type="button"
+                                    className={secondaryBtnCls + " h-8 px-2.5 text-xs"}
+                                    data-testid={`settings-rename-profile-${p.id}`}
+                                    onClick={() => {
+                                      setEditingProfileId(p.id);
+                                      setProfileLabelDraft(p.label);
+                                    }}
+                                  >
+                                    重命名
+                                  </button>
+                                )}
+                                {typeof deleteProfile === "function" && p.id !== "default" && (
+                                  <button
+                                    type="button"
+                                    className="button secondary h-8 px-2.5 text-xs text-danger"
+                                    data-testid={`settings-delete-profile-${p.id}`}
+                                    onClick={() => setDeleteProfileTarget({ id: p.id, label: p.label, isActive })}
+                                  >
+                                    移除
+                                  </button>
+                                )}
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+
+                    {deleteProfileTarget && deleteProfile && (
+                      <ConfirmDialog
+                        title={`移除身份「${deleteProfileTarget.label}」？`}
+                        description={
+                          deleteProfileTarget.isActive
+                            ? "将立即锁定当前会话并永久删除该身份的本机私钥、消息与附件，随后自动切换至其他已有身份（或返回空引导页）。其他身份档案不受影响。"
+                            : "将永久删除该身份的本机私钥、消息与附件，此操作不可撤销。当前正在使用的身份不受影响。"
+                        }
+                        action="确认移除"
+                        onConfirm={async () => {
+                          await deleteProfile(deleteProfileTarget.id);
+                          toast(`已移除身份「${deleteProfileTarget.label}」`, "success");
+                        }}
+                        onClose={() => setDeleteProfileTarget(null)}
+                      />
+                    )}
+                  </div>
+
+                  <div className="protection-card space-y-2.5" data-testid="settings-security-posture">
+                    <div className="text-[0.875rem] font-semibold text-ink">本机安全防护状态</div>
+                    <div className="security-posture-grid">
+                      <div className="security-posture-item">
+                        <span className="text-[0.75rem] text-muted">内存密钥驻留</span>
+                        <span className="text-[0.8125rem] font-medium text-ink">
+                          {securityPosture?.ramEncryptedCustody
+                            ? "密态驻留 · 按需毫秒级解封"
+                            : "浏览器 JS 内存（无原生隔离）"}
+                        </span>
+                      </div>
+                      <div className="security-posture-item">
+                        <span className="text-[0.75rem] text-muted">口令派生算法</span>
+                        <span className="text-[0.8125rem] font-medium text-ink">
+                          {securityPosture?.kdfDefault === "ARGON2ID"
+                            ? "Argon2id（32 MiB · 抗 GPU）"
+                            : securityPosture?.kdfDefault ?? "Argon2id（32 MiB）"}
+                        </span>
+                      </div>
+                      <div className="security-posture-item">
+                        <span className="text-[0.75rem] text-muted">进程防转储 / 锁页</span>
+                        <span className="text-[0.8125rem] font-medium text-ink">
+                          {securityPosture
+                            ? [
+                                securityPosture.coreDumpDisabled ? "已禁 Core Dump" : "未禁 Core Dump",
+                                securityPosture.mlockSupported ? "支持 mlock 锁页" : "未启用锁页",
+                                securityPosture.dumpableDisabled ? "已禁 ptrace" : null,
+                                securityPosture.debuggerAttachBlocked ? "已禁调试附加" : null,
+                              ]
+                                .filter(Boolean)
+                                .join(" · ")
+                            : "检测中"}
+                        </span>
+                      </div>
+                      <div className="security-posture-item">
+                        <span className="text-[0.75rem] text-muted">密钥保管库与云备份排除</span>
+                        <span className="text-[0.8125rem] font-medium text-ink">
+                          {securityPosture?.keystoreBackend === "web_browser_none"
+                            ? "浏览器无硬件密钥库（请务必使用强访问口令）"
+                            : `${securityPosture?.backupExcluded ? "已排除系统云备份 · " : ""}本机封装密钥（${securityPosture?.keystoreBackend ?? "file_seal_v1"}）`}
+                        </span>
+                      </div>
+                    </div>
+                  </div>
+                </div>
               </Section>
             </div>
 

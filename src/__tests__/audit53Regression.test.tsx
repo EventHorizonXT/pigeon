@@ -19,6 +19,7 @@ import {
   buildSignedBundle,
   createKeyring,
   protectKeyring,
+  protectKeyringWebCrypto,
   unprotectKeyring,
 } from "../lib/bundle";
 import {
@@ -493,12 +494,19 @@ describe("GPT-6.3 Astra 53 项全量回归测试", () => {
     expect(buildVercelDeployUrl({ projectName: "p1", restricted: true })).toContain("ALLOWED_FPRS");
     expect(buildVercelDeployUrl({ projectName: "p1", restricted: false })).not.toContain("ALLOWED_FPRS");
 
-    // P1-28: KDF 迭代边界与算法白名单
+    // P1-28: KDF 边界与算法白名单（v2 Argon2id + 兼容 v1 PBKDF2）
     const kr = createKeyring();
-    const validEnc = JSON.parse(await protectKeyring(kr, "pass")) as Record<string, unknown>;
-    await expect(unprotectKeyring(JSON.stringify({ ...validEnc, iters: 100 }), "pass")).rejects.toThrow(/边界/);
-    await expect(unprotectKeyring(JSON.stringify({ ...validEnc, iters: 5_000_000 }), "pass")).rejects.toThrow(/边界/);
-    await expect(unprotectKeyring(JSON.stringify({ ...validEnc, enc: "NONE" }), "pass")).rejects.toThrow(/不支持/);
+    const validEncV2 = JSON.parse(await protectKeyring(kr, "pass")) as Record<string, unknown>;
+    expect(validEncV2.v).toBe(2);
+    expect(validEncV2.kdf).toBe("ARGON2ID");
+    await expect(unprotectKeyring(JSON.stringify({ ...validEncV2, mKiB: 1024 }), "pass")).rejects.toThrow(/边界/);
+    await expect(unprotectKeyring(JSON.stringify({ ...validEncV2, mKiB: 1_000_000 }), "pass")).rejects.toThrow(/边界/);
+    await expect(unprotectKeyring(JSON.stringify({ ...validEncV2, t: 0 }), "pass")).rejects.toThrow(/边界/);
+    await expect(unprotectKeyring(JSON.stringify({ ...validEncV2, p: 8 }), "pass")).rejects.toThrow(/边界/);
+    await expect(unprotectKeyring(JSON.stringify({ ...validEncV2, enc: "NONE" }), "pass")).rejects.toThrow(/不支持/);
+    const validEncV1 = JSON.parse(await protectKeyringWebCrypto(kr, "pass", 310_000)) as Record<string, unknown>;
+    await expect(unprotectKeyring(JSON.stringify({ ...validEncV1, iters: 100 }), "pass")).rejects.toThrow(/边界/);
+    await expect(unprotectKeyring(JSON.stringify({ ...validEncV1, iters: 5_000_000 }), "pass")).rejects.toThrow(/边界/);
     expect(inspectWipeVerifier(JSON.stringify({ v: 1, alg: "PBKDF2-SHA256", iters: 50, saltB64: "AA==", hashB64: "AA==" })).state).toBe("corrupted");
 
     // P2-03: 拒绝 SVG 图片内联预览与魔数伪装

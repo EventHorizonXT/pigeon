@@ -15,7 +15,9 @@ import {
   decodeStrictB64,
   issueCert,
   issueRevocation,
+  isSupportedKeyringEncAlg,
   KEYRING_ENC_ALG,
+  KEYRING_ENC_ALG_V2,
   KeyringCorruptedError,
   KeyringPassphraseError,
   keyringFingerprint,
@@ -408,7 +410,9 @@ function isStoredKeyringEncryptedStr(stored: string): boolean {
   if (!stored || stored.length > MAX_KEYRING_STORED_BYTES) return false;
   try {
     const parsed = JSON.parse(stored) as Record<string, unknown>;
-    return Boolean(parsed && typeof parsed === "object" && !Array.isArray(parsed) && parsed.enc === KEYRING_ENC_ALG);
+    return Boolean(
+      parsed && typeof parsed === "object" && !Array.isArray(parsed) && isSupportedKeyringEncAlg(parsed.enc),
+    );
   } catch {
     return false;
   }
@@ -430,12 +434,49 @@ function validateEncryptedKeyringJson(raw: unknown, label: string): string {
   const rec = parsed as Record<string, unknown>;
   assertNoSecretFieldsDeep(rec, label);
   if (
-    rec.enc !== KEYRING_ENC_ALG ||
+    !isSupportedKeyringEncAlg(rec.enc) ||
     typeof rec.salt !== "string" ||
     typeof rec.nonce !== "string" ||
     typeof rec.ct !== "string"
   ) {
     throw new Error(`原生 PQ 核心返回的 ${label} 未采用合法受保护密文格式`);
+  }
+  // P2-05: 校验加密密钥环的 KDF 版本、算法与成本边界（与 bundle.ts / pigeon-core 严格对齐）
+  if (rec.enc === KEYRING_ENC_ALG_V2) {
+    if (
+      rec.v !== 2 ||
+      rec.kdf !== "ARGON2ID" ||
+      typeof rec.mKiB !== "number" ||
+      !Number.isSafeInteger(rec.mKiB) ||
+      rec.mKiB < 8_192 ||
+      rec.mKiB > 262_144 ||
+      typeof rec.t !== "number" ||
+      !Number.isSafeInteger(rec.t) ||
+      rec.t < 1 ||
+      rec.t > 16 ||
+      typeof rec.p !== "number" ||
+      !Number.isSafeInteger(rec.p) ||
+      rec.p < 1 ||
+      rec.p > 4
+    ) {
+      throw new Error(`原生 PQ 核心返回的 ${label} Argon2id 参数超出安全边界`);
+    }
+  } else {
+    if (rec.v !== undefined && rec.v !== 1) {
+      throw new Error(`原生 PQ 核心返回的 ${label} 封装版本无效`);
+    }
+    if (rec.kdf !== undefined && rec.kdf !== "PBKDF2-SHA256") {
+      throw new Error(`原生 PQ 核心返回的 ${label} 派生算法无效`);
+    }
+    if (
+      rec.iters !== undefined &&
+      (typeof rec.iters !== "number" ||
+        !Number.isSafeInteger(rec.iters) ||
+        rec.iters < 10_000 ||
+        rec.iters > 1_000_000)
+    ) {
+      throw new Error(`原生 PQ 核心返回的 ${label} 迭代次数超出安全边界`);
+    }
   }
   return raw;
 }

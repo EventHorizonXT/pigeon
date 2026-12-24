@@ -41,7 +41,8 @@ fn ipc_wire_contract() {
         renderer_id: "renderer".into(), floor: 1, session_rev: 1, pq_session_rev: 1,
     };
     let verifier = serde_json::to_string(&WipeVerifierRecord {
-        v: 1, alg: Some("PBKDF2-SHA256".into()), iters: 10000,
+        v: 1, alg: Some("PBKDF2-SHA256".into()), iters: Some(10000),
+        m_kib: None, t: None, p: None,
         salt_b64: pgp::encode_b64(&[1; 16]), hash_b64: pgp::encode_b64(&[2; 32]),
     }).unwrap();
     let identity = request::<db::Identity>(json!({
@@ -153,9 +154,43 @@ fn ipc_wire_contract() {
         "AttachmentInfo":AttachmentInfo { exists:false, size:0, verified:false, legacy:false, format:None, plain_size:None, sha256:None, total_chunks:None },
         "AttachmentChunkResult":AttachmentChunkResult { data_b64:"AQ==".into(), total_size:1, eof:true },
     });
+    let profile_summary = profiles::ProfileSummary {
+        id: "default".into(),
+        label: "默认身份".into(),
+        fingerprint_prefix: Some("aabbccdd11223344".into()),
+        created_at: 1,
+        last_used_at: 2,
+    };
+    let profile_types = json!({
+        "ProfileSummary": profile_summary,
+        "ProfileRegistrySnapshot": profiles::ProfileRegistrySnapshot {
+            active_profile_id: "default".into(),
+            profiles: vec![profile_summary.clone()],
+        },
+        "ProfileSwitchResult": profiles::ProfileSwitchResult {
+            active_profile_id: "default".into(),
+            profiles: vec![profile_summary.clone()],
+            lock_gen: 2,
+        },
+        "ProfileDeleteResult": profiles::ProfileDeleteResult {
+            active_profile_id: "default".into(),
+            profiles: vec![profile_summary],
+            lock_gen: 2,
+        },
+        "SecurityPosture": mem_hardening::SecurityPosture {
+            ram_encrypted_custody: true,
+            kdf_default: "ARGON2ID".into(),
+            core_dump_disabled: true,
+            dumpable_disabled: false,
+            debugger_attach_blocked: false,
+            mlock_supported: true,
+            backup_excluded: true,
+            keystore_backend: "file_seal_v1".into(),
+        },
+    });
     let mut types = json!({"String":"AQ==","u64":1u64,"usize":1usize,"bool":true,"()":(),
         "PlatformInfo":PlatformInfo { os:"android", arch:"aarch64" }});
-    for group in [pgp_types, pq_types, db_types] {
+    for group in [pgp_types, pq_types, db_types, profile_types] {
         types.as_object_mut().unwrap().extend(group.as_object().unwrap().clone());
     }
     let actual = json!({
@@ -168,7 +203,7 @@ fn ipc_wire_contract() {
             "core_pgp_peek_signer_key_id":Some("A".repeat(16)),
             "core_pgp_safety_number_v1":pgp::safety_number_v1(&fpr,&fpr),
             "core_pgp_export_protected_private_key":PgpUnlockOutcome::Ok { value:"-----BEGIN PGP PRIVATE KEY BLOCK-----".to_string() },
-            "core_pq_export_protected_keyring":json!({"enc":bundle::KEYRING_ENC_ALG,"salt":"AQ==","nonce":"AQ==","ct":"AQ==","iters":310000}).to_string(),
+            "core_pq_export_protected_keyring":json!({"v":2,"kdf":"ARGON2ID","enc":bundle::KEYRING_ENC_ALG_V2,"mKiB":32768,"t":3,"p":1,"salt":"AQ==","nonce":"AQ==","ct":"AQ=="}).to_string(),
         },
         "errors":{
             "pgp":PgpUnlockOutcome::<()>::PassphraseMismatch { reason:"incorrect".into() },

@@ -10,7 +10,7 @@
     },
     "core_pgp_peek_signer_key_id": "AAAAAAAAAAAAAAAA",
     "core_pgp_safety_number_v1": "64475 01038 91102 36485 32132 26758 95504 88240 34357 54513 07084 08701",
-    "core_pq_export_protected_keyring": "{\"ct\":\"AQ==\",\"enc\":\"PBKDF2-SHA256/XChaCha20-Poly1305\",\"iters\":310000,\"nonce\":\"AQ==\",\"salt\":\"AQ==\"}"
+    "core_pq_export_protected_keyring": "{\"ct\":\"AQ==\",\"enc\":\"ARGON2ID/XChaCha20-Poly1305\",\"kdf\":\"ARGON2ID\",\"mKiB\":32768,\"nonce\":\"AQ==\",\"p\":1,\"salt\":\"AQ==\",\"t\":3,\"v\":2}"
   },
   "errors": {
     "pgp": {
@@ -384,6 +384,51 @@
         "wasLegacyPlaintext": false
       }
     },
+    "ProfileDeleteResult": {
+      "activeProfileId": "default",
+      "lockGen": 2,
+      "profiles": [
+        {
+          "createdAt": 1,
+          "fingerprintPrefix": "aabbccdd11223344",
+          "id": "default",
+          "label": "默认身份",
+          "lastUsedAt": 2
+        }
+      ]
+    },
+    "ProfileRegistrySnapshot": {
+      "activeProfileId": "default",
+      "profiles": [
+        {
+          "createdAt": 1,
+          "fingerprintPrefix": "aabbccdd11223344",
+          "id": "default",
+          "label": "默认身份",
+          "lastUsedAt": 2
+        }
+      ]
+    },
+    "ProfileSummary": {
+      "createdAt": 1,
+      "fingerprintPrefix": "aabbccdd11223344",
+      "id": "default",
+      "label": "默认身份",
+      "lastUsedAt": 2
+    },
+    "ProfileSwitchResult": {
+      "activeProfileId": "default",
+      "lockGen": 2,
+      "profiles": [
+        {
+          "createdAt": 1,
+          "fingerprintPrefix": "aabbccdd11223344",
+          "id": "default",
+          "label": "默认身份",
+          "lastUsedAt": 2
+        }
+      ]
+    },
     "ReplacementContactInput": {
       "createdAt": 1,
       "fingerprint": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
@@ -494,6 +539,16 @@
         "pq": "Ag=="
       },
       "v": 2
+    },
+    "SecurityPosture": {
+      "backupExcluded": true,
+      "coreDumpDisabled": true,
+      "debuggerAttachBlocked": false,
+      "dumpableDisabled": false,
+      "kdfDefault": "ARGON2ID",
+      "keystoreBackend": "file_seal_v1",
+      "mlockSupported": true,
+      "ramEncryptedCustody": true
     },
     "SettingEntry": {
       "key": "test",

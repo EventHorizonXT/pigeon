@@ -495,4 +495,117 @@ describe("Apple HIG UI/UX 升级回归测试", () => {
     fireEvent.click(screen.getByRole("button", { name: "关闭提示" }));
     expect(screen.queryByText("可手动关闭的报错")).toBeNull();
   });
+
+  it("Telegram 紧凑气泡：内嵌时间戳与状态、聚类入站 local 不破坏聚类、群聊头像底部锚定、附件与重试按钮完好", async () => {
+    const retryMessage = vi.fn().mockResolvedValue(undefined);
+    const state = makeBaseStore({ retryMessage });
+    vi.mocked(useStore).mockReturnValue(state as unknown as ReturnType<typeof useStore>);
+
+    const now = Date.now();
+    const inFirst: Message = {
+      id: 101,
+      contactId: 1,
+      groupId: null,
+      direction: "in",
+      body: "乖",
+      blocks: [],
+      signatureOk: true,
+      status: "local",
+      senderFpr: "b".repeat(40),
+      createdAt: now,
+      msgId: "m101",
+    };
+    const inLast: Message = {
+      id: 102,
+      contactId: 1,
+      groupId: null,
+      direction: "in",
+      body: "这不好吧",
+      blocks: [],
+      signatureOk: true,
+      status: "local",
+      senderFpr: "b".repeat(40),
+      createdAt: now + 1000,
+      msgId: "m102",
+    };
+    const outSent: Message = {
+      id: 103,
+      contactId: 1,
+      groupId: null,
+      direction: "out",
+      body: "收到啦",
+      blocks: ["-----BEGIN PIGEON MESSAGE-----\nABC\n-----END PIGEON MESSAGE-----"],
+      signatureOk: true,
+      status: "sent",
+      senderFpr: "a".repeat(40),
+      createdAt: now + 2000,
+      msgId: "m103",
+    };
+    const outFailed: Message = {
+      id: 104,
+      contactId: 1,
+      groupId: null,
+      direction: "out",
+      body: "稍后重发",
+      blocks: ["-----BEGIN PIGEON MESSAGE-----\nDEF\n-----END PIGEON MESSAGE-----"],
+      signatureOk: true,
+      status: "failed",
+      senderFpr: "a".repeat(40),
+      createdAt: now + 3000,
+      msgId: "m104",
+    };
+
+    const { container } = render(
+      <div>
+        <MessageBubble message={inFirst} sender="小明" groupPosition="first" />
+        <MessageBubble message={inLast} sender="小明" groupPosition="last" />
+        <MessageBubble message={outSent} sender="林岚" groupPosition="single" isDirectChat />
+        <MessageBubble message={outFailed} sender="林岚" groupPosition="single" isDirectChat />
+      </div>,
+    );
+
+    const articles = container.querySelectorAll("article.message");
+    expect(articles).toHaveLength(4);
+
+    // 1. 聚类入站（status: "local"）：不产生外部 .message-meta 或 .message-footer-actions 行，元信息内嵌在 .letter 中
+    const firstArticle = articles[0] as HTMLElement;
+    const lastArticle = articles[1] as HTMLElement;
+    expect(firstArticle.querySelector(".message-bubble-wrap")).toBeTruthy();
+    expect(firstArticle.querySelector(".letter .bubble-inline-meta")).toBeTruthy();
+    expect(firstArticle.querySelector(".message-meta")).toBeNull();
+    expect(firstArticle.querySelector(".message-footer-actions")).toBeNull();
+    expect(lastArticle.querySelector(".letter .bubble-inline-meta")).toBeTruthy();
+    expect(lastArticle.querySelector(".message-footer-actions")).toBeNull();
+
+    // 2. 群聊聚类：发送者名称在 first 顶部，头像锚定在 last 底部
+    expect(firstArticle.querySelector(".message-sender")?.textContent).toBe("小明");
+    expect(firstArticle.querySelector(".message-avatar-slot")).toBeTruthy();
+    expect(lastArticle.querySelector(".message-sender")).toBeNull();
+    expect(lastArticle.querySelector(".message-avatar-slot")).toBeNull();
+
+    // 3. VerifiedShieldBadge 仍在内嵌元信息内且可点击展开 tooltip
+    const shieldBtns = screen.getAllByRole("button", { name: "已验证签名" });
+    expect(shieldBtns).toHaveLength(2);
+    fireEvent.click(shieldBtns[0]);
+    const tooltips = screen.getAllByRole("tooltip");
+    expect(tooltips[0].getAttribute("data-open")).toBe("true");
+
+    // 4. 出站已发送消息：时间与勾选状态图标内嵌于气泡右下角（保留 aria-label="已发送"，不冗余展示文字标签），密文面板保留在下方
+    const sentArticle = articles[2] as HTMLElement;
+    const sentMeta = sentArticle.querySelector(".letter .bubble-inline-meta") as HTMLElement;
+    expect(sentMeta).toBeTruthy();
+    expect(within(sentMeta).getByLabelText("已发送")).toBeTruthy();
+    expect(within(sentMeta).queryByText("已发送")).toBeNull();
+    expect(sentArticle.querySelector(".cipher-panel")).toBeTruthy();
+    expect(sentArticle.querySelector(".message-footer-actions")).toBeNull();
+
+    // 5. 出站失败消息：气泡内显示「发送失败」标签，外部仅渲染 .message-footer-actions 重试按钮与密文面板
+    const failedArticle = articles[3] as HTMLElement;
+    expect(within(failedArticle.querySelector(".letter .bubble-inline-meta") as HTMLElement).getByText("发送失败")).toBeTruthy();
+    const retryBtn = within(failedArticle.querySelector(".message-footer-actions") as HTMLElement).getByRole("button", {
+      name: "重试",
+    });
+    fireEvent.click(retryBtn);
+    await waitFor(() => expect(retryMessage).toHaveBeenCalledWith(outFailed));
+  });
 });

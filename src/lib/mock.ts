@@ -1,7 +1,17 @@
 // 浏览器开发预览用的内存版存储 + 演示数据。
 // 仅在非 Tauri 环境（npm run dev 直接开浏览器）时由 db.ts 调用；桌面应用中不会加载。
 import { DEMO } from "./demoData.gen";
-import type { Contact, ContactDeleteResult, Group, Identity, Message, PartialMessage, SettingEntry } from "./types";
+import type {
+  Contact,
+  ContactDeleteResult,
+  Group,
+  Identity,
+  Message,
+  PartialMessage,
+  ProfileSummary,
+  SecurityPosture,
+  SettingEntry,
+} from "./types";
 
 function bytesToBase64(bytes: Uint8Array): string {
   let bin = "";
@@ -54,6 +64,9 @@ interface State {
   messages: Message[];
   partials: PartialMessage[];
   settings: Map<string, string>;
+  activeProfileId: string;
+  profiles: ProfileSummary[];
+  lockGen: number;
 }
 
 function initState(): State {
@@ -131,7 +144,25 @@ function initState(): State {
       createdAt: now - 2 * HOUR,
     },
   ];
-  return { identity, contacts, groups, messages, partials, settings: new Map([["blockSize", "1200"]]) };
+  return {
+    identity,
+    contacts,
+    groups,
+    messages,
+    partials,
+    settings: new Map([["blockSize", "1200"]]),
+    activeProfileId: "default",
+    profiles: [
+      {
+        id: "default",
+        label: identity.name,
+        fingerprintPrefix: identity.fingerprint.slice(0, 16).toLowerCase(),
+        createdAt: identity.createdAt,
+        lastUsedAt: now,
+      },
+    ],
+    lockGen: 1,
+  };
 }
 
 const LS_KEY = "pigeon-mock-state-v1"; // sessionStorage：每标签页独立，扛 reload 不共享
@@ -145,6 +176,9 @@ function serialize(s: State): string {
     messages: s.messages,
     partials: s.partials,
     settings: [...s.settings.entries()],
+    activeProfileId: s.activeProfileId,
+    profiles: s.profiles,
+    lockGen: s.lockGen,
   });
 }
 
@@ -157,6 +191,19 @@ function deserialize(raw: string): State {
     messages: d.messages ?? [],
     partials: d.partials ?? [],
     settings: new Map(d.settings ?? []),
+    activeProfileId: typeof d.activeProfileId === "string" ? d.activeProfileId : "default",
+    profiles: Array.isArray(d.profiles) && d.profiles.length > 0
+      ? d.profiles
+      : [
+          {
+            id: "default",
+            label: d.identity?.name ?? "默认身份",
+            fingerprintPrefix: d.identity?.fingerprint ? String(d.identity.fingerprint).slice(0, 16).toLowerCase() : null,
+            createdAt: d.identity?.createdAt ?? Date.now(),
+            lastUsedAt: Date.now(),
+          },
+        ],
+    lockGen: typeof d.lockGen === "number" ? d.lockGen : 1,
   };
 }
 
@@ -185,6 +232,79 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
   setTimeout(() => { try { persist(); } catch { /* 忽略 */ } }, 0);
   const delay = <X,>(v: X): Promise<X> => new Promise((r) => setTimeout(() => r(v), 60));
   switch (cmd) {
+    case "profile_list":
+      return delay({
+        activeProfileId: s.activeProfileId,
+        profiles: s.profiles.map((p) => ({ ...p })),
+      } as unknown as T);
+    case "profile_create": {
+      const id = `p_${Math.random().toString(16).slice(2, 14).padEnd(12, "0")}`;
+      const label =
+        typeof args.label === "string" && args.label.trim()
+          ? args.label.trim().slice(0, 64)
+          : `身份 ${s.profiles.length + 1}`;
+      const ts = Date.now();
+      const summary: ProfileSummary = { id, label, fingerprintPrefix: null, createdAt: ts, lastUsedAt: ts };
+      s.profiles.push(summary);
+      return delay({ ...summary } as unknown as T);
+    }
+    case "profile_switch": {
+      const targetId = String(args.profileId ?? "");
+      const found = s.profiles.find((p) => p.id === targetId);
+      if (!found) throw new Error(`目标身份档案不存在: ${targetId}`);
+      s.activeProfileId = targetId;
+      found.lastUsedAt = Date.now();
+      s.lockGen += 1;
+      return delay({
+        activeProfileId: s.activeProfileId,
+        profiles: s.profiles.map((p) => ({ ...p })),
+        lockGen: s.lockGen,
+      } as unknown as T);
+    }
+    case "profile_update_meta": {
+      const targetId = String(args.profileId ?? "");
+      const found = s.profiles.find((p) => p.id === targetId);
+      if (!found) throw new Error(`身份档案不存在: ${targetId}`);
+      if (typeof args.label === "string" && args.label.trim()) {
+        found.label = args.label.trim().slice(0, 64);
+      }
+      if (typeof args.fingerprintPrefix === "string") {
+        const clean = args.fingerprintPrefix.replace(/[^0-9a-fA-F]/g, "").slice(0, 16).toLowerCase();
+        found.fingerprintPrefix = clean || null;
+      }
+      return delay({ ...found } as unknown as T);
+    }
+    case "profile_delete": {
+      const targetId = String(args.profileId ?? "");
+      if (targetId === "default") {
+        throw new Error("默认身份档案受保护，不可直接移除；如需清空该身份数据，请在设置中执行清除本机数据");
+      }
+      const remaining = s.profiles.filter((p) => p.id !== targetId);
+      if (remaining.length === s.profiles.length) throw new Error(`目标身份档案不存在: ${targetId}`);
+      s.profiles = remaining;
+      if (s.activeProfileId === targetId) {
+        s.activeProfileId = remaining.find((p) => p.id === "default")?.id ?? remaining[0].id;
+      }
+      s.lockGen += 1;
+      return delay({
+        activeProfileId: s.activeProfileId,
+        profiles: s.profiles.map((p) => ({ ...p })),
+        lockGen: s.lockGen,
+      } as unknown as T);
+    }
+    case "security_posture": {
+      const posture: SecurityPosture = {
+        ramEncryptedCustody: false,
+        kdfDefault: "ARGON2ID",
+        coreDumpDisabled: false,
+        dumpableDisabled: false,
+        debuggerAttachBlocked: false,
+        mlockSupported: false,
+        backupExcluded: false,
+        keystoreBackend: "web_browser_none",
+      };
+      return delay(posture as unknown as T);
+    }
     case "identity_gate_status":
       return delay({
         exists: !!s.identity,

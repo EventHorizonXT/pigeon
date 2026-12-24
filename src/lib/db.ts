@@ -26,7 +26,12 @@ import type {
   MessageInsertResult,
   PartialMessage,
   PersistedFileTransfer,
+  ProfileDeleteResult,
+  ProfileRegistrySnapshot,
+  ProfileSummary,
+  ProfileSwitchResult,
   ReplacementContactInput,
+  SecurityPosture,
   SettingEntry,
   SettingsGuardResult,
 } from "./types";
@@ -128,6 +133,20 @@ async function runResetCommand(cmd: "wipe_all" | "secure_shred_all", expectedEpo
 }
 
 export const tauri = {
+  profileList: () => call<ProfileRegistrySnapshot>("profile_list"),
+  profileCreate: (label?: string) => call<ProfileSummary>("profile_create", label !== undefined ? { label } : {}),
+  profileSwitch: (profileId: string, rendererId: string) =>
+    call<ProfileSwitchResult>("profile_switch", { profileId, rendererId }),
+  profileUpdateMeta: (profileId: string, opts?: { label?: string; fingerprintPrefix?: string }) =>
+    call<ProfileSummary>("profile_update_meta", {
+      profileId,
+      ...(opts?.label !== undefined ? { label: opts.label } : {}),
+      ...(opts?.fingerprintPrefix !== undefined ? { fingerprintPrefix: opts.fingerprintPrefix } : {}),
+    }),
+  profileDelete: (profileId: string, rendererId: string) =>
+    call<ProfileDeleteResult>("profile_delete", { profileId, rendererId }),
+  securityPosture: () => call<SecurityPosture>("security_posture"),
+
   identityGateStatus: () => call<IdentityGateStatus>("identity_gate_status"),
   identityGet: () => call<Identity | null>("identity_get"),
   identitySave: (identity: Identity, expectedEpoch?: string) =>
@@ -224,13 +243,29 @@ export const tauri = {
       ...(expectedEpoch !== undefined ? { expectedEpoch } : {}),
       ...(expectedSessionToken !== undefined ? { expectedSessionToken } : {}),
     }),
-  messageSetStatus: (id: number, status: Message["status"]) => call<void>("message_set_status", { id, status }),
+  messageSetStatus: (
+    id: number,
+    status: Message["status"],
+    expectedEpoch?: string,
+    expectedSessionToken?: number,
+  ) =>
+    call<void>("message_set_status", {
+      id,
+      status,
+      ...(expectedEpoch !== undefined ? { expectedEpoch } : {}),
+      ...(expectedSessionToken !== undefined ? { expectedSessionToken } : {}),
+    }),
   messageUpdateBody: (id: number, body: string, expectedEpoch?: string) =>
     call<void>(
       "message_update_body",
       expectedEpoch !== undefined ? { id, body, expectedEpoch } : { id, body },
     ),
-  messageDelete: (id: number) => call<void>("message_delete", { id }),
+  messageDelete: (id: number, expectedEpoch?: string, expectedSessionToken?: number) =>
+    call<void>("message_delete", {
+      id,
+      ...(expectedEpoch !== undefined ? { expectedEpoch } : {}),
+      ...(expectedSessionToken !== undefined ? { expectedSessionToken } : {}),
+    }),
   messageExists: (msgId: string, senderFpr?: string | null, groupId?: string | null) =>
     call<boolean>("message_exists_by_msg_id", {
       msgId,
@@ -253,8 +288,18 @@ export const tauri = {
     }),
 
   partialList: () => call<PartialMessage[]>("partial_list"),
-  partialUpsert: (partial: PartialMessage) => call<void>("partial_upsert", { partial }),
-  partialDelete: (msgId: string) => call<void>("partial_delete", { msgId }),
+  partialUpsert: (partial: PartialMessage, expectedEpoch?: string, expectedSessionToken?: number) =>
+    call<void>("partial_upsert", {
+      partial,
+      ...(expectedEpoch !== undefined ? { expectedEpoch } : {}),
+      ...(expectedSessionToken !== undefined ? { expectedSessionToken } : {}),
+    }),
+  partialDelete: (msgId: string, expectedEpoch?: string, expectedSessionToken?: number) =>
+    call<void>("partial_delete", {
+      msgId,
+      ...(expectedEpoch !== undefined ? { expectedEpoch } : {}),
+      ...(expectedSessionToken !== undefined ? { expectedSessionToken } : {}),
+    }),
 
   fileTransferList: () => call<PersistedFileTransfer[]>("file_transfer_list"),
   fileTransferUpsert: (transfer: PersistedFileTransfer, expectedEpoch?: string, expectedSessionToken?: number) =>

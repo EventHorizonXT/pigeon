@@ -29,7 +29,11 @@ use subtle::ConstantTimeEq;
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::canonical_json::{canonical_json, canonical_json_value, cmp_utf16};
-use crate::kdf::derive_pbkdf2_sha256;
+use crate::kdf::{
+    derive_argon2id, derive_pbkdf2_sha256, validate_argon2_params, DEFAULT_ARGON2_M_KIB,
+    DEFAULT_ARGON2_P, DEFAULT_ARGON2_T, MAX_ARGON2_M_KIB, MAX_ARGON2_P, MAX_ARGON2_T,
+    MIN_ARGON2_M_KIB, MIN_ARGON2_P, MIN_ARGON2_T, VERIFIER_ALG, VERIFIER_ALG_ARGON2ID,
+};
 use crate::pq::{
     aead_decrypt, aead_encrypt, dsa_keygen, dsa_sign, dsa_verify, ed25519_keygen,
     ed25519_keygen_from_seed, ed25519_sign, ed25519_verify, kem_decapsulate, kem_encapsulate,
@@ -45,9 +49,11 @@ pub const BUNDLE_VERSION: u32 = 2;
 pub const MAX_RETIRING_EPOCHS: usize = 8;
 /// Maximum accepted length of `kemRetiringList` during structural validation.
 pub const MAX_KEYRING_RETIRING_LIST: usize = 32;
-/// Keyring at-rest encryption algorithm tag.
+/// Keyring at-rest encryption algorithm tag (v1 legacy PBKDF2-SHA256).
 pub const KEYRING_ENC_ALG: &str = "PBKDF2-SHA256/XChaCha20-Poly1305";
-/// Default PBKDF2-SHA256 iteration count for keyring protection.
+/// Keyring at-rest encryption algorithm tag (v2 default Argon2id).
+pub const KEYRING_ENC_ALG_V2: &str = "ARGON2ID/XChaCha20-Poly1305";
+/// Default PBKDF2-SHA256 iteration count for legacy v1 keyring protection.
 pub const KEYRING_PBKDF2_ITERS: u32 = 310_000;
 /// Minimum allowed PBKDF2 iteration count for keyring protection.
 pub const MIN_KEYRING_PBKDF2_ITERS: u32 = 10_000;
@@ -1752,6 +1758,20 @@ struct EncryptedKeyringEnvelope {
     ct: String,
 }
 
+#[derive(Serialize)]
+struct EncryptedKeyringEnvelopeV2 {
+    v: u32,
+    kdf: &'static str,
+    enc: &'static str,
+    #[serde(rename = "mKiB")]
+    m_kib: u32,
+    t: u32,
+    p: u32,
+    salt: String,
+    nonce: String,
+    ct: String,
+}
+
 fn encrypt_validated_keyring_json(
     keyring_json: &str,
     passphrase: &str,
@@ -1791,13 +1811,78 @@ fn encrypt_validated_keyring_json(
     Ok(out)
 }
 
-/// Protect a [`PqKeyring`] using PBKDF2-SHA256 (`310_000` iters) + XChaCha20-Poly1305 (no AAD).
-/// When `passphrase` is empty, returns the validated plaintext JSON string.
-pub fn protect_keyring(keyring: &PqKeyring, passphrase: &str) -> Result<String, CoreError> {
-    protect_keyring_with_iters(keyring, passphrase, KEYRING_PBKDF2_ITERS)
+fn encrypt_validated_keyring_json_argon2id(
+    keyring_json: &str,
+    passphrase: &str,
+    m_kib: u32,
+    t: u32,
+    p: u32,
+) -> Result<String, CoreError> {
+    if keyring_json.len() > MAX_KEYRING_PLAINTEXT_BYTES {
+        return Err(CoreError::KeyringCorrupted("PQ 密钥数据异常过大".into()));
+    }
+    if passphrase.is_empty() {
+        return Ok(keyring_json.to_string());
+    }
+    validate_argon2_params(m_kib, t, p)?;
+    let salt = random_array::<KEYRING_SALT_LEN>()?;
+    let pass_buf = Zeroizing::new(passphrase.as_bytes().to_vec());
+    let key_material = derive_argon2id(&pass_buf, salt.as_ref(), m_kib, t, p)?;
+    let nonce = random_array::<AEAD_NONCE_LEN>()?;
+    let ct = aead_encrypt(
+        key_material.as_slice(),
+        nonce.as_ref(),
+        keyring_json.as_bytes(),
+        None,
+    )?;
+    let env = EncryptedKeyringEnvelopeV2 {
+        v: 2,
+        kdf: VERIFIER_ALG_ARGON2ID,
+        enc: KEYRING_ENC_ALG_V2,
+        m_kib,
+        t,
+        p,
+        salt: STANDARD.encode(salt.as_ref()),
+        nonce: STANDARD.encode(nonce.as_ref()),
+        ct: STANDARD.encode(&ct),
+    };
+    let out = serde_json::to_string(&env)
+        .map_err(|e| CoreError::Crypto(format!("serialize protected keyring: {e}")))?;
+    if out.len() > MAX_KEYRING_STORED_BYTES {
+        return Err(CoreError::KeyringCorrupted("PQ 密钥封装数据异常过大".into()));
+    }
+    Ok(out)
 }
 
-/// Protect a [`PqKeyring`] with an explicit PBKDF2 iteration count in `[10_000, 1_000_000]`.
+/// Protect a [`PqKeyring`] using Argon2id (`v: 2`, `32 MiB, t=3, p=1`) + XChaCha20-Poly1305 (no AAD).
+/// When `passphrase` is empty, returns the validated plaintext JSON string.
+pub fn protect_keyring(keyring: &PqKeyring, passphrase: &str) -> Result<String, CoreError> {
+    protect_keyring_argon2id(
+        keyring,
+        passphrase,
+        DEFAULT_ARGON2_M_KIB,
+        DEFAULT_ARGON2_T,
+        DEFAULT_ARGON2_P,
+    )
+}
+
+/// Protect a [`PqKeyring`] using Argon2id (`v: 2`) with explicit validated cost parameters.
+pub fn protect_keyring_argon2id(
+    keyring: &PqKeyring,
+    passphrase: &str,
+    m_kib: u32,
+    t: u32,
+    p: u32,
+) -> Result<String, CoreError> {
+    validate_pq_keyring_structure(keyring)?;
+    let json = Zeroizing::new(
+        serde_json::to_string(keyring)
+            .map_err(|e| CoreError::Crypto(format!("serialize keyring: {e}")))?,
+    );
+    encrypt_validated_keyring_json_argon2id(&json, passphrase, m_kib, t, p)
+}
+
+/// Protect a [`PqKeyring`] with an explicit legacy v1 PBKDF2 iteration count in `[10_000, 1_000_000]`.
 pub fn protect_keyring_with_iters(
     keyring: &PqKeyring,
     passphrase: &str,
@@ -1811,7 +1896,7 @@ pub fn protect_keyring_with_iters(
     encrypt_validated_keyring_json(&json, passphrase, iters)
 }
 
-/// Validate a raw JSON keyring string and encrypt it with an explicit PBKDF2 iteration count in
+/// Validate a raw JSON keyring string and encrypt it with an explicit legacy v1 PBKDF2 iteration count in
 /// `[10_000, 1_000_000]`.
 pub fn protect_keyring_json_with_iters(
     keyring_json: &str,
@@ -1827,10 +1912,22 @@ pub fn protect_keyring_json_with_iters(
     encrypt_validated_keyring_json(keyring_json, passphrase, iters)
 }
 
-/// Validate a raw JSON keyring string and encrypt it with PBKDF2-SHA256 (`310_000` iters) +
-/// XChaCha20-Poly1305 (used by Tauri native command `core_protect_keyring`).
+/// Validate a raw JSON keyring string and encrypt it with Argon2id (`v: 2`, `32 MiB, t=3, p=1`) +
+/// XChaCha20-Poly1305.
 pub fn protect_keyring_json(keyring_json: &str, passphrase: &str) -> Result<String, CoreError> {
-    protect_keyring_json_with_iters(keyring_json, passphrase, KEYRING_PBKDF2_ITERS)
+    if keyring_json.len() > MAX_KEYRING_PLAINTEXT_BYTES {
+        return Err(CoreError::KeyringCorrupted("PQ 密钥数据异常过大".into()));
+    }
+    let val: serde_json::Value = serde_json::from_str(keyring_json)
+        .map_err(|_| CoreError::KeyringCorrupted("PQ 密钥环结构无效".into()))?;
+    validate_pq_keyring_structure_value(&val)?;
+    encrypt_validated_keyring_json_argon2id(
+        keyring_json,
+        passphrase,
+        DEFAULT_ARGON2_M_KIB,
+        DEFAULT_ARGON2_T,
+        DEFAULT_ARGON2_P,
+    )
 }
 
 /// Structured outcome for [`unprotect_keyring_detailed`] and Tauri IPC `core_unprotect_keyring`
@@ -1884,22 +1981,73 @@ fn unprotect_keyring_internal(
         let kr = validate_pq_keyring_structure_value(&parsed)?;
         return Ok((kr, parsed));
     };
-    if enc_val.as_str() != Some(KEYRING_ENC_ALG) {
-        return Err(CoreError::KeyringCorrupted(
-            "不支持的 PQ 密钥封装算法".into(),
-        ));
+
+    enum KeyringKdfParams {
+        Pbkdf2 { iters: u32 },
+        Argon2id { m_kib: u32, t: u32, p: u32 },
     }
 
-    let iters = match obj.get("iters") {
-        None => KEYRING_PBKDF2_ITERS,
-        Some(v) => json_exact_u32(v)
-            .ok_or_else(|| CoreError::KeyringCorrupted("PQ 密钥迭代参数超出安全边界".into()))?,
+    let kdf_params = match enc_val.as_str() {
+        Some(KEYRING_ENC_ALG) => {
+            if let Some(v_val) = obj.get("v") {
+                if json_exact_u32(v_val) != Some(1) {
+                    return Err(CoreError::KeyringCorrupted("不支持的 PQ 密钥封装版本".into()));
+                }
+            }
+            if let Some(kdf_val) = obj.get("kdf") {
+                if kdf_val.as_str() != Some(VERIFIER_ALG) {
+                    return Err(CoreError::KeyringCorrupted("不支持的 PQ 密钥派生算法".into()));
+                }
+            }
+            let iters = match obj.get("iters") {
+                None => KEYRING_PBKDF2_ITERS,
+                Some(v) => json_exact_u32(v).ok_or_else(|| {
+                    CoreError::KeyringCorrupted("PQ 密钥迭代参数超出安全边界".into())
+                })?,
+            };
+            if !(MIN_KEYRING_PBKDF2_ITERS..=MAX_KEYRING_PBKDF2_ITERS).contains(&iters) {
+                return Err(CoreError::KeyringCorrupted(
+                    "PQ 密钥迭代参数超出安全边界".into(),
+                ));
+            }
+            KeyringKdfParams::Pbkdf2 { iters }
+        }
+        Some(KEYRING_ENC_ALG_V2) => {
+            if obj.get("v").and_then(json_exact_u32) != Some(2) {
+                return Err(CoreError::KeyringCorrupted("不支持的 PQ 密钥封装版本".into()));
+            }
+            if obj.get("kdf").and_then(|v| v.as_str()) != Some(VERIFIER_ALG_ARGON2ID) {
+                return Err(CoreError::KeyringCorrupted("不支持的 PQ 密钥派生算法".into()));
+            }
+            let m_kib = obj
+                .get("mKiB")
+                .and_then(json_exact_u32)
+                .filter(|n| (MIN_ARGON2_M_KIB..=MAX_ARGON2_M_KIB).contains(n))
+                .ok_or_else(|| {
+                    CoreError::KeyringCorrupted("PQ 密钥 Argon2id 内存参数超出安全边界".into())
+                })?;
+            let t = obj
+                .get("t")
+                .and_then(json_exact_u32)
+                .filter(|n| (MIN_ARGON2_T..=MAX_ARGON2_T).contains(n))
+                .ok_or_else(|| {
+                    CoreError::KeyringCorrupted("PQ 密钥 Argon2id 时间参数超出安全边界".into())
+                })?;
+            let p = obj
+                .get("p")
+                .and_then(json_exact_u32)
+                .filter(|n| (MIN_ARGON2_P..=MAX_ARGON2_P).contains(n))
+                .ok_or_else(|| {
+                    CoreError::KeyringCorrupted("PQ 密钥 Argon2id 并行度超出安全边界".into())
+                })?;
+            KeyringKdfParams::Argon2id { m_kib, t, p }
+        }
+        _ => {
+            return Err(CoreError::KeyringCorrupted(
+                "不支持的 PQ 密钥封装算法".into(),
+            ));
+        }
     };
-    if !(MIN_KEYRING_PBKDF2_ITERS..=MAX_KEYRING_PBKDF2_ITERS).contains(&iters) {
-        return Err(CoreError::KeyringCorrupted(
-            "PQ 密钥迭代参数超出安全边界".into(),
-        ));
-    }
 
     let (Some(salt_b64), Some(nonce_b64), Some(ct_b64)) = (
         obj.get("salt").and_then(|v| v.as_str()),
@@ -1944,7 +2092,14 @@ fn unprotect_keyring_internal(
     }
 
     let pass_buf = Zeroizing::new(passphrase.as_bytes().to_vec());
-    let key_material = derive_pbkdf2_sha256(&pass_buf, salt.as_slice(), iters)?;
+    let key_material = match kdf_params {
+        KeyringKdfParams::Pbkdf2 { iters } => {
+            derive_pbkdf2_sha256(&pass_buf, salt.as_slice(), iters)?
+        }
+        KeyringKdfParams::Argon2id { m_kib, t, p } => {
+            derive_argon2id(&pass_buf, salt.as_slice(), m_kib, t, p)?
+        }
+    };
     let mut plain = Zeroizing::new(
         aead_decrypt(key_material.as_slice(), nonce.as_slice(), ct.as_slice(), None)
             .map_err(|_| CoreError::KeyringPassphraseMismatch("口令错误，无法解锁 PQ 私钥".into()))?,
@@ -1967,7 +2122,7 @@ fn unprotect_keyring_internal(
     Ok((kr, decoded))
 }
 
-/// Check whether a stored keyring JSON string is encrypted with [`KEYRING_ENC_ALG`].
+/// Check whether a stored keyring JSON string is encrypted with v1 PBKDF2 or v2 Argon2id.
 pub fn is_keyring_encrypted(stored: &str) -> bool {
     if stored.len() > MAX_KEYRING_STORED_BYTES {
         return false;
@@ -1978,7 +2133,7 @@ pub fn is_keyring_encrypted(stored: &str) -> bool {
             v.as_object()
                 .and_then(|o| o.get("enc"))
                 .and_then(|e| e.as_str())
-                .map(|s| s == KEYRING_ENC_ALG)
+                .map(|s| s == KEYRING_ENC_ALG || s == KEYRING_ENC_ALG_V2)
         })
         .unwrap_or(false)
 }
@@ -2217,6 +2372,34 @@ mod tests {
         let dbg_out = format!("{ok_out:?}");
         assert!(!dbg_out.contains(&kr.ed_sk));
         assert!(dbg_out.contains("[REDACTED]"));
+
+        // Default protect_keyring produces v2 Argon2id and round-trips cleanly
+        let enc_v2 = protect_keyring(&kr, "ArgonPass#2026").unwrap();
+        assert!(is_keyring_encrypted(&enc_v2));
+        let v2_val: serde_json::Value = serde_json::from_str(&enc_v2).unwrap();
+        assert_eq!(v2_val["v"], 2);
+        assert_eq!(v2_val["kdf"], VERIFIER_ALG_ARGON2ID);
+        assert_eq!(v2_val["enc"], KEYRING_ENC_ALG_V2);
+        assert_eq!(v2_val["mKiB"], DEFAULT_ARGON2_M_KIB);
+        assert_eq!(v2_val["t"], DEFAULT_ARGON2_T);
+        assert_eq!(v2_val["p"], DEFAULT_ARGON2_P);
+        assert_eq!(unprotect_keyring(&enc_v2, "ArgonPass#2026").unwrap(), kr);
+        assert!(matches!(
+            unprotect_keyring(&enc_v2, "WrongArgonPass"),
+            Err(CoreError::KeyringPassphraseMismatch(_))
+        ));
+
+        // Invalid Argon2id parameter bounds -> KeyringCorrupted
+        let bad_v2_m = enc_v2.replace("32768", "4096");
+        assert!(matches!(
+            unprotect_keyring(&bad_v2_m, "ArgonPass#2026"),
+            Err(CoreError::KeyringCorrupted(_))
+        ));
+        let bad_v2_ver = enc_v2.replace(r#""v":2"#, r#""v":1"#);
+        assert!(matches!(
+            unprotect_keyring(&bad_v2_ver, "ArgonPass#2026"),
+            Err(CoreError::KeyringCorrupted(_))
+        ));
     }
 
     #[test]

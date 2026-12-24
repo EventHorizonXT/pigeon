@@ -205,6 +205,42 @@ export interface PersistedFileTransfer {
   updatedAt: number;
 }
 
+export interface ProfileSummary {
+  id: string;
+  label: string;
+  fingerprintPrefix: string | null;
+  createdAt: number;
+  lastUsedAt: number;
+}
+
+export interface ProfileRegistrySnapshot {
+  activeProfileId: string;
+  profiles: ProfileSummary[];
+}
+
+export interface ProfileSwitchResult {
+  activeProfileId: string;
+  profiles: ProfileSummary[];
+  lockGen: number;
+}
+
+export interface ProfileDeleteResult {
+  activeProfileId: string;
+  profiles: ProfileSummary[];
+  lockGen: number;
+}
+
+export interface SecurityPosture {
+  ramEncryptedCustody: boolean;
+  kdfDefault: string;
+  coreDumpDisabled: boolean;
+  dumpableDisabled: boolean;
+  debuggerAttachBlocked: boolean;
+  mlockSupported: boolean;
+  backupExcluded: boolean;
+  keystoreBackend: string;
+}
+
 // ---------- Serverless 单房间端点（Cloudflare Workers / Vercel） ----------
 
 export type RoomMode = "dm" | "group";

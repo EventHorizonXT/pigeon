@@ -1506,6 +1506,7 @@ dependencies = [
 name = "pigeon-core"
 version = "0.1.0"
 dependencies = [
+ "argon2",
  "base64",
  "chacha20poly1305",
  "ed25519-dalek",

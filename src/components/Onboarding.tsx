@@ -10,10 +10,19 @@ import { BACK_PRIORITY, useBackHandler } from "../lib/backNavigation";
 const MAX_KEY_FILE_BYTES = 5 * 1024 * 1024;
 
 export default function Onboarding() {
-  const { createIdentity, importIdentityFlow, importFullBackup } = useStore();
+  const {
+    createIdentity,
+    importIdentityFlow,
+    importFullBackup,
+    profiles = [],
+    activeProfileId = "default",
+    switchProfile,
+  } = useStore();
   const [mode, setMode] = useState<"create" | "import">("create");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const [switchMenuOpen, setSwitchMenuOpen] = useState(false);
+  const otherProfiles = profiles.filter((p) => p.id !== activeProfileId);
   useBackHandler(mode === "import" || busy, () => {
     if (!busy && mode === "import") {
       setMode("create");
@@ -122,8 +131,70 @@ export default function Onboarding() {
     }
   }
 
+  async function handleBackToExistingProfile(targetId?: string) {
+    if (!switchProfile || busy) return;
+    if (!targetId && otherProfiles.length > 1) {
+      setSwitchMenuOpen((v) => !v);
+      return;
+    }
+    const chosen = targetId ?? otherProfiles[0]?.id;
+    if (!chosen) return;
+    setBusy(true);
+    setError("");
+    try {
+      await switchProfile(chosen);
+      setSwitchMenuOpen(false);
+    } catch (e) {
+      setError(String(e).replace(/^Error:\s*/, ""));
+    } finally {
+      setBusy(false);
+    }
+  }
+
   return (
     <main className="onboarding">
+      {otherProfiles.length > 0 && typeof switchProfile === "function" && (
+        <div className="onboarding-topbar">
+          <div className="relative">
+            <button
+              type="button"
+              className="button secondary text-[0.8125rem]"
+              data-testid="onboarding-switch-profile-btn"
+              disabled={busy}
+              onClick={() => void handleBackToExistingProfile()}
+            >
+              <Icon name="arrowLeft" size={14} />
+              <span>返回切换已有身份</span>
+              {otherProfiles.length > 1 && <Icon name={switchMenuOpen ? "chevronUp" : "chevronDown"} size={14} />}
+            </button>
+            {switchMenuOpen && otherProfiles.length > 1 && (
+              <div className="profile-switcher-card onboarding-switch-popover" role="menu" aria-label="已有身份列表">
+                <div className="profile-switcher-items">
+                  {otherProfiles.map((p) => (
+                    <button
+                      key={p.id}
+                      type="button"
+                      role="menuitem"
+                      className="profile-switcher-item"
+                      disabled={busy}
+                      onClick={() => void handleBackToExistingProfile(p.id)}
+                    >
+                      <span className="min-w-0 flex-1 truncate text-left text-[0.875rem] font-medium text-ink">
+                        {p.label}
+                      </span>
+                      {p.fingerprintPrefix && (
+                        <span className="font-mono text-[0.72rem] text-muted">
+                          {p.fingerprintPrefix.slice(0, 8).toUpperCase()}
+                        </span>
+                      )}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
       <div className="onboarding-content">
         <header>
           <PigeonIcon />

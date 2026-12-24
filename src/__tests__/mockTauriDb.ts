@@ -4,9 +4,9 @@ import { assertActiveWriteSession } from "../lib/sessionFence";
 import {
   buildBundle,
   createKeyring,
+  isSupportedKeyringEncAlg,
   issueCert,
   issueRevocation,
-  KEYRING_ENC_ALG,
   protectKeyringWebCrypto,
   rotateKeyring,
   unb64,
@@ -33,6 +33,9 @@ import {
 } from "../lib/pqSession";
 import { openSealV2, sealV2, type SealContext, type SealV2 } from "../lib/seal";
 import {
+  createPrimaryPassphraseVerifierArgon2id,
+  createWipeVerifierArgon2id,
+  deriveArgon2idBytes,
   FAILED_UNLOCK_COUNT_KEY,
   FAILED_WIPE_LIMIT_KEY,
   inspectWipeVerifier,
@@ -53,7 +56,9 @@ import type {
   Message,
   PartialMessage,
   PersistedFileTransfer,
+  ProfileSummary,
   ReplacementContactInput,
+  SecurityPosture,
   SettingEntry,
 } from "../lib/types";
 
@@ -644,6 +649,90 @@ export function createMockTauriDb(): {
     }
   };
 
+  interface ProfileBucket {
+    identity: Identity | null;
+    workspaceEpoch: string;
+    contacts: Contact[];
+    groups: Group[];
+    messages: Message[];
+    partials: PartialMessage[];
+    fileTransfers: Map<string, PersistedFileTransfer>;
+    settings: Map<string, string>;
+    attChunks: Map<string, Uint8Array>;
+    attFiles: Map<string, Uint8Array>;
+    attVerified: Set<string>;
+    attUnverified: Set<string>;
+    attMeta: Map<string, AttachmentVerifiedMeta>;
+    nextContactId: number;
+    nextMsgId: number;
+  }
+
+  const createEmptyBucket = (): ProfileBucket => ({
+    identity: null,
+    workspaceEpoch: "",
+    contacts: [],
+    groups: [],
+    messages: [],
+    partials: [],
+    fileTransfers: new Map(),
+    settings: new Map(),
+    attChunks: new Map(),
+    attFiles: new Map(),
+    attVerified: new Set(),
+    attUnverified: new Set(),
+    attMeta: new Map(),
+    nextContactId: 1,
+    nextMsgId: 1,
+  });
+
+  const PROFILE_ID_RE = /^[a-z0-9][a-z0-9_-]{0,47}$/;
+  let activeProfileId = "default";
+  let profileSeq = 0;
+  let profiles: ProfileSummary[] = [
+    { id: "default", label: "默认身份", fingerprintPrefix: null, createdAt: Date.now(), lastUsedAt: Date.now() },
+  ];
+  const profileBuckets = new Map<string, ProfileBucket>([["default", createEmptyBucket()]]);
+
+  const syncDbToActiveBucket = () => {
+    profileBuckets.set(activeProfileId, {
+      identity: db.identity,
+      workspaceEpoch: db.workspaceEpoch,
+      contacts: db.contacts,
+      groups: db.groups,
+      messages: db.messages,
+      partials: db.partials,
+      fileTransfers: db.fileTransfers,
+      settings: db.settings,
+      attChunks: db.attChunks,
+      attFiles: db.attFiles,
+      attVerified: db.attVerified,
+      attUnverified: db.attUnverified,
+      attMeta: db.attMeta,
+      nextContactId: db.nextContactId,
+      nextMsgId: db.nextMsgId,
+    });
+  };
+
+  const loadBucketIntoDb = (profileId: string) => {
+    const b = profileBuckets.get(profileId) ?? createEmptyBucket();
+    profileBuckets.set(profileId, b);
+    db.identity = b.identity;
+    db.workspaceEpoch = b.workspaceEpoch;
+    db.contacts = b.contacts;
+    db.groups = b.groups;
+    db.messages = b.messages;
+    db.partials = b.partials;
+    db.fileTransfers = b.fileTransfers;
+    db.settings = b.settings;
+    db.attChunks = b.attChunks;
+    db.attFiles = b.attFiles;
+    db.attVerified = b.attVerified;
+    db.attUnverified = b.attUnverified;
+    db.attMeta = b.attMeta;
+    db.nextContactId = b.nextContactId;
+    db.nextMsgId = b.nextMsgId;
+  };
+
   const reset = () => {
     db.identity = null;
     db.workspaceEpoch = "";
@@ -651,13 +740,16 @@ export function createMockTauriDb(): {
     db.groups = [];
     db.messages = [];
     db.partials = [];
-    db.fileTransfers.clear();
-    db.settings.clear();
-    db.attChunks.clear();
-    db.attFiles.clear();
-    db.attVerified.clear();
-    db.attUnverified.clear();
-    db.attMeta.clear();
+    db.fileTransfers = new Map();
+    db.settings = new Map();
+    db.attChunks = new Map();
+    db.attFiles = new Map();
+    db.attVerified = new Set();
+    db.attUnverified = new Set();
+    db.attMeta = new Map();
+    db.nextContactId = 1;
+    db.nextMsgId = 1;
+    syncDbToActiveBucket();
     db.nextContactId = 1;
     db.nextMsgId = 1;
     db.failNextIdentityGate = null;
@@ -667,6 +759,100 @@ export function createMockTauriDb(): {
   let nextStream = 1;
   const invoke = async (cmd: string, args: Record<string, unknown> = {}): Promise<unknown> => {
     switch (cmd) {
+      case "profile_list":
+        return {
+          activeProfileId,
+          profiles: profiles.map((p) => ({ ...p })),
+        };
+      case "profile_create": {
+        if (profiles.length >= 16) throw new Error("最多支持同时保存 16 个本地身份档案");
+        const id = `p_${(++profileSeq).toString(16).padStart(12, "0")}`;
+        const ts = Date.now();
+        const label =
+          typeof args.label === "string" && args.label.trim()
+            ? args.label.trim().slice(0, 64)
+            : `身份 ${profiles.length + 1}`;
+        const summary: ProfileSummary = { id, label, fingerprintPrefix: null, createdAt: ts, lastUsedAt: ts };
+        profiles.push(summary);
+        profileBuckets.set(id, createEmptyBucket());
+        return { ...summary };
+      }
+      case "profile_switch": {
+        const targetId = String(args.profileId ?? "");
+        if (!PROFILE_ID_RE.test(targetId)) throw new Error("身份档案 ID 格式无效");
+        const found = profiles.find((p) => p.id === targetId);
+        if (!found) throw new Error(`目标身份档案不存在: ${targetId}`);
+        syncDbToActiveBucket();
+        const locked = lockAllPgpNow();
+        streams.clear();
+        activeProfileId = targetId;
+        found.lastUsedAt = Date.now();
+        loadBucketIntoDb(targetId);
+        return {
+          activeProfileId,
+          profiles: profiles.map((p) => ({ ...p })),
+          lockGen: locked.floor,
+        };
+      }
+      case "profile_update_meta": {
+        const targetId = String(args.profileId ?? "");
+        if (!PROFILE_ID_RE.test(targetId)) throw new Error("身份档案 ID 格式无效");
+        const found = profiles.find((p) => p.id === targetId);
+        if (!found) throw new Error(`身份档案不存在: ${targetId}`);
+        if (typeof args.label === "string" && args.label.trim()) {
+          found.label = args.label.trim().slice(0, 64);
+        }
+        if (typeof args.fingerprintPrefix === "string") {
+          const clean = args.fingerprintPrefix.replace(/[^0-9a-fA-F]/g, "").slice(0, 16).toLowerCase();
+          found.fingerprintPrefix = clean || null;
+        }
+        return { ...found };
+      }
+      case "profile_delete": {
+        const targetId = String(args.profileId ?? "");
+        if (!PROFILE_ID_RE.test(targetId)) throw new Error("身份档案 ID 格式无效");
+        if (targetId === "default") {
+          throw new Error("默认身份档案受保护，不可直接移除；如需清空该身份数据，请在设置中执行清除本机数据");
+        }
+        if (!profiles.some((p) => p.id === targetId)) throw new Error(`目标身份档案不存在: ${targetId}`);
+        syncDbToActiveBucket();
+        const deletingActive = activeProfileId === targetId;
+        let lockGen = pgpMinValidGen;
+        if (deletingActive) {
+          const locked = lockAllPgpNow();
+          lockGen = locked.floor;
+          streams.clear();
+        }
+        profileBuckets.delete(targetId);
+        const remaining = profiles.filter((p) => p.id !== targetId);
+        const ts = Date.now();
+        profiles = remaining;
+        if (deletingActive) {
+          const nextId = remaining.find((p) => p.id === "default")?.id ?? remaining[0].id;
+          activeProfileId = nextId;
+          const nextEntry = remaining.find((p) => p.id === nextId);
+          if (nextEntry) nextEntry.lastUsedAt = ts;
+          loadBucketIntoDb(nextId);
+        }
+        return {
+          activeProfileId,
+          profiles: profiles.map((p) => ({ ...p })),
+          lockGen,
+        };
+      }
+      case "security_posture": {
+        const posture: SecurityPosture = {
+          ramEncryptedCustody: true,
+          kdfDefault: "ARGON2ID",
+          coreDumpDisabled: true,
+          dumpableDisabled: false,
+          debuggerAttachBlocked: false,
+          mlockSupported: true,
+          backupExcluded: true,
+          keystoreBackend: "file_seal_v1",
+        };
+        return posture;
+      }
       case "core_get_platform_info":
         return { os: "android", arch: "aarch64" };
       case "write_text_file":
@@ -1006,9 +1192,19 @@ export function createMockTauriDb(): {
         return cmd === "message_add_if_absent" ? { message: outMsg, inserted: true } : outMsg;
       }
       case "message_delete":
+        if (typeof args.rendererId === "string" && typeof args.lockGen === "number") {
+          ensureRendererAndGen(args.rendererId, args.lockGen);
+        }
+        assertActiveWriteSession(typeof args.expectedSessionToken === "number" ? args.expectedSessionToken : undefined);
+        ensureEpochMatches(args.expectedEpoch, false);
         db.messages = db.messages.filter((m) => m.id !== args.id);
         return null;
       case "message_set_status": {
+        if (typeof args.rendererId === "string" && typeof args.lockGen === "number") {
+          ensureRendererAndGen(args.rendererId, args.lockGen);
+        }
+        assertActiveWriteSession(typeof args.expectedSessionToken === "number" ? args.expectedSessionToken : undefined);
+        ensureEpochMatches(args.expectedEpoch, false);
         const m = db.messages.find((x) => x.id === args.id);
         if (m) m.status = args.status as Message["status"];
         return null;
@@ -1047,11 +1243,21 @@ export function createMockTauriDb(): {
       case "partial_list":
         return db.partials.map((p) => ({ ...p }));
       case "partial_upsert": {
+        if (typeof args.rendererId === "string" && typeof args.lockGen === "number") {
+          ensureRendererAndGen(args.rendererId, args.lockGen);
+        }
+        assertActiveWriteSession(typeof args.expectedSessionToken === "number" ? args.expectedSessionToken : undefined);
+        ensureEpochMatches(args.expectedEpoch, false);
         const p = args.partial as PartialMessage;
         db.partials = [...db.partials.filter((x) => x.msgId !== p.msgId), { ...p }];
         return null;
       }
       case "partial_delete":
+        if (typeof args.rendererId === "string" && typeof args.lockGen === "number") {
+          ensureRendererAndGen(args.rendererId, args.lockGen);
+        }
+        assertActiveWriteSession(typeof args.expectedSessionToken === "number" ? args.expectedSessionToken : undefined);
+        ensureEpochMatches(args.expectedEpoch, false);
         db.partials = db.partials.filter((x) => x.msgId !== args.msgId);
         return null;
       case "file_transfer_list":
@@ -1240,20 +1446,23 @@ export function createMockTauriDb(): {
       }
       case "core_create_wipe_verifier": {
         const passphrase = String(args.passphrase ?? "");
-        const iters = typeof args.iters === "number" ? args.iters : 310_000;
-        if (passphrase.length < 6) throw new Error("备用口令至少需要 6 位字符");
-        if (!Number.isInteger(iters) || iters < MIN_WIPE_PBKDF2_ITERS || iters > MAX_WIPE_PBKDF2_ITERS) {
-          throw new Error("KDF 迭代次数超出安全边界");
+        if (passphrase.length < 6) throw new Error("备用保护口令至少需要 6 位字符");
+        if (typeof args.iters === "number") {
+          const iters = args.iters;
+          if (!Number.isInteger(iters) || iters < MIN_WIPE_PBKDF2_ITERS || iters > MAX_WIPE_PBKDF2_ITERS) {
+            throw new Error("KDF 迭代次数超出安全边界");
+          }
+          const salt = crypto.getRandomValues(new Uint8Array(16));
+          const hash = await mockPbkdf2Sha256(passphrase, salt, iters);
+          return JSON.stringify({
+            v: 1,
+            alg: "PBKDF2-SHA256",
+            iters,
+            saltB64: u8ToB64(salt),
+            hashB64: u8ToB64(hash),
+          });
         }
-        const salt = crypto.getRandomValues(new Uint8Array(16));
-        const hash = await mockPbkdf2Sha256(passphrase, salt, iters);
-        return JSON.stringify({
-          v: 1,
-          alg: "PBKDF2-SHA256",
-          iters,
-          saltB64: u8ToB64(salt),
-          hashB64: u8ToB64(hash),
-        });
+        return createWipeVerifierArgon2id(passphrase);
       }
       case "core_verify_wipe_passphrase": {
         const passphrase = String(args.passphrase ?? "");
@@ -1262,25 +1471,31 @@ export function createMockTauriDb(): {
         if (inspected.state === "absent") return { status: "absent" };
         if (inspected.state === "corrupted") return { status: "corrupted", reason: inspected.reason };
         if (!passphrase) return { status: "mismatch" };
-        const actual = await mockPbkdf2Sha256(passphrase, inspected.salt, inspected.record.iters);
+        const actual =
+          inspected.record.v === 2
+            ? deriveArgon2idBytes(passphrase, inspected.salt, inspected.record.mKiB, inspected.record.t, inspected.record.p)
+            : await mockPbkdf2Sha256(passphrase, inspected.salt, inspected.record.iters);
         return mockConstTimeEq(actual, inspected.expectedHash) ? { status: "match" } : { status: "mismatch" };
       }
       case "core_create_primary_passphrase_verifier": {
         const passphrase = String(args.passphrase ?? "");
-        const iters = typeof args.iters === "number" ? args.iters : 310_000;
         if (!passphrase) return "";
-        if (!Number.isInteger(iters) || iters < MIN_WIPE_PBKDF2_ITERS || iters > MAX_WIPE_PBKDF2_ITERS) {
-          throw new Error("KDF 迭代次数超出安全边界");
+        if (typeof args.iters === "number") {
+          const iters = args.iters;
+          if (!Number.isInteger(iters) || iters < MIN_WIPE_PBKDF2_ITERS || iters > MAX_WIPE_PBKDF2_ITERS) {
+            throw new Error("KDF 迭代次数超出安全边界");
+          }
+          const salt = crypto.getRandomValues(new Uint8Array(16));
+          const hash = await mockPbkdf2Sha256(`pigeon-primary-pass-v1:${passphrase}`, salt, iters);
+          return JSON.stringify({
+            v: 1,
+            alg: "PBKDF2-SHA256",
+            iters,
+            saltB64: u8ToB64(salt),
+            hashB64: u8ToB64(hash),
+          });
         }
-        const salt = crypto.getRandomValues(new Uint8Array(16));
-        const hash = await mockPbkdf2Sha256(`pigeon-primary-pass-v1:${passphrase}`, salt, iters);
-        return JSON.stringify({
-          v: 1,
-          alg: "PBKDF2-SHA256",
-          iters,
-          saltB64: u8ToB64(salt),
-          hashB64: u8ToB64(hash),
-        });
+        return createPrimaryPassphraseVerifierArgon2id(passphrase);
       }
       case "core_verify_primary_passphrase": {
         const passphrase = String(args.passphrase ?? "");
@@ -1289,11 +1504,16 @@ export function createMockTauriDb(): {
         if (inspected.state === "absent") return { status: "absent" };
         if (inspected.state === "corrupted") return { status: "corrupted", reason: inspected.reason };
         if (!passphrase) return { status: "mismatch" };
-        const actual = await mockPbkdf2Sha256(
-          `pigeon-primary-pass-v1:${passphrase}`,
-          inspected.salt,
-          inspected.record.iters,
-        );
+        const actual =
+          inspected.record.v === 2
+            ? deriveArgon2idBytes(
+                `pigeon-primary-pass-v1:${passphrase}`,
+                inspected.salt,
+                inspected.record.mKiB,
+                inspected.record.t,
+                inspected.record.p,
+              )
+            : await mockPbkdf2Sha256(`pigeon-primary-pass-v1:${passphrase}`, inspected.salt, inspected.record.iters);
         return mockConstTimeEq(actual, inspected.expectedHash) ? { status: "match" } : { status: "mismatch" };
       }
       case "core_pgp_init_session": {
@@ -2104,7 +2324,7 @@ export function createMockTauriDb(): {
           let wasLegacyPlaintext = true;
           try {
             const p = JSON.parse(storedJson) as Record<string, unknown>;
-            if (p && typeof p === "object" && p.enc === KEYRING_ENC_ALG) {
+            if (p && typeof p === "object" && isSupportedKeyringEncAlg(p.enc)) {
               wasLegacyPlaintext = false;
             }
           } catch {

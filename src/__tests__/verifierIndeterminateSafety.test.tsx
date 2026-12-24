@@ -227,8 +227,8 @@ describe("P1-01: indeterminate / corrupted verifier safety across WebCrypto and 
       });
     });
 
-    // Precompute a valid replacement verifier JSON that the deferred native KDF will resolve with
-    const replacementPrimary = await createPrimaryPassphraseVerifier("MainSecret#3", 310_000);
+    // Precompute a valid v2 Argon2id replacement verifier JSON that the deferred native KDF will resolve with
+    const replacementPrimary = await createPrimaryPassphraseVerifier("MainSecret#3");
     expect(inspectWipeVerifier(replacementPrimary).state).toBe("valid");
 
     // Corrupt primary_pass_verifier_v1 on disk and lock

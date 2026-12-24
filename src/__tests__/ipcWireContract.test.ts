@@ -116,8 +116,13 @@ it.each(["Rust serde", "mockTauriDb"])("%s → real native unlock, rotation, sea
     seen.add(cmd);
     if (source === "Rust serde") return expected;
     const actual = await mock.invoke(cmd, raw);
-    // Option<String> is null for unsigned messages or an encrypted outer packet.
-    if (!(cmd === "core_pgp_peek_signer_key_id" && actual === null)) compareShape(actual, expected, cmd);
+    // Option<String> is null for unsigned messages/encrypted outer packets, and for brand-new profiles with no identity yet.
+    if (cmd === "profile_create") {
+      expect((actual as Record<string, unknown>).fingerprintPrefix).toBeNull();
+      compareShape({ ...(actual as Record<string, unknown>), fingerprintPrefix: "" }, expected, cmd);
+    } else if (!(cmd === "core_pgp_peek_signer_key_id" && actual === null)) {
+      compareShape(actual, expected, cmd);
+    }
     return actual;
   });
   const passphrase = "sample-pass";
@@ -228,10 +233,11 @@ it.each(["Rust serde", "mockTauriDb"])("%s → real native unlock, rotation, sea
   await tauri.messageAddIfAbsent({ ...(t.Message as Message), msgId: "m2" });
   await tauri.messagesList(contact.id);
   await tauri.messagesListByGroup("g");
-  await tauri.messageSetStatus(row.id, "sent");
+  const curEpoch = (await tauri.identityGateStatus()).workspaceEpoch;
+  await tauri.messageSetStatus(row.id, "sent", curEpoch);
   await tauri.messageUpdateBody(row.id, "updated");
   await tauri.messageExists(row.msgId, fingerprint, "g");
-  await tauri.messageDelete(row.id);
+  await tauri.messageDelete(row.id, curEpoch);
   const contactForGuardedDelete = await tauri.contactAdd({ ...t.Contact, fingerprint: "b".repeat(40) });
   await tauri.contactDeleteGuarded(contactForGuardedDelete.id, {
     maxMessageCreatedAt: 100,
@@ -240,9 +246,9 @@ it.each(["Rust serde", "mockTauriDb"])("%s → real native unlock, rotation, sea
   });
   await tauri.contactDelete(contact.id);
   await tauri.groupDelete("g");
-  await tauri.partialUpsert(t.PartialMessage);
+  await tauri.partialUpsert(t.PartialMessage, curEpoch);
   await tauri.partialList();
-  await tauri.partialDelete("m");
+  await tauri.partialDelete("m", curEpoch);
   await tauri.fileTransferUpsert(t.PersistedFileTransfer as PersistedFileTransfer);
   await tauri.fileTransferList();
   await tauri.fileTransferDelete("s");
@@ -269,5 +275,13 @@ it.each(["Rust serde", "mockTauriDb"])("%s → real native unlock, rotation, sea
   await tauri.restoreFullBackupAtomic(backup, [t.SettingEntry]);
   await tauri.secureShredAll();
   await tauri.commitReplacementWorkspaceAtomic(backup, [t.SettingEntry], [t.ReplacementContactInput as ReplacementContactInput]);
+  await tauri.profileUpdateMeta("default", { fingerprintPrefix: "aabbccdd11223344" });
+  await tauri.profileList();
+  const createdProf = await tauri.profileCreate("工作身份");
+  await tauri.profileUpdateMeta(createdProf.id, { label: "工作身份2", fingerprintPrefix: "aabbccdd11223344" });
+  const curRid = pgp.getNativeSessionBinding()?.rendererId ?? "renderer";
+  await tauri.profileSwitch(createdProf.id, curRid);
+  await tauri.profileDelete(createdProf.id, curRid);
+  await tauri.securityPosture();
   expect([...seen].sort()).toEqual(registered);
 }, 30000);

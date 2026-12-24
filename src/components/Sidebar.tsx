@@ -70,18 +70,73 @@ export default function Sidebar({
   const {
     updates, unlocked, demoMode, identity, contacts, groups, messages, view, setView, lock, partials, relayStatus, relayServerName,
     roomEndpoints, roomRuntimes, endpointForContact, endpointsForContact, endpointForGroup, onlineFprs, reconnectRoomEndpoint, toast,
+    profiles = [], activeProfileId = "default", switchProfile, createProfile,
   } = useStore();
   const [query, setQuery] = useState("");
   const [width, setWidth] = useState(loadSidebarWidth);
   const [resizing, setResizing] = useState(false);
   const [ctxMenu, setCtxMenu] = useState<{ x: number; y: number; conv: Conversation } | null>(null);
+  const [profileMenuOpen, setProfileMenuOpen] = useState(false);
+  const [profileBusy, setProfileBusy] = useState(false);
+  const profilePopoverRef = useRef<HTMLDivElement>(null);
   const internalSearchRef = useRef<HTMLInputElement>(null);
   const searchRef = searchInputRef ?? internalSearchRef;
   const listRef = useRef<HTMLElement>(null);
   const longPressTimer = useRef<number>();
+  useBackHandler(profileMenuOpen, () => setProfileMenuOpen(false), { priority: BACK_PRIORITY.DRAWER });
   useBackHandler(query.length > 0, () => setQuery(""), { priority: BACK_PRIORITY.SEARCH });
 
   useEffect(() => () => window.clearTimeout(longPressTimer.current), []);
+
+  useEffect(() => {
+    if (!profileMenuOpen) return;
+    const onPointerDown = (e: PointerEvent) => {
+      if (profilePopoverRef.current && !profilePopoverRef.current.contains(e.target as Node)) {
+        setProfileMenuOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setProfileMenuOpen(false);
+    };
+    window.addEventListener("pointerdown", onPointerDown);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("pointerdown", onPointerDown);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [profileMenuOpen]);
+
+  const canSwitchProfiles = typeof switchProfile === "function" && typeof createProfile === "function";
+
+  async function handleSidebarSwitchProfile(targetId: string) {
+    if (!switchProfile || profileBusy) return;
+    if (targetId === activeProfileId) {
+      setProfileMenuOpen(false);
+      return;
+    }
+    setProfileBusy(true);
+    try {
+      setProfileMenuOpen(false);
+      await switchProfile(targetId);
+    } catch (e) {
+      toast?.(String(e).replace(/^Error:\s*/, ""), "error");
+    } finally {
+      setProfileBusy(false);
+    }
+  }
+
+  async function handleSidebarCreateProfile() {
+    if (!createProfile || profileBusy) return;
+    setProfileBusy(true);
+    try {
+      setProfileMenuOpen(false);
+      await createProfile();
+    } catch (e) {
+      toast?.(String(e).replace(/^Error:\s*/, ""), "error");
+    } finally {
+      setProfileBusy(false);
+    }
+  }
 
   const search = query.trim().toLowerCase();
   const unknownCount = (messages.unknown ?? []).length;
@@ -259,15 +314,110 @@ export default function Sidebar({
   return (
     <div className="sidebar-shell">
       <aside className="sidebar" aria-label="会话列表" style={{ width }}>
-        <header className="identity-row">
-          <Avatar name={identity?.name ?? ""} size={40} />
-          <div className="min-w-0 flex-1">
-            <h1 className="truncate text-[0.9375rem] font-semibold">{identity?.name}</h1>
-            <div className="mt-0.5 flex flex-wrap items-center gap-1 text-xs text-muted">
-              <span className="flex items-center gap-1 whitespace-nowrap"><Icon name="unlock" size={12} />已解锁</span>
-              {demoMode && <span className="ml-1 whitespace-nowrap text-clay">演示模式（离线隔离）</span>}
+        <header className="identity-row relative" ref={profilePopoverRef}>
+          {canSwitchProfiles ? (
+            <button
+              type="button"
+              className="identity-switch-trigger"
+              data-testid="sidebar-profile-switcher-btn"
+              aria-haspopup="menu"
+              aria-expanded={profileMenuOpen}
+              title="切换或管理本地身份"
+              disabled={profileBusy}
+              onClick={() => setProfileMenuOpen((v) => !v)}
+            >
+              <Avatar name={identity?.name ?? ""} size={40} />
+              <div className="min-w-0 flex-1 text-left">
+                <div className="flex items-center gap-1">
+                  <h1 className="truncate text-[0.9375rem] font-semibold">{identity?.name}</h1>
+                  <Icon name={profileMenuOpen ? "chevronUp" : "chevronDown"} size={13} className="shrink-0 text-muted" />
+                </div>
+                <div className="mt-0.5 flex flex-wrap items-center gap-1 text-xs text-muted">
+                  <span className="flex items-center gap-1 whitespace-nowrap"><Icon name="unlock" size={12} />已解锁</span>
+                  {demoMode && <span className="ml-1 whitespace-nowrap text-clay">演示模式（离线隔离）</span>}
+                </div>
+              </div>
+            </button>
+          ) : (
+            <>
+              <Avatar name={identity?.name ?? ""} size={40} />
+              <div className="min-w-0 flex-1">
+                <h1 className="truncate text-[0.9375rem] font-semibold">{identity?.name}</h1>
+                <div className="mt-0.5 flex flex-wrap items-center gap-1 text-xs text-muted">
+                  <span className="flex items-center gap-1 whitespace-nowrap"><Icon name="unlock" size={12} />已解锁</span>
+                  {demoMode && <span className="ml-1 whitespace-nowrap text-clay">演示模式（离线隔离）</span>}
+                </div>
+              </div>
+            </>
+          )}
+          {profileMenuOpen && canSwitchProfiles && (
+            <div className="sidebar-profile-popover" role="menu" aria-label="切换本地身份" data-testid="sidebar-profile-menu">
+              <div className="sidebar-profile-popover-title">本机身份（单活隔离）</div>
+              <div className="profile-switcher-items">
+                {profiles.map((p) => {
+                  const isActive = p.id === activeProfileId;
+                  return (
+                    <button
+                      key={p.id}
+                      type="button"
+                      role="menuitem"
+                      className="profile-switcher-item"
+                      data-active={isActive ? "true" : undefined}
+                      data-testid={`sidebar-profile-option-${p.id}`}
+                      disabled={profileBusy}
+                      onClick={() => void handleSidebarSwitchProfile(p.id)}
+                    >
+                      <Avatar name={p.label} size={26} />
+                      <span className="min-w-0 flex-1 text-left">
+                        <span className="block truncate text-[0.8125rem] font-medium text-ink">{p.label}</span>
+                        {p.fingerprintPrefix && (
+                          <span className="block font-mono text-[0.7rem] text-muted">
+                            {p.fingerprintPrefix.slice(0, 8).toUpperCase()}
+                          </span>
+                        )}
+                      </span>
+                      {isActive && <Icon name="check" size={14} className="text-clay" />}
+                    </button>
+                  );
+                })}
+              </div>
+              <div className="profile-switcher-footer">
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="profile-switcher-add"
+                  data-testid="sidebar-add-profile-btn"
+                  disabled={profileBusy}
+                  onClick={() => void handleSidebarCreateProfile()}
+                >
+                  <Icon name="plus" size={14} />
+                  <span>添加新身份</span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="profile-switcher-manage"
+                  data-testid="sidebar-manage-profiles-btn"
+                  disabled={profileBusy}
+                  onClick={() => {
+                    setProfileMenuOpen(false);
+                    try {
+                      sessionStorage.setItem("pigeon.settings.lastTab", "identity");
+                    } catch {
+                      // 忽略
+                    }
+                    if (typeof window !== "undefined") {
+                      window.dispatchEvent(new CustomEvent("pigeon:settings-tab", { detail: "identity" }));
+                    }
+                    setView({ type: "settings" });
+                  }}
+                >
+                  <Icon name="settings" size={14} />
+                  <span>管理身份</span>
+                </button>
+              </div>
             </div>
-          </div>
+          )}
           {onToggleCollapse && (
             <button
               type="button"

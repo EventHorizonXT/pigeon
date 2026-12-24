@@ -60,6 +60,7 @@ function AttachmentCard({
   onSaveFile,
   onLoadPreview,
   toast,
+  meta,
 }: {
   att: AttachmentDescriptor;
   transfer?: FileTransferState;
@@ -76,6 +77,7 @@ function AttachmentCard({
     expect?: AttachmentVerifyExpectation,
   ) => Promise<string | null>;
   toast?: (text: string, kind?: "info" | "success" | "error") => void;
+  meta?: React.ReactNode;
 }) {
   const [diskReady, setDiskReady] = useState(false);
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
@@ -254,6 +256,8 @@ function AttachmentCard({
 
       {att.caption && <p className="attachment-caption" dir="auto">{att.caption}</p>}
 
+      {meta && <div className="attachment-meta-row">{meta}</div>}
+
       {lightboxOpen && previewUrl && (
         <ImageLightbox
           src={previewUrl}
@@ -378,17 +382,27 @@ export default function MessageBubble({
   const isClusterHead = groupPosition === "single" || groupPosition === "first";
   const isClusterTail = groupPosition === "single" || groupPosition === "last";
   const showAvatarColumn = !isDirectChat;
-  const showAvatar = showAvatarColumn && isClusterHead;
+  const showAvatar = showAvatarColumn && isClusterTail;
   const showSenderName = !isDirectChat && isClusterHead;
-  const forceMeta =
-    !isClusterTail && (
-      canRetry ||
-      message.status === "local" ||
-      (!outgoing && !message.signatureOk) ||
-      Boolean(att) ||
-      (outgoing && message.blocks.length > 0)
-    );
-  const showMeta = isClusterTail || forceMeta;
+
+  const inlineMeta = (
+    <span className="bubble-inline-meta">
+      <time dateTime={new Date(message.createdAt).toISOString()}>{formatTime(message.createdAt)}</time>
+      {outgoing ? (
+        <span className={status.tone} title={status.title} aria-label={status.label}>
+          <Icon name={status.icon} size={13} />
+          {message.status !== "sent" && <span>{status.label}</span>}
+        </span>
+      ) : message.signatureOk ? (
+        <VerifiedShieldBadge />
+      ) : (
+        <span className="text-clay" title="无法验证发送者签名">
+          <Icon name="alert" size={13} />
+          未验签
+        </span>
+      )}
+    </span>
+  );
 
   async function doRetry() {
     if (retrying) return;
@@ -515,9 +529,13 @@ export default function MessageBubble({
                 onSaveFile={saveAttachmentFile}
                 onLoadPreview={loadAttachmentPreviewUrl}
                 toast={toast}
+                meta={inlineMeta}
               />
             ) : (
-              <p className="letter" dir="auto">{message.body}</p>
+              <div className="letter letter-text" dir="auto">
+                <span className="letter-body">{message.body}</span>
+                {inlineMeta}
+              </div>
             )}
             <div className="message-hover-actions">
               {!att && (
@@ -545,31 +563,16 @@ export default function MessageBubble({
               </button>
             </div>
           </div>
-          {showMeta && (
-            <div className="message-meta">
-              <time dateTime={new Date(message.createdAt).toISOString()}>{formatTime(message.createdAt)}</time>
-              {outgoing ? (
-                <>
-                  <span className={status.tone} title={status.title}>
-                    <Icon name={status.icon} size={13} />
-                    {status.label}
-                  </span>
-                  {canRetry && (
-                    <button
-                      type="button"
-                      className="quiet-action ml-1 px-1.5 py-0 text-xs text-clay"
-                      disabled={retrying}
-                      onClick={doRetry}
-                    >
-                      {retrying ? "重试中…" : "重试"}
-                    </button>
-                  )}
-                </>
-              ) : message.signatureOk ? (
-                <VerifiedShieldBadge />
-              ) : (
-                <span className="text-clay" title="无法验证发送者签名"><Icon name="alert" size={14} />未验签</span>
-              )}
+          {canRetry && (
+            <div className="message-footer-actions">
+              <button
+                type="button"
+                className="quiet-action px-1.5 py-0 text-xs text-clay"
+                disabled={retrying}
+                onClick={doRetry}
+              >
+                {retrying ? "重试中…" : "重试"}
+              </button>
             </div>
           )}
           {!att && outgoing && message.blocks.length > 0 && (

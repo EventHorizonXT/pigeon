@@ -64,6 +64,7 @@ use crate::bundle::{
 };
 use crate::canonical_json::cmp_utf16;
 use crate::pq::{random_array, sha256};
+use crate::ram_seal::RamSealedSecret;
 use crate::CoreError;
 
 /// Context payload magic tag matching `PGP_CTX_MAGIC` in `src/lib/pgp.ts`.
@@ -336,6 +337,41 @@ impl UnlockedSecretKey {
     /// Uppercase 16-hex OpenPGP key ID of the primary key.
     pub fn key_id(&self) -> String {
         format_key_id(&self.inner.primary_key.key_id())
+    }
+
+    /// Serialize this unlocked secret key into an ephemeral RAM-sealed blob (`RamSealedSecret`)
+    /// bound to `aad`, immediately zeroizing the plaintext serialization and dropping `self`.
+    fn into_ram_sealed(self, aad: &[u8]) -> Result<(Arc<RamSealedSecret>, String), CoreError> {
+        let fingerprint = self.fingerprint.clone();
+        let raw_bytes = Zeroizing::new(
+            self.inner
+                .to_bytes()
+                .map_err(|e| CoreError::Crypto(format!("serialize unlocked secret key: {e}")))?,
+        );
+        let sealed = RamSealedSecret::seal(raw_bytes.as_slice(), aad)?;
+        drop(raw_bytes);
+        drop(self);
+        Ok((Arc::new(sealed), fingerprint))
+    }
+
+    /// Temporarily unseal `sealed` into a short-lived `UnlockedSecretKey`, run `f`, and
+    /// unconditionally zeroize both the key and serialized plaintext buffer before returning.
+    fn open_from_ram_sealed<T, F>(
+        sealed: &RamSealedSecret,
+        fingerprint: &str,
+        f: F,
+    ) -> Result<T, CoreError>
+    where
+        F: FnOnce(&UnlockedSecretKey) -> Result<T, CoreError>,
+    {
+        sealed.open_with(|plain| {
+            let sk = parse_secret_key_from_bytes_strict(plain).map_err(CoreError::InvalidKey)?;
+            let unlocked = UnlockedSecretKey {
+                inner: sk,
+                fingerprint: fingerprint.to_string(),
+            };
+            f(&unlocked)
+        })
     }
 }
 
@@ -2894,10 +2930,14 @@ pub fn safety_number_v1(fpr_a: &str, fpr_b: &str) -> String {
     groups.join(" ")
 }
 
-// ---------- Rust-Resident Private Key Session Store (A02, A04, A08, A09, A10, A14) ----------
+// ---------- Rust-Resident Private Key Session Store (A02, A04, A08, A09, A10, A14 + RAM-Sealed Custody) ----------
+
+fn pgp_ram_seal_aad(scope: &str, renderer_id: &str, lock_gen: u64, fingerprint: &str) -> Vec<u8> {
+    format!("pigeon/ram-seal/pgp/{scope}/v1:{renderer_id}:{lock_gen}:{fingerprint}").into_bytes()
+}
 
 struct ActivePgpSession {
-    key: UnlockedSecretKey,
+    sealed_key: Arc<RamSealedSecret>,
     fingerprint: String,
     renderer_id: String,
     lock_gen: u64,
@@ -2907,7 +2947,7 @@ struct ActivePgpSession {
 }
 
 struct StagedPgpKey {
-    key: UnlockedSecretKey,
+    sealed_key: Arc<RamSealedSecret>,
     fingerprint: String,
     renderer_id: String,
     lock_gen: u64,
@@ -2916,9 +2956,34 @@ struct StagedPgpKey {
 }
 
 struct PendingArmoredKey {
-    armor: Zeroizing<String>,
+    sealed_armor: Arc<RamSealedSecret>,
     renderer_id: String,
     lock_gen: u64,
+}
+
+impl PendingArmoredKey {
+    fn seal(
+        armored: Zeroizing<String>,
+        renderer_id: &str,
+        lock_gen: u64,
+    ) -> Result<Self, CoreError> {
+        let aad = pgp_ram_seal_aad("pending", renderer_id, lock_gen, "armor");
+        let sealed = RamSealedSecret::seal(armored.as_bytes(), &aad)?;
+        drop(armored);
+        Ok(Self {
+            sealed_armor: Arc::new(sealed),
+            renderer_id: renderer_id.to_string(),
+            lock_gen,
+        })
+    }
+
+    fn open_armor(&self) -> Result<Zeroizing<String>, CoreError> {
+        self.sealed_armor.open_with(|plain| {
+            let s = std::str::from_utf8(plain)
+                .map_err(|_| CoreError::Crypto("unsealed pending PGP armor UTF-8 error".into()))?;
+            Ok(Zeroizing::new(s.to_string()))
+        })
+    }
 }
 
 impl fmt::Debug for PendingArmoredKey {
@@ -2971,32 +3036,26 @@ impl PendingIssuanceReservation {
     pub fn commit(mut self, armored: Zeroizing<String>) -> Result<String, CoreError> {
         let rand_id: [u8; 16] = *random_array()?;
         let token = format!("{PENDING_KEY_HANDLE_PREFIX}{}", hex::encode(rand_id));
+        let pending_entry = PendingArmoredKey::seal(armored, &self.renderer_id, self.lock_gen)?;
         let mut guard = self.store.lock_inner()?;
         self.finished = true;
         guard.in_flight_pending = guard.in_flight_pending.saturating_sub(1);
         if guard.active_renderer_id.as_deref() != Some(self.renderer_id.as_str())
             || self.lock_gen < guard.min_valid_gen
         {
-            drop(armored);
+            drop(pending_entry);
             return Err(CoreError::InvalidInput(
                 "密钥操作期间会话已锁定或重载，已安全丢弃待提交私钥句柄".into(),
             ));
         }
         if guard.pending_keys.len() >= MAX_PENDING_KEYS {
-            drop(armored);
+            drop(pending_entry);
             return Err(CoreError::InvalidInput(
                 "待提交私钥句柄数量已达上限".into(),
             ));
         }
         guard.max_seen_gen = guard.max_seen_gen.max(self.lock_gen);
-        guard.pending_keys.insert(
-            token.clone(),
-            PendingArmoredKey {
-                armor: armored,
-                renderer_id: self.renderer_id.clone(),
-                lock_gen: self.lock_gen,
-            },
-        );
+        guard.pending_keys.insert(token.clone(), pending_entry);
         Ok(token)
     }
 }
@@ -3251,6 +3310,7 @@ impl PgpSessionStore {
     ) -> Result<String, CoreError> {
         let rand_id: [u8; 16] = *random_array()?;
         let token = format!("{PENDING_KEY_HANDLE_PREFIX}{}", hex::encode(rand_id));
+        let pending_entry = PendingArmoredKey::seal(armored, renderer_id, lock_gen)?;
         let mut guard = self.lock_inner()?;
         Self::ensure_active_renderer(&guard, renderer_id)?;
         if lock_gen < guard.min_valid_gen {
@@ -3264,14 +3324,7 @@ impl PgpSessionStore {
             ));
         }
         guard.max_seen_gen = guard.max_seen_gen.max(lock_gen);
-        guard.pending_keys.insert(
-            token.clone(),
-            PendingArmoredKey {
-                armor: armored,
-                renderer_id: renderer_id.to_string(),
-                lock_gen,
-            },
-        );
+        guard.pending_keys.insert(token.clone(), pending_entry);
         Ok(token)
     }
 
@@ -3295,7 +3348,7 @@ impl PgpSessionStore {
         if entry.renderer_id != renderer_id || entry.lock_gen < guard.min_valid_gen {
             return Err(CoreError::InvalidInput("待提交私钥句柄不属于当前有效会话".into()));
         }
-        Ok(entry.armor.clone())
+        entry.open_armor()
     }
 
     /// Re-verify after crypto execution that a pending key handle and `(renderer_id, lock_gen)`
@@ -3354,7 +3407,7 @@ impl PgpSessionStore {
         if entry.renderer_id != active_rid || entry.lock_gen < guard.min_valid_gen {
             return Err(CoreError::InvalidInput("待提交私钥句柄不属于当前活动会话".into()));
         }
-        Ok(entry.armor.clone())
+        entry.open_armor()
     }
 
     /// Idempotently discard and zeroize a pending armored key handle token (`A02`).
@@ -3476,12 +3529,13 @@ impl PgpSessionStore {
 
         let rand_id: [u8; 16] = *random_array()?;
         let handle_id = format!("pgp_h_{}", hex::encode(rand_id));
-        let fingerprint = unlocked.fingerprint().to_string();
+        let aad = pgp_ram_seal_aad("session", &renderer_id, lock_gen, unlocked.fingerprint());
+        let (sealed_key, fingerprint) = unlocked.into_ram_sealed(&aad)?;
 
         let mut guard = self.lock_inner()?;
         reservation.release_locked(&mut guard);
         if guard.cancelled_stage_requests.remove(&req_key) {
-            drop(unlocked);
+            drop(sealed_key);
             return Err(CoreError::InvalidInput(
                 "暂存私钥解密请求已取消，已安全丢弃暂存私钥".into(),
             ));
@@ -3489,13 +3543,13 @@ impl PgpSessionStore {
         if guard.active_renderer_id.as_deref() != Some(renderer_id.as_str())
             || lock_gen < guard.min_valid_gen
         {
-            drop(unlocked);
+            drop(sealed_key);
             return Err(CoreError::InvalidInput(
                 "私钥解密期间会话已锁定，已安全丢弃暂存私钥".into(),
             ));
         }
         if guard.staged.len() >= MAX_STAGED_KEYS {
-            drop(unlocked);
+            drop(sealed_key);
             return Err(CoreError::InvalidInput(
                 "暂存私钥句柄数量已达上限".into(),
             ));
@@ -3506,7 +3560,7 @@ impl PgpSessionStore {
         guard.staged.insert(
             handle_id.clone(),
             StagedPgpKey {
-                key: unlocked,
+                sealed_key,
                 fingerprint: fingerprint.clone(),
                 renderer_id,
                 lock_gen,
@@ -3608,11 +3662,12 @@ impl PgpSessionStore {
 
         let rand_id: [u8; 16] = *random_array()?;
         let handle_id = format!("pgp_h_{}", hex::encode(rand_id));
-        let fingerprint = unlocked.fingerprint().to_string();
+        let aad = pgp_ram_seal_aad("session", renderer_id, lock_gen, unlocked.fingerprint());
+        let (sealed_key, fingerprint) = unlocked.into_ram_sealed(&aad)?;
 
         let mut guard = self.lock_inner()?;
         if guard.cancelled_stage_requests.remove(&req_key) {
-            drop(unlocked);
+            drop(sealed_key);
             return Err(CoreError::InvalidInput(
                 "暂存私钥解密请求已取消，已安全丢弃暂存私钥".into(),
             ));
@@ -3620,13 +3675,13 @@ impl PgpSessionStore {
         if guard.active_renderer_id.as_deref() != Some(renderer_id)
             || lock_gen < guard.min_valid_gen
         {
-            drop(unlocked);
+            drop(sealed_key);
             return Err(CoreError::InvalidInput(
                 "私钥解密期间会话已锁定，已安全丢弃暂存私钥".into(),
             ));
         }
         if guard.staged.len() >= MAX_STAGED_KEYS {
-            drop(unlocked);
+            drop(sealed_key);
             return Err(CoreError::InvalidInput(
                 "暂存私钥句柄数量已达上限".into(),
             ));
@@ -3637,7 +3692,7 @@ impl PgpSessionStore {
         guard.staged.insert(
             handle_id.clone(),
             StagedPgpKey {
-                key: unlocked,
+                sealed_key,
                 fingerprint: fingerprint.clone(),
                 renderer_id: renderer_id.to_string(),
                 lock_gen,
@@ -3691,7 +3746,7 @@ impl PgpSessionStore {
         renderer_id: &str,
         handle_id: &str,
         lock_gen: u64,
-    ) -> Result<(UnlockedSecretKey, u64), CoreError> {
+    ) -> Result<(Arc<RamSealedSecret>, String, u64), CoreError> {
         let guard = self.lock_inner()?;
         Self::ensure_active_renderer(&guard, renderer_id)?;
         if lock_gen < guard.min_valid_gen {
@@ -3704,7 +3759,11 @@ impl PgpSessionStore {
         if entry.renderer_id != renderer_id || entry.lock_gen != lock_gen {
             return Err(CoreError::InvalidInput("暂存私钥句柄代次或会话不匹配".into()));
         }
-        Ok((entry.key.clone(), entry.stage_seq))
+        Ok((
+            Arc::clone(&entry.sealed_key),
+            entry.fingerprint.clone(),
+            entry.stage_seq,
+        ))
     }
 
     fn verify_staged_still_valid(
@@ -3731,7 +3790,7 @@ impl PgpSessionStore {
     }
 
     /// Produce a detached signature using a staged (uncommitted) key handle bound to `(renderer_id, lock_gen)`.
-    /// Re-verifies at completion that the exact handle & `stage_seq` still exist (`A10`).
+    /// Unseals the RAM-sealed key only for the duration of signing, then immediately zeroizes it (`A10`).
     pub fn sign_detached_with_staged(
         &self,
         renderer_id: &str,
@@ -3739,15 +3798,18 @@ impl PgpSessionStore {
         lock_gen: u64,
         data: &[u8],
     ) -> Result<String, CoreError> {
-        let (key_copy, stage_seq) = self.snapshot_staged_key(renderer_id, handle_id, lock_gen)?;
-        let sig = sign_detached_b64_with_key(data, &key_copy)?;
-        drop(key_copy);
+        let (sealed_key, fp, stage_seq) =
+            self.snapshot_staged_key(renderer_id, handle_id, lock_gen)?;
+        let sig = UnlockedSecretKey::open_from_ram_sealed(&sealed_key, &fp, |key| {
+            sign_detached_b64_with_key(data, key)
+        })?;
+        drop(sealed_key);
         self.verify_staged_still_valid(renderer_id, handle_id, lock_gen, stage_seq)?;
         Ok(sig)
     }
 
     /// Encrypt and sign plaintext using a staged (uncommitted) key handle bound to `(renderer_id, lock_gen)`.
-    /// Re-verifies at completion that the exact handle & `stage_seq` still exist (`A10`).
+    /// Unseals the RAM-sealed key only for the duration of encryption, then immediately zeroizes it (`A10`).
     pub fn encrypt_with_staged(
         &self,
         renderer_id: &str,
@@ -3756,9 +3818,12 @@ impl PgpSessionStore {
         plaintext: &str,
         recipient_pub_armor: &str,
     ) -> Result<Vec<u8>, CoreError> {
-        let (key_copy, stage_seq) = self.snapshot_staged_key(renderer_id, handle_id, lock_gen)?;
-        let ct = encrypt_for_with_key(plaintext, recipient_pub_armor, &key_copy)?;
-        drop(key_copy);
+        let (sealed_key, fp, stage_seq) =
+            self.snapshot_staged_key(renderer_id, handle_id, lock_gen)?;
+        let ct = UnlockedSecretKey::open_from_ram_sealed(&sealed_key, &fp, |key| {
+            encrypt_for_with_key(plaintext, recipient_pub_armor, key)
+        })?;
+        drop(sealed_key);
         self.verify_staged_still_valid(renderer_id, handle_id, lock_gen, stage_seq)?;
         Ok(ct)
     }
@@ -3825,7 +3890,7 @@ impl PgpSessionStore {
         let new_rev = guard.session_rev;
         let fp = entry.fingerprint.clone();
         guard.active = Some(ActivePgpSession {
-            key: entry.key,
+            sealed_key: entry.sealed_key,
             fingerprint: entry.fingerprint,
             renderer_id: renderer_id.to_string(),
             lock_gen: entry.lock_gen,
@@ -3948,7 +4013,7 @@ impl PgpSessionStore {
         renderer_id: &str,
         lock_gen: u64,
         session_rev: u64,
-    ) -> Result<UnlockedSecretKey, CoreError> {
+    ) -> Result<(Arc<RamSealedSecret>, String), CoreError> {
         let guard = self.lock_inner()?;
         Self::ensure_active_renderer(&guard, renderer_id)?;
         if lock_gen < guard.min_valid_gen {
@@ -3964,7 +4029,7 @@ impl PgpSessionStore {
         {
             return Err(CoreError::InvalidInput("私钥会话代次或修订号不匹配，请重新解锁".into()));
         }
-        Ok(active.key.clone())
+        Ok((Arc::clone(&active.sealed_key), active.fingerprint.clone()))
     }
 
     fn verify_active_still_valid(
@@ -3987,7 +4052,7 @@ impl PgpSessionStore {
         Ok(())
     }
 
-    /// Encrypt and sign plaintext for a single recipient using the active unlocked session.
+    /// Encrypt and sign plaintext for a single recipient using the active RAM-sealed session.
     pub fn encrypt_for_active(
         &self,
         renderer_id: &str,
@@ -3996,14 +4061,16 @@ impl PgpSessionStore {
         plaintext: &str,
         recipient_pub_armor: &str,
     ) -> Result<Vec<u8>, CoreError> {
-        let key = self.snapshot_active_key(renderer_id, lock_gen, session_rev)?;
-        let ct = encrypt_for_with_key(plaintext, recipient_pub_armor, &key)?;
-        drop(key);
+        let (sealed_key, fp) = self.snapshot_active_key(renderer_id, lock_gen, session_rev)?;
+        let ct = UnlockedSecretKey::open_from_ram_sealed(&sealed_key, &fp, |key| {
+            encrypt_for_with_key(plaintext, recipient_pub_armor, key)
+        })?;
+        drop(sealed_key);
         self.verify_active_still_valid(renderer_id, lock_gen, session_rev)?;
         Ok(ct)
     }
 
-    /// Encrypt and sign plaintext for multiple recipients using the active unlocked session.
+    /// Encrypt and sign plaintext for multiple recipients using the active RAM-sealed session.
     pub fn encrypt_for_many_active(
         &self,
         renderer_id: &str,
@@ -4012,14 +4079,16 @@ impl PgpSessionStore {
         plaintext: &str,
         recipient_pub_armors: &[&str],
     ) -> Result<Vec<u8>, CoreError> {
-        let key = self.snapshot_active_key(renderer_id, lock_gen, session_rev)?;
-        let ct = encrypt_for_many_with_key(plaintext, recipient_pub_armors, &key)?;
-        drop(key);
+        let (sealed_key, fp) = self.snapshot_active_key(renderer_id, lock_gen, session_rev)?;
+        let ct = UnlockedSecretKey::open_from_ram_sealed(&sealed_key, &fp, |key| {
+            encrypt_for_many_with_key(plaintext, recipient_pub_armors, key)
+        })?;
+        drop(sealed_key);
         self.verify_active_still_valid(renderer_id, lock_gen, session_rev)?;
         Ok(ct)
     }
 
-    /// Decrypt a binary OpenPGP message using the active unlocked session.
+    /// Decrypt a binary OpenPGP message using the active RAM-sealed session.
     pub fn decrypt_from_active(
         &self,
         renderer_id: &str,
@@ -4028,14 +4097,16 @@ impl PgpSessionStore {
         binary: &[u8],
         verification_pub_armor: Option<&str>,
     ) -> Result<DecryptResult, CoreError> {
-        let key = self.snapshot_active_key(renderer_id, lock_gen, session_rev)?;
-        let res = decrypt_from_with_key(binary, &key, verification_pub_armor)?;
-        drop(key);
+        let (sealed_key, fp) = self.snapshot_active_key(renderer_id, lock_gen, session_rev)?;
+        let res = UnlockedSecretKey::open_from_ram_sealed(&sealed_key, &fp, |key| {
+            decrypt_from_with_key(binary, key, verification_pub_armor)
+        })?;
+        drop(sealed_key);
         self.verify_active_still_valid(renderer_id, lock_gen, session_rev)?;
         Ok(res)
     }
 
-    /// Create a Base64 detached binary signature using the active unlocked session.
+    /// Create a Base64 detached binary signature using the active RAM-sealed session.
     pub fn sign_detached_active(
         &self,
         renderer_id: &str,
@@ -4043,9 +4114,11 @@ impl PgpSessionStore {
         session_rev: u64,
         data: &[u8],
     ) -> Result<String, CoreError> {
-        let key = self.snapshot_active_key(renderer_id, lock_gen, session_rev)?;
-        let sig = sign_detached_b64_with_key(data, &key)?;
-        drop(key);
+        let (sealed_key, fp) = self.snapshot_active_key(renderer_id, lock_gen, session_rev)?;
+        let sig = UnlockedSecretKey::open_from_ram_sealed(&sealed_key, &fp, |key| {
+            sign_detached_b64_with_key(data, key)
+        })?;
+        drop(sealed_key);
         self.verify_active_still_valid(renderer_id, lock_gen, session_rev)?;
         Ok(sig)
     }
@@ -4930,5 +5003,94 @@ mod tests {
             ("张三".to_string(), "zs@example.com".to_string())
         );
         assert_eq!(parse_user_id("   "), (String::new(), String::new()));
+    }
+
+    #[test]
+    fn pgp_session_store_ram_sealed_custody_full_lifecycle_both_curves() {
+        for curve in [CurveId::Curve25519, CurveId::P256] {
+            let store = Arc::new(PgpSessionStore::new());
+            let init = store.init_session().unwrap();
+            let rid = &init.renderer_id;
+            let gen = init.floor;
+
+            let gen_id = generate_identity("SealedUser", "sealed@example.com", Some("Pass#Seal1"), curve).unwrap();
+            let resv = store.begin_pending_issuance(rid, gen).unwrap();
+            let pending_tok = resv.commit(Zeroizing::new(gen_id.private_key.clone())).unwrap();
+
+            // Pending entry ciphertext must not contain raw PGP armor header
+            {
+                let guard = store.inner.lock().unwrap();
+                let p = guard.pending_keys.get(&pending_tok).unwrap();
+                assert!(!p
+                    .sealed_armor
+                    .ciphertext_bytes()
+                    .windows(16)
+                    .any(|w| w == b"BEGIN PGP PRIVAT"));
+            }
+
+            let resolved = store.get_pending_key(rid, gen, &pending_tok).unwrap();
+            assert_eq!(resolved.as_str(), gen_id.private_key.as_str());
+
+            // Stage decrypt into RAM-sealed secret and verify staged sign & encrypt work
+            let PgpUnlockOutcome::Ok { value: staged } = store
+                .stage_decrypt(rid, &resolved, "Pass#Seal1", gen, "req-seal-1")
+                .unwrap()
+            else {
+                panic!("expected stage Ok for {curve:?}");
+            };
+            let staged_sig = store
+                .sign_detached_with_staged(rid, &staged.handle_id, gen, b"staged-msg")
+                .unwrap();
+            assert!(verify_detached_b64(b"staged-msg", &staged_sig, &gen_id.public_key));
+
+            let staged_ct = store
+                .encrypt_with_staged(rid, &staged.handle_id, gen, "staged-secret", &gen_id.public_key)
+                .unwrap();
+
+            // Commit staged -> active RAM-sealed session
+            let committed = store
+                .commit_staged(rid, &staged.handle_id, gen, init.session_rev, "tok-seal")
+                .unwrap();
+            let rev = committed.session_rev;
+
+            // Active session ciphertext must not contain plaintext user ID bytes
+            {
+                let guard = store.inner.lock().unwrap();
+                let active = guard.active.as_ref().unwrap();
+                assert!(!active
+                    .sealed_key
+                    .ciphertext_bytes()
+                    .windows(10)
+                    .any(|w| w == b"SealedUser"));
+            }
+
+            // Active decrypt, encrypt, multi-encrypt, detached sign all work via on-demand unseal
+            let dec_staged = store
+                .decrypt_from_active(rid, gen, rev, &staged_ct, Some(&gen_id.public_key))
+                .unwrap();
+            assert_eq!(dec_staged.text, "staged-secret");
+            assert!(dec_staged.signature_ok);
+
+            let active_ct = store
+                .encrypt_for_active(rid, gen, rev, "active-secret-payload", &gen_id.public_key)
+                .unwrap();
+            let dec_active = store
+                .decrypt_from_active(rid, gen, rev, &active_ct, Some(&gen_id.public_key))
+                .unwrap();
+            assert_eq!(dec_active.text, "active-secret-payload");
+            assert!(dec_active.signature_ok);
+
+            let sig = store.sign_detached_active(rid, gen, rev, b"active-sig").unwrap();
+            assert!(verify_detached_b64(b"active-sig", &sig, &gen_id.public_key));
+
+            // Lock clears & drops all RAM-sealed secrets cleanly
+            let locked = store.lock(rid, gen + 1).unwrap();
+            assert!(locked.floor > gen);
+            let status = store.session_status().unwrap();
+            assert!(!status.unlocked);
+            assert_eq!(status.staged_count, 0);
+            assert_eq!(status.pending_key_count, 0);
+            assert!(store.sign_detached_active(rid, gen, rev, b"after-lock").is_err());
+        }
     }
 }
