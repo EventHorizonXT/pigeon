@@ -1,5 +1,6 @@
 // Cloudflare Durable Object SQLite 存储层（accounts / groups / group_members / queue / sessions / nonces）
 // 所有多步操作均在单次同步 JS 执行帧内完成，避免 await 间隙引发竞态。
+import { inspectStoredBundleMeta, type ValidatedBundleInfo } from "./auth.js";
 
 export type SqlStorageValueLike = ArrayBuffer | string | number | null;
 
@@ -80,6 +81,98 @@ export type QueuePushResult =
 export type QueueBatchPushResult =
   | { ok: true; results: Array<{ toFpr: string; toDeviceId: string; id: number; duplicate: boolean }> }
   | { ok: false; reason: "queue_full"; fullRecipient: string; fullDeviceId: string };
+
+export type AuthCommitOutcome = {
+  ok: true;
+  discoverable: boolean;
+  deviceId: string;
+  deviceCount: number;
+  deviceCreated: boolean;
+  bundleMeta: ValidatedBundleInfo | null;
+  queued: number;
+};
+
+export type AuthCommitResult =
+  | AuthCommitOutcome
+  | { ok: false; reason: "bad_nonce" | "too_many_devices" | "unknown_account" }
+  | { ok: false; reason: "bad_bundle" | "bad_token"; message: string };
+
+export type BundleUpdateResult =
+  | { ok: true; bundleMeta: ValidatedBundleInfo }
+  | { ok: false; reason: "bad_bundle" | "unknown_account"; message: string };
+
+type MonotonicBundleDecision =
+  | { kind: "keep"; meta: ValidatedBundleInfo | null }
+  | { kind: "update"; raw: string; meta: ValidatedBundleInfo }
+  | { kind: "reject"; message: string };
+
+function isSubset(sub: string[], sup: string[]): boolean {
+  if (sub.length > sup.length) return false;
+  const set = new Set(sup);
+  for (const x of sub) {
+    if (!set.has(x)) return false;
+  }
+  return true;
+}
+
+function setsEqual(a: string[], b: string[]): boolean {
+  return a.length === b.length && isSubset(a, b);
+}
+
+function evaluateMonotonicBundle(
+  storedRaw: string | null,
+  incoming: { raw: string; meta: ValidatedBundleInfo } | null,
+  mode: "login" | "explicit_update",
+): MonotonicBundleDecision {
+  const storedTrimmed = storedRaw && storedRaw.trim() ? storedRaw.trim() : null;
+  const storedMeta = storedTrimmed ? inspectStoredBundleMeta(storedTrimmed) : null;
+  if (!incoming) {
+    return { kind: "keep", meta: storedMeta };
+  }
+  const incTrimmed = incoming.raw.trim();
+  if (!storedMeta) {
+    return { kind: "update", raw: incTrimmed, meta: incoming.meta };
+  }
+  if (storedMeta.anchor && incoming.meta.anchor && incoming.meta.anchor !== storedMeta.anchor) {
+    return { kind: "reject", message: "密钥束长期 PQ 身份锚与已发布版本不一致，已拒绝替换" };
+  }
+  if (incoming.meta.generation > storedMeta.generation) {
+    // R3-P1-01: 密钥代次递增时同样强制保留既有已发布吊销声明，严禁借轮换清除自吊销/上级吊销
+    if (!isSubset(storedMeta.revocations, incoming.meta.revocations)) {
+      return { kind: "reject", message: "新代次密钥束不能丢弃已发布的吊销声明" };
+    }
+    return { kind: "update", raw: incTrimmed, meta: incoming.meta };
+  }
+  if (incoming.meta.generation === storedMeta.generation) {
+    // R2-P0-01: 先核对核心密钥材料一致（排除易变签名 bytes）；核心材料不同则严格拒绝冲突
+    if (incoming.meta.materialHash !== storedMeta.materialHash) {
+      return { kind: "reject", message: "同代次密钥束核心材料与已发布版本冲突" };
+    }
+    if (incoming.meta.hash === storedMeta.hash) {
+      return { kind: "keep", meta: storedMeta };
+    }
+    const certsSuperset = isSubset(storedMeta.certs, incoming.meta.certs);
+    const revsSuperset = isSubset(storedMeta.revocations, incoming.meta.revocations);
+    const certsEqual = setsEqual(storedMeta.certs, incoming.meta.certs);
+    const revsEqual = setsEqual(storedMeta.revocations, incoming.meta.revocations);
+    const strictlyGrew = certsSuperset && revsSuperset && (!certsEqual || !revsEqual);
+    if (mode === "login") {
+      if (strictlyGrew) {
+        return { kind: "update", raw: incTrimmed, meta: incoming.meta };
+      }
+      // 同代次等价重签：保留已发布序列化与元数据，允许正常 fresh auth 登录
+      return { kind: "keep", meta: storedMeta };
+    }
+    if (!certsSuperset || !revsSuperset) {
+      return { kind: "reject", message: "同代次密钥束缺少已发布证书或吊销声明，已拒绝覆盖" };
+    }
+    return { kind: "update", raw: incTrimmed, meta: incoming.meta };
+  }
+  if (mode === "explicit_update") {
+    return { kind: "reject", message: "拒绝以旧代次密钥束回滚已发布版本" };
+  }
+  return { kind: "keep", meta: storedMeta };
+}
 
 const encoder = new TextEncoder();
 
@@ -358,6 +451,320 @@ export class RelaySqliteStore {
     this.sql.exec("UPDATE accounts SET bundle = ?, updated_at = ? WHERE fingerprint = ?", bundle, now, fpr);
   }
 
+  /** 事务化单调密钥束更新（供 update_bundle 使用）：拒绝异常身份锚替换、同代次哈希冲突与低代次回滚（P1-05） */
+  accountUpdateBundleMonotonic(
+    fpr: string,
+    incomingRaw: string,
+    incomingMeta: ValidatedBundleInfo,
+    now: number,
+  ): BundleUpdateResult {
+    return this.runTransactionSync(() => {
+      const existing = this.accountGetFull(fpr);
+      if (!existing) {
+        return { ok: false, reason: "unknown_account", message: "账号不存在" };
+      }
+      const decision = evaluateMonotonicBundle(
+        existing.bundle,
+        { raw: incomingRaw, meta: incomingMeta },
+        "explicit_update",
+      );
+      if (decision.kind === "reject") {
+        return { ok: false, reason: "bad_bundle", message: decision.message };
+      }
+      if (decision.kind === "update") {
+        this.sql.exec(
+          "UPDATE accounts SET bundle = ?, updated_at = ? WHERE fingerprint = ?",
+          decision.raw,
+          now,
+          fpr,
+        );
+        return { ok: true, bundleMeta: decision.meta };
+      }
+      return { ok: true, bundleMeta: decision.meta ?? incomingMeta };
+    });
+  }
+
+  private deviceUpsertInTx(
+    fpr: string,
+    deviceId: string,
+    deviceName: string,
+    now: number,
+    maxDevices: number,
+  ): DeviceUpsertResult {
+    const existing = this.deviceGet(fpr, deviceId);
+    if (existing) {
+      if (deviceName) {
+        this.sql.exec(
+          "UPDATE devices SET device_name = ?, last_seen_at = ? WHERE fingerprint = ? AND device_id = ?",
+          deviceName,
+          now,
+          fpr,
+          deviceId,
+        );
+      } else {
+        this.sql.exec(
+          "UPDATE devices SET last_seen_at = ? WHERE fingerprint = ? AND device_id = ?",
+          now,
+          fpr,
+          deviceId,
+        );
+      }
+      return { ok: true, created: false, deviceCount: this.deviceCount(fpr) };
+    }
+    const count = this.deviceCount(fpr);
+    if (count >= maxDevices) {
+      return { ok: false, reason: "too_many_devices" };
+    }
+    this.sql.exec(
+      "INSERT INTO devices (fingerprint, device_id, device_name, created_at, last_seen_at) VALUES (?, ?, ?, ?, ?)",
+      fpr,
+      deviceId,
+      deviceName,
+      now,
+      now,
+    );
+    // 升级迁移：账号首次登记设备时，将升级前遗留的 to_device_id='' 离线队列安全归并至首台设备
+    if (count === 0) {
+      this.sql.exec(
+        "UPDATE OR IGNORE queue SET to_device_id = ? WHERE to_fpr = ? AND to_device_id = ''",
+        deviceId,
+        fpr,
+      );
+      this.sql.exec(
+        `DELETE FROM queue
+         WHERE to_fpr = ? AND to_device_id = ''
+           AND EXISTS (
+             SELECT 1 FROM queue q2
+             WHERE q2.to_fpr = queue.to_fpr
+               AND q2.to_device_id = ?
+               AND q2.from_fpr = queue.from_fpr
+               AND q2.kind = queue.kind
+               AND q2.msg_id = queue.msg_id
+           )`,
+        fpr,
+        deviceId,
+      );
+    }
+    return { ok: true, created: true, deviceCount: count + 1 };
+  }
+
+  /** 单事务原子提交 Register：设备上限预检 + 单调密钥束校验 + 消费 nonce + 设备登记与队列归并 + 账号更新 + 会话写入（P1-05, P2-01） */
+  registerCommitAtomic(params: {
+    fpr: string;
+    publicKey: string;
+    incomingBundle: { raw: string; meta: ValidatedBundleInfo } | null;
+    discoverable?: boolean;
+    deviceId: string;
+    deviceName: string;
+    maxDevices: number;
+    nonce: string;
+    tokenHash: string;
+    now: number;
+  }): AuthCommitResult {
+    return this.runTransactionSync(() => {
+      const { fpr, publicKey, incomingBundle, discoverable, deviceId, deviceName, maxDevices, nonce, tokenHash, now } =
+        params;
+      if (deviceId && !this.deviceGet(fpr, deviceId) && this.deviceCount(fpr) >= maxDevices) {
+        return { ok: false, reason: "too_many_devices" };
+      }
+      const existingAccount = this.accountGetFull(fpr);
+      const decision = evaluateMonotonicBundle(existingAccount?.bundle ?? null, incomingBundle, "login");
+      if (decision.kind === "reject") {
+        return { ok: false, reason: "bad_bundle", message: decision.message };
+      }
+      if (!this.nonceConsume(nonce, now)) {
+        return { ok: false, reason: "bad_nonce" };
+      }
+      let deviceCount = this.deviceCount(fpr);
+      let deviceCreated = false;
+      if (deviceId) {
+        const up = this.deviceUpsertInTx(fpr, deviceId, deviceName, now, maxDevices);
+        if (!up.ok) {
+          return { ok: false, reason: "too_many_devices" };
+        }
+        deviceCount = up.deviceCount;
+        deviceCreated = up.created;
+      }
+      const effectiveBundleRaw =
+        decision.kind === "update" ? decision.raw : (existingAccount?.bundle ?? null);
+      const effectiveDiscoverable =
+        discoverable !== undefined ? discoverable : (existingAccount?.discoverable ?? true);
+      this.sql.exec(
+        `INSERT INTO accounts (fingerprint, public_key, bundle, discoverable, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT(fingerprint) DO UPDATE SET
+           public_key = excluded.public_key,
+           bundle = excluded.bundle,
+           discoverable = excluded.discoverable,
+           updated_at = excluded.updated_at`,
+        fpr,
+        publicKey,
+        effectiveBundleRaw,
+        effectiveDiscoverable ? 1 : 0,
+        now,
+        now,
+      );
+      if (existingAccount !== null && existingAccount.publicKey !== publicKey) {
+        this.sql.exec("DELETE FROM sessions WHERE fingerprint = ?", fpr);
+      }
+      this.sql.exec(
+        "INSERT OR REPLACE INTO sessions (token_hash, fingerprint, device_id, created_at) VALUES (?, ?, ?, ?)",
+        tokenHash,
+        fpr,
+        deviceId,
+        now,
+      );
+      const queued = this.queueCount(fpr, now, deviceId);
+      return {
+        ok: true,
+        discoverable: effectiveDiscoverable,
+        deviceId,
+        deviceCount,
+        deviceCreated,
+        bundleMeta: decision.meta,
+        queued,
+      };
+    });
+  }
+
+  /** 单事务原子提交 Auth：账号存在校验 + 设备上限预检 + 单调密钥束校验 + 消费 nonce + 设备登记与队列归并 + 账号更新 + 会话写入（P1-05, P2-01） */
+  authCommitAtomic(params: {
+    fpr: string;
+    incomingBundle: { raw: string; meta: ValidatedBundleInfo } | null;
+    discoverable?: boolean;
+    deviceId: string;
+    deviceName: string;
+    maxDevices: number;
+    nonce: string;
+    tokenHash: string;
+    now: number;
+  }): AuthCommitResult {
+    return this.runTransactionSync(() => {
+      const { fpr, incomingBundle, discoverable, deviceId, deviceName, maxDevices, nonce, tokenHash, now } = params;
+      const existingAccount = this.accountGetFull(fpr);
+      if (!existingAccount) {
+        return { ok: false, reason: "unknown_account" };
+      }
+      if (deviceId && !this.deviceGet(fpr, deviceId) && this.deviceCount(fpr) >= maxDevices) {
+        return { ok: false, reason: "too_many_devices" };
+      }
+      const decision = evaluateMonotonicBundle(existingAccount.bundle, incomingBundle, "login");
+      if (decision.kind === "reject") {
+        return { ok: false, reason: "bad_bundle", message: decision.message };
+      }
+      if (!this.nonceConsume(nonce, now)) {
+        return { ok: false, reason: "bad_nonce" };
+      }
+      let deviceCount = this.deviceCount(fpr);
+      let deviceCreated = false;
+      if (deviceId) {
+        const up = this.deviceUpsertInTx(fpr, deviceId, deviceName, now, maxDevices);
+        if (!up.ok) {
+          return { ok: false, reason: "too_many_devices" };
+        }
+        deviceCount = up.deviceCount;
+        deviceCreated = up.created;
+      }
+      if (decision.kind === "update") {
+        this.sql.exec("UPDATE accounts SET bundle = ?, updated_at = ? WHERE fingerprint = ?", decision.raw, now, fpr);
+      }
+      let effectiveDiscoverable = existingAccount.discoverable;
+      if (discoverable !== undefined) {
+        this.sql.exec(
+          "UPDATE accounts SET discoverable = ?, updated_at = ? WHERE fingerprint = ?",
+          discoverable ? 1 : 0,
+          now,
+          fpr,
+        );
+        effectiveDiscoverable = discoverable;
+      }
+      this.sql.exec(
+        "INSERT OR REPLACE INTO sessions (token_hash, fingerprint, device_id, created_at) VALUES (?, ?, ?, ?)",
+        tokenHash,
+        fpr,
+        deviceId,
+        now,
+      );
+      const queued = this.queueCount(fpr, now, deviceId);
+      return {
+        ok: true,
+        discoverable: effectiveDiscoverable,
+        deviceId,
+        deviceCount,
+        deviceCreated,
+        bundleMeta: decision.meta,
+        queued,
+      };
+    });
+  }
+
+  /** 单事务原子提交 Resume：校验绑定设备 + 更新设备活跃/可见性 + 返回实际存储密钥束元数据（P1-05, P2-01） */
+  resumeCommitAtomic(params: {
+    tokenHash: string;
+    fpr: string;
+    sessionDeviceId: string;
+    requestedDeviceId: string;
+    deviceName: string;
+    discoverable?: boolean;
+    maxDevices: number;
+    now: number;
+  }): AuthCommitResult {
+    return this.runTransactionSync(() => {
+      const { tokenHash, fpr, sessionDeviceId, requestedDeviceId, deviceName, discoverable, maxDevices, now } = params;
+      const existingAccount = this.accountGetFull(fpr);
+      if (!existingAccount) {
+        this.sessionDelete(tokenHash);
+        this.sessionDeleteForFpr(fpr);
+        return { ok: false, reason: "bad_token", message: "会话关联账号不存在，请重新认证" };
+      }
+      let effectiveDeviceId = "";
+      let deviceCount = this.deviceCount(fpr);
+      let deviceCreated = false;
+      if (sessionDeviceId) {
+        if (requestedDeviceId && requestedDeviceId !== sessionDeviceId) {
+          return { ok: false, reason: "bad_token", message: "会话令牌与设备不匹配，请重新认证" };
+        }
+        if (!this.deviceGet(fpr, sessionDeviceId)) {
+          this.sessionDelete(tokenHash);
+          return { ok: false, reason: "bad_token", message: "会话关联设备已被移除，请重新认证" };
+        }
+        effectiveDeviceId = sessionDeviceId;
+        const up = this.deviceUpsertInTx(fpr, effectiveDeviceId, deviceName, now, maxDevices);
+        if (up.ok) deviceCount = up.deviceCount;
+      } else if (requestedDeviceId) {
+        const up = this.deviceUpsertInTx(fpr, requestedDeviceId, deviceName, now, maxDevices);
+        if (!up.ok) {
+          return { ok: false, reason: "too_many_devices" };
+        }
+        effectiveDeviceId = requestedDeviceId;
+        deviceCount = up.deviceCount;
+        deviceCreated = up.created;
+        this.sessionUpdateDevice(tokenHash, effectiveDeviceId);
+      }
+      let effectiveDiscoverable = existingAccount.discoverable;
+      if (discoverable !== undefined) {
+        this.sql.exec(
+          "UPDATE accounts SET discoverable = ?, updated_at = ? WHERE fingerprint = ?",
+          discoverable ? 1 : 0,
+          now,
+          fpr,
+        );
+        effectiveDiscoverable = discoverable;
+      }
+      const bundleMeta = inspectStoredBundleMeta(existingAccount.bundle);
+      const queued = this.queueCount(fpr, now, effectiveDeviceId);
+      return {
+        ok: true,
+        discoverable: effectiveDiscoverable,
+        deviceId: effectiveDeviceId,
+        deviceCount,
+        deviceCreated,
+        bundleMeta,
+        queued,
+      };
+    });
+  }
+
   // ---------- 设备登记 ----------
 
   deviceList(fpr: string): DeviceRow[] {
@@ -421,63 +828,7 @@ export class RelaySqliteStore {
     now: number,
     maxDevices: number,
   ): DeviceUpsertResult {
-    return this.runTransactionSync(() => {
-      const existing = this.deviceGet(fpr, deviceId);
-      if (existing) {
-        if (deviceName) {
-          this.sql.exec(
-            "UPDATE devices SET device_name = ?, last_seen_at = ? WHERE fingerprint = ? AND device_id = ?",
-            deviceName,
-            now,
-            fpr,
-            deviceId,
-          );
-        } else {
-          this.sql.exec(
-            "UPDATE devices SET last_seen_at = ? WHERE fingerprint = ? AND device_id = ?",
-            now,
-            fpr,
-            deviceId,
-          );
-        }
-        return { ok: true, created: false, deviceCount: this.deviceCount(fpr) };
-      }
-      const count = this.deviceCount(fpr);
-      if (count >= maxDevices) {
-        return { ok: false, reason: "too_many_devices" };
-      }
-      this.sql.exec(
-        "INSERT INTO devices (fingerprint, device_id, device_name, created_at, last_seen_at) VALUES (?, ?, ?, ?, ?)",
-        fpr,
-        deviceId,
-        deviceName,
-        now,
-        now,
-      );
-      // 升级迁移：账号首次登记设备时，将升级前遗留的 to_device_id='' 离线队列安全归并至首台设备
-      if (count === 0) {
-        this.sql.exec(
-          "UPDATE OR IGNORE queue SET to_device_id = ? WHERE to_fpr = ? AND to_device_id = ''",
-          deviceId,
-          fpr,
-        );
-        this.sql.exec(
-          `DELETE FROM queue
-           WHERE to_fpr = ? AND to_device_id = ''
-             AND EXISTS (
-               SELECT 1 FROM queue q2
-               WHERE q2.to_fpr = queue.to_fpr
-                 AND q2.to_device_id = ?
-                 AND q2.from_fpr = queue.from_fpr
-                 AND q2.kind = queue.kind
-                 AND q2.msg_id = queue.msg_id
-             )`,
-          fpr,
-          deviceId,
-        );
-      }
-      return { ok: true, created: true, deviceCount: count + 1 };
-    });
+    return this.runTransactionSync(() => this.deviceUpsertInTx(fpr, deviceId, deviceName, now, maxDevices));
   }
 
   deviceRename(fpr: string, deviceId: string, deviceName: string, now: number): boolean {

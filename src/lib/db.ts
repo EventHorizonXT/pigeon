@@ -16,12 +16,14 @@ import type {
   AttachmentInfo,
   AttachmentVerifiedMeta,
   Contact,
+  ContactDeleteResult,
   FailedUnlockResult,
   Group,
   Identity,
   IdentityGateStatus,
   IdentityGuardResult,
   Message,
+  MessageInsertResult,
   PartialMessage,
   PersistedFileTransfer,
   ReplacementContactInput,
@@ -51,6 +53,14 @@ async function call<T>(cmd: string, args?: Record<string, unknown>): Promise<T> 
   if (inTauri()) {
     if (args && "expectedSessionToken" in args) {
       const { expectedSessionToken: _ignored, ...nativeArgs } = args;
+      const binding = getNativeSessionBinding();
+      if (binding && nativeArgs.rendererId === undefined && nativeArgs.lockGen === undefined) {
+        return invoke<T>(cmd, {
+          ...nativeArgs,
+          rendererId: binding.rendererId,
+          lockGen: binding.lockGen,
+        });
+      }
       return invoke<T>(cmd, nativeArgs);
     }
     return invoke<T>(cmd, args);
@@ -151,13 +161,69 @@ export const tauri = {
     call<SettingsGuardResult>("failed_unlock_reset", expectedEpoch !== undefined ? { expectedEpoch } : {}),
 
   contactsList: () => call<Contact[]>("contacts_list"),
-  contactAdd: (contact: Omit<Contact, "id">) => call<Contact>("contact_add", { contact: { id: 0, ...contact } }),
-  contactUpdate: (contact: Contact) => call<Contact>("contact_update", { contact }),
-  contactDelete: (id: number) => call<void>("contact_delete", { id }),
+  contactAdd: (
+    contact: Omit<Contact, "id">,
+    expectedEpoch?: string,
+    expectedSessionToken?: number,
+    clockEntry?: SettingEntry | null,
+  ) =>
+    call<Contact>("contact_add", {
+      contact: { id: 0, ...contact },
+      ...(clockEntry !== undefined ? { clockEntry } : {}),
+      ...(expectedEpoch !== undefined ? { expectedEpoch } : {}),
+      ...(expectedSessionToken !== undefined ? { expectedSessionToken } : {}),
+    }),
+  contactUpdate: (
+    contact: Contact,
+    expectedEpoch?: string,
+    expectedSessionToken?: number,
+    clockEntry?: SettingEntry | null,
+  ) =>
+    call<Contact>("contact_update", {
+      contact,
+      ...(clockEntry !== undefined ? { clockEntry } : {}),
+      ...(expectedEpoch !== undefined ? { expectedEpoch } : {}),
+      ...(expectedSessionToken !== undefined ? { expectedSessionToken } : {}),
+    }),
+  contactDelete: (id: number, expectedEpoch?: string, expectedSessionToken?: number) =>
+    call<void>("contact_delete", {
+      id,
+      ...(expectedEpoch !== undefined ? { expectedEpoch } : {}),
+      ...(expectedSessionToken !== undefined ? { expectedSessionToken } : {}),
+    }),
+  contactDeleteGuarded: (
+    id: number,
+    opts?: {
+      maxMessageCreatedAt?: number | null;
+      clockEntry?: SettingEntry | null;
+      tombstoneEntry?: SettingEntry | null;
+      expectedEpoch?: string;
+      expectedSessionToken?: number;
+    },
+  ) =>
+    call<ContactDeleteResult>("contact_delete_guarded", {
+      id,
+      ...(opts?.maxMessageCreatedAt !== undefined ? { maxMessageCreatedAt: opts.maxMessageCreatedAt } : {}),
+      ...(opts?.clockEntry !== undefined ? { clockEntry: opts.clockEntry } : {}),
+      ...(opts?.tombstoneEntry !== undefined ? { tombstoneEntry: opts.tombstoneEntry } : {}),
+      ...(opts?.expectedEpoch !== undefined ? { expectedEpoch: opts.expectedEpoch } : {}),
+      ...(opts?.expectedSessionToken !== undefined ? { expectedSessionToken: opts.expectedSessionToken } : {}),
+    }),
 
   messagesList: (contactId: number | null) => call<Message[]>("messages_list", { contactId }),
   messagesListByGroup: (groupId: string) => call<Message[]>("messages_list_by_group", { groupId }),
-  messageAdd: (message: Omit<Message, "id">) => call<Message>("message_add", { message: { id: 0, ...message } }),
+  messageAdd: (message: Omit<Message, "id">, expectedEpoch?: string, expectedSessionToken?: number) =>
+    call<Message>("message_add", {
+      message: { id: 0, channel: null, ...message },
+      ...(expectedEpoch !== undefined ? { expectedEpoch } : {}),
+      ...(expectedSessionToken !== undefined ? { expectedSessionToken } : {}),
+    }),
+  messageAddIfAbsent: (message: Omit<Message, "id">, expectedEpoch?: string, expectedSessionToken?: number) =>
+    call<MessageInsertResult>("message_add_if_absent", {
+      message: { id: 0, channel: null, ...message },
+      ...(expectedEpoch !== undefined ? { expectedEpoch } : {}),
+      ...(expectedSessionToken !== undefined ? { expectedSessionToken } : {}),
+    }),
   messageSetStatus: (id: number, status: Message["status"]) => call<void>("message_set_status", { id, status }),
   messageUpdateBody: (id: number, body: string, expectedEpoch?: string) =>
     call<void>(
@@ -173,8 +239,18 @@ export const tauri = {
     }),
 
   groupsList: () => call<Group[]>("groups_list"),
-  groupUpsert: (group: Group) => call<Group>("group_upsert", { group }),
-  groupDelete: (id: string) => call<void>("group_delete", { id }),
+  groupUpsert: (group: Group, expectedEpoch?: string, expectedSessionToken?: number) =>
+    call<Group>("group_upsert", {
+      group: { ...group, membershipUnverified: Boolean(group.membershipUnverified) },
+      ...(expectedEpoch !== undefined ? { expectedEpoch } : {}),
+      ...(expectedSessionToken !== undefined ? { expectedSessionToken } : {}),
+    }),
+  groupDelete: (id: string, expectedEpoch?: string, expectedSessionToken?: number) =>
+    call<void>("group_delete", {
+      id,
+      ...(expectedEpoch !== undefined ? { expectedEpoch } : {}),
+      ...(expectedSessionToken !== undefined ? { expectedSessionToken } : {}),
+    }),
 
   partialList: () => call<PartialMessage[]>("partial_list"),
   partialUpsert: (partial: PartialMessage) => call<void>("partial_upsert", { partial }),

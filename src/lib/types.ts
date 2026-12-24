@@ -1,4 +1,5 @@
 export type Direction = "out" | "in";
+export type MessageChannel = "relay" | "room" | "offline";
 
 export interface Identity {
   name: string;
@@ -38,7 +39,19 @@ export interface Message {
   status: "local" | "sending" | "sent" | "queued" | "partial" | "failed";
   /** 网络消息的发送者指纹 */
   senderFpr: string | null;
+  /** 持久化传输通道来源："relay" | "room" | "offline" | null（旧版未标记） */
+  channel?: MessageChannel | null;
   createdAt: number;
+}
+
+export interface MessageInsertResult {
+  message: Message;
+  inserted: boolean;
+}
+
+export interface ContactDeleteResult {
+  deleted: boolean;
+  reason?: string | null;
 }
 
 export interface Group {
@@ -47,6 +60,8 @@ export interface Group {
   creator: string;
   /** 成员指纹列表 */
   members: string[];
+  /** 历史导入尚未经中继权威 group_state 确认的群组标记（与群记录同事务原子持久化，P1-03） */
+  membershipUnverified?: boolean;
   createdAt: number;
 }
 

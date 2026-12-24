@@ -36,6 +36,21 @@ function ProgressBar({ current, total, label }: { current: number; total: number
   );
 }
 
+function formatOmissionSummary(s: {
+  omittedContacts?: number;
+  omittedGroups?: number;
+  omittedMessages?: number;
+  truncatedByBatchCap?: boolean;
+}): string | null {
+  const parts: string[] = [];
+  if (s.omittedContacts && s.omittedContacts > 0) parts.push(`联系人 ${s.omittedContacts} 项`);
+  if (s.omittedGroups && s.omittedGroups > 0) parts.push(`群组 ${s.omittedGroups} 个`);
+  if (s.omittedMessages && s.omittedMessages > 0) parts.push(`消息 ${s.omittedMessages} 条`);
+  if (parts.length === 0 && !s.truncatedByBatchCap) return null;
+  const base = parts.length > 0 ? `因超出单条限制、格式不支持或批次上限，未包含：${parts.join("、")}` : "已达到最大批次上限，部分较新记录未能包含";
+  return s.truncatedByBatchCap && parts.length > 0 ? `${base}（已触发最大批次上限截断）` : base;
+}
+
 export default function HistorySyncModal() {
   const {
     incomingHistorySync,
@@ -98,6 +113,14 @@ export default function HistorySyncModal() {
             <p className="mt-1.5 text-[12px] text-muted">
               即将经端到端加密通道定向发送：联系人 {s.totalContacts} · 私人中继群 {s.totalGroups} · 消息 {s.totalMessages} 条。附件仅同步占位信息（不含原件），中继收到确认后立即删除分片。
             </p>
+            {formatOmissionSummary(s) && (
+              <p
+                className="mt-1.5 rounded-lg bg-peach px-2.5 py-1.5 text-[12px] text-clay"
+                data-testid="history-omission-warning-responder"
+              >
+                {formatOmissionSummary(s)}
+              </p>
+            )}
           </div>
 
           <div className="rounded-xl border border-line bg-paper px-4 py-3 text-center">
@@ -122,10 +145,22 @@ export default function HistorySyncModal() {
           )}
 
           {s.phase === "done" && (
-            <p className="flex items-center gap-1.5 rounded-lg bg-sage px-3 py-2 text-[13px] text-safe">
-              <Icon name="check" size={15} />
-              已完成发送（共 {s.totalBatches} 批，{s.totalContacts} 位联系人，{s.totalGroups} 个群，{s.totalMessages} 条消息）。
-            </p>
+            <div className="space-y-2">
+              <p className="flex items-center gap-1.5 rounded-lg bg-sage px-3 py-2 text-[13px] text-safe">
+                <Icon name="check" size={15} />
+                {s.deliveryState === "receiver_confirmed"
+                  ? `对方新设备已确认接收完成（共 ${s.totalBatches} 批，${s.totalContacts} 位联系人，${s.totalGroups} 个群，${s.totalMessages} 条消息）。`
+                  : `完成通知已由中继接收（共 ${s.totalBatches} 批，${s.totalContacts} 位联系人，${s.totalGroups} 个群，${s.totalMessages} 条消息），等待对方新设备最终确认。`}
+              </p>
+              {formatOmissionSummary(s) && (
+                <p
+                  className="rounded-lg bg-peach px-3 py-2 text-[12px] text-clay"
+                  data-testid="history-omission-done-responder"
+                >
+                  {formatOmissionSummary(s)}
+                </p>
+              )}
+            </div>
           )}
 
           {s.phase === "error" && s.error && (
@@ -268,6 +303,14 @@ export default function HistorySyncModal() {
               {(s.skippedContacts > 0 || s.skippedMessages > 0) && (
                 <p className="text-[12px] text-muted">
                   已跳过/去重：联系人 {s.skippedContacts} 项，消息 {s.skippedMessages} 条。
+                </p>
+              )}
+              {formatOmissionSummary(s) && (
+                <p
+                  className="rounded-lg bg-peach px-3 py-2 text-[12px] text-clay"
+                  data-testid="history-omission-requester"
+                >
+                  发送端快照存在未包含记录：{formatOmissionSummary(s)}
                 </p>
               )}
             </div>

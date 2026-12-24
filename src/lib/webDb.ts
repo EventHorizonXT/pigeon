@@ -7,6 +7,7 @@ import type {
   AttachmentInfo,
   AttachmentVerifiedMeta,
   Contact,
+  ContactDeleteResult,
   Group,
   Identity,
   Message,
@@ -15,11 +16,18 @@ import type {
   ReplacementContactInput,
   SettingEntry,
 } from "./types";
+import { pqIdentityAnchor } from "./bundle";
+import { inspectKeyMaterial } from "./km";
 import { assertActiveWriteSession } from "./sessionFence";
 import { FAILED_UNLOCK_COUNT_KEY, FAILED_WIPE_LIMIT_KEY, parseFailedWipeLimit } from "./wipeProtection";
 
 const DB_NAME = "pigeon-secure-db-v1";
-const DB_VERSION = 4;
+const DB_VERSION = 5;
+
+const WEB_V5_DEDUP_MIGRATED_META_KEY = "web_v5_dedup_migrated_v1";
+const CONTACT_ID_REMAP_META_KEY = "setting:pigeon_contact_id_remap_v1";
+const CONTACTS_CONFLICTS_META_KEY = "contacts_migration_conflicts_v1";
+const MESSAGES_CONFLICTS_META_KEY = "messages_migration_conflicts_v1";
 
 const STORE_META = "meta";
 const STORE_GATE = "gate_meta";
@@ -255,7 +263,12 @@ function openDb(): Promise<IDBDatabase> {
             }
           }
         };
-        resolve(db);
+        void ensureWebV5DeduplicationMigration(db)
+          .then(() => resolve(db))
+          .catch((err) => {
+            dbPromise = null;
+            reject(err instanceof Error ? err : new Error(String(err)));
+          });
       };
       req.onerror = () => {
         finishReject(req.error ?? new Error("无法打开本地 IndexedDB 数据库"));
@@ -263,6 +276,399 @@ function openDb(): Promise<IDBDatabase> {
     });
   }
   return dbPromise;
+}
+
+type WebClassifiedKey =
+  | { kind: "bundle"; anchor: string; gen: number; materialKey: string }
+  | { kind: "pgp-v1"; normalizedArmor: string }
+  | { kind: "invalid" };
+
+function classifyWebContactKey(raw: string | null | undefined, normFpr: string): WebClassifiedKey {
+  const inspected = inspectKeyMaterial(raw);
+  if (inspected.kind === "bundle-v2") {
+    const b = inspected.bundle;
+    const declared = normalizeContactFpr(b.pgpFpr);
+    if (declared && declared !== normFpr) return { kind: "invalid" };
+    const anchor = pqIdentityAnchor(b);
+    const gen = typeof b.gen === "number" && Number.isSafeInteger(b.gen) && b.gen >= 1 ? b.gen : 1;
+    const materialKey = `${anchor}|${gen}|${b.kemPk.trim()}|${b.xPk.trim()}|${normFpr}`;
+    return { kind: "bundle", anchor, gen, materialKey };
+  }
+  if (inspected.kind === "pgp-v1") {
+    return { kind: "pgp-v1", normalizedArmor: inspected.pgpArmor.replace(/\r\n/g, "\n").trim() };
+  }
+  return { kind: "invalid" };
+}
+
+function webClassifiedKeyEqual(a: WebClassifiedKey, b: WebClassifiedKey): boolean {
+  if (a.kind !== b.kind) return false;
+  if (a.kind === "bundle" && b.kind === "bundle") {
+    return a.anchor === b.anchor && a.gen === b.gen && a.materialKey === b.materialKey;
+  }
+  if (a.kind === "pgp-v1" && b.kind === "pgp-v1") {
+    return a.normalizedArmor === b.normalizedArmor;
+  }
+  return true;
+}
+
+function messageStatusRank(status: string | undefined): number {
+  switch (status) {
+    case "sent":
+      return 6;
+    case "queued":
+      return 5;
+    case "sending":
+      return 4;
+    case "local":
+      return 3;
+    case "partial":
+      return 2;
+    case "failed":
+      return 1;
+    default:
+      return 0;
+  }
+}
+
+/** P1-09 & R2-P1-01/02: 幂等升级修复历史 Web v4 库中按归一化指纹重复的联系人与碰撞消息 */
+async function ensureWebV5DeduplicationMigration(db: IDBDatabase): Promise<void> {
+  if (
+    !db.objectStoreNames.contains(STORE_META) ||
+    !db.objectStoreNames.contains(STORE_CONTACTS) ||
+    !db.objectStoreNames.contains(STORE_MESSAGES)
+  ) {
+    return;
+  }
+  const storeNames = [STORE_META, STORE_CONTACTS, STORE_MESSAGES];
+  if (db.objectStoreNames.contains(STORE_FILE_TRANSFERS)) storeNames.push(STORE_FILE_TRANSFERS);
+  if (db.objectStoreNames.contains(STORE_PARTIALS)) storeNames.push(STORE_PARTIALS);
+
+  const tx = db.transaction(storeNames, "readwrite");
+  const done = new Promise<void>((resolve, reject) => {
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error ?? new Error("Web v5 联系人去重迁移事务失败"));
+    tx.onabort = () => reject(tx.error ?? new Error("Web v5 联系人去重迁移事务中止"));
+  });
+  try {
+    const metaStore = tx.objectStore(STORE_META);
+    const alreadyDone = await reqPromise<string | undefined>(metaStore.get(WEB_V5_DEDUP_MIGRATED_META_KEY));
+    if (alreadyDone === "1") {
+      await done;
+      return;
+    }
+
+    const contactStore = tx.objectStore(STORE_CONTACTS);
+    const msgStore = tx.objectStore(STORE_MESSAGES);
+    const transferStore = db.objectStoreNames.contains(STORE_FILE_TRANSFERS)
+      ? tx.objectStore(STORE_FILE_TRANSFERS)
+      : null;
+    const partialStore = db.objectStoreNames.contains(STORE_PARTIALS)
+      ? tx.objectStore(STORE_PARTIALS)
+      : null;
+
+    const allContacts = (await reqPromise<Contact[]>(contactStore.getAll())).sort((a, b) => a.id - b.id);
+    const allMsgs = (await reqPromise<Message[]>(msgStore.getAll())).sort((a, b) => a.id - b.id);
+    const allTransfers = transferStore
+      ? await reqPromise<PersistedFileTransfer[]>(transferStore.getAll())
+      : [];
+    const allPartials = partialStore
+      ? await reqPromise<PartialMessage[]>(partialStore.getAll())
+      : [];
+
+    const byFpr = new Map<string, Contact[]>();
+    for (const c of allContacts) {
+      const norm = normalizeContactFpr(c.fingerprint);
+      if (!norm) {
+        if (c.fingerprint != null) {
+          await reqPromise(contactStore.put({ ...c, fingerprint: null }));
+        }
+        continue;
+      }
+      const list = byFpr.get(norm) ?? [];
+      list.push(c);
+      byFpr.set(norm, list);
+    }
+
+    const migratedAt = Date.now();
+    const idRemap: Record<string, number> = {};
+    const existingContactConflicts =
+      (await reqPromise<unknown[]>(metaStore.get(CONTACTS_CONFLICTS_META_KEY))) ?? [];
+    const contactConflicts: unknown[] = Array.isArray(existingContactConflicts)
+      ? [...existingContactConflicts]
+      : [];
+
+    for (const [normFpr, group] of byFpr.entries()) {
+      const keep = group[0];
+      if (group.length === 1) {
+        if (keep.fingerprint !== normFpr) {
+          await reqPromise(contactStore.put({ ...keep, fingerprint: normFpr }));
+        }
+        continue;
+      }
+
+      const classified = group.map((c) => classifyWebContactKey(c.publicKey, normFpr));
+      const bundleIndices: Array<{ idx: number; anchor: string; gen: number; materialKey: string }> = [];
+      const distinctAnchors = new Set<string>();
+      const pgpIndices: Array<{ idx: number; normalizedArmor: string }> = [];
+      const distinctPgpArmors = new Set<string>();
+      for (let i = 0; i < classified.length; i++) {
+        const ck = classified[i];
+        if (ck.kind === "bundle") {
+          distinctAnchors.add(ck.anchor);
+          bundleIndices.push({ idx: i, anchor: ck.anchor, gen: ck.gen, materialKey: ck.materialKey });
+        } else if (ck.kind === "pgp-v1") {
+          distinctPgpArmors.add(ck.normalizedArmor);
+          pgpIndices.push({ idx: i, normalizedArmor: ck.normalizedArmor });
+        }
+      }
+
+      let bestName = keep.name;
+      for (const c of group) {
+        if (!bestName.trim() && c.name.trim()) bestName = c.name;
+      }
+
+      let winnerIdx = 0;
+      let bestPub: string | null = keep.publicKey;
+      let bestVerified = false;
+      let conflictReason: string | null = null;
+
+      if (distinctAnchors.size > 1) {
+        winnerIdx = 0;
+        bestPub = keep.publicKey;
+        bestVerified = false;
+        conflictReason = "pq_anchor_conflict";
+      } else if (bundleIndices.length > 0) {
+        const genToMat = new Map<number, string>();
+        let sameGenConflict = false;
+        for (const b of bundleIndices) {
+          const prev = genToMat.get(b.gen);
+          if (prev !== undefined && prev !== b.materialKey) sameGenConflict = true;
+          else genToMat.set(b.gen, b.materialKey);
+        }
+        if (sameGenConflict) {
+          winnerIdx = 0;
+          bestPub = keep.publicKey;
+          bestVerified = false;
+          conflictReason = "same_gen_bundle_conflict";
+        } else {
+          bundleIndices.sort((a, b) => {
+            if (b.gen !== a.gen) return b.gen - a.gen;
+            if (group[b.idx].verified !== group[a.idx].verified) return group[b.idx].verified ? 1 : -1;
+            return group[a.idx].id - group[b.idx].id;
+          });
+          const w = bundleIndices[0];
+          winnerIdx = w.idx;
+          bestPub = group[w.idx].publicKey;
+          bestVerified = group.some((c, i) => {
+            const ck = classified[i];
+            return c.verified && ck.kind === "bundle" && ck.materialKey === w.materialKey;
+          });
+        }
+      } else if (pgpIndices.length > 0) {
+        if (distinctPgpArmors.size > 1) {
+          winnerIdx = 0;
+          bestPub = keep.publicKey;
+          bestVerified = false;
+          conflictReason = "pgp_key_conflict";
+        } else {
+          const w = pgpIndices.find((p) => group[p.idx].verified) ?? pgpIndices[0];
+          winnerIdx = w.idx;
+          bestPub = group[w.idx].publicKey;
+          bestVerified = group.some((c, i) => {
+            const ck = classified[i];
+            return c.verified && ck.kind === "pgp-v1" && ck.normalizedArmor === w.normalizedArmor;
+          });
+        }
+      }
+
+      const winnerClass = classified[winnerIdx];
+      for (let i = 0; i < group.length; i++) {
+        const dup = group[i];
+        if (i === 0) {
+          if (winnerIdx !== 0 && !webClassifiedKeyEqual(classified[0], winnerClass) && dup.publicKey?.trim()) {
+            contactConflicts.push({
+              origId: dup.id,
+              survivingId: keep.id,
+              name: dup.name,
+              publicKey: dup.publicKey,
+              fingerprint: dup.fingerprint,
+              verified: dup.verified,
+              createdAt: dup.createdAt,
+              migratedAt,
+              reason: conflictReason ?? "displaced_key_material",
+            });
+          }
+          continue;
+        }
+        const shouldQuarantine =
+          conflictReason !== null ||
+          (!webClassifiedKeyEqual(classified[i], winnerClass) && Boolean(dup.publicKey?.trim()));
+        if (shouldQuarantine) {
+          contactConflicts.push({
+            origId: dup.id,
+            survivingId: keep.id,
+            name: dup.name,
+            publicKey: dup.publicKey,
+            fingerprint: dup.fingerprint,
+            verified: dup.verified,
+            createdAt: dup.createdAt,
+            migratedAt,
+            reason: conflictReason ?? "displaced_key_material",
+          });
+        }
+        idRemap[String(dup.id)] = keep.id;
+        await reqPromise(contactStore.delete(dup.id));
+      }
+      await reqPromise(
+        contactStore.put({
+          ...keep,
+          name: bestName,
+          publicKey: bestPub,
+          fingerprint: normFpr,
+          verified: bestVerified,
+        }),
+      );
+    }
+
+    // R2-P1-02: 在联系人重映射修改 m.contactId 之前先快照每条消息的原始归属 origContactId
+    const origContactIdByMsgId = new Map<number, number | null>();
+    for (const m of allMsgs) {
+      origContactIdByMsgId.set(m.id, m.contactId ?? null);
+    }
+
+    const remappedKeys = Object.keys(idRemap);
+    if (remappedKeys.length > 0) {
+      for (const m of allMsgs) {
+        if (m.contactId != null && Object.prototype.hasOwnProperty.call(idRemap, String(m.contactId))) {
+          m.contactId = idRemap[String(m.contactId)];
+          await reqPromise(msgStore.put(m));
+        }
+      }
+      if (transferStore) {
+        for (const t of allTransfers) {
+          if (t.contactId != null && Object.prototype.hasOwnProperty.call(idRemap, String(t.contactId))) {
+            t.contactId = idRemap[String(t.contactId)];
+            await reqPromise(transferStore.put(t));
+          }
+        }
+      }
+      if (partialStore) {
+        for (const p of allPartials) {
+          if (
+            p.contextContactId != null &&
+            Object.prototype.hasOwnProperty.call(idRemap, String(p.contextContactId))
+          ) {
+            p.contextContactId = idRemap[String(p.contextContactId)];
+            await reqPromise(partialStore.put(p));
+          }
+        }
+      }
+      const prevRemapRaw = await reqPromise<string | undefined>(metaStore.get(CONTACT_ID_REMAP_META_KEY));
+      const mergedRemap: Record<string, number> = {};
+      if (typeof prevRemapRaw === "string" && prevRemapRaw) {
+        try {
+          const parsed = JSON.parse(prevRemapRaw) as Record<string, number>;
+          if (parsed && typeof parsed === "object") Object.assign(mergedRemap, parsed);
+        } catch {
+          // 忽略损坏旧映射
+        }
+      }
+      Object.assign(mergedRemap, idRemap);
+      for (const k of Object.keys(mergedRemap)) {
+        let target = mergedRemap[k];
+        let hops = 0;
+        while (Object.prototype.hasOwnProperty.call(mergedRemap, String(target)) && hops < 16) {
+          const next = mergedRemap[String(target)];
+          if (next === target) break;
+          target = next;
+          hops += 1;
+        }
+        mergedRemap[k] = target;
+      }
+      await reqPromise(metaStore.put(JSON.stringify(mergedRemap), CONTACT_ID_REMAP_META_KEY));
+    }
+
+    if (contactConflicts.length > 0) {
+      await reqPromise(metaStore.put(contactConflicts, CONTACTS_CONFLICTS_META_KEY));
+    }
+
+    // R2-P1-02: 仅当全部持久化字段（含 status、createdAt、origContactId）完全一致时才折叠；
+    // 同正文候选行优先保留更高投递进度与最新时间戳，其余所有非等价行均携带 origContactId 完整归档至 messages_migration_conflicts_v1
+    const existingMsgConflicts =
+      (await reqPromise<unknown[]>(metaStore.get(MESSAGES_CONFLICTS_META_KEY))) ?? [];
+    const msgConflicts: unknown[] = Array.isArray(existingMsgConflicts) ? [...existingMsgConflicts] : [];
+    const byTuple = new Map<string, Message[]>();
+    for (const m of allMsgs) {
+      const trimmed = (m.msgId ?? "").trim();
+      if (!trimmed) continue;
+      const gSender = m.groupId != null && m.direction === "in" ? (m.senderFpr ?? "").toLowerCase() : "";
+      const key = `${m.contactId ?? -1}\0${m.groupId ?? ""}\0${m.direction}\0${trimmed}\0${gSender}`;
+      const list = byTuple.get(key) ?? [];
+      list.push(m);
+      byTuple.set(key, list);
+    }
+    for (const rows of byTuple.values()) {
+      if (rows.length <= 1) continue;
+      rows.sort((a, b) => a.id - b.id);
+      const firstBody = rows[0].body;
+      let survivor = rows[0];
+      for (const cand of rows) {
+        if (cand.body !== firstBody) continue;
+        const rDiff = messageStatusRank(cand.status) - messageStatusRank(survivor.status);
+        if (
+          rDiff > 0 ||
+          (rDiff === 0 && cand.createdAt > survivor.createdAt) ||
+          (rDiff === 0 && cand.createdAt === survivor.createdAt && cand.id < survivor.id)
+        ) {
+          survivor = cand;
+        }
+      }
+      const survivorBlocks = JSON.stringify(survivor.blocks ?? []);
+      const survivorSender = (survivor.senderFpr ?? "").toLowerCase();
+      const survivorOrigCid = origContactIdByMsgId.has(survivor.id)
+        ? origContactIdByMsgId.get(survivor.id)!
+        : (survivor.contactId ?? null);
+      for (const dup of rows) {
+        if (dup.id === survivor.id) continue;
+        const dupOrigCid = origContactIdByMsgId.has(dup.id)
+          ? origContactIdByMsgId.get(dup.id)!
+          : (dup.contactId ?? null);
+        const strictlyIdentical =
+          dup.body === survivor.body &&
+          JSON.stringify(dup.blocks ?? []) === survivorBlocks &&
+          Boolean(dup.signatureOk) === Boolean(survivor.signatureOk) &&
+          dup.status === survivor.status &&
+          (dup.channel ?? null) === (survivor.channel ?? null) &&
+          dup.createdAt === survivor.createdAt &&
+          (dup.senderFpr ?? "").toLowerCase() === survivorSender &&
+          dupOrigCid === survivorOrigCid;
+        if (!strictlyIdentical) {
+          msgConflicts.push({
+            origId: dup.id,
+            origContactId: dupOrigCid,
+            ...dup,
+            migratedAt,
+            reason: "divergent_dedup_tuple",
+          });
+        }
+        await reqPromise(msgStore.delete(dup.id));
+      }
+    }
+    if (msgConflicts.length > 0) {
+      await reqPromise(metaStore.put(msgConflicts, MESSAGES_CONFLICTS_META_KEY));
+    }
+
+    await reqPromise(metaStore.put("1", WEB_V5_DEDUP_MIGRATED_META_KEY));
+  } catch (err) {
+    try {
+      tx.abort();
+    } catch {
+      // 忽略
+    }
+    await done.catch(() => {});
+    throw err;
+  }
+  await done;
 }
 
 /** 关闭并重置连接句柄（测试与版本切换使用） */
@@ -333,6 +739,39 @@ async function assertExpectedEpoch(metaStore: IDBObjectStore, expectedEpoch: str
     throw new WorkspaceEpochMismatchError();
   }
   return curEpoch;
+}
+
+/** P1-07: 每次异步查询结束后、实际执行 IndexedDB 写入前同步复核写会话令牌；失效则立即中止事务并拒写 */
+function assertSessionOrAbort(tx: IDBTransaction, expectedSessionToken: number | undefined): void {
+  try {
+    assertActiveWriteSession(expectedSessionToken);
+  } catch (err) {
+    try {
+      tx.abort();
+    } catch {
+      // 忽略
+    }
+    throw err;
+  }
+}
+
+function normalizeContactFpr(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  const norm = raw.replace(/\s+/g, "").toLowerCase();
+  return norm ? norm : null;
+}
+
+function isSameMessageDedupTuple(a: Message, b: Omit<Message, "id"> & { msgId: string }): boolean {
+  const aMsgId = (a.msgId ?? "").trim();
+  const bMsgId = (b.msgId ?? "").trim();
+  if (!aMsgId || !bMsgId || aMsgId !== bMsgId) return false;
+  if ((a.contactId ?? null) !== (b.contactId ?? null)) return false;
+  if ((a.groupId ?? null) !== (b.groupId ?? null)) return false;
+  if (a.direction !== b.direction) return false;
+  if (b.groupId != null && b.direction === "in") {
+    return (a.senderFpr ?? "").toLowerCase() === (b.senderFpr ?? "").toLowerCase();
+  }
+  return true;
 }
 
 async function writeGateMeta(gateStore: IDBObjectStore, gate: WebGateMeta): Promise<void> {
@@ -605,32 +1044,162 @@ export async function webDbInvoke<T>(cmd: string, args: Record<string, unknown> 
     case "contact_add": {
       const raw = { ...(args.contact as Record<string, unknown>) };
       delete raw.id;
-      const saved = await runTx([STORE_CONTACTS], "readwrite", async (tx) => {
-        const key = await reqPromise<IDBValidKey>(tx.objectStore(STORE_CONTACTS).add(raw));
+      const normFpr = normalizeContactFpr(raw.fingerprint);
+      raw.fingerprint = normFpr;
+      const clockEntry = (args.clockEntry as SettingEntry | null | undefined) ?? null;
+      const expectedEpoch = typeof args.expectedEpoch === "string" ? args.expectedEpoch : undefined;
+      const expectedSessionToken =
+        typeof args.expectedSessionToken === "number" ? args.expectedSessionToken : undefined;
+      assertActiveWriteSession(expectedSessionToken);
+      const saved = await runTx([STORE_META, STORE_CONTACTS], "readwrite", async (tx) => {
+        const metaStore = tx.objectStore(STORE_META);
+        await assertExpectedEpoch(metaStore, expectedEpoch);
+        assertSessionOrAbort(tx, expectedSessionToken);
+        const store = tx.objectStore(STORE_CONTACTS);
+        if (normFpr) {
+          const all = await reqPromise<Contact[]>(store.getAll());
+          assertSessionOrAbort(tx, expectedSessionToken);
+          const dup = all.find((x) => normalizeContactFpr(x.fingerprint) === normFpr);
+          if (dup) return dup;
+        }
+        assertSessionOrAbort(tx, expectedSessionToken);
+        const key = await reqPromise<IDBValidKey>(store.add(raw));
+        if (clockEntry) {
+          assertSessionOrAbort(tx, expectedSessionToken);
+          await reqPromise(metaStore.put(String(clockEntry.value ?? ""), `setting:${String(clockEntry.key ?? "")}`));
+        }
         return { ...(raw as Omit<Contact, "id">), id: Number(key) } as Contact;
       });
       return saved as unknown as T;
     }
     case "contact_update": {
-      const c = { ...(args.contact as Contact) };
-      await runTx([STORE_CONTACTS], "readwrite", async (tx) => {
-        await reqPromise(tx.objectStore(STORE_CONTACTS).put(c));
+      const incoming = args.contact as Contact;
+      const normFpr = normalizeContactFpr(incoming.fingerprint);
+      const c: Contact = { ...incoming, fingerprint: normFpr };
+      const clockEntry = (args.clockEntry as SettingEntry | null | undefined) ?? null;
+      const expectedEpoch = typeof args.expectedEpoch === "string" ? args.expectedEpoch : undefined;
+      const expectedSessionToken =
+        typeof args.expectedSessionToken === "number" ? args.expectedSessionToken : undefined;
+      assertActiveWriteSession(expectedSessionToken);
+      await runTx([STORE_META, STORE_CONTACTS], "readwrite", async (tx) => {
+        const metaStore = tx.objectStore(STORE_META);
+        await assertExpectedEpoch(metaStore, expectedEpoch);
+        assertSessionOrAbort(tx, expectedSessionToken);
+        const store = tx.objectStore(STORE_CONTACTS);
+        if (normFpr) {
+          const all = await reqPromise<Contact[]>(store.getAll());
+          assertSessionOrAbort(tx, expectedSessionToken);
+          if (all.some((x) => x.id !== c.id && normalizeContactFpr(x.fingerprint) === normFpr)) {
+            throw new Error("联系人指纹冲突：已存在相同指纹的其他联系人");
+          }
+        }
+        assertSessionOrAbort(tx, expectedSessionToken);
+        await reqPromise(store.put(c));
+        if (clockEntry) {
+          assertSessionOrAbort(tx, expectedSessionToken);
+          await reqPromise(metaStore.put(String(clockEntry.value ?? ""), `setting:${String(clockEntry.key ?? "")}`));
+        }
       });
       return c as unknown as T;
     }
     case "contact_delete": {
       const id = Number(args.id);
-      await runTx([STORE_CONTACTS, STORE_MESSAGES], "readwrite", async (tx) => {
-        await reqPromise(tx.objectStore(STORE_CONTACTS).delete(id));
+      const expectedEpoch = typeof args.expectedEpoch === "string" ? args.expectedEpoch : undefined;
+      const expectedSessionToken =
+        typeof args.expectedSessionToken === "number" ? args.expectedSessionToken : undefined;
+      assertActiveWriteSession(expectedSessionToken);
+      await runTx([STORE_META, STORE_CONTACTS, STORE_MESSAGES], "readwrite", async (tx) => {
+        await assertExpectedEpoch(tx.objectStore(STORE_META), expectedEpoch);
+        assertSessionOrAbort(tx, expectedSessionToken);
         const msgStore = tx.objectStore(STORE_MESSAGES);
         const all = await reqPromise<Message[]>(msgStore.getAll());
+        assertSessionOrAbort(tx, expectedSessionToken);
+        await reqPromise(tx.objectStore(STORE_CONTACTS).delete(id));
         for (const m of all) {
           if (m.contactId === id) {
+            assertSessionOrAbort(tx, expectedSessionToken);
             await reqPromise(msgStore.delete(m.id));
           }
         }
       });
       return null as unknown as T;
+    }
+    case "contact_delete_guarded": {
+      const id = Number(args.id);
+      const maxTs = typeof args.maxMessageCreatedAt === "number" ? args.maxMessageCreatedAt : null;
+      const clockEntry = (args.clockEntry as SettingEntry | null | undefined) ?? null;
+      const tombstoneEntry = (args.tombstoneEntry as SettingEntry | null | undefined) ?? null;
+      const expectedEpoch = typeof args.expectedEpoch === "string" ? args.expectedEpoch : undefined;
+      const expectedSessionToken =
+        typeof args.expectedSessionToken === "number" ? args.expectedSessionToken : undefined;
+      assertActiveWriteSession(expectedSessionToken);
+      const out = await runTx([STORE_META, STORE_CONTACTS, STORE_MESSAGES], "readwrite", async (tx) => {
+        const metaStore = tx.objectStore(STORE_META);
+        const contactStore = tx.objectStore(STORE_CONTACTS);
+        const msgStore = tx.objectStore(STORE_MESSAGES);
+        await assertExpectedEpoch(metaStore, expectedEpoch);
+        assertSessionOrAbort(tx, expectedSessionToken);
+        const existing = await reqPromise<Contact | undefined>(contactStore.get(id));
+        assertSessionOrAbort(tx, expectedSessionToken);
+        if (!existing) {
+          if (clockEntry) {
+            await reqPromise(metaStore.put(String(clockEntry.value ?? ""), `setting:${String(clockEntry.key ?? "")}`));
+          }
+          if (tombstoneEntry) {
+            assertSessionOrAbort(tx, expectedSessionToken);
+            await reqPromise(
+              metaStore.put(String(tombstoneEntry.value ?? ""), `setting:${String(tombstoneEntry.key ?? "")}`),
+            );
+          }
+          return { deleted: false, reason: "not_found" } as ContactDeleteResult;
+        }
+        const allMsgs = await reqPromise<Message[]>(msgStore.getAll());
+        const rawConflicts = await reqPromise<unknown[]>(metaStore.get(MESSAGES_CONFLICTS_META_KEY));
+        assertSessionOrAbort(tx, expectedSessionToken);
+        const targetMsgs = allMsgs.filter((m) => m.contactId === id);
+        const allConflicts = Array.isArray(rawConflicts)
+          ? (rawConflicts as Array<{ contactId?: number | null; origContactId?: number | null; createdAt?: number }>)
+          : [];
+        if (maxTs != null) {
+          let latest = -Infinity;
+          for (const m of targetMsgs) {
+            if (m.createdAt > latest) latest = m.createdAt;
+          }
+          // R2-P1-02: 同步核查迁移归档冲突表中的消息时间，确保旧删除绝不能绕过已归档的较新记录
+          for (const c of allConflicts) {
+            if ((c.contactId === id || c.origContactId === id) && typeof c.createdAt === "number" && c.createdAt > latest) {
+              latest = c.createdAt;
+            }
+          }
+          if (latest > maxTs) {
+            return { deleted: false, reason: "newer_message" } as ContactDeleteResult;
+          }
+        }
+        await reqPromise(contactStore.delete(id));
+        for (const m of targetMsgs) {
+          assertSessionOrAbort(tx, expectedSessionToken);
+          await reqPromise(msgStore.delete(m.id));
+        }
+        if (allConflicts.length > 0) {
+          const remainingConflicts = allConflicts.filter((c) => c.contactId !== id && c.origContactId !== id);
+          if (remainingConflicts.length !== allConflicts.length) {
+            assertSessionOrAbort(tx, expectedSessionToken);
+            await reqPromise(metaStore.put(remainingConflicts, MESSAGES_CONFLICTS_META_KEY));
+          }
+        }
+        if (clockEntry) {
+          assertSessionOrAbort(tx, expectedSessionToken);
+          await reqPromise(metaStore.put(String(clockEntry.value ?? ""), `setting:${String(clockEntry.key ?? "")}`));
+        }
+        if (tombstoneEntry) {
+          assertSessionOrAbort(tx, expectedSessionToken);
+          await reqPromise(
+            metaStore.put(String(tombstoneEntry.value ?? ""), `setting:${String(tombstoneEntry.key ?? "")}`),
+          );
+        }
+        return { deleted: true, reason: null } as ContactDeleteResult;
+      });
+      return out as unknown as T;
     }
     case "messages_list": {
       const contactId = args.contactId == null ? null : Number(args.contactId);
@@ -652,14 +1221,36 @@ export async function webDbInvoke<T>(cmd: string, args: Record<string, unknown> 
         .sort((a, b) => a.createdAt - b.createdAt || a.id - b.id);
       return filtered as unknown as T;
     }
-    case "message_add": {
+    case "message_add":
+    case "message_add_if_absent": {
       const raw = { ...(args.message as Record<string, unknown>) };
       delete raw.id;
-      const saved = await runTx([STORE_MESSAGES], "readwrite", async (tx) => {
-        const key = await reqPromise<IDBValidKey>(tx.objectStore(STORE_MESSAGES).add(raw));
-        return { ...(raw as Omit<Message, "id">), id: Number(key) } as Message;
+      const trimmedMsgId = typeof raw.msgId === "string" ? raw.msgId.trim() : "";
+      raw.msgId = trimmedMsgId;
+      if (raw.channel === undefined) raw.channel = null;
+      const candidate = raw as Omit<Message, "id">;
+      const expectedEpoch = typeof args.expectedEpoch === "string" ? args.expectedEpoch : undefined;
+      const expectedSessionToken =
+        typeof args.expectedSessionToken === "number" ? args.expectedSessionToken : undefined;
+      assertActiveWriteSession(expectedSessionToken);
+      const outcome = await runTx([STORE_META, STORE_MESSAGES], "readwrite", async (tx) => {
+        await assertExpectedEpoch(tx.objectStore(STORE_META), expectedEpoch);
+        assertSessionOrAbort(tx, expectedSessionToken);
+        const store = tx.objectStore(STORE_MESSAGES);
+        if (trimmedMsgId) {
+          const all = await reqPromise<Message[]>(store.getAll());
+          assertSessionOrAbort(tx, expectedSessionToken);
+          const existing = all.find((x) => isSameMessageDedupTuple(x, candidate));
+          if (existing) {
+            return { message: { ...existing, channel: existing.channel ?? null }, inserted: false };
+          }
+        }
+        assertSessionOrAbort(tx, expectedSessionToken);
+        const key = await reqPromise<IDBValidKey>(store.add(raw));
+        const saved = { ...candidate, id: Number(key), channel: candidate.channel ?? null } as Message;
+        return { message: saved, inserted: true };
       });
-      return saved as unknown as T;
+      return (cmd === "message_add_if_absent" ? outcome : outcome.message) as unknown as T;
     }
     case "message_set_status": {
       const id = Number(args.id);
@@ -714,23 +1305,37 @@ export async function webDbInvoke<T>(cmd: string, args: Record<string, unknown> 
         reqPromise<Group[]>(tx.objectStore(STORE_GROUPS).getAll()),
       );
       rows.sort((a, b) => a.createdAt - b.createdAt);
-      return rows as unknown as T;
+      return rows.map((g) => ({ ...g, membershipUnverified: Boolean(g.membershipUnverified) })) as unknown as T;
     }
     case "group_upsert": {
-      const g = { ...(args.group as Group) };
-      await runTx([STORE_GROUPS], "readwrite", async (tx) => {
+      const g: Group = { ...(args.group as Group), membershipUnverified: Boolean((args.group as Group)?.membershipUnverified) };
+      const expectedEpoch = typeof args.expectedEpoch === "string" ? args.expectedEpoch : undefined;
+      const expectedSessionToken =
+        typeof args.expectedSessionToken === "number" ? args.expectedSessionToken : undefined;
+      assertActiveWriteSession(expectedSessionToken);
+      await runTx([STORE_META, STORE_GROUPS], "readwrite", async (tx) => {
+        await assertExpectedEpoch(tx.objectStore(STORE_META), expectedEpoch);
+        assertSessionOrAbort(tx, expectedSessionToken);
         await reqPromise(tx.objectStore(STORE_GROUPS).put(g));
       });
       return g as unknown as T;
     }
     case "group_delete": {
       const id = String(args.id ?? "");
-      await runTx([STORE_GROUPS, STORE_MESSAGES], "readwrite", async (tx) => {
-        await reqPromise(tx.objectStore(STORE_GROUPS).delete(id));
+      const expectedEpoch = typeof args.expectedEpoch === "string" ? args.expectedEpoch : undefined;
+      const expectedSessionToken =
+        typeof args.expectedSessionToken === "number" ? args.expectedSessionToken : undefined;
+      assertActiveWriteSession(expectedSessionToken);
+      await runTx([STORE_META, STORE_GROUPS, STORE_MESSAGES], "readwrite", async (tx) => {
+        await assertExpectedEpoch(tx.objectStore(STORE_META), expectedEpoch);
+        assertSessionOrAbort(tx, expectedSessionToken);
         const msgStore = tx.objectStore(STORE_MESSAGES);
         const all = await reqPromise<Message[]>(msgStore.getAll());
+        assertSessionOrAbort(tx, expectedSessionToken);
+        await reqPromise(tx.objectStore(STORE_GROUPS).delete(id));
         for (const m of all) {
           if (m.groupId === id) {
+            assertSessionOrAbort(tx, expectedSessionToken);
             await reqPromise(msgStore.delete(m.id));
           }
         }
@@ -772,7 +1377,7 @@ export async function webDbInvoke<T>(cmd: string, args: Record<string, unknown> 
       assertActiveWriteSession(expectedSessionToken);
       await runTx([STORE_META, STORE_FILE_TRANSFERS], "readwrite", async (tx) => {
         await assertExpectedEpoch(tx.objectStore(STORE_META), expectedEpoch);
-        assertActiveWriteSession(expectedSessionToken);
+        assertSessionOrAbort(tx, expectedSessionToken);
         await reqPromise(tx.objectStore(STORE_FILE_TRANSFERS).put(rec));
       });
       return null as unknown as T;
@@ -785,7 +1390,7 @@ export async function webDbInvoke<T>(cmd: string, args: Record<string, unknown> 
       assertActiveWriteSession(expectedSessionToken);
       await runTx([STORE_META, STORE_FILE_TRANSFERS], "readwrite", async (tx) => {
         await assertExpectedEpoch(tx.objectStore(STORE_META), expectedEpoch);
-        assertActiveWriteSession(expectedSessionToken);
+        assertSessionOrAbort(tx, expectedSessionToken);
         await reqPromise(tx.objectStore(STORE_FILE_TRANSFERS).delete(storageId));
       });
       return null as unknown as T;
@@ -807,7 +1412,7 @@ export async function webDbInvoke<T>(cmd: string, args: Record<string, unknown> 
       await runTx([STORE_META], "readwrite", async (tx) => {
         const metaStore = tx.objectStore(STORE_META);
         await assertExpectedEpoch(metaStore, expectedEpoch);
-        assertActiveWriteSession(expectedSessionToken);
+        assertSessionOrAbort(tx, expectedSessionToken);
         await reqPromise(metaStore.put(value, key));
       });
       return null as unknown as T;
@@ -879,7 +1484,7 @@ export async function webDbInvoke<T>(cmd: string, args: Record<string, unknown> 
       assertActiveWriteSession(expectedSessionToken);
       await runTx([STORE_META, STORE_ATTACHMENT_CHUNKS], "readwrite", async (tx) => {
         await assertExpectedEpoch(tx.objectStore(STORE_META), expectedEpoch);
-        assertActiveWriteSession(expectedSessionToken);
+        assertSessionOrAbort(tx, expectedSessionToken);
         await reqPromise(tx.objectStore(STORE_ATTACHMENT_CHUNKS).put(bytes, `${fid}:${index}`));
       });
       return null as unknown as T;
@@ -894,7 +1499,7 @@ export async function webDbInvoke<T>(cmd: string, args: Record<string, unknown> 
       assertActiveWriteSession(expectedSessionToken);
       const totalSize = await runTx([STORE_META, STORE_ATTACHMENTS, STORE_ATTACHMENT_CHUNKS], "readwrite", async (tx) => {
         await assertExpectedEpoch(tx.objectStore(STORE_META), expectedEpoch);
-        assertActiveWriteSession(expectedSessionToken);
+        assertSessionOrAbort(tx, expectedSessionToken);
         const attStore = tx.objectStore(STORE_ATTACHMENTS);
         const chunkStore = tx.objectStore(STORE_ATTACHMENT_CHUNKS);
         const chunkSizes: number[] = [];
@@ -918,7 +1523,7 @@ export async function webDbInvoke<T>(cmd: string, args: Record<string, unknown> 
           }
           throw new Error("缺少附件分片");
         }
-        assertActiveWriteSession(expectedSessionToken);
+        assertSessionOrAbort(tx, expectedSessionToken);
         const meta: WebAttachmentMeta = {
           fileId: fid,
           totalChunks,
@@ -942,11 +1547,11 @@ export async function webDbInvoke<T>(cmd: string, args: Record<string, unknown> 
       assertActiveWriteSession(expectedSessionToken);
       await runTx([STORE_META, STORE_ATTACHMENTS], "readwrite", async (tx) => {
         await assertExpectedEpoch(tx.objectStore(STORE_META), expectedEpoch);
-        assertActiveWriteSession(expectedSessionToken);
+        assertSessionOrAbort(tx, expectedSessionToken);
         const store = tx.objectStore(STORE_ATTACHMENTS);
         const meta = await reqPromise<WebAttachmentMeta | undefined>(store.get(fid));
         if (!meta) throw new Error("附件尚未组装完成，无法标记已校验");
-        assertActiveWriteSession(expectedSessionToken);
+        assertSessionOrAbort(tx, expectedSessionToken);
         await reqPromise(
           store.put({
             ...meta,
@@ -1069,8 +1674,9 @@ export async function webDbInvoke<T>(cmd: string, args: Record<string, unknown> 
       assertActiveWriteSession(expectedSessionToken);
       await runTx([STORE_META, STORE_ATTACHMENTS, STORE_ATTACHMENT_CHUNKS], "readwrite", async (tx) => {
         await assertExpectedEpoch(tx.objectStore(STORE_META), expectedEpoch);
-        assertActiveWriteSession(expectedSessionToken);
+        assertSessionOrAbort(tx, expectedSessionToken);
         await reqPromise(tx.objectStore(STORE_ATTACHMENTS).delete(fid));
+        assertSessionOrAbort(tx, expectedSessionToken);
         // P1-07: 直接按前缀范围删除该 fileId 的全部分片，即便未曾组装（meta 不存在）也能彻底清理
         await deleteChunksByPrefix(tx.objectStore(STORE_ATTACHMENT_CHUNKS), fid);
       });

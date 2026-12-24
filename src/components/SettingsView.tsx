@@ -29,6 +29,7 @@ export default function SettingsView() {
     pqFpr, pqAnchor, myOrg, rotateKeys, selfRevoke, revokeContact, createOrg, issueCertTo, contacts, exportFullBackup,
     wipeProtection, setWipePassphrase, clearWipePassphrase, setFailedWipeLimit,
     deviceId, deviceName, relayStatus, relayDeviceSyncEnabled, relayDeviceCount, relayDevices,
+    relayStaleBundleInfo,
     refreshRelayDevices, renameRelayDevice, revokeRelayDevice, requestHistorySync,
   } = useStore();
   const protection = wipeProtection ?? { hasWipePassphrase: false, failedWipeLimit: 0, failedUnlockCount: 0 };
@@ -857,6 +858,15 @@ export default function SettingsView() {
           {/* 密钥与信任 v2（抗量子） */}
           <Section title="密钥与信任">
             <p className="hint mb-3">抗量子混合加密 X25519 + ML-KEM-768，双签名 Ed25519 + ML-DSA-65</p>
+            {relayStaleBundleInfo && (
+              <div
+                className="mb-3 rounded-lg bg-peach px-3 py-2 text-[13px] text-clay ring-1 ring-line"
+                role="status"
+                data-testid="stale-bundle-guidance"
+              >
+                检测到私人中继已保存更新代次的抗量子密钥束（中继代次 #{relayStaleBundleInfo.serverGen}，本机代次 #{relayStaleBundleInfo.localGen}）。本机已保留中继最新密钥束而不覆盖；请从已轮换密钥的设备导出最新完整加密身份备份并在本机重新导入，以免无法解密使用新封装钥发来的消息。
+              </div>
+            )}
             {identity!.revokedAt ? (
               <div className="mb-3 rounded-lg bg-blush px-3 py-2 text-[13px] text-danger">
                 本身份已于 {new Date(identity!.revokedAt).toLocaleString("zh-CN")} 吊销，所有发送功能已禁用。
@@ -883,6 +893,8 @@ export default function SettingsView() {
               </div>
               <p className="mt-1.5 text-[12px] leading-5 text-muted">
                 封装预钥可随时滚动（旧钥保留 14 天解密宽限期）并自动推送到在线房间；长期身份锚 pqAnchor 保持不变，已核验安全码不会失效。
+                {(relayStatus !== "online" || relayDeviceCount <= 0) &&
+                  " 如本身份同时登录在多台设备上，滚动封装钥后需在本机重新导出完整加密身份备份并导入其他设备，否则其他设备在宽限期后将无法解密使用新封装钥加密的消息。"}
               </p>
             </div>
             <button

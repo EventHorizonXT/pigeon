@@ -1,7 +1,7 @@
 // 浏览器开发预览用的内存版存储 + 演示数据。
 // 仅在非 Tauri 环境（npm run dev 直接开浏览器）时由 db.ts 调用；桌面应用中不会加载。
 import { DEMO } from "./demoData.gen";
-import type { Contact, Group, Identity, Message, PartialMessage } from "./types";
+import type { Contact, ContactDeleteResult, Group, Identity, Message, PartialMessage, SettingEntry } from "./types";
 
 function bytesToBase64(bytes: Uint8Array): string {
   let bin = "";
@@ -245,33 +245,89 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
       return delay(s.contacts.map((c) => ({ ...c })) as unknown as T);
     case "contact_add": {
       const c = { ...(args.contact as unknown as Contact), id: Math.max(0, ...s.contacts.map((x) => x.id)) + 1 };
+      const clockEntry = (args.clockEntry as SettingEntry | null | undefined) ?? null;
       s.contacts.push(c);
+      if (clockEntry) s.settings.set(clockEntry.key, clockEntry.value);
       return delay({ ...c } as unknown as T);
     }
     case "contact_update": {
       const c = args.contact as unknown as Contact;
+      const clockEntry = (args.clockEntry as SettingEntry | null | undefined) ?? null;
       const i = s.contacts.findIndex((x) => x.id === c.id);
       s.contacts[i] = { ...c };
+      if (clockEntry) s.settings.set(clockEntry.key, clockEntry.value);
       return delay({ ...c } as unknown as T);
     }
     case "contact_delete":
       s.contacts = s.contacts.filter((c) => c.id !== args.id);
       s.messages = s.messages.filter((m) => m.contactId !== args.id);
       return delay(null as unknown as T);
+    case "contact_delete_guarded": {
+      const id = Number(args.id);
+      const maxTs = typeof args.maxMessageCreatedAt === "number" ? args.maxMessageCreatedAt : null;
+      const clockEntry = (args.clockEntry as SettingEntry | null | undefined) ?? null;
+      const tombstoneEntry = (args.tombstoneEntry as SettingEntry | null | undefined) ?? null;
+      const exists = s.contacts.some((c) => c.id === id);
+      if (!exists) {
+        if (clockEntry) s.settings.set(clockEntry.key, clockEntry.value);
+        if (tombstoneEntry) s.settings.set(tombstoneEntry.key, tombstoneEntry.value);
+        return delay({ deleted: false, reason: "not_found" } as ContactDeleteResult as unknown as T);
+      }
+      if (maxTs != null) {
+        let latest = -Infinity;
+        for (const m of s.messages) {
+          if (m.contactId === id && m.createdAt > latest) latest = m.createdAt;
+        }
+        if (latest > maxTs) {
+          return delay({ deleted: false, reason: "newer_message" } as ContactDeleteResult as unknown as T);
+        }
+      }
+      s.contacts = s.contacts.filter((c) => c.id !== id);
+      s.messages = s.messages.filter((m) => m.contactId !== id);
+      if (clockEntry) s.settings.set(clockEntry.key, clockEntry.value);
+      if (tombstoneEntry) s.settings.set(tombstoneEntry.key, tombstoneEntry.value);
+      return delay({ deleted: true, reason: null } as ContactDeleteResult as unknown as T);
+    }
     case "messages_list":
       return delay(
         s.messages
-          .filter((m) => (args.contactId == null ? m.contactId == null : m.contactId === args.contactId))
-          .map((m) => ({ ...m })) as unknown as T,
+          .filter((m) => (args.contactId == null ? m.contactId == null && m.groupId == null : m.contactId === args.contactId))
+          .map((m) => ({ ...m, channel: m.channel ?? null })) as unknown as T,
       );
     case "messages_list_by_group":
       return delay(
-        s.messages.filter((m) => m.groupId === args.groupId).map((m) => ({ ...m })) as unknown as T,
+        s.messages.filter((m) => m.groupId === args.groupId).map((m) => ({ ...m, channel: m.channel ?? null })) as unknown as T,
       );
-    case "message_add": {
-      const m = { ...(args.message as unknown as Message), id: Math.max(0, ...s.messages.map((x) => x.id)) + 1 };
+    case "message_add":
+    case "message_add_if_absent": {
+      const raw = args.message as unknown as Message;
+      const trimmedMsgId = typeof raw.msgId === "string" ? raw.msgId.trim() : "";
+      const normChannel = raw.channel ?? null;
+      if (trimmedMsgId) {
+        const existing = s.messages.find((x) => {
+          if ((x.msgId ?? "").trim() !== trimmedMsgId) return false;
+          if ((x.contactId ?? null) !== (raw.contactId ?? null)) return false;
+          if ((x.groupId ?? null) !== (raw.groupId ?? null)) return false;
+          if (x.direction !== raw.direction) return false;
+          if (raw.groupId != null && raw.direction === "in") {
+            return (x.senderFpr ?? "").toLowerCase() === (raw.senderFpr ?? "").toLowerCase();
+          }
+          return true;
+        });
+        if (existing) {
+          const outMsg = { ...existing, channel: existing.channel ?? null };
+          return delay((cmd === "message_add_if_absent" ? { message: outMsg, inserted: false } : outMsg) as unknown as T);
+        }
+      }
+      const m: Message = {
+        ...raw,
+        msgId: trimmedMsgId,
+        channel: normChannel,
+        id: Math.max(0, ...s.messages.map((x) => x.id)) + 1,
+      };
       s.messages.push(m);
-      return delay({ ...m } as unknown as T);
+      const outMsg = { ...m };
+      return delay((cmd === "message_add_if_absent" ? { message: outMsg, inserted: true } : outMsg) as unknown as T);
     }
     case "message_set_status": {
       const target = s.messages.find((x) => x.id === args.id);
@@ -279,9 +335,9 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
       return delay(null as unknown as T);
     }
     case "groups_list":
-      return delay(s.groups.map((g) => ({ ...g })) as unknown as T);
+      return delay(s.groups.map((g) => ({ ...g, membershipUnverified: Boolean(g.membershipUnverified) })) as unknown as T);
     case "group_upsert": {
-      const g = args.group as unknown as Group;
+      const g: Group = { ...(args.group as unknown as Group), membershipUnverified: Boolean((args.group as Group)?.membershipUnverified) };
       const i = s.groups.findIndex((x) => x.id === g.id);
       if (i >= 0) s.groups[i] = { ...g };
       else s.groups.push({ ...g });

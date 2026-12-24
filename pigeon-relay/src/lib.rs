@@ -310,12 +310,27 @@ pub enum Outbound {
     Close(u16, String),
 }
 
+#[derive(Default, Debug)]
+pub struct ConnDeliveryState {
+    pub in_flight: HashSet<i64>,
+    pub last_flushed_id: i64,
+    pub ready_for_delivery: bool,
+}
+
+#[derive(Clone)]
+struct SessionEntry {
+    conn_id: u64,
+    sink: Sink,
+    delivery: Arc<Mutex<ConnDeliveryState>>,
+}
+
 struct AppStateInner {
     db: Mutex<store::Store>,
-    sessions: Mutex<HashMap<(String, String), Vec<Sink>>>,
+    sessions: Mutex<HashMap<(String, String), Vec<SessionEntry>>>,
     config: Config,
     verifier: Verifier,
     nonce_counter: AtomicU64,
+    conn_counter: AtomicU64,
 }
 
 #[derive(Clone)]
@@ -331,7 +346,12 @@ impl AppState {
             config,
             verifier,
             nonce_counter: AtomicU64::new(0),
+            conn_counter: AtomicU64::new(1),
         })))
+    }
+
+    pub fn next_conn_id(&self) -> u64 {
+        self.0.conn_counter.fetch_add(1, Ordering::Relaxed)
     }
 
     pub fn new_nonce(&self) -> String {
@@ -341,33 +361,75 @@ impl AppState {
         hex::encode(buf) + &format!("{n:04x}")
     }
 
-    fn route_device(&self, fpr: &str, device_id: &str, out: Outbound) -> bool {
-        let sessions = self.0.sessions.lock().unwrap();
-        let key = (fpr.to_string(), device_id.to_string());
-        if let Some(sinks) = sessions.get(&key) {
-            let mut delivered = false;
-            for s in sinks {
-                if s.try_send(out.clone()).is_ok() {
-                    delivered = true;
+    fn route(&self, fpr: &str, out: Outbound) -> bool {
+        let entries: Vec<SessionEntry> = {
+            let sessions = self.0.sessions.lock().unwrap();
+            let mut out_entries = Vec::new();
+            for ((f, _), list) in sessions.iter() {
+                if f == fpr {
+                    out_entries.extend(list.iter().cloned());
                 }
             }
-            delivered
-        } else {
-            false
+            out_entries
+        };
+        let mut delivered = false;
+        for entry in entries {
+            if entry.sink.try_send(out.clone()).is_ok() {
+                delivered = true;
+            }
         }
+        delivered
     }
 
-    fn route(&self, fpr: &str, out: Outbound) -> bool {
-        let sessions = self.0.sessions.lock().unwrap();
+    fn deliver_live_message(
+        &self,
+        recipient_fpr: &str,
+        target_device_id: &str,
+        queue_id: i64,
+        frame: ServerFrame,
+    ) -> bool {
+        let entries: Vec<SessionEntry> = {
+            let sessions = self.0.sessions.lock().unwrap();
+            sessions
+                .get(&(recipient_fpr.to_string(), target_device_id.to_string()))
+                .cloned()
+                .unwrap_or_default()
+        };
         let mut delivered = false;
-        for ((f, _), sinks) in sessions.iter() {
-            if f != fpr {
+        for entry in entries {
+            let mut delivery = entry.delivery.lock().unwrap();
+            if !delivery.ready_for_delivery {
                 continue;
             }
-            for s in sinks {
-                if s.try_send(out.clone()).is_ok() {
+            reconcile_in_flight_locked(self, &mut delivery, recipient_fpr, target_device_id);
+            // 保留在途窗口上限，避免单连接堆积无限未确认帧；满窗时留在队列等待 ACK 后补发（P1-11）
+            if delivery.in_flight.len() >= QUEUE_PAGE_SIZE || delivery.in_flight.contains(&queue_id) {
+                continue;
+            }
+            // 严禁实时消息越过尚未冲刷的积压行（防止 last_flushed_id 跳过旧队列导致漏发）
+            let has_backlog = {
+                let db = self.0.db.lock().unwrap();
+                db.queue_has_between_dev(
+                    recipient_fpr,
+                    target_device_id,
+                    delivery.last_flushed_id,
+                    queue_id,
+                )
+                .unwrap_or(false)
+            };
+            if has_backlog {
+                let _ = flush_queue_locked(self, &mut delivery, recipient_fpr, target_device_id, &entry.sink);
+                if delivery.in_flight.contains(&queue_id) {
                     delivered = true;
                 }
+                continue;
+            }
+            if entry.sink.try_send(Outbound::Frame(frame.clone())).is_ok() {
+                delivery.in_flight.insert(queue_id);
+                if queue_id > delivery.last_flushed_id {
+                    delivery.last_flushed_id = queue_id;
+                }
+                delivered = true;
             }
         }
         delivered
@@ -384,8 +446,8 @@ impl AppState {
         let sessions = self.0.sessions.lock().unwrap();
         sessions
             .iter()
-            .filter_map(|((f, d), sinks)| {
-                if f == fpr && !d.is_empty() && !sinks.is_empty() {
+            .filter_map(|((f, d), entries)| {
+                if f == fpr && !d.is_empty() && !entries.is_empty() {
                     Some(d.clone())
                 } else {
                     None
@@ -394,19 +456,23 @@ impl AppState {
             .collect()
     }
 
-    fn broadcast_devices_changed(&self, fpr: &str, device_count: usize, exclude: Option<&Sink>) {
-        let sessions = self.0.sessions.lock().unwrap();
+    fn broadcast_devices_changed(&self, fpr: &str, device_count: usize, exclude_conn_id: Option<u64>) {
+        let entries: Vec<SessionEntry> = {
+            let sessions = self.0.sessions.lock().unwrap();
+            let mut out = Vec::new();
+            for ((f, _), list) in sessions.iter() {
+                if f == fpr {
+                    out.extend(list.iter().cloned());
+                }
+            }
+            out
+        };
         let frame = ServerFrame::DevicesChanged { device_count };
-        for ((f, _), sinks) in sessions.iter() {
-            if f != fpr {
+        for entry in entries {
+            if exclude_conn_id.is_some_and(|ex| entry.conn_id == ex) {
                 continue;
             }
-            for s in sinks {
-                if exclude.is_some_and(|ex| s.same_channel(ex)) {
-                    continue;
-                }
-                let _ = s.try_send(Outbound::Frame(frame.clone()));
-            }
+            let _ = entry.sink.try_send(Outbound::Frame(frame.clone()));
         }
     }
 
@@ -415,11 +481,11 @@ impl AppState {
             let mut sessions = self.0.sessions.lock().unwrap();
             sessions.remove(&(fpr.to_string(), device_id.to_string()))
         };
-        if let Some(sinks) = removed {
+        if let Some(entries) = removed {
             let err_frame = err("device_revoked", "该设备已被其他设备移除");
-            for s in sinks {
-                let _ = s.try_send(Outbound::Frame(err_frame.clone()));
-                let _ = s.try_send(Outbound::Close(4002, "device_revoked".into()));
+            for entry in entries {
+                let _ = entry.sink.try_send(Outbound::Frame(err_frame.clone()));
+                let _ = entry.sink.try_send(Outbound::Close(4002, "device_revoked".into()));
             }
         }
     }
@@ -431,6 +497,14 @@ impl AppState {
             }
             self.route(m, Outbound::Frame(frame.clone()));
         }
+    }
+
+    fn remove_session_conn(&self, conn_id: u64) {
+        let mut sessions = self.0.sessions.lock().unwrap();
+        sessions.retain(|_, list| {
+            list.retain(|e| e.conn_id != conn_id);
+            !list.is_empty()
+        });
     }
 }
 
@@ -499,16 +573,33 @@ fn err_sync(
 
 // ---------- 帧处理 ----------
 
+static TEST_CONN_ID_SEQ: AtomicU64 = AtomicU64::new(1 << 48);
+
 pub struct ConnCtx {
+    pub conn_id: u64,
     pub nonce: String,
     pub authed_fpr: Option<String>,
     pub device_id: String,
     pub frames_this_sec: u32,
     pub acks_this_sec: u32,
     pub frames_window_started: std::time::Instant,
-    /// NEW-P1-01: 每连接有界在途队列窗口，避免单条 ACK 触发全页重发风暴
-    pub in_flight: HashSet<i64>,
-    pub last_flushed_id: i64,
+    /// P1-11: 与路由层共享的每连接有界在途队列窗口及单调游标
+    pub delivery: Arc<Mutex<ConnDeliveryState>>,
+}
+
+impl ConnCtx {
+    pub fn new(nonce: String) -> Self {
+        Self {
+            conn_id: TEST_CONN_ID_SEQ.fetch_add(1, Ordering::Relaxed),
+            nonce,
+            authed_fpr: None,
+            device_id: String::new(),
+            frames_this_sec: 0,
+            acks_this_sec: 0,
+            frames_window_started: std::time::Instant::now(),
+            delivery: Arc::new(Mutex::new(ConnDeliveryState::default())),
+        }
+    }
 }
 
 pub enum FrameOutcome {
@@ -567,7 +658,10 @@ fn display_name_from_public_key(public_key: &str, fingerprint: &str) -> String {
     }
 }
 
-fn validate_register_bundle(raw_bundle: &str, expected_fpr: &str) -> Result<(u32, String), String> {
+fn validate_register_bundle(
+    raw_bundle: &str,
+    expected_fpr: &str,
+) -> Result<store::BundleMeta, String> {
     if raw_bundle.len() > MAX_RELAY_BUNDLE_BYTES {
         return Err("密钥束数据超过长度上限".to_string());
     }
@@ -610,9 +704,30 @@ fn validate_register_bundle(raw_bundle: &str, expected_fpr: &str) -> Result<(u32
                 .map_err(|e| format!("密钥束 PGP 交叉签名无效: {e}"))?;
         }
     }
-    let hash = pigeon_core::bundle::bundle_canonical_hash(&parsed_bundle)
-        .map_err(|e| format!("计算密钥束摘要失败: {e}"))?;
-    Ok((parsed_bundle.gen.unwrap_or(1), hash))
+    store::inspect_stored_bundle_meta(raw_bundle)
+        .ok_or_else(|| "提取已验证密钥束元数据失败".to_string())
+}
+
+fn validate_incoming_bundle_for_verifier(
+    verifier: Verifier,
+    raw_bundle: &str,
+    expected_fpr: &str,
+) -> Result<store::BundleMeta, String> {
+    if verifier == Verifier::Pgp {
+        validate_register_bundle(raw_bundle, expected_fpr)
+    } else if let Some(meta) = store::inspect_stored_bundle_meta(raw_bundle) {
+        Ok(meta)
+    } else {
+        let h = sha256_hex(raw_bundle.as_bytes());
+        Ok(store::BundleMeta {
+            generation: 1,
+            hash: h.clone(),
+            anchor: String::new(),
+            material_hash: h,
+            certs: std::collections::BTreeSet::new(),
+            revocations: std::collections::BTreeSet::new(),
+        })
+    }
 }
 
 /// 处理一个客户端帧（同步、无 IO 阻塞；路由通过 state 完成）
@@ -688,6 +803,105 @@ pub fn handle_frame(state: &AppState, ctx: &mut ConnCtx, raw: &str, sink: &Sink)
         }
     }
 
+    // P2-02: 严格区分属性省略与显式传入 null / 空字符串 / 非法值，杜绝 target_device_id / device_id 静默拓宽投递或误改本机
+    if let Some(obj) = raw_obj.as_ref() {
+        if env_type == Some("sync_send") {
+            if let Some(val) = obj.get("target_device_id") {
+                let valid = val.as_str().is_some_and(is_valid_device_id);
+                if !valid {
+                    ctx.frames_this_sec += 1;
+                    if ctx.frames_this_sec > RATE_LIMIT {
+                        return FrameOutcome::Reply(err_sync(
+                            "rate_limited",
+                            "发送过于频繁",
+                            env_msg_id.as_deref(),
+                            None,
+                        ));
+                    }
+                    if ctx.authed_fpr.is_none() {
+                        return FrameOutcome::Reply(err_sync(
+                            "not_authed",
+                            "请先认证",
+                            env_msg_id.as_deref(),
+                            None,
+                        ));
+                    }
+                    return FrameOutcome::Reply(err_sync(
+                        "bad_frame",
+                        "target_device_id 格式无效",
+                        env_msg_id.as_deref(),
+                        None,
+                    ));
+                }
+            }
+        } else if matches!(env_type, Some("device_rename") | Some("device_revoke")) {
+            let op_name = env_type.unwrap();
+            if let Some(val) = obj.get("device_id") {
+                let valid = val.as_str().is_some_and(is_valid_device_id);
+                if !valid {
+                    ctx.frames_this_sec += 1;
+                    if ctx.frames_this_sec > RATE_LIMIT {
+                        return FrameOutcome::Reply(err_ctx_req(
+                            "rate_limited",
+                            "发送过于频繁",
+                            Some(op_name),
+                            env_req_id.as_deref(),
+                            None,
+                            None,
+                            None,
+                        ));
+                    }
+                    if ctx.authed_fpr.is_none() {
+                        return FrameOutcome::Reply(err_ctx_req(
+                            "not_authed",
+                            "请先认证",
+                            Some(op_name),
+                            env_req_id.as_deref(),
+                            None,
+                            None,
+                            None,
+                        ));
+                    }
+                    return FrameOutcome::Reply(err_ctx_req(
+                        "bad_frame",
+                        "device_id 格式无效",
+                        Some(op_name),
+                        env_req_id.as_deref(),
+                        None,
+                        None,
+                        None,
+                    ));
+                }
+            }
+        } else if matches!(env_type, Some("register") | Some("auth") | Some("resume")) {
+            let op_name = env_type.unwrap();
+            if let Some(val) = obj.get("device_id") {
+                let valid = val.as_str().is_some_and(is_valid_device_id);
+                if !valid {
+                    ctx.frames_this_sec += 1;
+                    if ctx.frames_this_sec > RATE_LIMIT {
+                        return FrameOutcome::Reply(err_ctx(
+                            "rate_limited",
+                            "发送过于频繁",
+                            Some(op_name),
+                            None,
+                            None,
+                            None,
+                        ));
+                    }
+                    return FrameOutcome::Reply(err_ctx(
+                        "bad_frame",
+                        "device_id 须为 8–64 位字母、数字、下划线或连字符",
+                        Some(op_name),
+                        None,
+                        None,
+                        None,
+                    ));
+                }
+            }
+        }
+    }
+
     let frame: ClientFrame = match serde_json::from_str(raw) {
         Ok(f) => f,
         Err(e) => {
@@ -747,8 +961,28 @@ pub fn handle_frame(state: &AppState, ctx: &mut ConnCtx, raw: &str, sink: &Sink)
 
     match frame {
         ClientFrame::Register { fingerprint, public_key, bundle, sig_b64, discoverable, device_id, device_name } => {
+            if ctx.authed_fpr.is_some() {
+                return FrameOutcome::Reply(err_ctx(
+                    "already_authed",
+                    "当前连接已完成认证，禁止重复握手",
+                    Some("register"),
+                    None,
+                    None,
+                    None,
+                ));
+            }
+            if ctx.nonce.is_empty() {
+                return FrameOutcome::Reply(err_ctx(
+                    "bad_nonce",
+                    "挑战已失效，请重新连接",
+                    Some("register"),
+                    None,
+                    None,
+                    None,
+                ));
+            }
             let parsed_dev_id = match device_id.as_deref() {
-                None | Some("") => String::new(),
+                None => String::new(),
                 Some(d) if is_valid_device_id(d) => d.to_string(),
                 Some(_) => return FrameOutcome::Reply(err_ctx("bad_frame", "device_id 须为 8–64 位字母、数字、下划线或连字符", Some("register"), None, None, None)),
             };
@@ -756,7 +990,8 @@ pub fn handle_frame(state: &AppState, ctx: &mut ConnCtx, raw: &str, sink: &Sink)
             if public_key.len() > MAX_RELAY_PUBLIC_KEY_BYTES {
                 return FrameOutcome::Reply(err("bad_key", "公钥数据超过长度上限"));
             }
-            if let Some(ref raw_bundle) = bundle {
+            let trimmed_bundle = bundle.as_deref().map(str::trim).filter(|s| !s.is_empty());
+            if let Some(raw_bundle) = trimmed_bundle {
                 if raw_bundle.len() > MAX_RELAY_BUNDLE_BYTES {
                     return FrameOutcome::Reply(err("bad_bundle", "密钥束数据超过长度上限"));
                 }
@@ -773,15 +1008,14 @@ pub fn handle_frame(state: &AppState, ctx: &mut ConnCtx, raw: &str, sink: &Sink)
             if fpr != store::normalize_fpr(&fingerprint) {
                 return FrameOutcome::Reply(err("fpr_mismatch", "指纹与公钥不符"));
             }
-            let mut bundle_meta: Option<(u32, String)> = None;
-            if state.0.verifier == Verifier::Pgp {
-                if let Some(ref raw_bundle) = bundle {
-                    match validate_register_bundle(raw_bundle, &fpr) {
-                        Ok(m) => bundle_meta = Some(m),
-                        Err(e) => return FrameOutcome::Reply(err("bad_bundle", e)),
-                    }
+            let incoming_bundle_meta: Option<store::BundleMeta> = if let Some(raw_bundle) = trimmed_bundle {
+                match validate_incoming_bundle_for_verifier(state.0.verifier, raw_bundle, &fpr) {
+                    Ok(m) => Some(m),
+                    Err(e) => return FrameOutcome::Reply(err("bad_bundle", e)),
                 }
-            }
+            } else {
+                None
+            };
             let sig = match decode_b64(&sig_b64) {
                 Ok(s) => s,
                 Err(e) => return FrameOutcome::Reply(err("bad_sig", e)),
@@ -792,66 +1026,81 @@ pub fn handle_frame(state: &AppState, ctx: &mut ConnCtx, raw: &str, sink: &Sink)
                     return FrameOutcome::Reply(err("bad_sig", e));
                 }
             }
-            let (effective_discoverable, device_count, device_created) = {
+            // P2-01 & P1-05: 预生成令牌哈希并在单一 SQLite 事务内原子提交设备、账号、单调密钥束与会话
+            let (token, token_hash) = generate_session_token();
+            let incoming_pair = trimmed_bundle
+                .zip(incoming_bundle_meta.as_ref());
+            let commit_res = {
                 let db = state.0.db.lock().unwrap();
-                let mut dev_count = db.device_count(&fpr).unwrap_or(0);
-                let mut dev_created = false;
-                if !parsed_dev_id.is_empty() {
-                    match db.device_upsert(&fpr, &parsed_dev_id, &parsed_dev_name, MAX_DEVICES_PER_ACCOUNT) {
-                        Ok(store::DeviceUpsertResult::Upserted { created, device_count }) => {
-                            dev_created = created;
-                            dev_count = device_count;
-                        }
-                        Ok(store::DeviceUpsertResult::TooManyDevices) => {
-                            return FrameOutcome::Reply(err_ctx(
-                                "too_many_devices",
-                                format!("当前账号已登记设备数量达到上限（最多 {MAX_DEVICES_PER_ACCOUNT} 台），请先在设置中移除旧设备"),
-                                Some("register"),
-                                None,
-                                None,
-                                None,
-                            ));
-                        }
-                        Err(e) => return FrameOutcome::Reply(err("internal", e)),
-                    }
-                }
-                if let Err(e) = db.account_upsert(&fpr, &normalized_key, bundle.as_deref(), discoverable) {
-                    return FrameOutcome::Reply(err("internal", e));
-                }
-                let eff_disc = db
-                    .account_get_discoverable(&fpr)
-                    .ok()
-                    .flatten()
-                    .unwrap_or(discoverable.unwrap_or(true));
-                (eff_disc, dev_count, dev_created)
+                db.register_commit_atomic(
+                    &fpr,
+                    &normalized_key,
+                    incoming_pair,
+                    discoverable,
+                    &parsed_dev_id,
+                    &parsed_dev_name,
+                    MAX_DEVICES_PER_ACCOUNT,
+                    &token_hash,
+                )
             };
-            let token = match issue_token(state, &fpr, &parsed_dev_id) {
-                Ok(t) => t,
+            let outcome = match commit_res {
+                Ok(Ok(o)) => o,
+                Ok(Err(store::AuthCommitError::TooManyDevices)) => {
+                    return FrameOutcome::Reply(err_ctx(
+                        "too_many_devices",
+                        format!("当前账号已登记设备数量达到上限（最多 {MAX_DEVICES_PER_ACCOUNT} 台），请先在设置中移除旧设备"),
+                        Some("register"),
+                        None,
+                        None,
+                        None,
+                    ));
+                }
+                Ok(Err(store::AuthCommitError::BadBundle(reason))) => {
+                    return FrameOutcome::Reply(err_ctx("bad_bundle", reason, Some("register"), None, None, None));
+                }
+                Ok(Err(_)) => return FrameOutcome::Reply(err("internal", "注册提交失败")),
                 Err(e) => return FrameOutcome::Reply(err("internal", e)),
             };
-            let queued = mark_authed(state, ctx, &fpr, &parsed_dev_id, sink);
-            if device_created {
-                state.broadcast_devices_changed(&fpr, device_count, Some(sink));
+            mark_authed(state, ctx, &fpr, &outcome.device_id, sink);
+            if outcome.device_created {
+                state.broadcast_devices_changed(&fpr, outcome.device_count, Some(ctx.conn_id));
             }
             let reply = ServerFrame::RegisterOk {
                 token,
-                discoverable: effective_discoverable,
+                discoverable: outcome.discoverable,
                 directory_enabled: state.0.config.allow_directory,
                 device_sync_enabled: true,
-                device_id: parsed_dev_id,
-                device_count,
-                bundle_gen: bundle_meta.as_ref().map(|m| m.0),
-                bundle_hash: bundle_meta.map(|m| m.1),
+                device_id: outcome.device_id,
+                device_count: outcome.device_count,
+                bundle_gen: outcome.bundle_meta.as_ref().map(|m| m.generation),
+                bundle_hash: outcome.bundle_meta.map(|m| m.hash),
             };
-            if queued > 0 {
-                FrameOutcome::ReplyWithFlush(reply)
-            } else {
-                FrameOutcome::Reply(reply)
-            }
+            // P1-12: 始终通过 ReplyWithFlush 路径在首次 flush 前推送群组权威状态
+            FrameOutcome::ReplyWithFlush(reply)
         }
         ClientFrame::Auth { fingerprint, sig_b64, bundle, discoverable, device_id, device_name } => {
+            if ctx.authed_fpr.is_some() {
+                return FrameOutcome::Reply(err_ctx(
+                    "already_authed",
+                    "当前连接已完成认证，禁止重复握手",
+                    Some("auth"),
+                    None,
+                    None,
+                    None,
+                ));
+            }
+            if ctx.nonce.is_empty() {
+                return FrameOutcome::Reply(err_ctx(
+                    "bad_nonce",
+                    "挑战已失效，请重新连接",
+                    Some("auth"),
+                    None,
+                    None,
+                    None,
+                ));
+            }
             let parsed_dev_id = match device_id.as_deref() {
-                None | Some("") => String::new(),
+                None => String::new(),
                 Some(d) if is_valid_device_id(d) => d.to_string(),
                 Some(_) => return FrameOutcome::Reply(err_ctx("bad_frame", "device_id 须为 8–64 位字母、数字、下划线或连字符", Some("auth"), None, None, None)),
             };
@@ -876,73 +1125,65 @@ pub fn handle_frame(state: &AppState, ctx: &mut ConnCtx, raw: &str, sink: &Sink)
                     return FrameOutcome::Reply(err("bad_sig", e));
                 }
             }
-            let mut bundle_meta: Option<(u32, String)> = None;
             let trimmed_bundle = bundle.as_deref().map(str::trim).filter(|s| !s.is_empty());
-            if let Some(trimmed) = trimmed_bundle {
-                if state.0.verifier == Verifier::Pgp {
-                    match validate_register_bundle(trimmed, &fpr) {
-                        Ok(m) => bundle_meta = Some(m),
-                        Err(e) => return FrameOutcome::Reply(err_ctx("bad_bundle", e, Some("auth"), None, None, None)),
-                    }
-                } else {
-                    bundle_meta = Some((1, sha256_hex(trimmed.as_bytes())));
+            let incoming_bundle_meta: Option<store::BundleMeta> = if let Some(trimmed) = trimmed_bundle {
+                match validate_incoming_bundle_for_verifier(state.0.verifier, trimmed, &fpr) {
+                    Ok(m) => Some(m),
+                    Err(e) => return FrameOutcome::Reply(err_ctx("bad_bundle", e, Some("auth"), None, None, None)),
                 }
-            }
-            // P2-01: 先完成设备登记上限校验，再写入 bundle / discoverable，确保 too_many_devices 零副作用
-            let (effective_discoverable, device_count, device_created) = {
-                let db = state.0.db.lock().unwrap();
-                let mut dev_count = db.device_count(&fpr).unwrap_or(0);
-                let mut dev_created = false;
-                if !parsed_dev_id.is_empty() {
-                    match db.device_upsert(&fpr, &parsed_dev_id, &parsed_dev_name, MAX_DEVICES_PER_ACCOUNT) {
-                        Ok(store::DeviceUpsertResult::Upserted { created, device_count }) => {
-                            dev_created = created;
-                            dev_count = device_count;
-                        }
-                        Ok(store::DeviceUpsertResult::TooManyDevices) => {
-                            return FrameOutcome::Reply(err_ctx(
-                                "too_many_devices",
-                                format!("当前账号已登记设备数量达到上限（最多 {MAX_DEVICES_PER_ACCOUNT} 台），请先在设置中移除旧设备"),
-                                Some("auth"),
-                                None,
-                                None,
-                                None,
-                            ));
-                        }
-                        Err(e) => return FrameOutcome::Reply(err("internal", e)),
-                    }
-                }
-                if let Some(trimmed) = trimmed_bundle {
-                    if let Err(e) = db.account_update_bundle(&fpr, Some(trimmed)) {
-                        return FrameOutcome::Reply(err("internal", e));
-                    }
-                }
-                if let Some(d) = discoverable {
-                    if let Err(e) = db.account_set_discoverable(&fpr, d) {
-                        return FrameOutcome::Reply(err("internal", e));
-                    }
-                }
-                let eff_disc = db.account_get_discoverable(&fpr).ok().flatten().unwrap_or(true);
-                (eff_disc, dev_count, dev_created)
+            } else {
+                None
             };
-            let token = match issue_token(state, &fpr, &parsed_dev_id) {
-                Ok(t) => t,
+            // P2-01 & P1-05: 预生成会话令牌哈希并在单事务内原子完成设备校验/入库、单调密钥束/可见性更新及会话写入
+            let (token, token_hash) = generate_session_token();
+            let incoming_pair = trimmed_bundle.zip(incoming_bundle_meta.as_ref());
+            let commit_res = {
+                let db = state.0.db.lock().unwrap();
+                db.auth_commit_atomic(
+                    &fpr,
+                    incoming_pair,
+                    discoverable,
+                    &parsed_dev_id,
+                    &parsed_dev_name,
+                    MAX_DEVICES_PER_ACCOUNT,
+                    &token_hash,
+                )
+            };
+            let outcome = match commit_res {
+                Ok(Ok(o)) => o,
+                Ok(Err(store::AuthCommitError::UnknownAccount)) => {
+                    return FrameOutcome::Reply(err_ctx("unknown_account", "账号不存在，请先注册", Some("auth"), None, None, None));
+                }
+                Ok(Err(store::AuthCommitError::TooManyDevices)) => {
+                    return FrameOutcome::Reply(err_ctx(
+                        "too_many_devices",
+                        format!("当前账号已登记设备数量达到上限（最多 {MAX_DEVICES_PER_ACCOUNT} 台），请先在设置中移除旧设备"),
+                        Some("auth"),
+                        None,
+                        None,
+                        None,
+                    ));
+                }
+                Ok(Err(store::AuthCommitError::BadBundle(reason))) => {
+                    return FrameOutcome::Reply(err_ctx("bad_bundle", reason, Some("auth"), None, None, None));
+                }
+                Ok(Err(_)) => return FrameOutcome::Reply(err("internal", "认证提交失败")),
                 Err(e) => return FrameOutcome::Reply(err("internal", e)),
             };
-            let queued = mark_authed(state, ctx, &fpr, &parsed_dev_id, sink);
-            if device_created {
-                state.broadcast_devices_changed(&fpr, device_count, Some(sink));
+            mark_authed(state, ctx, &fpr, &outcome.device_id, sink);
+            if outcome.device_created {
+                state.broadcast_devices_changed(&fpr, outcome.device_count, Some(ctx.conn_id));
             }
             FrameOutcome::ReplyWithFlush(ServerFrame::AuthOk {
                 token,
-                queued,
-                discoverable: effective_discoverable,
+                queued: outcome.queued,
+                discoverable: outcome.discoverable,
                 directory_enabled: state.0.config.allow_directory,
                 device_sync_enabled: true,
-                device_id: parsed_dev_id,
-                device_count,
-                bundle_gen: bundle_meta.as_ref().map(|m| m.0),
-                bundle_hash: bundle_meta.map(|m| m.1),
+                device_id: outcome.device_id,
+                device_count: outcome.device_count,
+                bundle_gen: outcome.bundle_meta.as_ref().map(|m| m.generation),
+                bundle_hash: outcome.bundle_meta.map(|m| m.hash),
             })
         }
         ClientFrame::UpdateBundle { bundle } => {
@@ -953,28 +1194,43 @@ pub fn handle_frame(state: &AppState, ctx: &mut ConnCtx, raw: &str, sink: &Sink)
             if trimmed.is_empty() {
                 return FrameOutcome::Reply(err_ctx("bad_bundle", "缺少密钥束内容", Some("update_bundle"), None, None, None));
             }
-            let (generation, hash) = if state.0.verifier == Verifier::Pgp {
-                match validate_register_bundle(trimmed, &fpr) {
-                    Ok(m) => m,
-                    Err(e) => return FrameOutcome::Reply(err_ctx("bad_bundle", e, Some("update_bundle"), None, None, None)),
-                }
-            } else {
-                let gen = serde_json::from_str::<serde_json::Value>(trimmed)
-                    .ok()
-                    .and_then(|v| v.get("gen").and_then(|g| g.as_u64()))
-                    .and_then(|g| u32::try_from(g).ok())
-                    .unwrap_or(1);
-                (gen, sha256_hex(trimmed.as_bytes()))
+            let incoming_meta = match validate_incoming_bundle_for_verifier(state.0.verifier, trimmed, &fpr) {
+                Ok(m) => m,
+                Err(e) => return FrameOutcome::Reply(err_ctx("bad_bundle", e, Some("update_bundle"), None, None, None)),
             };
-            let db = state.0.db.lock().unwrap();
-            if let Err(e) = db.account_update_bundle(&fpr, Some(trimmed)) {
-                return FrameOutcome::Reply(err("internal", e));
+            let update_res = {
+                let db = state.0.db.lock().unwrap();
+                db.account_update_bundle_monotonic(&fpr, trimmed, &incoming_meta)
+            };
+            match update_res {
+                Ok(Ok(meta)) => FrameOutcome::Reply(ServerFrame::BundleOk {
+                    generation: meta.generation,
+                    hash: meta.hash,
+                }),
+                Ok(Err(reason)) => FrameOutcome::Reply(err_ctx(
+                    "bad_bundle",
+                    reason,
+                    Some("update_bundle"),
+                    None,
+                    None,
+                    None,
+                )),
+                Err(e) => FrameOutcome::Reply(err("internal", e)),
             }
-            FrameOutcome::Reply(ServerFrame::BundleOk { generation, hash })
         }
         ClientFrame::Resume { token, discoverable, device_id, device_name } => {
+            if ctx.authed_fpr.is_some() {
+                return FrameOutcome::Reply(err_ctx(
+                    "already_authed",
+                    "当前连接已完成认证，禁止重复握手",
+                    Some("resume"),
+                    None,
+                    None,
+                    None,
+                ));
+            }
             let requested_dev_id = match device_id.as_deref() {
-                None | Some("") => String::new(),
+                None => String::new(),
                 Some(d) if is_valid_device_id(d) => d.to_string(),
                 Some(_) => return FrameOutcome::Reply(err_ctx("bad_frame", "device_id 须为 8–64 位字母、数字、下划线或连字符", Some("resume"), None, None, None)),
             };
@@ -1014,68 +1270,50 @@ pub fn handle_frame(state: &AppState, ctx: &mut ConnCtx, raw: &str, sink: &Sink)
                             }
                         }
                     }
-                    let (effective_dev_id, effective_discoverable, device_count, device_created) = {
+                    let commit_res = {
                         let db = state.0.db.lock().unwrap();
-                        let mut eff_dev = String::new();
-                        let mut dev_count = db.device_count(&fpr).unwrap_or(0);
-                        let mut dev_created = false;
-                        if !sess_dev_id.is_empty() {
-                            if !requested_dev_id.is_empty() && sess_dev_id != requested_dev_id {
-                                return FrameOutcome::Reply(err("bad_token", "会话令牌与设备不匹配，请重新认证"));
-                            }
-                            match db.device_get(&fpr, &sess_dev_id) {
-                                Ok(Some(_)) => {
-                                    eff_dev = sess_dev_id.clone();
-                                    let _ = db.device_upsert(&fpr, &eff_dev, &parsed_dev_name, MAX_DEVICES_PER_ACCOUNT);
-                                }
-                                _ => {
-                                    let _ = db.session_delete(&token_hash);
-                                    return FrameOutcome::Reply(err("bad_token", "会话关联设备已被移除，请重新认证"));
-                                }
-                            }
-                        } else if !requested_dev_id.is_empty() {
-                            match db.device_upsert(&fpr, &requested_dev_id, &parsed_dev_name, MAX_DEVICES_PER_ACCOUNT) {
-                                Ok(store::DeviceUpsertResult::Upserted { created, device_count }) => {
-                                    dev_created = created;
-                                    dev_count = device_count;
-                                    eff_dev = requested_dev_id.clone();
-                                }
-                                Ok(store::DeviceUpsertResult::TooManyDevices) => {
-                                    return FrameOutcome::Reply(err_ctx(
-                                        "too_many_devices",
-                                        format!("当前账号已登记设备数量达到上限（最多 {MAX_DEVICES_PER_ACCOUNT} 台），请先在设置中移除旧设备"),
-                                        Some("resume"),
-                                        None,
-                                        None,
-                                        None,
-                                    ));
-                                }
-                                Err(e) => return FrameOutcome::Reply(err("internal", e)),
-                            }
-                            let _ = db.session_update_device(&token_hash, &eff_dev);
-                        }
-                        if let Some(d) = discoverable {
-                            if let Err(e) = db.account_set_discoverable(&fpr, d) {
-                                return FrameOutcome::Reply(err("internal", e));
-                            }
-                        }
-                        let eff_disc = db.account_get_discoverable(&fpr).ok().flatten().unwrap_or(true);
-                        (eff_dev, eff_disc, dev_count, dev_created)
+                        db.resume_commit_atomic(
+                            &token_hash,
+                            &fpr,
+                            &sess_dev_id,
+                            &requested_dev_id,
+                            &parsed_dev_name,
+                            discoverable,
+                            MAX_DEVICES_PER_ACCOUNT,
+                        )
                     };
-                    let queued = mark_authed(state, ctx, &fpr, &effective_dev_id, sink);
-                    if device_created {
-                        state.broadcast_devices_changed(&fpr, device_count, Some(sink));
+                    let outcome = match commit_res {
+                        Ok(Ok(o)) => o,
+                        Ok(Err(store::AuthCommitError::TooManyDevices)) => {
+                            return FrameOutcome::Reply(err_ctx(
+                                "too_many_devices",
+                                format!("当前账号已登记设备数量达到上限（最多 {MAX_DEVICES_PER_ACCOUNT} 台），请先在设置中移除旧设备"),
+                                Some("resume"),
+                                None,
+                                None,
+                                None,
+                            ));
+                        }
+                        Ok(Err(store::AuthCommitError::BadToken(reason))) => {
+                            return FrameOutcome::Reply(err("bad_token", reason));
+                        }
+                        Ok(Err(_)) => return FrameOutcome::Reply(err("internal", "会话恢复失败")),
+                        Err(e) => return FrameOutcome::Reply(err("internal", e)),
+                    };
+                    mark_authed(state, ctx, &fpr, &outcome.device_id, sink);
+                    if outcome.device_created {
+                        state.broadcast_devices_changed(&fpr, outcome.device_count, Some(ctx.conn_id));
                     }
                     FrameOutcome::ReplyWithFlush(ServerFrame::AuthOk {
                         token,
-                        queued,
-                        discoverable: effective_discoverable,
+                        queued: outcome.queued,
+                        discoverable: outcome.discoverable,
                         directory_enabled: state.0.config.allow_directory,
                         device_sync_enabled: true,
-                        device_id: effective_dev_id,
-                        device_count,
-                        bundle_gen: None,
-                        bundle_hash: None,
+                        device_id: outcome.device_id,
+                        device_count: outcome.device_count,
+                        bundle_gen: outcome.bundle_meta.as_ref().map(|m| m.generation),
+                        bundle_hash: outcome.bundle_meta.map(|m| m.hash),
                     })
                 }
                 Ok(Some((fpr, _, None))) => {
@@ -1243,7 +1481,7 @@ pub fn handle_frame(state: &AppState, ctx: &mut ConnCtx, raw: &str, sink: &Sink)
                     blocks: blocks.clone(),
                     queue_id: Some(pushed.id),
                 };
-                if state.route_device(&pushed.to_fpr, &pushed.to_device_id, Outbound::Frame(msg)) {
+                if state.deliver_live_message(&pushed.to_fpr, &pushed.to_device_id, pushed.id, msg) {
                     live_by_recipient.insert(pushed.to_fpr.clone(), true);
                 }
             }
@@ -1380,7 +1618,7 @@ pub fn handle_frame(state: &AppState, ctx: &mut ConnCtx, raw: &str, sink: &Sink)
                     blocks: blocks.clone(),
                     queue_id: Some(pushed.id),
                 };
-                if state.route_device(&from, &pushed.to_device_id, Outbound::Frame(frame)) {
+                if state.deliver_live_message(&from, &pushed.to_device_id, pushed.id, frame) {
                     delivered += 1;
                 } else {
                     queued += 1;
@@ -1792,7 +2030,7 @@ pub fn handle_frame(state: &AppState, ctx: &mut ConnCtx, raw: &str, sink: &Sink)
                 return FrameOutcome::Reply(err_ctx_req("unknown_device", "目标设备不存在或已被移除", Some("device_revoke"), req_id.as_deref(), None, None, None));
             }
             state.disconnect_device_sockets(&from, &device_id);
-            state.broadcast_devices_changed(&from, device_count, Some(sink));
+            state.broadcast_devices_changed(&from, device_count, Some(ctx.conn_id));
             FrameOutcome::Reply(ServerFrame::DeviceOk {
                 req_id,
                 op: "device_revoke".into(),
@@ -1805,15 +2043,28 @@ pub fn handle_frame(state: &AppState, ctx: &mut ConnCtx, raw: &str, sink: &Sink)
             let Some(from) = ctx.authed_fpr.clone() else {
                 return FrameOutcome::Reply(err("not_authed", "请先认证"));
             };
-            for &id in &ids {
-                ctx.in_flight.remove(&id);
-            }
-            let (deleted, receipts, remaining) = {
-                let db = state.0.db.lock().unwrap();
-                match db.queue_ack_with_receipts_dev(&from, &ctx.device_id, &ids) {
-                    Ok((d, r)) => (d, r, db.queue_count_dev(&from, &ctx.device_id).unwrap_or(0)),
-                    Err(e) => return FrameOutcome::Reply(err("internal", e)),
+            let (deleted, receipts, should_flush) = {
+                let mut delivery = ctx.delivery.lock().unwrap();
+                let reconciled_freed = reconcile_in_flight_locked(state, &mut delivery, &from, &ctx.device_id);
+                let before_len = delivery.in_flight.len();
+                for &id in &ids {
+                    delivery.in_flight.remove(&id);
                 }
+                let removed_from_in_flight = before_len.saturating_sub(delivery.in_flight.len());
+                let (deleted, receipts) = {
+                    let db = state.0.db.lock().unwrap();
+                    match db.queue_ack_with_receipts_dev(&from, &ctx.device_id, &ids) {
+                        Ok(res) => res,
+                        Err(e) => return FrameOutcome::Reply(err("internal", e)),
+                    }
+                };
+                // P1-11: 只要在途窗口未满且存在槽位释放（含过期/已删行回收使 deleted==0）或原有空位，均尝试补填
+                let should_flush = delivery.in_flight.len() < QUEUE_PAGE_SIZE
+                    && (deleted > 0
+                        || removed_from_in_flight > 0
+                        || reconciled_freed > 0
+                        || before_len < QUEUE_PAGE_SIZE);
+                (deleted, receipts, should_flush)
             };
             for receipt in receipts {
                 let _ = state.route(
@@ -1825,8 +2076,7 @@ pub fn handle_frame(state: &AppState, ctx: &mut ConnCtx, raw: &str, sink: &Sink)
                 );
             }
             let reply = ServerFrame::AckOk { deleted };
-            // NEW-P1-01: 仅当数据库内还有尚未推进到当前游标之后的消息时才补填窗口空位
-            if deleted > 0 && remaining > (ctx.in_flight.len() as i64) {
+            if should_flush {
                 FrameOutcome::ReplyWithFlush(reply)
             } else {
                 FrameOutcome::Reply(reply)
@@ -1869,50 +2119,82 @@ fn sha256_hex(data: &[u8]) -> String {
     hex::encode(h.finalize())
 }
 
-fn issue_token(state: &AppState, fpr: &str, device_id: &str) -> Result<String, String> {
+fn generate_session_token() -> (String, String) {
     let mut buf = [0u8; 32];
     rand::thread_rng().fill_bytes(&mut buf);
     let token = hex::encode(buf);
-    let db = state.0.db.lock().unwrap();
-    db.session_put_device(&sha256_hex(token.as_bytes()), fpr, device_id)?;
-    Ok(token)
+    let token_hash = sha256_hex(token.as_bytes());
+    (token, token_hash)
 }
 
-/// 登记会话路由并返回待投递的离线消息数
-fn mark_authed(state: &AppState, ctx: &mut ConnCtx, fpr: &str, device_id: &str, sink: &Sink) -> usize {
+/// 登记会话路由（单连接去重并作废挑战 nonce，P1-13）
+fn mark_authed(state: &AppState, ctx: &mut ConnCtx, fpr: &str, device_id: &str, sink: &Sink) {
+    ctx.nonce.clear();
     ctx.authed_fpr = Some(fpr.to_string());
     ctx.device_id = device_id.to_string();
     {
-        let mut sessions = state.0.sessions.lock().unwrap();
-        sessions
-            .entry((fpr.to_string(), device_id.to_string()))
-            .or_default()
-            .push(sink.clone());
+        let mut delivery = ctx.delivery.lock().unwrap();
+        delivery.in_flight.clear();
+        delivery.last_flushed_id = 0;
+        delivery.ready_for_delivery = false;
     }
-    let queued = {
-        let db = state.0.db.lock().unwrap();
-        db.queue_count_dev(fpr, device_id).unwrap_or(0) as usize
-    };
-    queued
+    let mut sessions = state.0.sessions.lock().unwrap();
+    sessions.retain(|_, list| {
+        list.retain(|e| e.conn_id != ctx.conn_id);
+        !list.is_empty()
+    });
+    sessions
+        .entry((fpr.to_string(), device_id.to_string()))
+        .or_default()
+        .push(SessionEntry {
+            conn_id: ctx.conn_id,
+            sink: sink.clone(),
+            delivery: Arc::clone(&ctx.delivery),
+        });
 }
 
-/// P0-11 & NEW-P1-01: 按目标设备、在途窗口空位与单调游标增量投递队列消息
-pub async fn flush_queue(state: &AppState, ctx: &mut ConnCtx, fpr: &str, sink: &Sink) -> bool {
-    let free_slots = QUEUE_PAGE_SIZE.saturating_sub(ctx.in_flight.len());
+fn reconcile_in_flight_locked(
+    state: &AppState,
+    delivery: &mut ConnDeliveryState,
+    fpr: &str,
+    device_id: &str,
+) -> usize {
+    if delivery.in_flight.is_empty() {
+        return 0;
+    }
+    let ids: Vec<i64> = delivery.in_flight.iter().copied().collect();
+    let live = {
+        let db = state.0.db.lock().unwrap();
+        match db.queue_existing_ids_dev(fpr, device_id, &ids) {
+            Ok(set) => set,
+            Err(_) => return 0,
+        }
+    };
+    let before = delivery.in_flight.len();
+    delivery.in_flight.retain(|id| live.contains(id));
+    before.saturating_sub(delivery.in_flight.len())
+}
+
+fn flush_queue_locked(
+    state: &AppState,
+    delivery: &mut ConnDeliveryState,
+    fpr: &str,
+    device_id: &str,
+    sink: &Sink,
+) -> bool {
+    reconcile_in_flight_locked(state, delivery, fpr, device_id);
+    let free_slots = QUEUE_PAGE_SIZE.saturating_sub(delivery.in_flight.len());
     if free_slots == 0 {
         return true;
     }
     let peeked = {
         let db = state.0.db.lock().unwrap();
-        db.queue_peek_after_dev(fpr, &ctx.device_id, ctx.last_flushed_id, free_slots)
+        db.queue_peek_after_dev(fpr, device_id, delivery.last_flushed_id, free_slots)
     };
     if let Ok(messages) = peeked {
         for (queue_id, from, from_device_id, group_id, msg_id, blocks_json, kind) in messages {
-            if !ctx.in_flight.insert(queue_id) {
+            if delivery.in_flight.contains(&queue_id) {
                 continue;
-            }
-            if queue_id > ctx.last_flushed_id {
-                ctx.last_flushed_id = queue_id;
             }
             let blocks: Vec<String> = serde_json::from_str(&blocks_json).unwrap_or_default();
             let frame = if kind == "sync" {
@@ -1931,13 +2213,50 @@ pub async fn flush_queue(state: &AppState, ctx: &mut ConnCtx, fpr: &str, sink: &
                     queue_id: Some(queue_id),
                 }
             };
-            if sink.send(Outbound::Frame(frame)).await.is_err() {
-                ctx.in_flight.remove(&queue_id);
-                return false;
+            match sink.try_send(Outbound::Frame(frame)) {
+                Ok(()) => {
+                    delivery.in_flight.insert(queue_id);
+                    if queue_id > delivery.last_flushed_id {
+                        delivery.last_flushed_id = queue_id;
+                    }
+                }
+                Err(mpsc::error::TrySendError::Full(_)) => {
+                    break;
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => {
+                    return false;
+                }
             }
         }
     }
     true
+}
+
+/// P1-12: 登录/重连成功后在首次队列冲刷前推送所属全部群组的权威 GroupState
+async fn push_group_states(state: &AppState, fpr: &str, sink: &Sink) -> bool {
+    let groups = {
+        let db = state.0.db.lock().unwrap();
+        db.groups_for_member(fpr).unwrap_or_default()
+    };
+    for g in groups {
+        let frame = ServerFrame::GroupState {
+            group_id: g.group_id,
+            name: g.name,
+            creator: g.creator,
+            members: g.members,
+        };
+        if sink.send(Outbound::Frame(frame)).await.is_err() {
+            return false;
+        }
+    }
+    true
+}
+
+/// P0-11 & P1-11: 按目标设备、在途窗口空位与单调游标增量投递队列消息（与实时投递共用同一调度器）
+pub async fn flush_queue(state: &AppState, ctx: &mut ConnCtx, fpr: &str, sink: &Sink) -> bool {
+    let mut delivery = ctx.delivery.lock().unwrap();
+    delivery.ready_for_delivery = true;
+    flush_queue_locked(state, &mut delivery, fpr, &ctx.device_id, sink)
 }
 
 // ---------- HTTP/WS 服务 ----------
@@ -2019,14 +2338,14 @@ async fn handle_socket(
 
     let nonce = state.new_nonce();
     let mut ctx = ConnCtx {
+        conn_id: state.next_conn_id(),
         nonce: nonce.clone(),
         authed_fpr: None,
         device_id: String::new(),
         frames_this_sec: 0,
         acks_this_sec: 0,
         frames_window_started: std::time::Instant::now(),
-        in_flight: HashSet::new(),
-        last_flushed_id: 0,
+        delivery: Arc::new(Mutex::new(ConnDeliveryState::default())),
     };
     let hello = ServerFrame::Hello {
         server_name: state.0.config.server_name.clone(),
@@ -2084,11 +2403,16 @@ async fn handle_socket(
                         }
                     }
                     FrameOutcome::ReplyWithFlush(f) => {
+                        let push_groups =
+                            matches!(f, ServerFrame::RegisterOk { .. } | ServerFrame::AuthOk { .. });
                         let fpr = ctx.authed_fpr.clone();
                         if tx.send(Outbound::Frame(f)).await.is_err() {
                             break;
                         }
                         if let Some(fpr) = fpr {
+                            if push_groups && !push_group_states(&state, &fpr, &tx).await {
+                                break;
+                            }
                             if !flush_queue(&state, &mut ctx, &fpr, &tx).await {
                                 break;
                             }
@@ -2113,16 +2437,7 @@ async fn handle_socket(
     }
 
     // 清理会话路由
-    if let Some(fpr) = &ctx.authed_fpr {
-        let mut sessions = state.0.sessions.lock().unwrap();
-        let key = (fpr.clone(), ctx.device_id.clone());
-        if let Some(list) = sessions.get_mut(&key) {
-            list.retain(|s| !s.same_channel(&tx));
-            if list.is_empty() {
-                sessions.remove(&key);
-            }
-        }
-    }
+    state.remove_session_conn(ctx.conn_id);
     keepalive.abort();
     writer.abort();
 }

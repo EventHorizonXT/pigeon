@@ -72,9 +72,19 @@ class FakeSocket implements WebSocketLike {
   onclose: (() => void) | null = null;
   onerror: (() => void) | null = null;
   closed = false;
+  autoSyncAck = true;
 
   send(data: string) {
-    this.sent.push(JSON.parse(data) as Record<string, unknown>);
+    const frame = JSON.parse(data) as Record<string, unknown>;
+    this.sent.push(frame);
+    if (this.autoSyncAck && frame.type === "sync_send" && typeof frame.msg_id === "string") {
+      const msgId = frame.msg_id;
+      queueMicrotask(() => {
+        if (!this.closed) {
+          this.emit({ type: "sync_ack", msg_id: msgId, delivered: 1, queued: 0 });
+        }
+      });
+    }
   }
   close() {
     this.closed = true;
@@ -937,7 +947,7 @@ describe("Multi-device History Sync Phase B (Domain Isolation + E2E + UI)", () =
     });
     let delayedOnce = false;
     invokeInterceptor = (cmd, args) => {
-      if (cmd === "message_add" && !delayedOnce) {
+      if ((cmd === "message_add" || cmd === "message_add_if_absent") && !delayedOnce) {
         delayedOnce = true;
         firstAddEntered();
         return new Promise((resolve) => {

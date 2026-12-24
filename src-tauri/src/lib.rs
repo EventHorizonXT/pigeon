@@ -785,24 +785,127 @@ fn failed_unlock_reset(
     with_conn(&db, |c| db::failed_unlock_reset(c, expected_epoch.as_deref()))
 }
 
+fn check_optional_native_session_guard(
+    pgp_sessions: &PgpSessions,
+    pq_sessions: &PqSessions,
+    renderer_id: Option<&str>,
+    lock_gen: Option<u64>,
+) -> Result<(), String> {
+    if let (Some(rid), Some(lg)) = (renderer_id, lock_gen) {
+        pgp_sessions
+            .0
+            .verify_renderer_and_gen(rid, lg)
+            .map_err(|e| e.to_string())?;
+        pq_sessions
+            .0
+            .verify_renderer_and_gen(rid, lg)
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
 #[tauri::command]
 fn contacts_list(db: tauri::State<Db>) -> Result<Vec<db::Contact>, String> {
     with_conn(&db, db::contacts_list)
 }
 
+#[allow(clippy::too_many_arguments)]
 #[tauri::command]
-fn contact_add(db: tauri::State<Db>, contact: db::Contact) -> Result<db::Contact, String> {
-    with_conn(&db, |c| db::contact_add(c, &contact))
+fn contact_add(
+    db: tauri::State<Db>,
+    pgp_sessions: tauri::State<PgpSessions>,
+    pq_sessions: tauri::State<PqSessions>,
+    contact: db::Contact,
+    clock_entry: Option<SettingEntry>,
+    expected_epoch: Option<String>,
+    renderer_id: Option<String>,
+    lock_gen: Option<u64>,
+) -> Result<db::Contact, String> {
+    with_conn(&db, |c| {
+        check_optional_native_session_guard(
+            &pgp_sessions,
+            &pq_sessions,
+            renderer_id.as_deref(),
+            lock_gen,
+        )?;
+        db::contact_add_guarded(c, &contact, clock_entry.as_ref(), expected_epoch.as_deref())
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+#[tauri::command]
+fn contact_update(
+    db: tauri::State<Db>,
+    pgp_sessions: tauri::State<PgpSessions>,
+    pq_sessions: tauri::State<PqSessions>,
+    contact: db::Contact,
+    clock_entry: Option<SettingEntry>,
+    expected_epoch: Option<String>,
+    renderer_id: Option<String>,
+    lock_gen: Option<u64>,
+) -> Result<db::Contact, String> {
+    with_conn(&db, |c| {
+        check_optional_native_session_guard(
+            &pgp_sessions,
+            &pq_sessions,
+            renderer_id.as_deref(),
+            lock_gen,
+        )?;
+        db::contact_update_guarded(c, &contact, clock_entry.as_ref(), expected_epoch.as_deref())
+    })
 }
 
 #[tauri::command]
-fn contact_update(db: tauri::State<Db>, contact: db::Contact) -> Result<db::Contact, String> {
-    with_conn(&db, |c| db::contact_update(c, &contact))
+fn contact_delete(
+    db: tauri::State<Db>,
+    pgp_sessions: tauri::State<PgpSessions>,
+    pq_sessions: tauri::State<PqSessions>,
+    id: i64,
+    expected_epoch: Option<String>,
+    renderer_id: Option<String>,
+    lock_gen: Option<u64>,
+) -> Result<(), String> {
+    with_conn(&db, |c| {
+        check_optional_native_session_guard(
+            &pgp_sessions,
+            &pq_sessions,
+            renderer_id.as_deref(),
+            lock_gen,
+        )?;
+        db::contact_delete_guarded(c, id, expected_epoch.as_deref())
+    })
 }
 
+#[allow(clippy::too_many_arguments)]
 #[tauri::command]
-fn contact_delete(db: tauri::State<Db>, id: i64) -> Result<(), String> {
-    with_conn(&db, |c| db::contact_delete(c, id))
+fn contact_delete_guarded(
+    db: tauri::State<Db>,
+    pgp_sessions: tauri::State<PgpSessions>,
+    pq_sessions: tauri::State<PqSessions>,
+    id: i64,
+    max_message_created_at: Option<i64>,
+    clock_entry: Option<SettingEntry>,
+    tombstone_entry: Option<SettingEntry>,
+    expected_epoch: Option<String>,
+    renderer_id: Option<String>,
+    lock_gen: Option<u64>,
+) -> Result<db::ContactDeleteResult, String> {
+    with_conn(&db, |c| {
+        check_optional_native_session_guard(
+            &pgp_sessions,
+            &pq_sessions,
+            renderer_id.as_deref(),
+            lock_gen,
+        )?;
+        db::contact_delete_conditional(
+            c,
+            id,
+            max_message_created_at,
+            clock_entry.as_ref(),
+            tombstone_entry.as_ref(),
+            expected_epoch.as_deref(),
+        )
+    })
 }
 
 #[tauri::command]
@@ -811,8 +914,45 @@ fn messages_list(db: tauri::State<Db>, contact_id: Option<i64>) -> Result<Vec<db
 }
 
 #[tauri::command]
-fn message_add(db: tauri::State<Db>, message: db::Message) -> Result<db::Message, String> {
-    with_conn(&db, |c| db::message_add(c, &message))
+fn message_add(
+    db: tauri::State<Db>,
+    pgp_sessions: tauri::State<PgpSessions>,
+    pq_sessions: tauri::State<PqSessions>,
+    message: db::Message,
+    expected_epoch: Option<String>,
+    renderer_id: Option<String>,
+    lock_gen: Option<u64>,
+) -> Result<db::Message, String> {
+    with_conn(&db, |c| {
+        check_optional_native_session_guard(
+            &pgp_sessions,
+            &pq_sessions,
+            renderer_id.as_deref(),
+            lock_gen,
+        )?;
+        db::message_add_guarded(c, &message, expected_epoch.as_deref())
+    })
+}
+
+#[tauri::command]
+fn message_add_if_absent(
+    db: tauri::State<Db>,
+    pgp_sessions: tauri::State<PgpSessions>,
+    pq_sessions: tauri::State<PqSessions>,
+    message: db::Message,
+    expected_epoch: Option<String>,
+    renderer_id: Option<String>,
+    lock_gen: Option<u64>,
+) -> Result<db::MessageInsertResult, String> {
+    with_conn(&db, |c| {
+        check_optional_native_session_guard(
+            &pgp_sessions,
+            &pq_sessions,
+            renderer_id.as_deref(),
+            lock_gen,
+        )?;
+        db::message_add_if_absent_guarded(c, &message, expected_epoch.as_deref())
+    })
 }
 
 #[tauri::command]
@@ -841,13 +981,45 @@ fn groups_list(db: tauri::State<Db>) -> Result<Vec<db::Group>, String> {
 }
 
 #[tauri::command]
-fn group_upsert(db: tauri::State<Db>, group: db::Group) -> Result<db::Group, String> {
-    with_conn(&db, |c| db::group_upsert(c, &group))
+fn group_upsert(
+    db: tauri::State<Db>,
+    pgp_sessions: tauri::State<PgpSessions>,
+    pq_sessions: tauri::State<PqSessions>,
+    group: db::Group,
+    expected_epoch: Option<String>,
+    renderer_id: Option<String>,
+    lock_gen: Option<u64>,
+) -> Result<db::Group, String> {
+    with_conn(&db, |c| {
+        check_optional_native_session_guard(
+            &pgp_sessions,
+            &pq_sessions,
+            renderer_id.as_deref(),
+            lock_gen,
+        )?;
+        db::group_upsert_guarded(c, &group, expected_epoch.as_deref())
+    })
 }
 
 #[tauri::command]
-fn group_delete(db: tauri::State<Db>, id: String) -> Result<(), String> {
-    with_conn(&db, |c| db::group_delete(c, &id))
+fn group_delete(
+    db: tauri::State<Db>,
+    pgp_sessions: tauri::State<PgpSessions>,
+    pq_sessions: tauri::State<PqSessions>,
+    id: String,
+    expected_epoch: Option<String>,
+    renderer_id: Option<String>,
+    lock_gen: Option<u64>,
+) -> Result<(), String> {
+    with_conn(&db, |c| {
+        check_optional_native_session_guard(
+            &pgp_sessions,
+            &pq_sessions,
+            renderer_id.as_deref(),
+            lock_gen,
+        )?;
+        db::group_delete_guarded(c, &id, expected_epoch.as_deref())
+    })
 }
 
 #[tauri::command]
@@ -890,19 +1062,41 @@ fn file_transfer_list(db: tauri::State<Db>) -> Result<Vec<PersistedFileTransfer>
 #[tauri::command]
 fn file_transfer_upsert(
     db: tauri::State<Db>,
+    pgp_sessions: tauri::State<PgpSessions>,
+    pq_sessions: tauri::State<PqSessions>,
     transfer: PersistedFileTransfer,
     expected_epoch: Option<String>,
+    renderer_id: Option<String>,
+    lock_gen: Option<u64>,
 ) -> Result<(), String> {
-    with_conn(&db, |c| db::file_transfer_upsert(c, &transfer, expected_epoch.as_deref()))
+    with_conn(&db, |c| {
+        check_optional_native_session_guard(
+            &pgp_sessions,
+            &pq_sessions,
+            renderer_id.as_deref(),
+            lock_gen,
+        )?;
+        db::file_transfer_upsert(c, &transfer, expected_epoch.as_deref())
+    })
 }
 
 #[tauri::command]
 fn file_transfer_delete(
     db: tauri::State<Db>,
+    pgp_sessions: tauri::State<PgpSessions>,
+    pq_sessions: tauri::State<PqSessions>,
     storage_id: String,
     expected_epoch: Option<String>,
+    renderer_id: Option<String>,
+    lock_gen: Option<u64>,
 ) -> Result<(), String> {
     with_conn(&db, |c| {
+        check_optional_native_session_guard(
+            &pgp_sessions,
+            &pq_sessions,
+            renderer_id.as_deref(),
+            lock_gen,
+        )?;
         check_expected_epoch_in_tx(c, expected_epoch.as_deref())?;
         db::file_transfer_delete(c, &storage_id)
     })
@@ -913,14 +1107,25 @@ fn settings_get(db: tauri::State<Db>, key: String) -> Result<Option<String>, Str
     with_conn(&db, |c| db::settings_get(c, &key))
 }
 
+#[allow(clippy::too_many_arguments)]
 #[tauri::command]
 fn settings_set(
     db: tauri::State<Db>,
+    pgp_sessions: tauri::State<PgpSessions>,
+    pq_sessions: tauri::State<PqSessions>,
     key: String,
     value: String,
     expected_epoch: Option<String>,
+    renderer_id: Option<String>,
+    lock_gen: Option<u64>,
 ) -> Result<(), String> {
     with_conn(&db, |c| {
+        check_optional_native_session_guard(
+            &pgp_sessions,
+            &pq_sessions,
+            renderer_id.as_deref(),
+            lock_gen,
+        )?;
         check_expected_epoch_in_tx(c, expected_epoch.as_deref())?;
         db::settings_set(c, &key, &value)
     })
@@ -1267,45 +1472,78 @@ fn export_stream_abort(streams: tauri::State<ExportStreams>, handle_id: u64) -> 
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 #[tauri::command]
 fn attachment_put_chunk(
     db: tauri::State<Db>,
     app_dir: tauri::State<AppDataDir>,
+    pgp_sessions: tauri::State<PgpSessions>,
+    pq_sessions: tauri::State<PqSessions>,
     file_id: String,
     index: u32,
     data_b64: String,
     expected_epoch: Option<String>,
+    renderer_id: Option<String>,
+    lock_gen: Option<u64>,
 ) -> Result<(), String> {
-    // NEW-P0-02: 在同一 DB 互斥锁临界区内完成代次校验与分片落盘，消除校验后与并发抹除/切换身份之间的竞态窗口
+    // NEW-P0-02 & P1-07: 在同一 DB 互斥锁临界区内完成会话代次与工作区代次校验及分片落盘
     with_conn(&db, |c| {
+        check_optional_native_session_guard(
+            &pgp_sessions,
+            &pq_sessions,
+            renderer_id.as_deref(),
+            lock_gen,
+        )?;
         check_expected_epoch_in_tx(c, expected_epoch.as_deref())?;
         db::attachment_put_chunk(&app_dir.0, &file_id, index, &data_b64)
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 #[tauri::command]
 fn attachment_assemble(
     db: tauri::State<Db>,
     app_dir: tauri::State<AppDataDir>,
+    pgp_sessions: tauri::State<PgpSessions>,
+    pq_sessions: tauri::State<PqSessions>,
     file_id: String,
     total_chunks: u32,
     expected_epoch: Option<String>,
+    renderer_id: Option<String>,
+    lock_gen: Option<u64>,
 ) -> Result<u64, String> {
     with_conn(&db, |c| {
+        check_optional_native_session_guard(
+            &pgp_sessions,
+            &pq_sessions,
+            renderer_id.as_deref(),
+            lock_gen,
+        )?;
         check_expected_epoch_in_tx(c, expected_epoch.as_deref())?;
         db::attachment_assemble(&app_dir.0, &file_id, total_chunks)
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 #[tauri::command]
 fn attachment_mark_verified(
     db: tauri::State<Db>,
     app_dir: tauri::State<AppDataDir>,
+    pgp_sessions: tauri::State<PgpSessions>,
+    pq_sessions: tauri::State<PqSessions>,
     file_id: String,
     meta: Option<AttachmentVerifiedMeta>,
     expected_epoch: Option<String>,
+    renderer_id: Option<String>,
+    lock_gen: Option<u64>,
 ) -> Result<(), String> {
     with_conn(&db, |c| {
+        check_optional_native_session_guard(
+            &pgp_sessions,
+            &pq_sessions,
+            renderer_id.as_deref(),
+            lock_gen,
+        )?;
         check_expected_epoch_in_tx(c, expected_epoch.as_deref())?;
         db::attachment_mark_verified(&app_dir.0, &file_id, meta.as_ref())
     })
@@ -1374,14 +1612,25 @@ fn attachment_save_to_path(
     db::attachment_save_to_path(&app_dir.0, &file_id, &dest_path)
 }
 
+#[allow(clippy::too_many_arguments)]
 #[tauri::command]
 fn attachment_delete(
     db: tauri::State<Db>,
     app_dir: tauri::State<AppDataDir>,
+    pgp_sessions: tauri::State<PgpSessions>,
+    pq_sessions: tauri::State<PqSessions>,
     file_id: String,
     expected_epoch: Option<String>,
+    renderer_id: Option<String>,
+    lock_gen: Option<u64>,
 ) -> Result<(), String> {
     with_conn(&db, |c| {
+        check_optional_native_session_guard(
+            &pgp_sessions,
+            &pq_sessions,
+            renderer_id.as_deref(),
+            lock_gen,
+        )?;
         check_expected_epoch_in_tx(c, expected_epoch.as_deref())?;
         db::attachment_delete(&app_dir.0, &file_id)
     })
@@ -2945,9 +3194,11 @@ macro_rules! pigeon_invoke_handler {
             contact_add,
             contact_update,
             contact_delete,
+            contact_delete_guarded,
             messages_list,
             messages_list_by_group,
             message_add,
+            message_add_if_absent,
             message_set_status,
             message_update_body,
             message_delete,
@@ -4470,6 +4721,7 @@ mod tests {
                     signature_ok: true,
                     status: "local".into(),
                     sender_fpr: Some("aa".repeat(20)),
+                    channel: None,
                     created_at: 101,
                 },
             )?;

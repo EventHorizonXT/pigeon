@@ -3,8 +3,7 @@ use futures_util::{SinkExt, StreamExt};
 use pigeon_relay::{handle_frame, serve, AppState, Config, ConnCtx, FrameOutcome, ServerFrame, Verifier};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::collections::HashSet;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::Message;
@@ -47,6 +46,17 @@ impl TestClient {
                 }
                 _ => continue,
             }
+        }
+    }
+
+    async fn try_recv(&mut self, dur: Duration) -> Option<Value> {
+        let Ok(Some(Ok(msg))) = tokio::time::timeout(dur, self.ws.next()).await else {
+            return None;
+        };
+        if let Message::Text(t) = msg {
+            serde_json::from_str(&t).ok()
+        } else {
+            None
         }
     }
 
@@ -512,16 +522,7 @@ async fn pgp_lifecycle_revoked_expired_and_malformed_rejections() {
         .unwrap();
         // Direct handle_frame with fixed fixture nonce testing backdated signature
         let (tx, _rx) = tokio::sync::mpsc::channel(8);
-        let mut ctx = ConnCtx {
-            nonce: lf.nonce.clone(),
-            authed_fpr: None,
-            device_id: String::new(),
-            frames_this_sec: 0,
-            acks_this_sec: 0,
-            frames_window_started: Instant::now(),
-            in_flight: HashSet::new(),
-            last_flushed_id: 0,
-        };
+        let mut ctx = ConnCtx::new(lf.nonce.clone());
         let raw = json!({
             "type": "auth",
             "fingerprint": lf.expired_primary.fingerprint,
@@ -559,32 +560,14 @@ async fn pgp_lifecycle_revoked_expired_and_malformed_rejections() {
             })
             .to_string();
             db.account_upsert(fpr, good_pub, None, None).unwrap();
-            let mut ctx_ok = ConnCtx {
-                nonce: lf.nonce.clone(),
-                authed_fpr: None,
-                device_id: String::new(),
-                frames_this_sec: 0,
-                acks_this_sec: 0,
-                frames_window_started: Instant::now(),
-                in_flight: HashSet::new(),
-                last_flushed_id: 0,
-            };
+            let mut ctx_ok = ConnCtx::new(lf.nonce.clone());
             assert!(matches!(
                 handle_frame(&state, &mut ctx_ok, &auth_frame, &tx),
                 FrameOutcome::ReplyWithFlush(ServerFrame::AuthOk { .. })
             ));
 
             db.account_upsert(fpr, bad_pub, None, None).unwrap();
-            let mut ctx_bad = ConnCtx {
-                nonce: lf.nonce.clone(),
-                authed_fpr: None,
-                device_id: String::new(),
-                frames_this_sec: 0,
-                acks_this_sec: 0,
-                frames_window_started: Instant::now(),
-                in_flight: HashSet::new(),
-                last_flushed_id: 0,
-            };
+            let mut ctx_bad = ConnCtx::new(lf.nonce.clone());
             assert!(matches!(
                 handle_frame(&state, &mut ctx_bad, &auth_frame, &tx),
                 FrameOutcome::Reply(ServerFrame::Error { ref code, .. }) if code == "bad_sig"
@@ -645,16 +628,7 @@ async fn pgp_lifecycle_revoked_expired_and_malformed_rejections() {
 
     // Oversized sig_b64 (> 256 KiB decoded), oversized public_key (> 2 MiB), oversized bundle (> 2 MiB)
     let (tx, _rx) = tokio::sync::mpsc::channel(8);
-    let mut big_ctx = ConnCtx {
-        nonce: "n1".into(),
-        authed_fpr: None,
-        device_id: String::new(),
-        frames_this_sec: 0,
-        acks_this_sec: 0,
-        frames_window_started: Instant::now(),
-        in_flight: HashSet::new(),
-        last_flushed_id: 0,
-    };
+    let mut big_ctx = ConnCtx::new("n1".into());
     let big_sig_raw = json!({
         "type": "register",
         "fingerprint": good.fingerprint,
@@ -1092,6 +1066,7 @@ async fn full_protocol_flow() {
         let mut b_drop = TestClient::connect(port).await;
         let queued_count = b_drop.auth(&b_fpr).await;
         assert_eq!(queued_count, 1);
+        assert_eq!(b_drop.expect_type("group_state").await["group_id"], json!(group_id));
         let queued_msg = b_drop.expect_type("message").await;
         assert_eq!(queued_msg["msg_id"], json!("M3"));
         assert!(queued_msg["queue_id"].as_i64().is_some());
@@ -1103,6 +1078,7 @@ async fn full_protocol_flow() {
     let mut b2 = TestClient::connect(port).await;
     let queued_count = b2.auth(&b_fpr).await;
     assert_eq!(queued_count, 1, "未 ACK 断连后离线消息必须保留");
+    assert_eq!(b2.expect_type("group_state").await["group_id"], json!(group_id));
     let queued_msg = b2.expect_type("message").await;
     assert_eq!(queued_msg["msg_id"], json!("M3"));
     assert_eq!(queued_msg["blocks"], json!(["queued-block"]));
@@ -1114,11 +1090,12 @@ async fn full_protocol_flow() {
     assert_eq!(dlv["msg_id"], json!("M3"));
     assert_eq!(dlv["to"], json!(b_fpr));
 
-    // ACK 后再重连应为空队列
+    // ACK 后再重连应为空队列（先收到权威 group_state）
     b2.close().await;
     tokio::time::sleep(Duration::from_millis(200)).await;
     let mut b2 = TestClient::connect(port).await;
     assert_eq!(b2.auth(&b_fpr).await, 0);
+    assert_eq!(b2.expect_type("group_state").await["group_id"], json!(group_id));
 
     // 11. B 退群 → 剩余成员收到新状态（离开者自己也收到最终状态确认）
     b2.send_json(json!({ "type": "group_leave", "group_id": group_id })).await;
@@ -1431,16 +1408,9 @@ async fn pgp_directory_derives_name_and_supports_hidden_register() {
 
     // P2-2: 限速错误同样保留 op + req_id
     let (tx, _rx) = tokio::sync::mpsc::channel(8);
-    let mut rctx = ConnCtx {
-        nonce: "n".into(),
-        authed_fpr: Some(alice.fingerprint.clone()),
-        device_id: String::new(),
-        frames_this_sec: 30,
-        acks_this_sec: 0,
-        frames_window_started: Instant::now(),
-        in_flight: HashSet::new(),
-        last_flushed_id: 0,
-    };
+    let mut rctx = ConnCtx::new("n".into());
+    rctx.authed_fpr = Some(alice.fingerprint.clone());
+    rctx.frames_this_sec = 30;
     let rl_raw = json!({ "type": "directory_list", "req_id": "rl-rust" }).to_string();
     assert!(matches!(
         handle_frame(&_state, &mut rctx, &rl_raw, &tx),
@@ -1536,10 +1506,11 @@ async fn offline_queue_ack_emits_delivered_receipts_and_send_errors_include_cont
     assert_eq!(bad_err["op"], json!("send"));
     assert_eq!(bad_err["msg_id"], json!("BAD-GRP-1"));
 
-    // Bob 上线冲刷并 ACK 两条消息：Alice 收到私聊 delivered，但不提前收到群聊 delivered
+    // Bob 上线先收权威 group_state，再冲刷并 ACK 两条消息：Alice 收到私聊 delivered，但不提前收到群聊 delivered
     let mut b2 = TestClient::connect(port).await;
     b2.send_json(json!({ "type": "resume", "token": b_token })).await;
     let _ = b2.expect_type("auth_ok").await;
+    assert_eq!(b2.expect_type("group_state").await["group_id"], json!(gid));
     let m1 = b2.expect_type("message").await;
     let m2 = b2.expect_type("message").await;
     let dm_qid = if m1["msg_id"] == "DM-DLV-1" { m1["queue_id"].as_i64().unwrap() } else { m2["queue_id"].as_i64().unwrap() };
@@ -1551,10 +1522,11 @@ async fn offline_queue_ack_emits_delivered_receipts_and_send_errors_include_cont
     assert_eq!(dlv_dm["msg_id"], json!("DM-DLV-1"));
     assert_eq!(dlv_dm["to"], json!(b_fpr));
 
-    // Carol 上线并 ACK 群消息 -> Alice 收到群聊 delivered
+    // Carol 上线先收权威 group_state，并 ACK 群消息 -> Alice 收到群聊 delivered
     let mut c2 = TestClient::connect(port).await;
     c2.send_json(json!({ "type": "resume", "token": c_token })).await;
     let _ = c2.expect_type("auth_ok").await;
+    assert_eq!(c2.expect_type("group_state").await["group_id"], json!(gid));
     let cm = c2.expect_type("message").await;
     assert_eq!(cm["msg_id"], json!("GRP-DLV-1"));
     c2.send_json(json!({ "type": "ack", "ids": [cm["queue_id"].as_i64().unwrap()] }))
@@ -1847,6 +1819,7 @@ async fn round1_audit_regressions_migration_revoked_resume_cross_kind_and_partia
         "device_id": "a_r1_dev_004", "device_name": "A4"
     })).await;
     let _ = a4.expect_type("auth_ok").await;
+    assert_eq!(a4.expect_type("group_state").await["group_id"], json!(gid));
     let _ = a1.expect_type("devices_changed").await;
     drop(a3);
     tokio::time::sleep(Duration::from_millis(60)).await;
@@ -1885,6 +1858,764 @@ async fn round1_audit_regressions_migration_revoked_resume_cross_kind_and_partia
     a1.send_json(json!({ "type": "key_lookup", "fingerprint": a_fpr })).await;
     let key_resp = a1.expect_type("key").await;
     assert!(key_resp["bundle"].is_null(), "bundle should not have been mutated: {key_resp}");
+
+    let _ = handle.shutdown.send(true);
+}
+
+fn build_signed_bundle_v2(
+    pgp_pub: &str,
+    pgp_priv: &str,
+    pgp_fpr: &str,
+    kr: &pigeon_core::bundle::PqKeyring,
+) -> (String, u32, String) {
+    let gen = kr.gen.unwrap_or(1);
+    let binding_payload = pigeon_core::bundle::bundle_pgp_binding_payload(
+        2,
+        pgp_fpr,
+        &kr.ed_pk,
+        &kr.mldsa_pk,
+        &kr.kem.pk,
+        &kr.kem.x_pk,
+        gen,
+    )
+    .unwrap();
+    let pgp_sig = pigeon_core::pgp::sign_detached_with_private_key_b64(&binding_payload, pgp_priv, "").unwrap();
+    let bundle = pigeon_core::bundle::build_bundle(&pigeon_core::bundle::BundleSource {
+        pgp_public: pgp_pub,
+        pgp_fpr: Some(pgp_fpr),
+        pgp_sig: Some(&pgp_sig),
+        gen: Some(gen),
+        keyring: kr,
+        certs: Vec::new(),
+        revocations: Vec::new(),
+    })
+    .unwrap();
+    let hash = pigeon_core::bundle::bundle_canonical_hash(&bundle).unwrap();
+    (serde_json::to_string(&bundle).unwrap(), gen, hash)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn p1_05_and_p1_13_real_pgp_monotonic_bundle_and_single_transition_auth() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = AppState::new(
+        Config {
+            data_dir: dir.path().to_path_buf(),
+            server_name: "PGP-Monotonic-Test".into(),
+            ..Config::default()
+        },
+        Verifier::Pgp,
+    )
+    .unwrap();
+    let handle = serve(state, 0).await.unwrap();
+    let port = handle.port;
+
+    let alice = pigeon_core::pgp::generate_identity(
+        "Alice",
+        "alice@mono.test",
+        None,
+        pigeon_core::pgp::CurveId::P256,
+    )
+    .unwrap();
+    let bob = pigeon_core::pgp::generate_identity(
+        "Bob",
+        "bob@mono.test",
+        None,
+        pigeon_core::pgp::CurveId::P256,
+    )
+    .unwrap();
+
+    let kr_gen1 = pigeon_core::bundle::create_keyring(1_700_000_000_000).unwrap();
+    let kr_gen2 = pigeon_core::bundle::rotate_keyring(&kr_gen1, 14, 1_700_000_010_000).unwrap();
+    // 同一代次但不同 KEM 密钥 -> 产生冲突哈希
+    let kr_gen2_conflict = pigeon_core::bundle::rotate_keyring(&kr_gen1, 14, 1_700_000_010_001).unwrap();
+    // 完全不同的 PQ 身份锚
+    let kr_other_anchor = pigeon_core::bundle::create_keyring(1_700_000_000_000).unwrap();
+
+    let (b1_json, b1_gen, b1_hash) = build_signed_bundle_v2(&alice.public_key, &alice.private_key, &alice.fingerprint, &kr_gen1);
+    let (b2_json, b2_gen, b2_hash) = build_signed_bundle_v2(&alice.public_key, &alice.private_key, &alice.fingerprint, &kr_gen2);
+    let (b2c_json, _, _) = build_signed_bundle_v2(&alice.public_key, &alice.private_key, &alice.fingerprint, &kr_gen2_conflict);
+    let (b_other_json, _, _) = build_signed_bundle_v2(&alice.public_key, &alice.private_key, &alice.fingerprint, &kr_other_anchor);
+    assert_eq!(b1_gen, 1);
+    assert_eq!(b2_gen, 2);
+
+    // 1) P1-13: 可恢复错误 unknown_account 保留 nonce，同一连接可直接衔接 register
+    let mut a1 = TestClient::connect(port).await;
+    let auth_sig_1 = pigeon_core::pgp::sign_detached_with_private_key_b64(
+        format!("pigeon-auth:{}:{}", alice.fingerprint, a1.nonce).as_bytes(),
+        &alice.private_key,
+        "",
+    )
+    .unwrap();
+    a1.send_json(json!({
+        "type": "auth",
+        "fingerprint": alice.fingerprint,
+        "sig_b64": auth_sig_1,
+        "device_id": "alice_mono_001",
+    }))
+    .await;
+    assert_eq!(a1.expect_type("error").await["code"], json!("unknown_account"));
+
+    let reg_sig_1 = pigeon_core::pgp::sign_detached_with_private_key_b64(
+        format!("pigeon-register:{}:{}", alice.fingerprint, a1.nonce).as_bytes(),
+        &alice.private_key,
+        "",
+    )
+    .unwrap();
+    a1.send_json(json!({
+        "type": "register",
+        "fingerprint": alice.fingerprint,
+        "public_key": alice.public_key,
+        "bundle": b1_json,
+        "sig_b64": reg_sig_1,
+        "device_id": "alice_mono_001",
+    }))
+    .await;
+    let reg_ok = a1.expect_type("register_ok").await;
+    assert_eq!(reg_ok["bundle_gen"], json!(1));
+    assert_eq!(reg_ok["bundle_hash"], json!(b1_hash));
+    let a1_token = reg_ok["token"].as_str().unwrap().to_string();
+
+    // R2-P0-01: 1.1s 后使用完全相同的 gen=1 密钥重新签发 BundleV2（pgpSig/sigs 字节不同）发起 fresh signed auth，
+    // 必须正常登录成功并保留原已发布 bundle_hash，绝不误报 bad_bundle！
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let (b1_resigned_json, _, b1_resigned_hash) =
+        build_signed_bundle_v2(&alice.public_key, &alice.private_key, &alice.fingerprint, &kr_gen1);
+    assert_ne!(
+        b1_resigned_hash, b1_hash,
+        "re-signed gen=1 bundle after 1.1s must have distinct pgpSig/sigs canonical hash"
+    );
+    let mut a_resigned = TestClient::connect(port).await;
+    let resigned_auth_sig = pigeon_core::pgp::sign_detached_with_private_key_b64(
+        format!("pigeon-auth:{}:{}", alice.fingerprint, a_resigned.nonce).as_bytes(),
+        &alice.private_key,
+        "",
+    )
+    .unwrap();
+    a_resigned
+        .send_json(json!({
+            "type": "auth",
+            "fingerprint": alice.fingerprint,
+            "sig_b64": resigned_auth_sig,
+            "bundle": b1_resigned_json,
+            "device_id": "alice_mono_resign",
+        }))
+        .await;
+    let resigned_ok = a_resigned.expect_type("auth_ok").await;
+    assert_eq!(resigned_ok["bundle_gen"], json!(1));
+    assert_eq!(
+        resigned_ok["bundle_hash"],
+        json!(b1_hash),
+        "equivalent re-signed login retains originally published bundle_hash"
+    );
+    drop(a_resigned);
+    let _ = a1.expect_type("devices_changed").await;
+
+    // R2-P0-01: 显式 update_bundle 提交同代次等价重签成功，且同代次单调添加吊销后拒绝以空吊销覆盖
+    a1.send_json(json!({ "type": "update_bundle", "bundle": b1_resigned_json }))
+        .await;
+    let resigned_upd = a1.expect_type("bundle_ok").await;
+    assert_eq!(resigned_upd["generation"], json!(1));
+    assert_eq!(resigned_upd["hash"], json!(b1_resigned_hash));
+
+    let sign_keys = pigeon_core::bundle::keyring_sign_keys(&kr_gen1).unwrap();
+    let self_rev = pigeon_core::bundle::issue_revocation(
+        &pigeon_core::bundle::SignContext {
+            issuer_fpr: &alice.fingerprint,
+            keys: &sign_keys,
+        },
+        &alice.fingerprint,
+        "self_compromised",
+        1_700_000_123_000,
+    )
+    .unwrap();
+    let binding_b1 = pigeon_core::bundle::bundle_pgp_binding_payload(
+        2,
+        &alice.fingerprint,
+        &kr_gen1.ed_pk,
+        &kr_gen1.mldsa_pk,
+        &kr_gen1.kem.pk,
+        &kr_gen1.kem.x_pk,
+        1,
+    )
+    .unwrap();
+    let pgp_sig_rev =
+        pigeon_core::pgp::sign_detached_with_private_key_b64(&binding_b1, &alice.private_key, "")
+            .unwrap();
+    let b1_with_rev = pigeon_core::bundle::build_bundle(&pigeon_core::bundle::BundleSource {
+        pgp_public: &alice.public_key,
+        pgp_fpr: Some(&alice.fingerprint),
+        pgp_sig: Some(&pgp_sig_rev),
+        keyring: &kr_gen1,
+        gen: Some(1),
+        certs: Vec::new(),
+        revocations: vec![self_rev.clone()],
+    })
+    .unwrap();
+    let b1_with_rev_json = serde_json::to_string(&b1_with_rev).unwrap();
+    let b1_with_rev_hash = pigeon_core::bundle::bundle_canonical_hash(&b1_with_rev).unwrap();
+    a1.send_json(json!({ "type": "update_bundle", "bundle": b1_with_rev_json }))
+        .await;
+    let rev_ok = a1.expect_type("bundle_ok").await;
+    assert_eq!(rev_ok["generation"], json!(1));
+    assert_eq!(rev_ok["hash"], json!(b1_with_rev_hash));
+    // 显式 update_bundle 尝试回退掉已发布吊销 -> 必须拒绝 bad_bundle
+    a1.send_json(json!({ "type": "update_bundle", "bundle": b1_resigned_json }))
+        .await;
+    assert_eq!(a1.expect_type("error").await["code"], json!("bad_bundle"));
+    // 同代次缺少吊销的旧兄弟重新登录 auth -> 允许登录并保留含吊销的已发布版本
+    let mut a_no_rev = TestClient::connect(port).await;
+    let no_rev_sig = pigeon_core::pgp::sign_detached_with_private_key_b64(
+        format!("pigeon-auth:{}:{}", alice.fingerprint, a_no_rev.nonce).as_bytes(),
+        &alice.private_key,
+        "",
+    )
+    .unwrap();
+    a_no_rev
+        .send_json(json!({
+            "type": "auth",
+            "fingerprint": alice.fingerprint,
+            "sig_b64": no_rev_sig,
+            "bundle": b1_resigned_json,
+            "device_id": "alice_mono_norev",
+        }))
+        .await;
+    let no_rev_ok = a_no_rev.expect_type("auth_ok").await;
+    assert_eq!(no_rev_ok["bundle_gen"], json!(1));
+    assert_eq!(no_rev_ok["bundle_hash"], json!(b1_with_rev_hash));
+    drop(a_no_rev);
+    let _ = a1.expect_type("devices_changed").await;
+
+    // P1-13: 已认证连接重复提交 register / auth / resume 必须全部拒绝 already_authed，且不产生重复路由
+    a1.send_json(json!({
+        "type": "register",
+        "fingerprint": alice.fingerprint,
+        "public_key": alice.public_key,
+        "sig_b64": reg_sig_1,
+        "device_id": "alice_mono_001",
+    }))
+    .await;
+    assert_eq!(a1.expect_type("error").await["code"], json!("already_authed"));
+    a1.send_json(json!({ "type": "resume", "token": a1_token })).await;
+    assert_eq!(a1.expect_type("error").await["code"], json!("already_authed"));
+
+    // Bob 注册并发送一条私聊给 Alice，验证 Alice 只收到 1 次投递（无重复 sink）
+    let mut b = TestClient::connect(port).await;
+    let b_reg_sig = pigeon_core::pgp::sign_detached_with_private_key_b64(
+        format!("pigeon-register:{}:{}", bob.fingerprint, b.nonce).as_bytes(),
+        &bob.private_key,
+        "",
+    )
+    .unwrap();
+    b.send_json(json!({
+        "type": "register",
+        "fingerprint": bob.fingerprint,
+        "public_key": bob.public_key,
+        "sig_b64": b_reg_sig,
+        "device_id": "bob_mono_001",
+    }))
+    .await;
+    let _ = b.expect_type("register_ok").await;
+    b.send_json(json!({
+        "type": "send",
+        "to": alice.fingerprint,
+        "msg_id": "ONCE_ONLY",
+        "blocks": ["b"],
+    }))
+    .await;
+    let _ = b.expect_type("sent_ack").await;
+    let m1 = a1.expect_type("message").await;
+    assert_eq!(m1["msg_id"], json!("ONCE_ONLY"));
+    assert!(a1.try_recv(Duration::from_millis(80)).await.is_none(), "must NOT receive duplicate delivery");
+
+    // 2) R3-P1-01 & P1-05: 尝试以不含既有自吊销的 gen=2 覆盖 -> update_bundle 与 fresh auth 均必须拒绝 bad_bundle，查钥仍返回 gen=1 含自吊销
+    a1.send_json(json!({ "type": "update_bundle", "bundle": b2_json })).await;
+    assert_eq!(a1.expect_type("error").await["code"], json!("bad_bundle"));
+    let mut a_drop_rev = TestClient::connect(port).await;
+    let drop_rev_sig = pigeon_core::pgp::sign_detached_with_private_key_b64(
+        format!("pigeon-auth:{}:{}", alice.fingerprint, a_drop_rev.nonce).as_bytes(),
+        &alice.private_key,
+        "",
+    )
+    .unwrap();
+    a_drop_rev
+        .send_json(json!({
+            "type": "auth",
+            "fingerprint": alice.fingerprint,
+            "sig_b64": drop_rev_sig,
+            "bundle": b2_json,
+            "device_id": "alice_drop_rev",
+        }))
+        .await;
+    assert_eq!(a_drop_rev.expect_type("error").await["code"], json!("bad_bundle"));
+    drop(a_drop_rev);
+    b.send_json(json!({ "type": "key_lookup", "fingerprint": alice.fingerprint })).await;
+    let kl_before = b.expect_type("key").await;
+    let kl_before_val: serde_json::Value =
+        serde_json::from_str(kl_before["bundle"].as_str().unwrap()).unwrap();
+    assert_eq!(kl_before_val["gen"], json!(1));
+    assert_eq!(kl_before_val["revocations"].as_array().unwrap().len(), 1);
+
+    // 保留自吊销的 gen=2 发布 -> update_bundle 成功
+    let binding_b2_rev = pigeon_core::bundle::bundle_pgp_binding_payload(
+        2,
+        &alice.fingerprint,
+        &kr_gen2.ed_pk,
+        &kr_gen2.mldsa_pk,
+        &kr_gen2.kem.pk,
+        &kr_gen2.kem.x_pk,
+        2,
+    )
+    .unwrap();
+    let pgp_sig_b2_rev =
+        pigeon_core::pgp::sign_detached_with_private_key_b64(&binding_b2_rev, &alice.private_key, "")
+            .unwrap();
+    let b2_with_rev = pigeon_core::bundle::build_bundle(&pigeon_core::bundle::BundleSource {
+        pgp_public: &alice.public_key,
+        pgp_fpr: Some(&alice.fingerprint),
+        pgp_sig: Some(&pgp_sig_b2_rev),
+        keyring: &kr_gen2,
+        gen: Some(2),
+        certs: Vec::new(),
+        revocations: vec![self_rev.clone()],
+    })
+    .unwrap();
+    let b2_with_rev_json = serde_json::to_string(&b2_with_rev).unwrap();
+    let b2_with_rev_hash = pigeon_core::bundle::bundle_canonical_hash(&b2_with_rev).unwrap();
+    let _ = b2_hash;
+    a1.send_json(json!({ "type": "update_bundle", "bundle": b2_with_rev_json })).await;
+    let bok = a1.expect_type("bundle_ok").await;
+    assert_eq!(bok["generation"], json!(2));
+    assert_eq!(bok["hash"], json!(b2_with_rev_hash));
+
+    // 显式 update_bundle 用旧代次 gen=1、同代次冲突哈希、不同 PQ 身份锚均被拒绝 bad_bundle
+    for bad in [&b1_json, &b2c_json, &b_other_json] {
+        a1.send_json(json!({ "type": "update_bundle", "bundle": bad })).await;
+        let err = a1.expect_type("error").await;
+        assert_eq!(err["code"], json!("bad_bundle"));
+    }
+
+    // 旧备份兄弟设备用合法 gen=1 登录 auth：允许登录但保留服务端 gen=2，且返回服务端真实 bundle_gen=2 & bundle_hash
+    let mut a_old = TestClient::connect(port).await;
+    let old_sig = pigeon_core::pgp::sign_detached_with_private_key_b64(
+        format!("pigeon-auth:{}:{}", alice.fingerprint, a_old.nonce).as_bytes(),
+        &alice.private_key,
+        "",
+    )
+    .unwrap();
+    a_old
+        .send_json(json!({
+            "type": "auth",
+            "fingerprint": alice.fingerprint,
+            "sig_b64": old_sig,
+            "bundle": b1_json,
+            "device_id": "alice_mono_old",
+        }))
+        .await;
+    let old_ok = a_old.expect_type("auth_ok").await;
+    assert_eq!(old_ok["bundle_gen"], json!(2));
+    assert_eq!(old_ok["bundle_hash"], json!(b2_with_rev_hash));
+    let old_token = old_ok["token"].as_str().unwrap().to_string();
+
+    // 查钥验证：服务端仍保留 gen=2 与完整自吊销，绝未被回滚至 gen=1
+    b.send_json(json!({ "type": "key_lookup", "fingerprint": alice.fingerprint })).await;
+    let kl = b.expect_type("key").await;
+    let stored_val: serde_json::Value = serde_json::from_str(kl["bundle"].as_str().unwrap()).unwrap();
+    assert_eq!(stored_val["gen"], json!(2));
+    assert_eq!(stored_val["revocations"].as_array().unwrap().len(), 1);
+    assert_eq!(stored_val["revocations"][0]["subject"], json!(alice.fingerprint));
+
+    // 兄弟设备省略 bundle 登录 auth：保留 gen=2 并返回实际 bundle_gen=2
+    let mut a_omit = TestClient::connect(port).await;
+    let omit_sig = pigeon_core::pgp::sign_detached_with_private_key_b64(
+        format!("pigeon-auth:{}:{}", alice.fingerprint, a_omit.nonce).as_bytes(),
+        &alice.private_key,
+        "",
+    )
+    .unwrap();
+    a_omit
+        .send_json(json!({
+            "type": "auth",
+            "fingerprint": alice.fingerprint,
+            "sig_b64": omit_sig,
+            "device_id": "alice_mono_omit",
+        }))
+        .await;
+    let omit_ok = a_omit.expect_type("auth_ok").await;
+    assert_eq!(omit_ok["bundle_gen"], json!(2));
+    assert_eq!(omit_ok["bundle_hash"], json!(b2_with_rev_hash));
+
+    // Resume 同样返回服务端实际 bundle_gen=2 & bundle_hash
+    drop(a_old);
+    let mut a_res = TestClient::connect(port).await;
+    a_res.send_json(json!({ "type": "resume", "token": old_token, "device_id": "alice_mono_old" })).await;
+    let res_ok = a_res.expect_type("auth_ok").await;
+    assert_eq!(res_ok["bundle_gen"], json!(2));
+    assert_eq!(res_ok["bundle_hash"], json!(b2_with_rev_hash));
+
+    // auth 提交不同 PQ 身份锚或同代次冲突哈希 -> bad_bundle
+    for bad in [&b_other_json, &b2c_json] {
+        let mut a_bad = TestClient::connect(port).await;
+        let bad_sig = pigeon_core::pgp::sign_detached_with_private_key_b64(
+            format!("pigeon-auth:{}:{}", alice.fingerprint, a_bad.nonce).as_bytes(),
+            &alice.private_key,
+            "",
+        )
+        .unwrap();
+        a_bad
+            .send_json(json!({
+                "type": "auth",
+                "fingerprint": alice.fingerprint,
+                "sig_b64": bad_sig,
+                "bundle": bad,
+                "device_id": "alice_mono_bad",
+            }))
+            .await;
+        assert_eq!(a_bad.expect_type("error").await["code"], json!("bad_bundle"));
+    }
+
+    // R3-P1-01: 通过 fresh auth 发布保留自吊销的 gen=3 -> 成功且新对端查钥看到 gen=3 + 自吊销
+    let kr_gen3 = pigeon_core::bundle::rotate_keyring(&kr_gen2, 3, 1_700_000_003_000).unwrap();
+    let binding_b3_rev = pigeon_core::bundle::bundle_pgp_binding_payload(
+        2,
+        &alice.fingerprint,
+        &kr_gen3.ed_pk,
+        &kr_gen3.mldsa_pk,
+        &kr_gen3.kem.pk,
+        &kr_gen3.kem.x_pk,
+        3,
+    )
+    .unwrap();
+    let pgp_sig_b3_rev =
+        pigeon_core::pgp::sign_detached_with_private_key_b64(&binding_b3_rev, &alice.private_key, "")
+            .unwrap();
+    let b3_with_rev = pigeon_core::bundle::build_bundle(&pigeon_core::bundle::BundleSource {
+        pgp_public: &alice.public_key,
+        pgp_fpr: Some(&alice.fingerprint),
+        pgp_sig: Some(&pgp_sig_b3_rev),
+        keyring: &kr_gen3,
+        gen: Some(3),
+        certs: Vec::new(),
+        revocations: vec![self_rev],
+    })
+    .unwrap();
+    let b3_with_rev_json = serde_json::to_string(&b3_with_rev).unwrap();
+    let b3_with_rev_hash = pigeon_core::bundle::bundle_canonical_hash(&b3_with_rev).unwrap();
+    let mut a_gen3 = TestClient::connect(port).await;
+    let gen3_sig = pigeon_core::pgp::sign_detached_with_private_key_b64(
+        format!("pigeon-auth:{}:{}", alice.fingerprint, a_gen3.nonce).as_bytes(),
+        &alice.private_key,
+        "",
+    )
+    .unwrap();
+    a_gen3
+        .send_json(json!({
+            "type": "auth",
+            "fingerprint": alice.fingerprint,
+            "sig_b64": gen3_sig,
+            "bundle": b3_with_rev_json,
+            "device_id": "alice_gen3_auth",
+        }))
+        .await;
+    let gen3_ok = a_gen3.expect_type("auth_ok").await;
+    assert_eq!(gen3_ok["bundle_gen"], json!(3));
+    assert_eq!(gen3_ok["bundle_hash"], json!(b3_with_rev_hash));
+    b.send_json(json!({ "type": "key_lookup", "fingerprint": alice.fingerprint })).await;
+    let kl_g3 = b.expect_type("key").await;
+    let kl_g3_val: serde_json::Value =
+        serde_json::from_str(kl_g3["bundle"].as_str().unwrap()).unwrap();
+    assert_eq!(kl_g3_val["gen"], json!(3));
+    assert_eq!(kl_g3_val["revocations"].as_array().unwrap().len(), 1);
+    assert_eq!(kl_g3_val["revocations"][0]["subject"], json!(alice.fingerprint));
+
+    let _ = handle.shutdown.send(true);
+}
+
+#[cfg(feature = "testing")]
+#[tokio::test(flavor = "multi_thread")]
+async fn p1_11_p1_12_p2_02_unified_window_group_state_push_and_strict_null_targets() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = AppState::new(
+        Config {
+            data_dir: dir.path().to_path_buf(),
+            server_name: "Window-Group-Null-Test".into(),
+            ..Config::default()
+        },
+        Verifier::AcceptAll,
+    )
+    .unwrap();
+    let handle = serve(state, 0).await.unwrap();
+    let port = handle.port;
+
+    let a_fpr = fpr("71");
+    let b_fpr = fpr("72");
+
+    // 1) P1-11: 65 帧未 ACK 节奏测试（严格 64 槽在途窗口，第 65 帧入队，ACK 后只释放第 65 帧且绝不重发第 2 帧）
+    let mut a1 = TestClient::connect(port).await;
+    a1.send_json(json!({
+        "type": "register", "fingerprint": a_fpr, "public_key": "PKA", "sig_b64": "dGVzdA==",
+        "device_id": "a_win_dev_001", "device_name": "A1"
+    })).await;
+    let _ = a1.expect_type("register_ok").await;
+
+    let mut a2 = TestClient::connect(port).await;
+    a2.send_json(json!({
+        "type": "auth", "fingerprint": a_fpr, "sig_b64": "dGVzdA==",
+        "device_id": "a_win_dev_002", "device_name": "A2"
+    })).await;
+    let _ = a2.expect_type("auth_ok").await;
+    let _ = a1.expect_type("devices_changed").await;
+
+    // 连续发送 65 条定向 sync_send（按速率分批以免触及 30/s 限速），a2 全程不 ACK
+    let mut first_qid = 0i64;
+    let mut second_msg_id = String::new();
+    for i in 0..65usize {
+        if i == 25 || i == 50 {
+            tokio::time::sleep(Duration::from_millis(1050)).await;
+        }
+        let mid = format!("AUD{i}");
+        a1.send_json(json!({
+            "type": "sync_send",
+            "msg_id": mid,
+            "target_device_id": "a_win_dev_002",
+            "blocks": ["s"],
+        }))
+        .await;
+        let ack = a1.expect_type("sync_ack").await;
+        if i < 64 {
+            assert_eq!(ack["delivered"], json!(1), "frame {i} should deliver live");
+            assert_eq!(ack["queued"], json!(0), "frame {i} should not queue");
+            let sm = a2.expect_type("sync_message").await;
+            assert_eq!(sm["msg_id"], json!(mid));
+            if i == 0 {
+                first_qid = sm["queue_id"].as_i64().unwrap();
+            } else if i == 1 {
+                second_msg_id = sm["msg_id"].as_str().unwrap().to_string();
+            }
+        } else {
+            assert_eq!(ack["delivered"], json!(0), "65th frame must stay queued");
+            assert_eq!(ack["queued"], json!(1), "65th frame must report queued=1");
+        }
+    }
+    assert!(a2.try_recv(Duration::from_millis(80)).await.is_none(), "65th frame must not be pushed before ACK");
+
+    // a2 确认第 1 条 -> 仅释放第 65 条 AUD64，绝不重发 AUD1
+    a2.send_json(json!({ "type": "ack", "ids": [first_qid] })).await;
+    let ack_ok = a2.expect_type("ack_ok").await;
+    assert_eq!(ack_ok["deleted"], json!(1));
+    let next_sm = a2.expect_type("sync_message").await;
+    assert_eq!(next_sm["msg_id"], json!("AUD64"));
+    assert_ne!(next_sm["msg_id"], json!(second_msg_id));
+    assert!(a2.try_recv(Duration::from_millis(80)).await.is_none(), "no duplicate replay after single ACK");
+
+    // 2) P2-02: 显式 null / 空字符串 target_device_id 与 device_id 必须报 bad_frame（保留 op + id，零入队/零改名）
+    a1.send_json(json!({
+        "type": "sync_send",
+        "msg_id": "NULL_TGT",
+        "target_device_id": null,
+        "blocks": ["s"],
+    }))
+    .await;
+    let e_null_sync = a1.expect_type("error").await;
+    assert_eq!(e_null_sync["code"], json!("bad_frame"));
+    assert_eq!(e_null_sync["op"], json!("sync_send"));
+    assert_eq!(e_null_sync["msg_id"], json!("NULL_TGT"));
+
+    a1.send_json(json!({
+        "type": "sync_send",
+        "msg_id": "EMPTY_TGT",
+        "target_device_id": "",
+        "blocks": ["s"],
+    }))
+    .await;
+    let e_empty_sync = a1.expect_type("error").await;
+    assert_eq!(e_empty_sync["code"], json!("bad_frame"));
+    assert_eq!(e_empty_sync["op"], json!("sync_send"));
+    assert_eq!(e_empty_sync["msg_id"], json!("EMPTY_TGT"));
+    assert!(a2.try_recv(Duration::from_millis(80)).await.is_none(), "invalid target_device_id must not deliver");
+
+    a1.send_json(json!({
+        "type": "device_rename",
+        "req_id": "rn-null",
+        "device_id": null,
+        "device_name": "HackedName",
+    }))
+    .await;
+    let e_null_rn = a1.expect_type("error").await;
+    assert_eq!(e_null_rn["code"], json!("bad_frame"));
+    assert_eq!(e_null_rn["op"], json!("device_rename"));
+    assert_eq!(e_null_rn["req_id"], json!("rn-null"));
+
+    a1.send_json(json!({
+        "type": "device_rename",
+        "req_id": "rn-empty",
+        "device_id": "",
+        "device_name": "HackedName2",
+    }))
+    .await;
+    let e_empty_rn = a1.expect_type("error").await;
+    assert_eq!(e_empty_rn["code"], json!("bad_frame"));
+    assert_eq!(e_empty_rn["op"], json!("device_rename"));
+    assert_eq!(e_empty_rn["req_id"], json!("rn-empty"));
+
+    // 确认 A1 名称未被改写
+    a1.send_json(json!({ "type": "device_list", "req_id": "dl-chk" })).await;
+    let dl = a1.expect_type("devices").await;
+    let a1_entry = dl["devices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["device_id"] == json!("a_win_dev_001"))
+        .unwrap();
+    assert_eq!(a1_entry["device_name"], json!("A1"));
+
+    // 3) P1-12: 离线建群并排队群消息后，Auth / Resume / Register 三条路径均先推 GroupState 再推离线 Message
+    let mut b_init = TestClient::connect(port).await;
+    b_init.send_json(json!({
+        "type": "register", "fingerprint": b_fpr, "public_key": "PKB", "sig_b64": "dGVzdA==",
+        "device_id": "b_grp_dev_001", "device_name": "B1"
+    })).await;
+    let b_ok = b_init.expect_type("register_ok").await;
+    let b_tok = b_ok["token"].as_str().unwrap().to_string();
+    drop(b_init);
+    tokio::time::sleep(Duration::from_millis(60)).await;
+
+    a1.send_json(json!({ "type": "group_create", "name": "OfflineGrp", "members": [b_fpr] })).await;
+    let gs = a1.expect_type("group_state").await;
+    let gid = gs["group_id"].as_str().unwrap().to_string();
+
+    a1.send_json(json!({ "type": "send", "to": gid, "msg_id": "G_OFFLINE_1", "blocks": ["g1"] })).await;
+    let sa = a1.expect_type("sent_ack").await;
+    assert_eq!(sa["queued"], json!(true));
+
+    // 3a) Resume 路径：GroupState 必须在离线 Message 之前到达
+    let mut b_res = TestClient::connect(port).await;
+    b_res.send_json(json!({ "type": "resume", "token": b_tok, "device_id": "b_grp_dev_001" })).await;
+    let _ = b_res.expect_type("auth_ok").await;
+    let f1 = b_res.next_frame().await;
+    let f2 = b_res.next_frame().await;
+    assert_eq!(f1["type"], json!("group_state"), "Resume must push group_state BEFORE queued message");
+    assert_eq!(f1["group_id"], json!(gid));
+    assert_eq!(f2["type"], json!("message"));
+    assert_eq!(f2["msg_id"], json!("G_OFFLINE_1"));
+    drop(b_res);
+
+    // 3b) Auth 路径（新兄弟设备不 ACK 保留队列）
+    let mut b_auth = TestClient::connect(port).await;
+    b_auth.send_json(json!({
+        "type": "auth", "fingerprint": b_fpr, "sig_b64": "dGVzdA==",
+        "device_id": "b_grp_dev_001", "device_name": "B1"
+    })).await;
+    let _ = b_auth.expect_type("auth_ok").await;
+    let af1 = b_auth.next_frame().await;
+    let af2 = b_auth.next_frame().await;
+    assert_eq!(af1["type"], json!("group_state"), "Auth must push group_state BEFORE queued message");
+    assert_eq!(af1["group_id"], json!(gid));
+    assert_eq!(af2["type"], json!("message"));
+    assert_eq!(af2["msg_id"], json!("G_OFFLINE_1"));
+    drop(b_auth);
+
+    // 3c) Register 路径（重注册既有账号同样先推 GroupState 再推离线 Message）
+    let mut b_reg = TestClient::connect(port).await;
+    b_reg.send_json(json!({
+        "type": "register", "fingerprint": b_fpr, "public_key": "PKB", "sig_b64": "dGVzdA==",
+        "device_id": "b_grp_dev_001", "device_name": "B1"
+    })).await;
+    let _ = b_reg.expect_type("register_ok").await;
+    let rf1 = b_reg.next_frame().await;
+    let rf2 = b_reg.next_frame().await;
+    assert_eq!(rf1["type"], json!("group_state"), "Register must push group_state BEFORE queued message");
+    assert_eq!(rf1["group_id"], json!(gid));
+    assert_eq!(rf2["type"], json!("message"));
+    assert_eq!(rf2["msg_id"], json!("G_OFFLINE_1"));
+
+    let _ = handle.shutdown.send(true);
+}
+
+#[cfg(feature = "testing")]
+#[tokio::test]
+async fn p1_01_client_bounded_armored_sync_envelopes_accepted_by_default_rust_limits() {
+    // 使用默认 Config（max_blocks = 128, max_block_bytes = 8192）验证 P1-01 修复后的客户端分块格式
+    let cfg = Config::default();
+    assert_eq!(cfg.max_blocks, 128);
+    assert_eq!(cfg.max_block_bytes, 8192);
+    let (port, _dir, handle) = spawn_server().await;
+
+    let a_fpr = "dddddddddddddddddddddddddddddddddddddddd";
+    let mut a1 = TestClient::connect(port).await;
+    a1.send_json(json!({
+        "type": "register", "fingerprint": a_fpr, "public_key": "PKA", "sig_b64": "dGVzdA==",
+        "device_id": "rust_p101_001", "device_name": "Dev1"
+    })).await;
+    let _ = a1.expect_type("register_ok").await;
+
+    let mut a2 = TestClient::connect(port).await;
+    a2.send_json(json!({
+        "type": "auth", "fingerprint": a_fpr, "sig_b64": "dGVzdA==",
+        "device_id": "rust_p101_002", "device_name": "Dev2"
+    })).await;
+    let _ = a2.expect_type("auth_ok").await;
+    let _ = a1.expect_type("devices_changed").await;
+
+    // 模拟客户端 splitMessageForNetwork(..., DEFAULT_RELAY_BLOCK_LIMITS) 生成的完整 Armored 密文块
+    let build_armored_blocks = |msg_id: &str, raw_bytes: usize| -> Vec<String> {
+        let raw_chunk = 5880usize; // ~7840 base64 + 123 newlines + 96 header/footer <= 8192 B
+        let total = raw_bytes.div_ceil(raw_chunk).max(1);
+        let mut out = Vec::with_capacity(total);
+        let mut rem = raw_bytes;
+        for idx in 1..=total {
+            let take = rem.min(raw_chunk);
+            rem -= take;
+            let b64_len = take.div_ceil(3) * 4;
+            let mut body = String::with_capacity(b64_len + b64_len / 64 + 2);
+            let mut left = b64_len;
+            while left > 0 {
+                let line = left.min(64);
+                for _ in 0..line {
+                    body.push('A');
+                }
+                left -= line;
+                if left > 0 {
+                    body.push('\n');
+                }
+            }
+            let block = format!(
+                "-----BEGIN PIGEON MSG {msg_id} {idx}/{total} CRC32=deadbeef-----\n{body}\n-----END PIGEON MSG-----"
+            );
+            assert!(block.len() <= 8192, "block len {} > 8192", block.len());
+            out.push(block);
+        }
+        assert!(out.len() <= 128, "block count {} > 128", out.len());
+        out
+    };
+
+    // 覆盖 4 种核心客户端同步载荷：Phase A 短文本、Phase B history-req、最大 256 KiB 历史批、192 KiB 内联图片分片
+    let fixtures = [
+        ("PHASEA01", 14_500usize),
+        ("HISTREQ1", 14_800usize),
+        ("MAXBAT01", 270_000usize),
+        ("IMGCHK01", 268_000usize),
+    ];
+    for (msg_id, raw_len) in fixtures {
+        let blocks = build_armored_blocks(msg_id, raw_len);
+        let expected_count = blocks.len();
+        a1.send_json(json!({
+            "type": "sync_send",
+            "msg_id": msg_id,
+            "target_device_id": "rust_p101_002",
+            "blocks": blocks,
+        })).await;
+        let ack = a1.expect_type("sync_ack").await;
+        assert_eq!(ack["msg_id"], json!(msg_id));
+        assert_eq!(ack["delivered"], json!(1));
+        assert_eq!(ack["queued"], json!(0));
+
+        let sm = a2.expect_type("sync_message").await;
+        assert_eq!(sm["msg_id"], json!(msg_id));
+        assert_eq!(sm["blocks"].as_array().unwrap().len(), expected_count);
+        let qid = sm["queue_id"].as_i64().unwrap();
+        a2.send_json(json!({ "type": "ack", "ids": [qid] })).await;
+        let _ = a2.expect_type("ack_ok").await;
+    }
 
     let _ = handle.shutdown.send(true);
 }

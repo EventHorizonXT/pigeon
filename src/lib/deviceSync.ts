@@ -12,6 +12,17 @@ import { randomSeed } from "./pq";
 export const DEVICE_ID_SETTING = "pigeon_device_id_v1";
 export const DEVICE_NAME_SETTING = "pigeon_device_name_v1";
 export const SYNC_SMALL_IMAGES_SETTING = "syncSmallImages";
+export const CONTACT_SYNC_CLOCK_SETTING = "pigeon_contact_sync_clock_v1";
+export const ROOM_BOUND_DM_FPRS_SETTING = "pigeon_room_bound_dm_fprs_v1";
+
+export interface ContactSyncClockEntry {
+  lastUpdatedAt: number;
+  deletedAt?: number;
+}
+
+export function nextMonotonicTimestamp(prev = 0, now = Date.now()): number {
+  return Math.max(now, prev + 1);
+}
 
 /** 实时同步图片体积上限：2 MiB（超过 2 MiB 的文件仅同步占位元数据） */
 export const MAX_INLINE_SYNC_IMAGE_BYTES = 2 * 1024 * 1024;

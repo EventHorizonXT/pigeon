@@ -104,6 +104,10 @@
       "publicKey": "-----BEGIN PGP PUBLIC KEY BLOCK-----",
       "verified": true
     },
+    "ContactDeleteResult": {
+      "deleted": true,
+      "reason": null
+    },
     "CurveId": "curve25519",
     "DecryptResult": {
       "signatureOk": true,
@@ -127,6 +131,7 @@
       "members": [
         "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
       ],
+      "membershipUnverified": false,
       "name": "group"
     },
     "Identity": {
@@ -187,6 +192,7 @@
         "a"
       ],
       "body": "text",
+      "channel": "relay",
       "contactId": 1,
       "createdAt": 1,
       "direction": "in",
@@ -196,6 +202,25 @@
       "senderFpr": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
       "signatureOk": true,
       "status": "local"
+    },
+    "MessageInsertResult": {
+      "inserted": true,
+      "message": {
+        "blocks": [
+          "a"
+        ],
+        "body": "text",
+        "channel": "relay",
+        "contactId": 1,
+        "createdAt": 1,
+        "direction": "in",
+        "groupId": null,
+        "id": 1,
+        "msgId": "m",
+        "senderFpr": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "signatureOk": true,
+        "status": "local"
+      }
     },
     "NativeLockResult": {
       "floor": 2,

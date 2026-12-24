@@ -82,11 +82,26 @@ fn migrate(conn: &Connection) -> Result<(), String> {
                 name TEXT NOT NULL,
                 creator TEXT NOT NULL,
                 members TEXT NOT NULL,
+                membership_unverified INTEGER NOT NULL DEFAULT 0,
                 created_at INTEGER NOT NULL
             );
             "#,
         )
         .map_err(|e| e.to_string())?;
+    } else {
+        let g_cols: Vec<String> = {
+            let mut stmt = conn.prepare("PRAGMA table_info(groups)").map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map([], |r| r.get::<_, String>(1))
+                .map_err(|e| e.to_string())?;
+            rows.filter_map(|r| r.ok()).collect()
+        };
+        if !g_cols.iter().any(|c| c == "membership_unverified") {
+            conn.execute_batch(
+                "ALTER TABLE groups ADD COLUMN membership_unverified INTEGER NOT NULL DEFAULT 0;",
+            )
+            .map_err(|e| e.to_string())?;
+        }
     }
 
     // identity.pq_keys 列（抗量子密钥环，口令保护的 JSON）
@@ -126,8 +141,13 @@ fn migrate(conn: &Connection) -> Result<(), String> {
         conn.execute_batch("ALTER TABLE messages ADD COLUMN sender_fpr TEXT;")
             .map_err(|e| e.to_string())?;
     }
+    if !cols.iter().any(|c| c == "channel") {
+        conn.execute_batch("ALTER TABLE messages ADD COLUMN channel TEXT;")
+            .map_err(|e| e.to_string())?;
+    }
 
     // file_transfers 表（持久化加密文件传输状态，支持锁屏/重启断点恢复）
+    // 以及升级冲突隔离表（R2-P1-01 / R2-P1-02：保留冲突联系人与非等价重复消息，绝不静默丢弃）
     conn.execute_batch(
         r#"
         CREATE TABLE IF NOT EXISTS file_transfers (
@@ -142,9 +162,520 @@ fn migrate(conn: &Connection) -> Result<(), String> {
             payload TEXT NOT NULL,
             updated_at INTEGER NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS contacts_migration_conflicts (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            orig_id INTEGER NOT NULL,
+            surviving_id INTEGER NOT NULL,
+            name TEXT NOT NULL,
+            public_key TEXT,
+            fingerprint TEXT,
+            verified INTEGER NOT NULL,
+            created_at INTEGER NOT NULL,
+            migrated_at INTEGER NOT NULL,
+            reason TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS messages_migration_conflicts (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            orig_id INTEGER NOT NULL,
+            orig_contact_id INTEGER,
+            contact_id INTEGER,
+            group_id TEXT,
+            direction TEXT NOT NULL,
+            body TEXT NOT NULL,
+            msg_id TEXT NOT NULL,
+            blocks TEXT NOT NULL,
+            signature_ok INTEGER NOT NULL,
+            status TEXT NOT NULL,
+            sender_fpr TEXT,
+            channel TEXT,
+            created_at INTEGER NOT NULL,
+            migrated_at INTEGER NOT NULL,
+            reason TEXT NOT NULL
+        );
         "#,
     )
     .map_err(|e| e.to_string())?;
+    let mc_cols: Vec<String> = {
+        let mut stmt = conn
+            .prepare("PRAGMA table_info(messages_migration_conflicts)")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(1))
+            .map_err(|e| e.to_string())?;
+        rows.filter_map(|r| r.ok()).collect()
+    };
+    if !mc_cols.iter().any(|c| c == "orig_contact_id") {
+        conn.execute_batch("ALTER TABLE messages_migration_conflicts ADD COLUMN orig_contact_id INTEGER;")
+            .map_err(|e| e.to_string())?;
+    }
+
+    // P1-09, P1-10, R2-P1-01, R2-P1-02: 单事务原子清理历史重复联系人与重复消息、保留冲突记录并安装唯一约束索引
+    let has_contacts_idx: bool = conn
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_contacts_fpr_unique'",
+            [],
+            |_| Ok(true),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?
+        .unwrap_or(false);
+    let has_messages_idx: bool = conn
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_messages_dedup_v1'",
+            [],
+            |_| Ok(true),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?
+        .unwrap_or(false);
+
+    if !has_contacts_idx || !has_messages_idx {
+        let migrated_at_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        conn.execute_batch("BEGIN IMMEDIATE;")
+            .map_err(|e| e.to_string())?;
+        let mig_res = (|| -> Result<(), String> {
+            // R2-P1-02: 在联系人重映射修改 messages.contact_id 之前，先快照每条消息的真实原始 orig_contact_id
+            let mut orig_msg_contact_ids: std::collections::HashMap<i64, Option<i64>> =
+                std::collections::HashMap::new();
+            {
+                let mut stmt = conn
+                    .prepare("SELECT id, contact_id FROM messages")
+                    .map_err(|e| e.to_string())?;
+                let rows = stmt
+                    .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<i64>>(1)?)))
+                    .map_err(|e| e.to_string())?;
+                for r in rows {
+                    let (mid, cid) = r.map_err(|e| e.to_string())?;
+                    orig_msg_contact_ids.insert(mid, cid);
+                }
+            }
+
+            if !has_contacts_idx {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT id, name, public_key, fingerprint, verified, created_at FROM contacts ORDER BY id ASC",
+                    )
+                    .map_err(|e| e.to_string())?;
+                let rows = stmt
+                    .query_map([], row_contact)
+                    .map_err(|e| e.to_string())?;
+                let mut all_contacts = Vec::new();
+                for r in rows {
+                    all_contacts.push(r.map_err(|e| e.to_string())?);
+                }
+                drop(stmt);
+
+                let mut by_fpr: std::collections::BTreeMap<String, Vec<Contact>> =
+                    std::collections::BTreeMap::new();
+                for c in all_contacts {
+                    match normalize_fpr_db(c.fingerprint.as_deref()) {
+                        Some(norm) => by_fpr.entry(norm).or_default().push(c),
+                        None => {
+                            if c.fingerprint.is_some() {
+                                conn.execute(
+                                    "UPDATE contacts SET fingerprint = NULL WHERE id = ?1",
+                                    params![c.id],
+                                )
+                                .map_err(|e| e.to_string())?;
+                            }
+                        }
+                    }
+                }
+                let mut id_remap: std::collections::BTreeMap<String, i64> =
+                    std::collections::BTreeMap::new();
+                for (norm_fpr, group) in by_fpr {
+                    let keep = &group[0];
+                    if group.len() == 1 {
+                        if keep.fingerprint.as_deref() != Some(norm_fpr.as_str()) {
+                            conn.execute(
+                                "UPDATE contacts SET fingerprint = ?1 WHERE id = ?2",
+                                params![norm_fpr, keep.id],
+                            )
+                            .map_err(|e| e.to_string())?;
+                        }
+                        continue;
+                    }
+
+                    let classified: Vec<ClassifiedContactKey> = group
+                        .iter()
+                        .map(|c| classify_contact_key_for_migration(c.public_key.as_deref(), &norm_fpr))
+                        .collect();
+
+                    let mut bundle_indices: Vec<(usize, &str, u32, &str)> = Vec::new();
+                    let mut distinct_anchors: std::collections::BTreeSet<&str> =
+                        std::collections::BTreeSet::new();
+                    let mut pgp_indices: Vec<(usize, &str)> = Vec::new();
+                    let mut distinct_pgp_armors: std::collections::BTreeSet<&str> =
+                        std::collections::BTreeSet::new();
+                    for (idx, ck) in classified.iter().enumerate() {
+                        match ck {
+                            ClassifiedContactKey::Bundle {
+                                anchor,
+                                gen,
+                                material_key,
+                            } => {
+                                distinct_anchors.insert(anchor.as_str());
+                                bundle_indices.push((idx, anchor.as_str(), *gen, material_key.as_str()));
+                            }
+                            ClassifiedContactKey::PgpV1 { normalized_armor } => {
+                                distinct_pgp_armors.insert(normalized_armor.as_str());
+                                pgp_indices.push((idx, normalized_armor.as_str()));
+                            }
+                            ClassifiedContactKey::InvalidOrEmpty => {}
+                        }
+                    }
+
+                    let best_pub;
+                    let best_verified;
+                    let mut best_name = keep.name.clone();
+                    for c in &group {
+                        if best_name.trim().is_empty() && !c.name.trim().is_empty() {
+                            best_name = c.name.clone();
+                        }
+                    }
+
+                    let conflict_reason: Option<&str>;
+                    let winner_idx: usize;
+
+                    if distinct_anchors.len() > 1 {
+                        // R2-P1-01: 同一指纹下出现不同 PQ 身份锚点冲突 -> 强制重置 verified=false 并隔离全部非保留行供核查
+                        winner_idx = 0;
+                        best_pub = group[0].public_key.clone();
+                        best_verified = false;
+                        conflict_reason = Some("pq_anchor_conflict");
+                    } else if !bundle_indices.is_empty() {
+                        // 检查相同代次是否存在不同核心密钥材料冲突
+                        let mut gen_to_mat: std::collections::BTreeMap<u32, &str> =
+                            std::collections::BTreeMap::new();
+                        let mut same_gen_conflict = false;
+                        for &(_, _, gen, mat) in &bundle_indices {
+                            if let Some(&prev_mat) = gen_to_mat.get(&gen) {
+                                if prev_mat != mat {
+                                    same_gen_conflict = true;
+                                }
+                            } else {
+                                gen_to_mat.insert(gen, mat);
+                            }
+                        }
+                        if same_gen_conflict {
+                            winner_idx = 0;
+                            best_pub = group[0].public_key.clone();
+                            best_verified = false;
+                            conflict_reason = Some("same_gen_bundle_conflict");
+                        } else {
+                            // 单一可信 PQ 锚点且无同代冲突：选择最高代次的有效 BundleV2（同代优先已验证，再优先最早 id）
+                            let &(w_idx, _, _, w_mat) = bundle_indices
+                                .iter()
+                                .max_by(|a, b| {
+                                    a.2.cmp(&b.2)
+                                        .then_with(|| group[a.0].verified.cmp(&group[b.0].verified))
+                                        .then_with(|| group[b.0].id.cmp(&group[a.0].id))
+                                })
+                                .unwrap();
+                            winner_idx = w_idx;
+                            best_pub = group[w_idx].public_key.clone();
+                            // R2-P1-01: 仅当被选中的同一有效 BundleV2 密钥材料自身曾被验证时才继承 verified=true，
+                            // 绝不将经典 PGP 的 verified=true 迁移至未验证的 BundleV2！
+                            best_verified = group.iter().enumerate().any(|(i, c)| {
+                                c.verified
+                                    && matches!(
+                                        &classified[i],
+                                        ClassifiedContactKey::Bundle { material_key, .. } if material_key == w_mat
+                                    )
+                            });
+                            conflict_reason = None;
+                        }
+                    } else if !pgp_indices.is_empty() {
+                        if distinct_pgp_armors.len() > 1 {
+                            winner_idx = 0;
+                            best_pub = group[0].public_key.clone();
+                            best_verified = false;
+                            conflict_reason = Some("pgp_key_conflict");
+                        } else {
+                            let &(w_idx, w_armor) = pgp_indices
+                                .iter()
+                                .find(|&&(i, _)| group[i].verified)
+                                .unwrap_or(&pgp_indices[0]);
+                            winner_idx = w_idx;
+                            best_pub = group[w_idx].public_key.clone();
+                            best_verified = group.iter().enumerate().any(|(i, c)| {
+                                c.verified
+                                    && matches!(
+                                        &classified[i],
+                                        ClassifiedContactKey::PgpV1 { normalized_armor } if normalized_armor == w_armor
+                                    )
+                            });
+                            conflict_reason = None;
+                        }
+                    } else {
+                        winner_idx = 0;
+                        best_pub = group[0].public_key.clone();
+                        best_verified = false;
+                        conflict_reason = None;
+                    }
+
+                    let winner_class = &classified[winner_idx];
+                    for (idx, dup) in group.iter().enumerate() {
+                        if idx == 0 {
+                            // 若第 0 行的密钥被其他更优/有效记录替换且内容不同，保留其原始快照供审查
+                            if winner_idx != 0
+                                && classified[0] != *winner_class
+                                && dup.public_key.as_deref().is_some_and(|s| !s.trim().is_empty())
+                            {
+                                conn.execute(
+                                    "INSERT INTO contacts_migration_conflicts
+                                     (orig_id, surviving_id, name, public_key, fingerprint, verified, created_at, migrated_at, reason)
+                                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                                    params![
+                                        dup.id,
+                                        keep.id,
+                                        dup.name,
+                                        dup.public_key,
+                                        dup.fingerprint,
+                                        dup.verified as i64,
+                                        dup.created_at,
+                                        migrated_at_ms,
+                                        conflict_reason.unwrap_or("displaced_key_material"),
+                                    ],
+                                )
+                                .map_err(|e| e.to_string())?;
+                            }
+                            continue;
+                        }
+                        let should_quarantine = conflict_reason.is_some()
+                            || (classified[idx] != *winner_class
+                                && dup.public_key.as_deref().is_some_and(|s| !s.trim().is_empty()));
+                        if should_quarantine {
+                            conn.execute(
+                                "INSERT INTO contacts_migration_conflicts
+                                 (orig_id, surviving_id, name, public_key, fingerprint, verified, created_at, migrated_at, reason)
+                                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                                params![
+                                    dup.id,
+                                    keep.id,
+                                    dup.name,
+                                    dup.public_key,
+                                    dup.fingerprint,
+                                    dup.verified as i64,
+                                    dup.created_at,
+                                    migrated_at_ms,
+                                    conflict_reason.unwrap_or("displaced_key_material"),
+                                ],
+                            )
+                            .map_err(|e| e.to_string())?;
+                        }
+                        id_remap.insert(dup.id.to_string(), keep.id);
+                        conn.execute(
+                            "UPDATE messages SET contact_id = ?1 WHERE contact_id = ?2",
+                            params![keep.id, dup.id],
+                        )
+                        .map_err(|e| e.to_string())?;
+                        conn.execute(
+                            "UPDATE file_transfers SET contact_id = ?1 WHERE contact_id = ?2",
+                            params![keep.id, dup.id],
+                        )
+                        .map_err(|e| e.to_string())?;
+                        conn.execute(
+                            "UPDATE partial_messages SET context_contact_id = ?1 WHERE context_contact_id = ?2",
+                            params![keep.id, dup.id],
+                        )
+                        .map_err(|e| e.to_string())?;
+                        conn.execute("DELETE FROM contacts WHERE id = ?1", params![dup.id])
+                            .map_err(|e| e.to_string())?;
+                    }
+                    conn.execute(
+                        "UPDATE contacts SET name = ?1, public_key = ?2, fingerprint = ?3, verified = ?4 WHERE id = ?5",
+                        params![best_name, best_pub, norm_fpr, best_verified as i64, keep.id],
+                    )
+                    .map_err(|e| e.to_string())?;
+                }
+                if !id_remap.is_empty() {
+                    let mut merged_remap: std::collections::BTreeMap<String, i64> =
+                        settings_get(conn, CONTACT_ID_REMAP_KEY)?
+                            .and_then(|raw| serde_json::from_str(&raw).ok())
+                            .unwrap_or_default();
+                    for (old_k, new_id) in &id_remap {
+                        merged_remap.insert(old_k.clone(), *new_id);
+                    }
+                    // 归并传递映射（a -> b, b -> c => a -> c）
+                    let keys: Vec<String> = merged_remap.keys().cloned().collect();
+                    for k in keys {
+                        let mut target = merged_remap[&k];
+                        let mut hops = 0;
+                        while let Some(&next) = merged_remap.get(&target.to_string()) {
+                            if next == target || hops > 16 {
+                                break;
+                            }
+                            target = next;
+                            hops += 1;
+                        }
+                        merged_remap.insert(k, target);
+                    }
+                    let remap_json =
+                        serde_json::to_string(&merged_remap).map_err(|e| e.to_string())?;
+                    settings_set(conn, CONTACT_ID_REMAP_KEY, &remap_json)?;
+                }
+                conn.execute_batch(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS idx_contacts_fpr_unique ON contacts(fingerprint) WHERE fingerprint IS NOT NULL AND fingerprint != '';",
+                )
+                .map_err(|e| e.to_string())?;
+            }
+
+            if !has_messages_idx {
+                // R2-P1-02: 仅当全部持久化字段（含 status、created_at、orig_contact_id）完全一致时才折叠；
+                // 同正文不同投递进度/时间戳优先保留更优状态与最新时间，其余所有非等价行均携带 orig_contact_id 完整归档至 messages_migration_conflicts
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT id, contact_id, group_id, direction, body, msg_id, blocks, signature_ok, status, sender_fpr, channel, created_at
+                         FROM messages
+                         WHERE msg_id != ''
+                         ORDER BY id ASC",
+                    )
+                    .map_err(|e| e.to_string())?;
+                #[allow(clippy::type_complexity)]
+                let rows = stmt
+                    .query_map([], |r| {
+                        Ok((
+                            r.get::<_, i64>(0)?,
+                            r.get::<_, Option<i64>>(1)?,
+                            r.get::<_, Option<String>>(2)?,
+                            r.get::<_, String>(3)?,
+                            r.get::<_, String>(4)?,
+                            r.get::<_, String>(5)?,
+                            r.get::<_, String>(6)?,
+                            r.get::<_, i64>(7)?,
+                            r.get::<_, String>(8)?,
+                            r.get::<_, Option<String>>(9)?,
+                            r.get::<_, Option<String>>(10)?,
+                            r.get::<_, i64>(11)?,
+                        ))
+                    })
+                    .map_err(|e| e.to_string())?;
+                let mut all_msgs = Vec::new();
+                for r in rows {
+                    all_msgs.push(r.map_err(|e| e.to_string())?);
+                }
+                drop(stmt);
+
+                type DedupKey = (i64, String, String, String, String);
+                let mut by_tuple: std::collections::BTreeMap<DedupKey, Vec<usize>> =
+                    std::collections::BTreeMap::new();
+                for (idx, m) in all_msgs.iter().enumerate() {
+                    let group_sender_key = if m.2.is_some() && m.3 == "in" {
+                        m.9.as_deref().unwrap_or("").to_lowercase()
+                    } else {
+                        String::new()
+                    };
+                    let key: DedupKey = (
+                        m.1.unwrap_or(-1),
+                        m.2.clone().unwrap_or_default(),
+                        m.3.clone(),
+                        m.5.clone(),
+                        group_sender_key,
+                    );
+                    by_tuple.entry(key).or_default().push(idx);
+                }
+                for indices in by_tuple.values() {
+                    if indices.len() <= 1 {
+                        continue;
+                    }
+                    // 在同正文候选行中优先选择投递进度更高、时间戳更新的活跃行（并保留其原始 id 顺序作平局决胜）
+                    let first_body = &all_msgs[indices[0]].4;
+                    let survivor_pos = indices
+                        .iter()
+                        .copied()
+                        .filter(|&i| &all_msgs[i].4 == first_body)
+                        .max_by(|&a, &b| {
+                            let ma = &all_msgs[a];
+                            let mb = &all_msgs[b];
+                            message_status_rank(&ma.8)
+                                .cmp(&message_status_rank(&mb.8))
+                                .then_with(|| ma.11.cmp(&mb.11))
+                                .then_with(|| mb.0.cmp(&ma.0))
+                        })
+                        .unwrap_or(indices[0]);
+                    let survivor = &all_msgs[survivor_pos];
+                    let survivor_orig_cid = orig_msg_contact_ids
+                        .get(&survivor.0)
+                        .copied()
+                        .flatten()
+                        .or(survivor.1);
+
+                    for &dup_idx in indices {
+                        if dup_idx == survivor_pos {
+                            continue;
+                        }
+                        let dup = &all_msgs[dup_idx];
+                        let dup_orig_cid = orig_msg_contact_ids
+                            .get(&dup.0)
+                            .copied()
+                            .flatten()
+                            .or(dup.1);
+                        let same_sender = dup.9.as_deref().map(|s| s.to_lowercase())
+                            == survivor.9.as_deref().map(|s| s.to_lowercase());
+                        let is_strictly_identical = dup.4 == survivor.4
+                            && dup.6 == survivor.6
+                            && dup.7 == survivor.7
+                            && dup.8 == survivor.8
+                            && dup.10 == survivor.10
+                            && dup.11 == survivor.11
+                            && same_sender
+                            && dup_orig_cid == survivor_orig_cid;
+                        if !is_strictly_identical {
+                            conn.execute(
+                                "INSERT INTO messages_migration_conflicts
+                                 (orig_id, orig_contact_id, contact_id, group_id, direction, body, msg_id, blocks, signature_ok, status, sender_fpr, channel, created_at, migrated_at, reason)
+                                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+                                params![
+                                    dup.0,
+                                    dup_orig_cid,
+                                    dup.1,
+                                    dup.2,
+                                    dup.3,
+                                    dup.4,
+                                    dup.5,
+                                    dup.6,
+                                    dup.7,
+                                    dup.8,
+                                    dup.9,
+                                    dup.10,
+                                    dup.11,
+                                    migrated_at_ms,
+                                    "divergent_dedup_tuple",
+                                ],
+                            )
+                            .map_err(|e| e.to_string())?;
+                        }
+                        conn.execute("DELETE FROM messages WHERE id = ?1", params![dup.0])
+                            .map_err(|e| e.to_string())?;
+                    }
+                }
+                conn.execute_batch(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS idx_messages_dedup_v1 ON messages(
+                        COALESCE(contact_id, -1),
+                        COALESCE(group_id, ''),
+                        direction,
+                        msg_id,
+                        CASE WHEN group_id IS NOT NULL AND direction = 'in' THEN LOWER(COALESCE(sender_fpr, '')) ELSE '' END
+                    ) WHERE msg_id != '';",
+                )
+                .map_err(|e| e.to_string())?;
+            }
+            Ok(())
+        })();
+        match mig_res {
+            Ok(()) => {
+                conn.execute_batch("COMMIT;").map_err(|e| e.to_string())?;
+            }
+            Err(e) => {
+                let _ = conn.execute_batch("ROLLBACK;");
+                return Err(e);
+            }
+        }
+    }
 
     // P0-02：旧库（v26.12.15）若已存在身份但尚未写入 workspace_epoch_v1，则立即补齐非空初始代次
     let has_identity: i64 = conn
@@ -204,7 +735,25 @@ pub struct Message {
     /// local（仅本地）| sent（已网络投递）| queued（服务端排队等待对方上线）
     pub status: String,
     pub sender_fpr: Option<String>,
+    /// 持久化传输通道来源："relay" | "room" | "offline" | None（历史遗留）
+    #[serde(default)]
+    pub channel: Option<String>,
     pub created_at: i64,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct MessageInsertResult {
+    pub message: Message,
+    pub inserted: bool,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct ContactDeleteResult {
+    pub deleted: bool,
+    #[serde(default)]
+    pub reason: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -215,6 +764,9 @@ pub struct Group {
     pub creator: String,
     /// JSON: ["fpr", ...]
     pub members: Vec<String>,
+    /// 历史导入尚未获得中继权威 group_state 确认的群组标记（P1-03：与群记录同事务原子持久化）
+    #[serde(default)]
+    pub membership_unverified: bool,
     pub created_at: i64,
 }
 
@@ -333,12 +885,118 @@ fn row_message(row: &Row) -> rusqlite::Result<Message> {
         signature_ok: row.get::<_, i64>(7)? != 0,
         status: row.get(8)?,
         sender_fpr: row.get(9)?,
-        created_at: row.get(10)?,
+        channel: row.get(10)?,
+        created_at: row.get(11)?,
     })
 }
 
 const MSG_COLS: &str =
-    "id, contact_id, group_id, direction, body, msg_id, blocks, signature_ok, status, sender_fpr, created_at";
+    "id, contact_id, group_id, direction, body, msg_id, blocks, signature_ok, status, sender_fpr, channel, created_at";
+
+const CONTACT_ID_REMAP_KEY: &str = "pigeon_contact_id_remap_v1";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ClassifiedContactKey {
+    Bundle {
+        anchor: String,
+        gen: u32,
+        material_key: String,
+    },
+    PgpV1 {
+        normalized_armor: String,
+    },
+    InvalidOrEmpty,
+}
+
+fn classify_contact_key_for_migration(raw: Option<&str>, norm_fpr: &str) -> ClassifiedContactKey {
+    match pigeon_core::bundle::inspect_key_material_structural(raw) {
+        pigeon_core::bundle::KeyMaterialInspection::BundleV2(b) => {
+            if let Some(ref declared) = b.pgp_fpr {
+                if normalize_fpr_db(Some(declared)).as_deref() != Some(norm_fpr) {
+                    return ClassifiedContactKey::InvalidOrEmpty;
+                }
+            }
+            let inspected_pgp = pigeon_core::pgp::inspect_public_key(&b.pgp).ok();
+            if let Some(ref info) = inspected_pgp {
+                if normalize_fpr_db(Some(&info.fingerprint)).as_deref() != Some(norm_fpr) {
+                    return ClassifiedContactKey::InvalidOrEmpty;
+                }
+            } else if b.pgp_fpr.is_none() {
+                return ClassifiedContactKey::InvalidOrEmpty;
+            }
+            let gen = b.gen.unwrap_or(1);
+            if let (Some(ref sig), Some(_)) = (&b.pgp_sig, &inspected_pgp) {
+                let Ok(payload) = pigeon_core::bundle::bundle_pgp_binding_payload(
+                    b.v,
+                    norm_fpr,
+                    &b.ed_pk,
+                    &b.mldsa_pk,
+                    &b.kem_pk,
+                    &b.x_pk,
+                    gen,
+                ) else {
+                    return ClassifiedContactKey::InvalidOrEmpty;
+                };
+                if !pigeon_core::pgp::verify_detached_b64(&payload, sig, &b.pgp) {
+                    return ClassifiedContactKey::InvalidOrEmpty;
+                }
+            }
+            let anchor = pigeon_core::bundle::pq_identity_anchor(&b.ed_pk, &b.mldsa_pk);
+            let material_key = format!(
+                "{}|{}|{}|{}|{}",
+                anchor,
+                gen,
+                b.kem_pk.trim(),
+                b.x_pk.trim(),
+                norm_fpr
+            );
+            ClassifiedContactKey::Bundle {
+                anchor,
+                gen,
+                material_key,
+            }
+        }
+        pigeon_core::bundle::KeyMaterialInspection::PgpV1 { pgp_armor } => {
+            if let Ok(info) = pigeon_core::pgp::inspect_public_key(&pgp_armor) {
+                if normalize_fpr_db(Some(&info.fingerprint)).as_deref() != Some(norm_fpr) {
+                    return ClassifiedContactKey::InvalidOrEmpty;
+                }
+            }
+            let normalized_armor = pgp_armor.replace("\r\n", "\n").trim().to_string();
+            ClassifiedContactKey::PgpV1 { normalized_armor }
+        }
+        pigeon_core::bundle::KeyMaterialInspection::Empty
+        | pigeon_core::bundle::KeyMaterialInspection::Invalid { .. } => {
+            ClassifiedContactKey::InvalidOrEmpty
+        }
+    }
+}
+
+fn message_status_rank(status: &str) -> u8 {
+    match status {
+        "sent" => 6,
+        "queued" => 5,
+        "sending" => 4,
+        "local" => 3,
+        "partial" => 2,
+        "failed" => 1,
+        _ => 0,
+    }
+}
+
+fn normalize_fpr_db(raw: Option<&str>) -> Option<String> {
+    let s = raw?;
+    let norm: String = s
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect::<String>()
+        .to_lowercase();
+    if norm.is_empty() {
+        None
+    } else {
+        Some(norm)
+    }
+}
 
 // ---------- 命令实现 ----------
 
@@ -904,31 +1562,192 @@ pub fn contacts_list(conn: &Connection) -> Result<Vec<Contact>, String> {
     Ok(out)
 }
 
+#[cfg(test)]
 pub fn contact_add(conn: &Connection, c: &Contact) -> Result<Contact, String> {
-    conn.execute(
-        "INSERT INTO contacts (name, public_key, fingerprint, verified, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
-        params![c.name, c.public_key, c.fingerprint, c.verified as i64, c.created_at],
-    )
-    .map_err(|e| e.to_string())?;
-    let id = conn.last_insert_rowid();
-    Ok(Contact { id, ..c.clone() })
+    contact_add_guarded(conn, c, None, None)
 }
 
-pub fn contact_update(conn: &Connection, c: &Contact) -> Result<Contact, String> {
-    conn.execute(
-        "UPDATE contacts SET name = ?1, public_key = ?2, fingerprint = ?3, verified = ?4 WHERE id = ?5",
-        params![c.name, c.public_key, c.fingerprint, c.verified as i64, c.id],
-    )
-    .map_err(|e| e.to_string())?;
-    Ok(c.clone())
+pub fn contact_add_guarded(
+    conn: &Connection,
+    c: &Contact,
+    clock_entry: Option<&SettingEntry>,
+    expected_epoch: Option<&str>,
+) -> Result<Contact, String> {
+    let norm_fpr = normalize_fpr_db(c.fingerprint.as_deref());
+    conn.execute_batch("BEGIN IMMEDIATE;").map_err(|e| e.to_string())?;
+    let res = (|| -> Result<Contact, String> {
+        let _ = check_expected_epoch(conn, expected_epoch)?;
+        if let Some(ref fpr) = norm_fpr {
+            let existing: Option<Contact> = conn
+                .query_row(
+                    "SELECT id, name, public_key, fingerprint, verified, created_at FROM contacts WHERE fingerprint = ?1",
+                    params![fpr],
+                    row_contact,
+                )
+                .optional()
+                .map_err(|e| e.to_string())?;
+            if let Some(found) = existing {
+                return Ok(found);
+            }
+        }
+        conn.execute(
+            "INSERT INTO contacts (name, public_key, fingerprint, verified, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![c.name, c.public_key, norm_fpr, c.verified as i64, c.created_at],
+        )
+        .map_err(|e| e.to_string())?;
+        let id = conn.last_insert_rowid();
+        // P1-06: 与联系人新增在同一 SQLite 事务内原子提交加密同步时钟，任一失败整体回滚
+        if let Some(entry) = clock_entry {
+            settings_set(conn, &entry.key, &entry.value)?;
+        }
+        Ok(Contact {
+            id,
+            fingerprint: norm_fpr,
+            ..c.clone()
+        })
+    })();
+    match res {
+        Ok(out) => {
+            conn.execute_batch("COMMIT;").map_err(|e| e.to_string())?;
+            Ok(out)
+        }
+        Err(e) => {
+            let _ = conn.execute_batch("ROLLBACK;");
+            Err(e)
+        }
+    }
 }
 
+pub fn contact_update_guarded(
+    conn: &Connection,
+    c: &Contact,
+    clock_entry: Option<&SettingEntry>,
+    expected_epoch: Option<&str>,
+) -> Result<Contact, String> {
+    let norm_fpr = normalize_fpr_db(c.fingerprint.as_deref());
+    conn.execute_batch("BEGIN IMMEDIATE;").map_err(|e| e.to_string())?;
+    let res = (|| -> Result<Contact, String> {
+        let _ = check_expected_epoch(conn, expected_epoch)?;
+        conn.execute(
+            "UPDATE contacts SET name = ?1, public_key = ?2, fingerprint = ?3, verified = ?4 WHERE id = ?5",
+            params![c.name, c.public_key, norm_fpr, c.verified as i64, c.id],
+        )
+        .map_err(|e| e.to_string())?;
+        // P1-06: 与联系人修改/改名/核验在同一 SQLite 事务内原子提交加密同步时钟，任一失败整体回滚
+        if let Some(entry) = clock_entry {
+            settings_set(conn, &entry.key, &entry.value)?;
+        }
+        Ok(Contact {
+            fingerprint: norm_fpr,
+            ..c.clone()
+        })
+    })();
+    match res {
+        Ok(out) => {
+            conn.execute_batch("COMMIT;").map_err(|e| e.to_string())?;
+            Ok(out)
+        }
+        Err(e) => {
+            let _ = conn.execute_batch("ROLLBACK;");
+            Err(e)
+        }
+    }
+}
+
+#[cfg(test)]
 pub fn contact_delete(conn: &Connection, id: i64) -> Result<(), String> {
-    conn.execute("DELETE FROM messages WHERE contact_id = ?1", params![id])
-        .map_err(|e| e.to_string())?;
-    conn.execute("DELETE FROM contacts WHERE id = ?1", params![id])
-        .map_err(|e| e.to_string())?;
+    contact_delete_guarded(conn, id, None)
+}
+
+pub fn contact_delete_guarded(
+    conn: &Connection,
+    id: i64,
+    expected_epoch: Option<&str>,
+) -> Result<(), String> {
+    let _ = contact_delete_conditional(conn, id, None, None, None, expected_epoch)?;
     Ok(())
+}
+
+/// P1-06 & R2-P1-02 & R3-P2-01: 单事务原子执行联系人条件删除（校验 expected_epoch + 覆盖活跃 messages 与迁移归档 messages_migration_conflicts 的最新消息时间戳前提 + 可选同步时钟墓碑与同步图片删除墓碑同事务提交）
+pub fn contact_delete_conditional(
+    conn: &Connection,
+    id: i64,
+    max_message_created_at: Option<i64>,
+    clock_entry: Option<&SettingEntry>,
+    tombstone_entry: Option<&SettingEntry>,
+    expected_epoch: Option<&str>,
+) -> Result<ContactDeleteResult, String> {
+    conn.execute_batch("BEGIN IMMEDIATE;").map_err(|e| e.to_string())?;
+    let res = (|| -> Result<ContactDeleteResult, String> {
+        let _ = check_expected_epoch(conn, expected_epoch)?;
+        let exists: bool = conn
+            .query_row("SELECT 1 FROM contacts WHERE id = ?1", params![id], |_| Ok(true))
+            .optional()
+            .map_err(|e| e.to_string())?
+            .unwrap_or(false);
+        if !exists {
+            if let Some(entry) = clock_entry {
+                settings_set(conn, &entry.key, &entry.value)?;
+            }
+            if let Some(entry) = tombstone_entry {
+                settings_set(conn, &entry.key, &entry.value)?;
+            }
+            return Ok(ContactDeleteResult {
+                deleted: false,
+                reason: Some("not_found".into()),
+            });
+        }
+        if let Some(max_ts) = max_message_created_at {
+            let latest_ts: Option<i64> = conn
+                .query_row(
+                    "SELECT MAX(ts) FROM (
+                        SELECT created_at AS ts FROM messages WHERE contact_id = ?1
+                        UNION ALL
+                        SELECT created_at AS ts FROM messages_migration_conflicts WHERE contact_id = ?1 OR orig_contact_id = ?1
+                    )",
+                    params![id],
+                    |r| r.get(0),
+                )
+                .map_err(|e| e.to_string())?;
+            if let Some(ts) = latest_ts {
+                if ts > max_ts {
+                    return Ok(ContactDeleteResult {
+                        deleted: false,
+                        reason: Some("newer_message".into()),
+                    });
+                }
+            }
+        }
+        conn.execute("DELETE FROM messages WHERE contact_id = ?1", params![id])
+            .map_err(|e| e.to_string())?;
+        conn.execute(
+            "DELETE FROM messages_migration_conflicts WHERE contact_id = ?1 OR orig_contact_id = ?1",
+            params![id],
+        )
+        .map_err(|e| e.to_string())?;
+        conn.execute("DELETE FROM contacts WHERE id = ?1", params![id])
+            .map_err(|e| e.to_string())?;
+        if let Some(entry) = clock_entry {
+            settings_set(conn, &entry.key, &entry.value)?;
+        }
+        if let Some(entry) = tombstone_entry {
+            settings_set(conn, &entry.key, &entry.value)?;
+        }
+        Ok(ContactDeleteResult {
+            deleted: true,
+            reason: None,
+        })
+    })();
+    match res {
+        Ok(out) => {
+            conn.execute_batch("COMMIT;").map_err(|e| e.to_string())?;
+            Ok(out)
+        }
+        Err(e) => {
+            let _ = conn.execute_batch("ROLLBACK;");
+            Err(e)
+        }
+    }
 }
 
 pub fn messages_list(conn: &Connection, contact_id: Option<i64>) -> Result<Vec<Message>, String> {
@@ -977,27 +1796,106 @@ pub fn messages_list_by_group(conn: &Connection, group_id: &str) -> Result<Vec<M
     Ok(out)
 }
 
+#[cfg(test)]
 pub fn message_add(conn: &Connection, m: &Message) -> Result<Message, String> {
+    message_add_if_absent_guarded(conn, m, None).map(|r| r.message)
+}
+
+pub fn message_add_guarded(
+    conn: &Connection,
+    m: &Message,
+    expected_epoch: Option<&str>,
+) -> Result<Message, String> {
+    message_add_if_absent_guarded(conn, m, expected_epoch).map(|r| r.message)
+}
+
+/// P1-10 & P1-07: 持久化层原子去重写入（按会话 contact_id/group_id + direction + 非空 msg_id + 群聊入站 sender_fpr 去重）
+pub fn message_add_if_absent_guarded(
+    conn: &Connection,
+    m: &Message,
+    expected_epoch: Option<&str>,
+) -> Result<MessageInsertResult, String> {
     let blocks_json = serde_json::to_string(&m.blocks).map_err(|e| e.to_string())?;
-    conn.execute(
-        "INSERT INTO messages (contact_id, group_id, direction, body, msg_id, blocks, signature_ok, status, sender_fpr, created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-        params![
-            m.contact_id,
-            m.group_id,
-            m.direction,
-            m.body,
-            m.msg_id,
-            blocks_json,
-            m.signature_ok as i64,
-            m.status,
-            m.sender_fpr,
-            m.created_at
-        ],
-    )
-    .map_err(|e| e.to_string())?;
-    let id = conn.last_insert_rowid();
-    Ok(Message { id, ..m.clone() })
+    let trimmed_msg_id = m.msg_id.trim();
+    conn.execute_batch("BEGIN IMMEDIATE;").map_err(|e| e.to_string())?;
+    let res = (|| -> Result<MessageInsertResult, String> {
+        let _ = check_expected_epoch(conn, expected_epoch)?;
+        if !trimmed_msg_id.is_empty() {
+            let group_sender_key = if m.group_id.is_some() && m.direction == "in" {
+                m.sender_fpr
+                    .as_deref()
+                    .map(|s| s.to_lowercase())
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
+            let existing: Option<Message> = conn
+                .query_row(
+                    &format!(
+                        "SELECT {MSG_COLS} FROM messages
+                         WHERE COALESCE(contact_id, -1) = COALESCE(?1, -1)
+                           AND COALESCE(group_id, '') = COALESCE(?2, '')
+                           AND direction = ?3
+                           AND msg_id = ?4
+                           AND (CASE WHEN group_id IS NOT NULL AND direction = 'in' THEN LOWER(COALESCE(sender_fpr, '')) ELSE '' END) = ?5
+                         LIMIT 1"
+                    ),
+                    params![
+                        m.contact_id,
+                        m.group_id,
+                        m.direction,
+                        trimmed_msg_id,
+                        group_sender_key
+                    ],
+                    row_message,
+                )
+                .optional()
+                .map_err(|e| e.to_string())?;
+            if let Some(found) = existing {
+                return Ok(MessageInsertResult {
+                    message: found,
+                    inserted: false,
+                });
+            }
+        }
+        conn.execute(
+            "INSERT INTO messages (contact_id, group_id, direction, body, msg_id, blocks, signature_ok, status, sender_fpr, channel, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            params![
+                m.contact_id,
+                m.group_id,
+                m.direction,
+                m.body,
+                trimmed_msg_id,
+                blocks_json,
+                m.signature_ok as i64,
+                m.status,
+                m.sender_fpr,
+                m.channel,
+                m.created_at
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+        let id = conn.last_insert_rowid();
+        Ok(MessageInsertResult {
+            message: Message {
+                id,
+                msg_id: trimmed_msg_id.to_string(),
+                ..m.clone()
+            },
+            inserted: true,
+        })
+    })();
+    match res {
+        Ok(out) => {
+            conn.execute_batch("COMMIT;").map_err(|e| e.to_string())?;
+            Ok(out)
+        }
+        Err(e) => {
+            let _ = conn.execute_batch("ROLLBACK;");
+            Err(e)
+        }
+    }
 }
 
 /// 更新消息投递状态（网络发送确认）
@@ -1049,10 +1947,11 @@ fn row_group(row: &Row) -> rusqlite::Result<Group> {
         creator: row.get(2)?,
         members: serde_json::from_str(&members_json).unwrap_or_default(),
         created_at: row.get(4)?,
+        membership_unverified: row.get::<_, i64>(5)? != 0,
     })
 }
 
-const GROUP_COLS: &str = "id, name, creator, members, created_at";
+const GROUP_COLS: &str = "id, name, creator, members, created_at, membership_unverified";
 
 pub fn groups_list(conn: &Connection) -> Result<Vec<Group>, String> {
     let mut stmt = conn
@@ -1068,15 +1967,45 @@ pub fn groups_list(conn: &Connection) -> Result<Vec<Group>, String> {
     Ok(out)
 }
 
+#[cfg(test)]
 pub fn group_upsert(conn: &Connection, g: &Group) -> Result<Group, String> {
+    group_upsert_guarded(conn, g, None)
+}
+
+pub fn group_upsert_guarded(
+    conn: &Connection,
+    g: &Group,
+    expected_epoch: Option<&str>,
+) -> Result<Group, String> {
     let members_json = serde_json::to_string(&g.members).map_err(|e| e.to_string())?;
-    conn.execute(
-        "INSERT INTO groups (id, name, creator, members, created_at) VALUES (?1, ?2, ?3, ?4, ?5)
-         ON CONFLICT(id) DO UPDATE SET name = ?2, creator = ?3, members = ?4",
-        params![g.id, g.name, g.creator, members_json, g.created_at],
-    )
-    .map_err(|e| e.to_string())?;
-    Ok(g.clone())
+    conn.execute_batch("BEGIN IMMEDIATE;").map_err(|e| e.to_string())?;
+    let res = (|| -> Result<Group, String> {
+        let _ = check_expected_epoch(conn, expected_epoch)?;
+        conn.execute(
+            "INSERT INTO groups (id, name, creator, members, created_at, membership_unverified) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(id) DO UPDATE SET name = ?2, creator = ?3, members = ?4, membership_unverified = ?6",
+            params![
+                g.id,
+                g.name,
+                g.creator,
+                members_json,
+                g.created_at,
+                g.membership_unverified as i64
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(g.clone())
+    })();
+    match res {
+        Ok(out) => {
+            conn.execute_batch("COMMIT;").map_err(|e| e.to_string())?;
+            Ok(out)
+        }
+        Err(e) => {
+            let _ = conn.execute_batch("ROLLBACK;");
+            Err(e)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1090,12 +2019,35 @@ pub fn group_get(conn: &Connection, id: &str) -> Result<Option<Group>, String> {
     .map_err(|e| e.to_string())
 }
 
+#[cfg(test)]
 pub fn group_delete(conn: &Connection, id: &str) -> Result<(), String> {
-    conn.execute("DELETE FROM messages WHERE group_id = ?1", params![id])
-        .map_err(|e| e.to_string())?;
-    conn.execute("DELETE FROM groups WHERE id = ?1", params![id])
-        .map_err(|e| e.to_string())?;
-    Ok(())
+    group_delete_guarded(conn, id, None)
+}
+
+pub fn group_delete_guarded(
+    conn: &Connection,
+    id: &str,
+    expected_epoch: Option<&str>,
+) -> Result<(), String> {
+    conn.execute_batch("BEGIN IMMEDIATE;").map_err(|e| e.to_string())?;
+    let res = (|| -> Result<(), String> {
+        let _ = check_expected_epoch(conn, expected_epoch)?;
+        conn.execute("DELETE FROM messages WHERE group_id = ?1", params![id])
+            .map_err(|e| e.to_string())?;
+        conn.execute("DELETE FROM groups WHERE id = ?1", params![id])
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    })();
+    match res {
+        Ok(()) => {
+            conn.execute_batch("COMMIT;").map_err(|e| e.to_string())?;
+            Ok(())
+        }
+        Err(e) => {
+            let _ = conn.execute_batch("ROLLBACK;");
+            Err(e)
+        }
+    }
 }
 
 pub fn message_exists_by_msg_id(
@@ -1284,20 +2236,32 @@ pub fn settings_set(conn: &Connection, key: &str, value: &str) -> Result<(), Str
     Ok(())
 }
 
-pub fn wipe_all(conn: &Connection) -> Result<(), String> {
+fn wipe_all_inner(conn: &Connection) -> Result<(), String> {
     conn.execute_batch(
-        "BEGIN IMMEDIATE;
-         DELETE FROM identity;
+        "DELETE FROM identity;
          DELETE FROM contacts;
          DELETE FROM groups;
          DELETE FROM messages;
          DELETE FROM partial_messages;
          DELETE FROM file_transfers;
          DELETE FROM settings;
-         COMMIT;",
+         DELETE FROM contacts_migration_conflicts;
+         DELETE FROM messages_migration_conflicts;",
     )
     .map_err(|e| e.to_string())?;
     Ok(())
+}
+
+#[cfg(test)]
+pub fn wipe_all(conn: &Connection) -> Result<(), String> {
+    conn.execute_batch("BEGIN IMMEDIATE;").map_err(|e| e.to_string())?;
+    match wipe_all_inner(conn) {
+        Ok(()) => conn.execute_batch("COMMIT;").map_err(|e| e.to_string()),
+        Err(e) => {
+            let _ = conn.execute_batch("ROLLBACK;");
+            Err(e)
+        }
+    }
 }
 
 /// 将 `file://...` URI 解码为本地文件系统路径（兼容 iOS/macOS 文件对话框返回的 URL）
@@ -2262,25 +3226,61 @@ pub fn secure_shred_all(
     check_shred_expected_epoch(conn, expected_epoch)?;
     let mut errs: Vec<String> = Vec::new();
 
-    // 阶段 1：SQLite 逻辑清零 + secure_delete + VACUUM + WAL TRUNCATE checkpoint 强校验
-    let db_res = (|| -> Result<(), String> {
-        let noise = "0".repeat(4096);
-        conn.execute_batch("PRAGMA secure_delete = ON;").map_err(|e| e.to_string())?;
-        conn.execute("UPDATE identity SET name = '', email = '', private_key = ?1, pq_keys = ?1, public_key = '', fingerprint = ''", params![noise])
-            .map_err(|e| e.to_string())?;
+    // 阶段 1a（R2-P1-03）：单事务原子逻辑清零与删表；将 msg_id = '' 与 sender_fpr = NULL 同步清空避免唯一索引碰撞，
+    // 任意失败立即完整回滚并中止，不进入提交后清理阶段（重试可完全恢复）
+    let noise = "0".repeat(4096);
+    conn.execute_batch("PRAGMA secure_delete = ON;").map_err(|e| e.to_string())?;
+    conn.execute_batch("BEGIN IMMEDIATE;").map_err(|e| e.to_string())?;
+    let tx_res = (|| -> Result<(), String> {
+        check_shred_expected_epoch(conn, expected_epoch)?;
+        conn.execute(
+            "UPDATE identity SET name = '', email = '', private_key = ?1, pq_keys = ?1, public_key = '', fingerprint = ''",
+            params![noise],
+        )
+        .map_err(|e| e.to_string())?;
         conn.execute("UPDATE contacts SET name = '', public_key = NULL, fingerprint = NULL", [])
             .map_err(|e| e.to_string())?;
-        conn.execute("UPDATE groups SET name = '', creator = '', members = '[]'", [])
-            .map_err(|e| e.to_string())?;
-        conn.execute("UPDATE messages SET body = '', blocks = '[]', sender_fpr = NULL", [])
-            .map_err(|e| e.to_string())?;
+        conn.execute(
+            "UPDATE groups SET name = '', creator = '', members = '[]', membership_unverified = 0",
+            [],
+        )
+        .map_err(|e| e.to_string())?;
+        conn.execute(
+            "UPDATE messages SET body = '', msg_id = '', blocks = '[]', sender_fpr = NULL, channel = NULL",
+            [],
+        )
+        .map_err(|e| e.to_string())?;
         conn.execute("UPDATE partial_messages SET received = '{}'", [])
             .map_err(|e| e.to_string())?;
         conn.execute("UPDATE file_transfers SET payload = '', sender_fpr = ''", [])
             .map_err(|e| e.to_string())?;
         conn.execute("UPDATE settings SET value = ''", [])
             .map_err(|e| e.to_string())?;
-        wipe_all(conn)?;
+        conn.execute(
+            "UPDATE contacts_migration_conflicts SET name = '', public_key = NULL, fingerprint = NULL",
+            [],
+        )
+        .map_err(|e| e.to_string())?;
+        conn.execute(
+            "UPDATE messages_migration_conflicts SET body = '', msg_id = '', blocks = '[]', sender_fpr = NULL, channel = NULL",
+            [],
+        )
+        .map_err(|e| e.to_string())?;
+        wipe_all_inner(conn)?;
+        Ok(())
+    })();
+    match tx_res {
+        Ok(()) => {
+            conn.execute_batch("COMMIT;").map_err(|e| e.to_string())?;
+        }
+        Err(e) => {
+            let _ = conn.execute_batch("ROLLBACK;");
+            return Err(format!("数据库清理阶段失败: {e}"));
+        }
+    }
+
+    // 阶段 1b：提交后的 VACUUM + WAL TRUNCATE checkpoint 强校验
+    let post_db_res = (|| -> Result<(), String> {
         conn.execute_batch("VACUUM;").map_err(|e| e.to_string())?;
 
         // 显式执行并校验 WAL TRUNCATE checkpoint，避免连接存活期间 -wal 文件继续残留旧明文（P0-06）
@@ -2296,7 +3296,7 @@ pub fn secure_shred_all(
         }
         Ok(())
     })();
-    if let Err(e) = db_res {
+    if let Err(e) = post_db_res {
         errs.push(format!("数据库清理阶段失败: {e}"));
     }
 
@@ -2409,6 +3409,7 @@ mod tests {
                 signature_ok: true,
                 status: "local".into(),
                 sender_fpr: None,
+                channel: None,
                 created_at: 2,
             },
         )
@@ -2431,6 +3432,7 @@ mod tests {
             name: "项目群".into(),
             creator: "aa".into(),
             members: vec!["aa".into(), "bb".into()],
+            membership_unverified: false,
             created_at: 1,
         };
         group_upsert(&conn, &g).unwrap();
@@ -2456,6 +3458,7 @@ mod tests {
                 signature_ok: true,
                 status: "sent".into(),
                 sender_fpr: Some("bb".into()),
+                channel: Some("relay".into()),
                 created_at: 3,
             },
         )
@@ -2508,6 +3511,7 @@ mod tests {
                 signature_ok: false,
                 status: "local".into(),
                 sender_fpr: None,
+                channel: None,
                 created_at: 5,
             },
         )
@@ -2520,6 +3524,7 @@ mod tests {
                 name: "待清理群".into(),
                 creator: "a".repeat(40),
                 members: vec!["a".repeat(40)],
+                membership_unverified: false,
                 created_at: 10,
             },
         )
@@ -2790,5 +3795,829 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&outside_file).unwrap(), "DO-NOT-TOUCH");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn make_test_pgp_and_bundle(name: &str, gen: u32) -> (String, String, String) {
+        let key = pigeon_core::pgp::generate_identity(
+            name,
+            &format!("{name}@pigeon.test"),
+            None,
+            pigeon_core::pgp::CurveId::Curve25519,
+        )
+        .unwrap();
+        let mut kr = pigeon_core::bundle::create_keyring(1_000).unwrap();
+        for g in 2..=gen {
+            kr = pigeon_core::bundle::rotate_keyring(&kr, g, 1_000 + i64::from(g)).unwrap();
+        }
+        let kr_gen = kr.gen.unwrap_or(1);
+        let payload = pigeon_core::bundle::bundle_pgp_binding_payload(
+            pigeon_core::bundle::BUNDLE_VERSION,
+            &key.fingerprint,
+            &kr.ed_pk,
+            &kr.mldsa_pk,
+            &kr.kem.pk,
+            &kr.kem.x_pk,
+            kr_gen,
+        )
+        .unwrap();
+        let pgp_sig =
+            pigeon_core::pgp::sign_detached_with_private_key_b64(&payload, &key.private_key, "")
+                .unwrap();
+        let bundle = pigeon_core::bundle::build_bundle(&pigeon_core::bundle::BundleSource {
+            pgp_public: &key.public_key,
+            pgp_fpr: Some(&key.fingerprint),
+            pgp_sig: Some(&pgp_sig),
+            gen: Some(kr_gen),
+            keyring: &kr,
+            certs: vec![],
+            revocations: vec![],
+        })
+        .unwrap();
+        let bundle_json = serde_json::to_string(&bundle).unwrap();
+        (key.fingerprint, key.public_key, bundle_json)
+    }
+
+    #[test]
+    fn p1_02_p1_07_p1_09_p1_10_channel_epoch_contact_uniqueness_and_atomic_message_dedup() {
+        let dir = std::env::temp_dir().join(format!(
+            "pigeon-db-remediation-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("legacy_dups.db");
+        let (bob_fpr, bob_pgp, bob_bundle) = make_test_pgp_and_bundle("BobRem", 1);
+        let spaced_upper_fpr = format!(" {} {} ", bob_fpr[..8].to_uppercase(), bob_fpr[8..].to_uppercase());
+
+        // 构造含重复联系人（不同大小写/空格）与等价/差异重复消息的旧库
+        {
+            let raw = Connection::open(&db_path).unwrap();
+            raw.execute_batch(
+                r#"
+                CREATE TABLE identity (id INTEGER PRIMARY KEY CHECK (id = 1), name TEXT NOT NULL, email TEXT NOT NULL DEFAULT '', public_key TEXT NOT NULL, private_key TEXT NOT NULL, fingerprint TEXT NOT NULL, curve TEXT NOT NULL DEFAULT 'curve25519', has_passphrase INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL);
+                CREATE TABLE contacts (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, public_key TEXT, fingerprint TEXT, verified INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL);
+                CREATE TABLE messages (id INTEGER PRIMARY KEY AUTOINCREMENT, contact_id INTEGER, group_id TEXT, direction TEXT NOT NULL, body TEXT NOT NULL, msg_id TEXT NOT NULL DEFAULT '', blocks TEXT NOT NULL DEFAULT '[]', signature_ok INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'local', sender_fpr TEXT, created_at INTEGER NOT NULL);
+                CREATE TABLE partial_messages (msg_id TEXT PRIMARY KEY, total INTEGER NOT NULL, received TEXT NOT NULL, context_contact_id INTEGER, created_at INTEGER NOT NULL);
+                CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                "#,
+            )
+            .unwrap();
+            raw.execute(
+                "INSERT INTO contacts (id, name, public_key, fingerprint, verified, created_at) VALUES (1, 'Bob1', ?1, ?2, 0, 100)",
+                params![bob_pgp, spaced_upper_fpr],
+            )
+            .unwrap();
+            raw.execute(
+                "INSERT INTO contacts (id, name, public_key, fingerprint, verified, created_at) VALUES (2, 'Bob2', ?1, ?2, 1, 200)",
+                params![bob_bundle, bob_fpr],
+            )
+            .unwrap();
+            raw.execute(
+                "INSERT INTO messages (contact_id, group_id, direction, body, msg_id, created_at) VALUES (1, NULL, 'in', 'm1', 'M1', 10)",
+                [],
+            )
+            .unwrap();
+            raw.execute(
+                "INSERT INTO messages (contact_id, group_id, direction, body, msg_id, created_at) VALUES (2, NULL, 'in', 'm2', 'M2', 20)",
+                [],
+            )
+            .unwrap();
+            raw.execute(
+                "INSERT INTO messages (contact_id, group_id, direction, body, msg_id, created_at) VALUES (2, NULL, 'in', 'm1', 'M1', 30)",
+                [],
+            )
+            .unwrap();
+        }
+
+        // 打开迁移：合并重复联系人并重映射消息 + 去重完全等价重复消息
+        let conn = open(&db_path).unwrap();
+        let cs = contacts_list(&conn).unwrap();
+        assert_eq!(cs.len(), 1);
+        assert_eq!(cs[0].id, 1);
+        assert_eq!(cs[0].fingerprint.as_deref(), Some(bob_fpr.as_str()));
+        assert_eq!(cs[0].public_key.as_deref(), Some(bob_bundle.as_str()));
+        assert!(cs[0].verified);
+        let remap_raw = settings_get(&conn, CONTACT_ID_REMAP_KEY).unwrap().unwrap();
+        let remap: std::collections::BTreeMap<String, i64> = serde_json::from_str(&remap_raw).unwrap();
+        assert_eq!(remap.get("2"), Some(&1));
+        let bob_msgs = messages_list(&conn, Some(1)).unwrap();
+        assert_eq!(bob_msgs.len(), 2);
+        // R2-P1-02: 同正文重复行 (M1@10 vs M1@30) 优先保留较新时间戳 M1@30 作为活跃行，并将较旧变体无损归档至冲突表
+        assert_eq!(bob_msgs[0].msg_id, "M2");
+        assert_eq!(bob_msgs[0].created_at, 20);
+        assert_eq!(bob_msgs[1].msg_id, "M1");
+        assert_eq!(bob_msgs[1].created_at, 30);
+        let archived_m1: (i64, Option<i64>, i64) = conn
+            .query_row(
+                "SELECT COUNT(*), MIN(orig_contact_id), MIN(created_at) FROM messages_migration_conflicts WHERE msg_id = 'M1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(archived_m1, (1, Some(1), 10));
+
+        // P1-09: 再次添加同归一化指纹联系人必须幂等返回原行，绝不插入重复行
+        let dup_c = contact_add(
+            &conn,
+            &Contact {
+                id: 0,
+                name: "BobDup".into(),
+                public_key: Some("OTHER".into()),
+                fingerprint: Some(spaced_upper_fpr.clone()),
+                verified: false,
+                created_at: 300,
+            },
+        )
+        .unwrap();
+        assert_eq!(dup_c.id, 1);
+        assert_eq!(contacts_list(&conn).unwrap().len(), 1);
+
+        // P1-02 & P1-10: 持久化 channel 并验证 DM 与多发送者群消息的原子去重
+        let r1 = message_add_if_absent_guarded(
+            &conn,
+            &Message {
+                id: 0,
+                contact_id: Some(1),
+                group_id: None,
+                direction: "out".into(),
+                body: "hello room".into(),
+                msg_id: "ROOM_DM_1".into(),
+                blocks: vec![],
+                signature_ok: true,
+                status: "sent".into(),
+                sender_fpr: Some("self".into()),
+                channel: Some("room".into()),
+                created_at: 40,
+            },
+            None,
+        )
+        .unwrap();
+        assert!(r1.inserted);
+        assert_eq!(r1.message.channel.as_deref(), Some("room"));
+        let r2 = message_add_if_absent_guarded(
+            &conn,
+            &Message {
+                id: 0,
+                contact_id: Some(1),
+                group_id: None,
+                direction: "out".into(),
+                body: "hello room duplicate".into(),
+                msg_id: "ROOM_DM_1".into(),
+                blocks: vec![],
+                signature_ok: true,
+                status: "sent".into(),
+                sender_fpr: Some("self".into()),
+                channel: Some("relay".into()),
+                created_at: 41,
+            },
+            None,
+        )
+        .unwrap();
+        assert!(!r2.inserted);
+        assert_eq!(r2.message.id, r1.message.id);
+
+        // 群消息：同 group_id + direction='in' + msg_id，不同 sender_fpr 必须保留两条，相同 sender_fpr 原子去重
+        let gm_a = message_add_if_absent_guarded(
+            &conn,
+            &Message {
+                id: 0,
+                contact_id: None,
+                group_id: Some("g_1".into()),
+                direction: "in".into(),
+                body: "from A".into(),
+                msg_id: "SAME_GM".into(),
+                blocks: vec![],
+                signature_ok: true,
+                status: "local".into(),
+                sender_fpr: Some("alice".into()),
+                channel: Some("relay".into()),
+                created_at: 50,
+            },
+            None,
+        )
+        .unwrap();
+        let gm_b = message_add_if_absent_guarded(
+            &conn,
+            &Message {
+                id: 0,
+                contact_id: None,
+                group_id: Some("g_1".into()),
+                direction: "in".into(),
+                body: "from B".into(),
+                msg_id: "SAME_GM".into(),
+                blocks: vec![],
+                signature_ok: true,
+                status: "local".into(),
+                sender_fpr: Some("bob".into()),
+                channel: Some("relay".into()),
+                created_at: 51,
+            },
+            None,
+        )
+        .unwrap();
+        let gm_a_dup = message_add_if_absent_guarded(
+            &conn,
+            &Message {
+                id: 0,
+                contact_id: None,
+                group_id: Some("g_1".into()),
+                direction: "in".into(),
+                body: "from A dup".into(),
+                msg_id: "SAME_GM".into(),
+                blocks: vec![],
+                signature_ok: true,
+                status: "local".into(),
+                sender_fpr: Some("ALICE".into()),
+                channel: Some("relay".into()),
+                created_at: 52,
+            },
+            None,
+        )
+        .unwrap();
+        assert!(gm_a.inserted);
+        assert!(gm_b.inserted);
+        assert!(!gm_a_dup.inserted);
+        assert_eq!(gm_a_dup.message.id, gm_a.message.id);
+        assert_eq!(messages_list_by_group(&conn, "g_1").unwrap().len(), 2);
+
+        // P1-07: expected_epoch 校验拒绝过期会话写入
+        settings_set(&conn, WORKSPACE_EPOCH_KEY, "epoch-live-1").unwrap();
+        assert!(contact_add_guarded(
+            &conn,
+            &Contact {
+                id: 0,
+                name: "Stale".into(),
+                public_key: Some("PK".into()),
+                fingerprint: Some("ddeeff".into()),
+                verified: false,
+                created_at: 500,
+            },
+            None,
+            Some("epoch-stale-0"),
+        )
+        .is_err());
+        assert!(message_add_if_absent_guarded(
+            &conn,
+            &Message {
+                id: 0,
+                contact_id: Some(1),
+                group_id: None,
+                direction: "in".into(),
+                body: "stale".into(),
+                msg_id: "STALE_1".into(),
+                blocks: vec![],
+                signature_ok: true,
+                status: "local".into(),
+                sender_fpr: Some(bob_fpr.clone()),
+                channel: Some("relay".into()),
+                created_at: 60,
+            },
+            Some("epoch-stale-0"),
+        )
+        .is_err());
+        assert_eq!(contacts_list(&conn).unwrap().len(), 1);
+
+        drop(conn);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r2_p1_01_duplicate_contact_migration_never_transfers_verified_and_quarantines_conflicts() {
+        let dir = std::env::temp_dir().join(format!(
+            "pigeon-r2-p1-01-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let (bob_fpr, bob_pgp, bob_bundle_1) = make_test_pgp_and_bundle("BobR2", 1);
+        // 构造第二个同 PGP 指纹但不同 PQ 身份锚点的冲突 BundleV2
+        let bob_key2 = pigeon_core::pgp::generate_identity(
+            "BobConflict",
+            "bob-c@pigeon.test",
+            None,
+            pigeon_core::pgp::CurveId::Curve25519,
+        )
+        .unwrap();
+        let kr_a = pigeon_core::bundle::create_keyring(1_000).unwrap();
+        let kr_b = pigeon_core::bundle::create_keyring(2_000).unwrap();
+        let sign_bundle = |kr: &pigeon_core::bundle::PqKeyring| {
+            let kr_gen = kr.gen.unwrap_or(1);
+            let payload = pigeon_core::bundle::bundle_pgp_binding_payload(
+                pigeon_core::bundle::BUNDLE_VERSION,
+                &bob_key2.fingerprint,
+                &kr.ed_pk,
+                &kr.mldsa_pk,
+                &kr.kem.pk,
+                &kr.kem.x_pk,
+                kr_gen,
+            )
+            .unwrap();
+            let sig = pigeon_core::pgp::sign_detached_with_private_key_b64(
+                &payload,
+                &bob_key2.private_key,
+                "",
+            )
+            .unwrap();
+            serde_json::to_string(
+                &pigeon_core::bundle::build_bundle(&pigeon_core::bundle::BundleSource {
+                    pgp_public: &bob_key2.public_key,
+                    pgp_fpr: Some(&bob_key2.fingerprint),
+                    pgp_sig: Some(&sig),
+                    gen: Some(kr_gen),
+                    keyring: kr,
+                    certs: vec![],
+                    revocations: vec![],
+                })
+                .unwrap(),
+            )
+            .unwrap()
+        };
+        let conflict_bundle_a = sign_bundle(&kr_a);
+        let conflict_bundle_b = sign_bundle(&kr_b);
+
+        // 情形 A（ID 1 = verified classic PGP, ID 2 = unverified valid BundleV2）
+        // 与情形 B（ID 1 = unverified valid BundleV2, ID 2 = verified classic PGP）
+        for (label, first_pk, first_v, second_pk, second_v) in [
+            ("classic_first", bob_pgp.as_str(), 1i64, bob_bundle_1.as_str(), 0i64),
+            ("bundle_first", bob_bundle_1.as_str(), 0i64, bob_pgp.as_str(), 1i64),
+        ] {
+            let db_path = dir.join(format!("{label}.db"));
+            {
+                let raw = Connection::open(&db_path).unwrap();
+                raw.execute_batch(
+                    r#"
+                    CREATE TABLE identity (id INTEGER PRIMARY KEY CHECK (id = 1), name TEXT NOT NULL, email TEXT NOT NULL DEFAULT '', public_key TEXT NOT NULL, private_key TEXT NOT NULL, fingerprint TEXT NOT NULL, curve TEXT NOT NULL DEFAULT 'curve25519', has_passphrase INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL);
+                    CREATE TABLE contacts (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, public_key TEXT, fingerprint TEXT, verified INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL);
+                    CREATE TABLE messages (id INTEGER PRIMARY KEY AUTOINCREMENT, contact_id INTEGER, group_id TEXT, direction TEXT NOT NULL, body TEXT NOT NULL, msg_id TEXT NOT NULL DEFAULT '', blocks TEXT NOT NULL DEFAULT '[]', signature_ok INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'local', sender_fpr TEXT, created_at INTEGER NOT NULL);
+                    CREATE TABLE partial_messages (msg_id TEXT PRIMARY KEY, total INTEGER NOT NULL, received TEXT NOT NULL, context_contact_id INTEGER, created_at INTEGER NOT NULL);
+                    CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                    "#,
+                )
+                .unwrap();
+                raw.execute(
+                    "INSERT INTO contacts (id, name, public_key, fingerprint, verified, created_at) VALUES (1, 'BobA', ?1, ?2, ?3, 100)",
+                    params![first_pk, bob_fpr.to_uppercase(), first_v],
+                )
+                .unwrap();
+                raw.execute(
+                    "INSERT INTO contacts (id, name, public_key, fingerprint, verified, created_at) VALUES (2, 'BobB', ?1, ?2, ?3, 200)",
+                    params![second_pk, bob_fpr.to_lowercase(), second_v],
+                )
+                .unwrap();
+            }
+            let conn = open(&db_path).unwrap();
+            let cs = contacts_list(&conn).unwrap();
+            assert_eq!(cs.len(), 1, "{label}: should collapse to one contact");
+            assert_eq!(cs[0].id, 1, "{label}: should preserve earliest contact ID");
+            assert_eq!(
+                cs[0].public_key.as_deref(),
+                Some(bob_bundle_1.as_str()),
+                "{label}: should prefer valid BundleV2"
+            );
+            assert!(
+                !cs[0].verified,
+                "{label}: MUST NOT transfer verified=true from classic PGP onto unverified BundleV2"
+            );
+            let conflict_count: i64 = conn
+                .query_row("SELECT COUNT(*) FROM contacts_migration_conflicts", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(conflict_count, 1, "{label}: displaced classic key record must be retained for review");
+        }
+
+        // 情形 C：同一指纹存在两个不同 PQ 身份锚点（即使两行均 verified=1），必须强制 verified=false 并隔离冲突行
+        let conflict_path = dir.join("pq_conflict.db");
+        {
+            let raw = Connection::open(&conflict_path).unwrap();
+            raw.execute_batch(
+                r#"
+                CREATE TABLE identity (id INTEGER PRIMARY KEY CHECK (id = 1), name TEXT NOT NULL, email TEXT NOT NULL DEFAULT '', public_key TEXT NOT NULL, private_key TEXT NOT NULL, fingerprint TEXT NOT NULL, curve TEXT NOT NULL DEFAULT 'curve25519', has_passphrase INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL);
+                CREATE TABLE contacts (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, public_key TEXT, fingerprint TEXT, verified INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL);
+                CREATE TABLE messages (id INTEGER PRIMARY KEY AUTOINCREMENT, contact_id INTEGER, group_id TEXT, direction TEXT NOT NULL, body TEXT NOT NULL, msg_id TEXT NOT NULL DEFAULT '', blocks TEXT NOT NULL DEFAULT '[]', signature_ok INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'local', sender_fpr TEXT, created_at INTEGER NOT NULL);
+                CREATE TABLE partial_messages (msg_id TEXT PRIMARY KEY, total INTEGER NOT NULL, received TEXT NOT NULL, context_contact_id INTEGER, created_at INTEGER NOT NULL);
+                CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                "#,
+            )
+            .unwrap();
+            raw.execute(
+                "INSERT INTO contacts (id, name, public_key, fingerprint, verified, created_at) VALUES (1, 'BobX', ?1, ?2, 1, 100)",
+                params![conflict_bundle_a, bob_key2.fingerprint],
+            )
+            .unwrap();
+            raw.execute(
+                "INSERT INTO contacts (id, name, public_key, fingerprint, verified, created_at) VALUES (2, 'BobY', ?1, ?2, 1, 200)",
+                params![conflict_bundle_b, bob_key2.fingerprint],
+            )
+            .unwrap();
+        }
+        let conn = open(&conflict_path).unwrap();
+        let cs = contacts_list(&conn).unwrap();
+        assert_eq!(cs.len(), 1);
+        assert!(!cs[0].verified, "conflicting PQ anchors MUST require re-verification");
+        let (reason, q_pk): (String, String) = conn
+            .query_row(
+                "SELECT reason, public_key FROM contacts_migration_conflicts LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(reason, "pq_anchor_conflict");
+        assert_eq!(q_pk, conflict_bundle_b);
+
+        drop(conn);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r2_p1_02_message_migration_quarantines_divergent_content_and_survives_reopen() {
+        let dir = std::env::temp_dir().join(format!(
+            "pigeon-r2-p1-02-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1) 4-row combined case (body, status, created_at varied across duplicate contacts 1 & 2) + 1 strictly identical row
+        let db_path = dir.join("combined_4rows.db");
+        {
+            let raw = Connection::open(&db_path).unwrap();
+            raw.execute_batch(
+                r#"
+                CREATE TABLE identity (id INTEGER PRIMARY KEY CHECK (id = 1), name TEXT NOT NULL, email TEXT NOT NULL DEFAULT '', public_key TEXT NOT NULL, private_key TEXT NOT NULL, fingerprint TEXT NOT NULL, curve TEXT NOT NULL DEFAULT 'curve25519', has_passphrase INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL);
+                CREATE TABLE contacts (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, public_key TEXT, fingerprint TEXT, verified INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL);
+                CREATE TABLE messages (id INTEGER PRIMARY KEY AUTOINCREMENT, contact_id INTEGER, group_id TEXT, direction TEXT NOT NULL, body TEXT NOT NULL, msg_id TEXT NOT NULL DEFAULT '', blocks TEXT NOT NULL DEFAULT '[]', signature_ok INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'local', sender_fpr TEXT, created_at INTEGER NOT NULL);
+                CREATE TABLE partial_messages (msg_id TEXT PRIMARY KEY, total INTEGER NOT NULL, received TEXT NOT NULL, context_contact_id INTEGER, created_at INTEGER NOT NULL);
+                CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                INSERT INTO contacts (id, name, public_key, fingerprint, verified, created_at) VALUES (1, 'Bob1', NULL, 'AA01', 0, 100);
+                INSERT INTO contacts (id, name, public_key, fingerprint, verified, created_at) VALUES (2, 'Bob2', NULL, 'aa01', 0, 200);
+                INSERT INTO messages (id, contact_id, group_id, direction, body, msg_id, status, created_at) VALUES (10, 1, NULL, 'out', 'first', 'SHARED1', 'queued', 4000);
+                INSERT INTO messages (id, contact_id, group_id, direction, body, msg_id, status, created_at) VALUES (11, 2, NULL, 'out', 'other', 'SHARED1', 'queued', 4000);
+                INSERT INTO messages (id, contact_id, group_id, direction, body, msg_id, status, created_at) VALUES (12, 2, NULL, 'out', 'first', 'SHARED1', 'sent', 4000);
+                INSERT INTO messages (id, contact_id, group_id, direction, body, msg_id, status, created_at) VALUES (13, 2, NULL, 'out', 'first', 'SHARED1', 'queued', 6000);
+                INSERT INTO messages (id, contact_id, group_id, direction, body, msg_id, status, created_at) VALUES (14, 2, NULL, 'out', 'first', 'SHARED1', 'sent', 4000);
+                "#,
+            )
+            .unwrap();
+        }
+        // 首次打开 + 两次重新打开：#12 (sent@4000) 为活跃胜出，#14 与 #12 全字段（含 orig_contact_id=2）完全一致安全折叠，
+        // #10 (queued@4000, orig=1), #11 (other@4000, orig=2), #13 (queued@6000, orig=2) 全部保留在 conflicts！
+        for reopen in 0..3 {
+            let conn = open(&db_path).unwrap();
+            let msgs = messages_list(&conn, Some(1)).unwrap();
+            assert_eq!(msgs.len(), 1, "reopen #{reopen}: active table holds survivor");
+            assert_eq!(msgs[0].id, 12);
+            assert_eq!(msgs[0].status, "sent");
+            assert_eq!(msgs[0].created_at, 4000);
+            type ConflictRow = (i64, Option<i64>, Option<i64>, String, String, i64);
+            let conflicts: Vec<ConflictRow> = {
+                let mut stmt = conn
+                    .prepare("SELECT orig_id, orig_contact_id, contact_id, body, status, created_at FROM messages_migration_conflicts ORDER BY orig_id")
+                    .unwrap();
+                stmt.query_map([], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
+                })
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect()
+            };
+            assert_eq!(
+                conflicts,
+                vec![
+                    (10, Some(1), Some(1), "first".into(), "queued".into(), 4000),
+                    (11, Some(2), Some(1), "other".into(), "queued".into(), 4000),
+                    (13, Some(2), Some(1), "first".into(), "queued".into(), 6000),
+                ],
+                "reopen #{reopen}: all 3 distinct non-winning variants preserved with true orig_contact_id"
+            );
+            // 删除前提校验必须同时覆盖归档冲突表中的 created_at=6000，拒绝 delete@5000 (bound 4999)！
+            let del = contact_delete_conditional(&conn, 1, Some(4999), None, None, None).unwrap();
+            assert!(!del.deleted, "reopen #{reopen}: archived 6000 row must block delete@5000");
+            assert_eq!(del.reason.as_deref(), Some("newer_message"));
+        }
+
+        // 2) Metadata-only progression case: queued@4000 vs sent@6000 on single contact -> sent@6000 active, queued@4000 archived, delete@5000 rejected
+        let meta_path = dir.join("metadata_progression.db");
+        {
+            let raw = Connection::open(&meta_path).unwrap();
+            raw.execute_batch(
+                r#"
+                CREATE TABLE identity (id INTEGER PRIMARY KEY CHECK (id = 1), name TEXT NOT NULL, email TEXT NOT NULL DEFAULT '', public_key TEXT NOT NULL, private_key TEXT NOT NULL, fingerprint TEXT NOT NULL, curve TEXT NOT NULL DEFAULT 'curve25519', has_passphrase INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL);
+                CREATE TABLE contacts (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, public_key TEXT, fingerprint TEXT, verified INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL);
+                CREATE TABLE messages (id INTEGER PRIMARY KEY AUTOINCREMENT, contact_id INTEGER, group_id TEXT, direction TEXT NOT NULL, body TEXT NOT NULL, msg_id TEXT NOT NULL DEFAULT '', blocks TEXT NOT NULL DEFAULT '[]', signature_ok INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'local', sender_fpr TEXT, created_at INTEGER NOT NULL);
+                CREATE TABLE partial_messages (msg_id TEXT PRIMARY KEY, total INTEGER NOT NULL, received TEXT NOT NULL, context_contact_id INTEGER, created_at INTEGER NOT NULL);
+                CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                INSERT INTO contacts (id, name, public_key, fingerprint, verified, created_at) VALUES (1, 'Bob', NULL, 'aa01', 0, 100);
+                INSERT INTO messages (id, contact_id, group_id, direction, body, msg_id, status, created_at) VALUES (10, 1, NULL, 'out', 'same', 'M1', 'queued', 4000);
+                INSERT INTO messages (id, contact_id, group_id, direction, body, msg_id, status, created_at) VALUES (11, 1, NULL, 'out', 'same', 'M1', 'sent', 6000);
+                "#,
+            )
+            .unwrap();
+        }
+        for reopen in 0..3 {
+            let conn = open(&meta_path).unwrap();
+            let msgs = messages_list(&conn, Some(1)).unwrap();
+            assert_eq!(msgs.len(), 1);
+            assert_eq!(msgs[0].id, 11);
+            assert_eq!(msgs[0].status, "sent");
+            assert_eq!(msgs[0].created_at, 6000);
+            let q_rows: Vec<(i64, Option<i64>, String, i64)> = {
+                let mut stmt = conn
+                    .prepare("SELECT orig_id, orig_contact_id, status, created_at FROM messages_migration_conflicts")
+                    .unwrap();
+                stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+                    .unwrap()
+                    .map(|r| r.unwrap())
+                    .collect()
+            };
+            assert_eq!(q_rows, vec![(10, Some(1), "queued".into(), 4000)], "reopen #{reopen}");
+            let del = contact_delete_conditional(&conn, 1, Some(4999), None, None, None).unwrap();
+            assert!(!del.deleted);
+            assert_eq!(del.reason.as_deref(), Some("newer_message"));
+        }
+
+        // 3) Distinct body @6000 in conflicts while surviving active row is @4000 -> delete@5000 MUST STILL be rejected!
+        let div_path = dir.join("divergent_6000_protects_delete.db");
+        {
+            let raw = Connection::open(&div_path).unwrap();
+            raw.execute_batch(
+                r#"
+                CREATE TABLE identity (id INTEGER PRIMARY KEY CHECK (id = 1), name TEXT NOT NULL, email TEXT NOT NULL DEFAULT '', public_key TEXT NOT NULL, private_key TEXT NOT NULL, fingerprint TEXT NOT NULL, curve TEXT NOT NULL DEFAULT 'curve25519', has_passphrase INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL);
+                CREATE TABLE contacts (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, public_key TEXT, fingerprint TEXT, verified INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL);
+                CREATE TABLE messages (id INTEGER PRIMARY KEY AUTOINCREMENT, contact_id INTEGER, group_id TEXT, direction TEXT NOT NULL, body TEXT NOT NULL, msg_id TEXT NOT NULL DEFAULT '', blocks TEXT NOT NULL DEFAULT '[]', signature_ok INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'local', sender_fpr TEXT, created_at INTEGER NOT NULL);
+                CREATE TABLE partial_messages (msg_id TEXT PRIMARY KEY, total INTEGER NOT NULL, received TEXT NOT NULL, context_contact_id INTEGER, created_at INTEGER NOT NULL);
+                CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                INSERT INTO contacts (id, name, public_key, fingerprint, verified, created_at) VALUES (1, 'Bob1', NULL, 'AA01', 0, 100);
+                INSERT INTO contacts (id, name, public_key, fingerprint, verified, created_at) VALUES (2, 'Bob2', NULL, 'aa01', 0, 200);
+                INSERT INTO messages (id, contact_id, group_id, direction, body, msg_id, created_at) VALUES (10, 1, NULL, 'in', 'first', 'SHARED1', 4000);
+                INSERT INTO messages (id, contact_id, group_id, direction, body, msg_id, created_at) VALUES (11, 2, NULL, 'in', 'other', 'SHARED1', 6000);
+                "#,
+            )
+            .unwrap();
+        }
+        let conn = open(&div_path).unwrap();
+        let (orig_id, orig_cid, eff_cid, body, ts): (i64, Option<i64>, Option<i64>, String, i64) = conn
+            .query_row(
+                "SELECT orig_id, orig_contact_id, contact_id, body, created_at FROM messages_migration_conflicts",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .unwrap();
+        assert_eq!((orig_id, orig_cid, eff_cid, body.as_str(), ts), (11, Some(2), Some(1), "other", 6000));
+        let del = contact_delete_conditional(&conn, 1, Some(4999), None, None, None).unwrap();
+        assert!(!del.deleted);
+        assert_eq!(del.reason.as_deref(), Some("newer_message"));
+        drop(conn);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r2_p1_03_secure_shred_all_handles_multi_sender_group_collision_and_atomic_rollback_retry() {
+        let dir = std::env::temp_dir().join(format!(
+            "pigeon-r2-p1-03-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("multi_sender_reset.db");
+        let conn = open(&db_path).unwrap();
+
+        let id = Identity {
+            name: "Alice".into(),
+            email: "alice@pigeon.test".into(),
+            public_key: "PUB".into(),
+            private_key: "PRIV-SECRET".into(),
+            fingerprint: "a".repeat(40),
+            curve: "curve25519".into(),
+            has_passphrase: true,
+            pq_keys: Some("PQ-SECRET".into()),
+            revoked_at: None,
+            created_at: 1,
+        };
+        let created = identity_create_if_empty(&conn, &id).unwrap();
+        group_upsert(
+            &conn,
+            &Group {
+                id: "g_alpha".into(),
+                name: "Alpha".into(),
+                creator: "aa".into(),
+                members: vec!["aa".into(), "bb".into()],
+                membership_unverified: false,
+                created_at: 1,
+            },
+        )
+        .unwrap();
+        for (sender, body, ts) in [("aa", "from-aa", 10), ("bb", "from-bb", 20)] {
+            let res = message_add_if_absent_guarded(
+                &conn,
+                &Message {
+                    id: 0,
+                    contact_id: None,
+                    group_id: Some("g_alpha".into()),
+                    direction: "in".into(),
+                    body: body.into(),
+                    msg_id: "SAMEID".into(),
+                    blocks: vec![],
+                    signature_ok: true,
+                    status: "local".into(),
+                    sender_fpr: Some(sender.into()),
+                    channel: Some("relay".into()),
+                    created_at: ts,
+                },
+                Some(&created.workspace_epoch),
+            )
+            .unwrap();
+            assert!(res.inserted);
+        }
+        assert_eq!(messages_list_by_group(&conn, "g_alpha").unwrap().len(), 2);
+
+        // 1) 注入事务中途故障：必须完整回滚，不留半修改身份，也不删除附件/封装密钥，解除故障后重试必成功
+        let seal_key_file = dir.join(VAULT_SEAL_KEY_FILE);
+        std::fs::write(&seal_key_file, b"SEAL-KEY-INTACT").unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER fail_messages_reset BEFORE UPDATE ON messages BEGIN SELECT RAISE(ABORT, 'injected_reset_fault'); END;",
+        )
+        .unwrap();
+        let err = secure_shred_all(&conn, &dir, Some(&created.workspace_epoch)).unwrap_err();
+        assert!(err.contains("injected_reset_fault"), "got: {err}");
+        let intact_id = identity_get(&conn).unwrap().expect("identity must remain intact after rollback");
+        assert_eq!(intact_id.name, "Alice");
+        assert_eq!(intact_id.private_key, "PRIV-SECRET");
+        assert_eq!(messages_list_by_group(&conn, "g_alpha").unwrap().len(), 2);
+        assert!(seal_key_file.exists(), "post-commit file cleanup must not run after SQL rollback");
+
+        // 2) 移除注入故障后重试：两条共享 (g_alpha, SAMEID) 不同 sender_fpr 的群消息必须顺利原子清空无唯一索引碰撞
+        conn.execute_batch("DROP TRIGGER fail_messages_reset;").unwrap();
+        secure_shred_all(&conn, &dir, Some(&created.workspace_epoch)).unwrap();
+        assert!(identity_get(&conn).unwrap().is_none());
+        assert!(messages_list_by_group(&conn, "g_alpha").unwrap().is_empty());
+        assert!(!seal_key_file.exists());
+        // 再次以 "__EMPTY__" 重试清理仍保持幂等成功
+        secure_shred_all(&conn, &dir, Some("__EMPTY__")).unwrap();
+
+        drop(conn);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn p1_06_contact_delete_conditional_aborts_on_intervening_newer_message_and_commits_clock_atomically() {
+        let conn = memory_db();
+        let bob = contact_add(
+            &conn,
+            &Contact {
+                id: 0,
+                name: "Bob".into(),
+                public_key: Some("PK".into()),
+                fingerprint: Some("b".repeat(40)),
+                verified: false,
+                created_at: 1000,
+            },
+        )
+        .unwrap();
+        message_add(
+            &conn,
+            &Message {
+                id: 0,
+                contact_id: Some(bob.id),
+                group_id: None,
+                direction: "in".into(),
+                body: "old".into(),
+                msg_id: "M4000".into(),
+                blocks: vec![],
+                signature_ok: true,
+                status: "local".into(),
+                sender_fpr: Some("b".repeat(40)),
+                channel: Some("relay".into()),
+                created_at: 4000,
+            },
+        )
+        .unwrap();
+        message_add(
+            &conn,
+            &Message {
+                id: 0,
+                contact_id: Some(bob.id),
+                group_id: None,
+                direction: "in".into(),
+                body: "newer".into(),
+                msg_id: "M6000".into(),
+                blocks: vec![],
+                signature_ok: true,
+                status: "local".into(),
+                sender_fpr: Some("b".repeat(40)),
+                channel: Some("relay".into()),
+                created_at: 6000,
+            },
+        )
+        .unwrap();
+        let clock = SettingEntry {
+            key: "pigeon_contact_sync_clock_v1".into(),
+            value: "enc-tombstone-5000".into(),
+        };
+        let img_tomb = SettingEntry {
+            key: "pigeon_sync_img_tombstones_v1".into(),
+            value: "enc-img-tombstones".into(),
+        };
+
+        // 1) 删除时间 5000 早于最新消息 6000 -> 原子拒绝，联系人、两条消息、时钟与图片墓碑均完好无损
+        let res = contact_delete_conditional(&conn, bob.id, Some(5000), Some(&clock), Some(&img_tomb), None).unwrap();
+        assert!(!res.deleted);
+        assert_eq!(res.reason.as_deref(), Some("newer_message"));
+        assert_eq!(contacts_list(&conn).unwrap().len(), 1);
+        assert_eq!(messages_list(&conn, Some(bob.id)).unwrap().len(), 2);
+        assert!(settings_get(&conn, "pigeon_contact_sync_clock_v1").unwrap().is_none());
+        assert!(settings_get(&conn, "pigeon_sync_img_tombstones_v1").unwrap().is_none());
+
+        // 2) 注入 settings 写入失败 -> contact_add / contact_update / contact_delete_conditional 均必须与时钟共同回滚
+        conn.execute_batch(
+            "CREATE TRIGGER fail_clock_set BEFORE INSERT ON settings WHEN NEW.key = 'pigeon_contact_sync_clock_v1' BEGIN SELECT RAISE(ABORT, 'clock_io_err'); END;",
+        )
+        .unwrap();
+        assert!(contact_add_guarded(
+            &conn,
+            &Contact {
+                id: 0,
+                name: "AtomicAddFail".into(),
+                public_key: Some("PK2".into()),
+                fingerprint: Some("c".repeat(40)),
+                verified: true,
+                created_at: 2000,
+            },
+            Some(&clock),
+            None,
+        )
+        .is_err());
+        assert_eq!(contacts_list(&conn).unwrap().len(), 1, "contact_add must roll back on clock failure");
+
+        assert!(contact_update_guarded(
+            &conn,
+            &Contact { verified: true, name: "Mutated".into(), ..bob.clone() },
+            Some(&clock),
+            None,
+        )
+        .is_err());
+        assert_eq!(contacts_list(&conn).unwrap()[0].name, "Bob");
+        assert!(!contacts_list(&conn).unwrap()[0].verified, "contact_update must roll back on clock failure");
+
+        assert!(contact_delete_conditional(&conn, bob.id, Some(7000), Some(&clock), Some(&img_tomb), None).is_err());
+        assert_eq!(contacts_list(&conn).unwrap().len(), 1);
+        assert_eq!(messages_list(&conn, Some(bob.id)).unwrap().len(), 2);
+
+        // 3) 解除时钟故障并注入图片墓碑写入失败 -> 删除、时钟与图片墓碑整体原子回滚（R3-P2-01）
+        conn.execute_batch("DROP TRIGGER fail_clock_set;").unwrap();
+        let upd_clock = SettingEntry {
+            key: "pigeon_contact_sync_clock_v1".into(),
+            value: "enc-clock-6500".into(),
+        };
+        let upd = contact_update_guarded(
+            &conn,
+            &Contact { verified: true, ..bob.clone() },
+            Some(&upd_clock),
+            None,
+        )
+        .unwrap();
+        assert!(upd.verified);
+        assert_eq!(
+            settings_get(&conn, "pigeon_contact_sync_clock_v1").unwrap().as_deref(),
+            Some("enc-clock-6500")
+        );
+
+        conn.execute_batch(
+            "CREATE TRIGGER fail_img_tomb_set BEFORE INSERT ON settings WHEN NEW.key = 'pigeon_sync_img_tombstones_v1' BEGIN SELECT RAISE(ABORT, 'img_tomb_io_err'); END;",
+        )
+        .unwrap();
+        assert!(contact_delete_conditional(&conn, bob.id, Some(7000), Some(&clock), Some(&img_tomb), None).is_err());
+        assert_eq!(contacts_list(&conn).unwrap().len(), 1);
+        assert_eq!(messages_list(&conn, Some(bob.id)).unwrap().len(), 2);
+        assert_eq!(
+            settings_get(&conn, "pigeon_contact_sync_clock_v1").unwrap().as_deref(),
+            Some("enc-clock-6500"),
+            "clock must stay at previous value when tombstone write fails"
+        );
+        assert!(settings_get(&conn, "pigeon_sync_img_tombstones_v1").unwrap().is_none());
+
+        // 4) 解除图片墓碑故障 -> 删除、时钟与同步图片墓碑单事务共同提交
+        conn.execute_batch("DROP TRIGGER fail_img_tomb_set;").unwrap();
+        let ok = contact_delete_conditional(&conn, bob.id, Some(7000), Some(&clock), Some(&img_tomb), None).unwrap();
+        assert!(ok.deleted);
+        assert!(ok.reason.is_none());
+        assert!(contacts_list(&conn).unwrap().is_empty());
+        assert!(messages_list(&conn, Some(bob.id)).unwrap().is_empty());
+        assert_eq!(
+            settings_get(&conn, "pigeon_contact_sync_clock_v1").unwrap().as_deref(),
+            Some("enc-tombstone-5000")
+        );
+        assert_eq!(
+            settings_get(&conn, "pigeon_sync_img_tombstones_v1").unwrap().as_deref(),
+            Some("enc-img-tombstones")
+        );
     }
 }

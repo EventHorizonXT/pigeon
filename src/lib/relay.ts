@@ -1,6 +1,7 @@
 // 中继客户端：连接自部署的 Cloudflare Workers 私人中继或经典 Rust pigeon-relay 服务端
 // 安全模型：服务端不可信，仅转发已加密的密文块；身份 = PGP 指纹，登录 = PGP 私钥签名挑战
 import { sha256 } from "@noble/hashes/sha2.js";
+import { isValidDeviceId } from "./deviceSync";
 import { signDetachedB64 } from "./pgp";
 import { normalizeRoomHttpUrl } from "./roomInvite";
 import type { RelayDeviceInfo } from "./types";
@@ -47,7 +48,28 @@ function sha256HexSync(text: string): string {
   return out;
 }
 
-function parseBundleMeta(raw: string | null): { json: string; generation: number; hash: string } | null {
+function computeLocalBundleEffectiveHash(parsed: Record<string, unknown>): string {
+  const effective: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(parsed)) {
+    if (k === "sigs" || k === "pgpSig" || k === "createdAt") continue;
+    if (k === "pgp" && typeof v === "string") {
+      effective[k] = v.replace(/\r\n/g, "\n").trim();
+    } else if (k === "pgpFpr" && typeof v === "string") {
+      effective[k] = v.replace(/[\s:-]+/g, "").toLowerCase();
+    } else if ((k === "certs" || k === "revocations") && Array.isArray(v)) {
+      effective[k] = [...new Set(v.map((item) => canonicalRelayJson(item)))].sort();
+    } else {
+      effective[k] = v;
+    }
+  }
+  if (!("kemPrevPk" in effective)) effective.kemPrevPk = null;
+  if (!("xPrevPk" in effective)) effective.xPrevPk = null;
+  return sha256HexSync(canonicalRelayJson(effective));
+}
+
+function parseBundleMeta(
+  raw: string | null,
+): { json: string; generation: number; hash: string; effectiveHash: string } | null {
   if (!raw || !raw.trim()) return null;
   const trimmed = raw.trim();
   try {
@@ -58,7 +80,8 @@ function parseBundleMeta(raw: string | null): { json: string; generation: number
         ? parsed.gen
         : 1;
     const hash = sha256HexSync(canonicalRelayJson(parsed));
-    return { json: trimmed, generation, hash };
+    const effectiveHash = computeLocalBundleEffectiveHash(parsed);
+    return { json: trimmed, generation, hash, effectiveHash };
   } catch {
     return null;
   }
@@ -127,6 +150,7 @@ export interface RelayDeviceOpResult {
   deviceName?: string;
   deviceCount?: number;
   unsupported?: boolean;
+  protocolError?: boolean;
   error?: string;
 }
 
@@ -146,6 +170,7 @@ export interface RelayHandlers {
   onKey?: (fingerprint: string, publicKey: string | null, bundle?: string | null) => void;
   onBundlePublished?: (generation: number, hash: string) => void;
   onBundlePublishResult?: (result: RelayBundlePublishResult) => void;
+  onStaleBundleDetected?: (localGen: number, serverGen: number) => void;
   onVisibilityState?: (discoverable: boolean | null, directoryEnabled: boolean | null) => void;
   onDeviceSyncState?: (info: { enabled: boolean; deviceId: string | null; deviceCount: number }) => void;
   onDevicesChanged?: (deviceCount: number) => void;
@@ -309,7 +334,8 @@ export class RelayClient {
   private ackFlushTimer: ReturnType<typeof setTimeout> | null = null;
   private updateBundleUnsupported = false;
   private inFlightBundlePublish: PublishedBundleState | null = null;
-  private lastSentBundleMeta: PublishedBundleState | null = null;
+  private lastSentBundleMeta: { generation: number; hash: string; effectiveHash: string } | null = null;
+  private confirmedMaterialState: { generation: number; hash: string; effectiveHash: string } | null = null;
   private dirReqSeq = 0;
   private devReqSeq = 0;
   private visibilityWaiters: Array<{
@@ -561,6 +587,19 @@ export class RelayClient {
         const ackGen = typeof frame["bundle_gen"] === "number" ? frame["bundle_gen"] : null;
         const ackHash = typeof frame["bundle_hash"] === "string" && frame["bundle_hash"] ? frame["bundle_hash"] : null;
         if (ackGen !== null && ackHash) {
+          // R2-P0-01: 若服务端在本次刚带 bundle 登录时接受了同代次等价重签并保留原序列化，在客户端内部记录已确认的无签名有效材料摘要，避免触发冗余 update_bundle
+          if (this.lastSentBundleMeta && this.lastSentBundleMeta.generation === ackGen) {
+            this.confirmedMaterialState = {
+              generation: ackGen,
+              hash: ackHash,
+              effectiveHash: this.lastSentBundleMeta.effectiveHash,
+            };
+          } else if (
+            this.confirmedMaterialState &&
+            (this.confirmedMaterialState.generation !== ackGen || this.confirmedMaterialState.hash !== ackHash)
+          ) {
+            this.confirmedMaterialState = null;
+          }
           this.setPublishedBundleState?.({ generation: ackGen, hash: ackHash });
           this.handlers.onBundlePublished?.(ackGen, ackHash);
         }
@@ -587,10 +626,31 @@ export class RelayClient {
         const ackGen = typeof frame["bundle_gen"] === "number" ? frame["bundle_gen"] : null;
         const ackHash = typeof frame["bundle_hash"] === "string" && frame["bundle_hash"] ? frame["bundle_hash"] : null;
         if (ackGen !== null && ackHash) {
+          if (this.lastSentBundleMeta && this.lastSentBundleMeta.generation === ackGen) {
+            this.confirmedMaterialState = {
+              generation: ackGen,
+              hash: ackHash,
+              effectiveHash: this.lastSentBundleMeta.effectiveHash,
+            };
+          } else {
+            this.confirmedMaterialState = null;
+          }
           this.setPublishedBundleState?.({ generation: ackGen, hash: ackHash });
           this.handlers.onBundlePublished?.(ackGen, ackHash);
+          const localMeta = parseBundleMeta(this.identity.getBundle());
+          if (localMeta && localMeta.generation < ackGen) {
+            this.handlers.onStaleBundleDetected?.(localMeta.generation, ackGen);
+          }
         } else if (this.lastSentBundleMeta) {
-          this.setPublishedBundleState?.(this.lastSentBundleMeta);
+          this.confirmedMaterialState = {
+            generation: this.lastSentBundleMeta.generation,
+            hash: this.lastSentBundleMeta.hash,
+            effectiveHash: this.lastSentBundleMeta.effectiveHash,
+          };
+          this.setPublishedBundleState?.({
+            generation: this.lastSentBundleMeta.generation,
+            hash: this.lastSentBundleMeta.hash,
+          });
           this.handlers.onBundlePublished?.(this.lastSentBundleMeta.generation, this.lastSentBundleMeta.hash);
         }
         const disc = typeof frame["discoverable"] === "boolean" ? frame["discoverable"] : null;
@@ -649,10 +709,23 @@ export class RelayClient {
         if (!waiter || waiter.connGen !== this.connGen) break;
         this.deviceOpWaiters.delete(reqId);
         clearTimeout(waiter.timer);
+        // P2-03: 严格核对 op 与 device_id 与待决请求一致，不匹配按协议错误拒绝并触发远端设备列表重拉
+        const respOp = typeof frame["op"] === "string" ? frame["op"] : "";
+        const respDevId = typeof frame["device_id"] === "string" ? frame["device_id"] : "";
+        if (respOp !== waiter.op || !respDevId || (waiter.deviceId && respDevId !== waiter.deviceId)) {
+          waiter.resolve({
+            ok: false,
+            op: waiter.op,
+            deviceId: waiter.deviceId,
+            protocolError: true,
+            error: "服务端返回的设备操作确认与请求不匹配，已重新同步设备列表",
+          });
+          break;
+        }
         waiter.resolve({
           ok: true,
           op: waiter.op,
-          deviceId: typeof frame["device_id"] === "string" ? frame["device_id"] : waiter.deviceId,
+          deviceId: respDevId,
           ...(typeof frame["device_name"] === "string" ? { deviceName: frame["device_name"] } : {}),
           ...(typeof frame["device_count"] === "number" ? { deviceCount: frame["device_count"] } : {}),
         });
@@ -766,6 +839,11 @@ export class RelayClient {
           });
           break;
         }
+        const localMeta = parseBundleMeta(this.identity.getBundle());
+        this.confirmedMaterialState =
+          localMeta && localMeta.generation === rawGen && localMeta.hash === hash
+            ? { generation: rawGen, hash, effectiveHash: localMeta.effectiveHash }
+            : null;
         this.setPublishedBundleState?.({ generation: rawGen, hash });
         this.handlers.onBundlePublished?.(rawGen, hash);
         this.handlers.onBundlePublishResult?.({ status: "confirmed", generation: rawGen, hash });
@@ -998,6 +1076,7 @@ export class RelayClient {
     const token = this.getToken();
     const dev = this.getDeviceInfo?.() ?? null;
     if (token) {
+      this.lastSentBundleMeta = null;
       this.pendingAuth = "resume";
       const desired = this.desiredDiscoverable();
       this.ws?.send(
@@ -1033,7 +1112,7 @@ export class RelayClient {
         const bundleRaw = this.identity.getBundle();
         const bundleMeta = parseBundleMeta(bundleRaw);
         this.lastSentBundleMeta = bundleMeta
-          ? { generation: bundleMeta.generation, hash: bundleMeta.hash }
+          ? { generation: bundleMeta.generation, hash: bundleMeta.hash, effectiveHash: bundleMeta.effectiveHash }
           : null;
         const desired = this.desiredDiscoverable();
         const dev = this.getDeviceInfo?.() ?? null;
@@ -1109,8 +1188,9 @@ export class RelayClient {
 
   /** 提交密钥束更新并返回精确提交状态（仅收到 bundle_ok 后才视作远端已确认同步） */
   publishBundleWithStatus(force = false): {
-    status: "sent" | "up_to_date" | "unsupported" | "offline";
+    status: "sent" | "up_to_date" | "stale" | "unsupported" | "offline";
     generation?: number;
+    serverGeneration?: number;
     hash?: string;
   } {
     if (!this.ws || this.status !== "online") return { status: "offline" };
@@ -1118,13 +1198,28 @@ export class RelayClient {
     const meta = parseBundleMeta(this.identity.getBundle());
     if (!meta) return { status: "offline" };
     const published = this.getPublishedBundleState?.() ?? null;
+    // P1-05: 若中继已发布更高代次密钥束，绝不尝试用旧备份材料回滚覆盖，转为非阻塞恢复引导
+    if (published && meta.generation < published.generation) {
+      this.handlers.onStaleBundleDetected?.(meta.generation, published.generation);
+      return {
+        status: "stale",
+        generation: meta.generation,
+        serverGeneration: published.generation,
+        hash: meta.hash,
+      };
+    }
+    const confirmedMaterialMatches =
+      this.confirmedMaterialState !== null &&
+      this.confirmedMaterialState.generation === meta.generation &&
+      this.confirmedMaterialState.hash === published?.hash &&
+      this.confirmedMaterialState.effectiveHash === meta.effectiveHash;
     if (
       !force &&
       published &&
       published.generation === meta.generation &&
-      published.hash === meta.hash
+      (published.hash === meta.hash || confirmedMaterialMatches)
     ) {
-      return { status: "up_to_date", generation: meta.generation, hash: meta.hash };
+      return { status: "up_to_date", generation: meta.generation, hash: published.hash };
     }
     if (
       !force &&
@@ -1153,13 +1248,23 @@ export class RelayClient {
     return this.sendRaw({ type: "send", to, msg_id: msgId, blocks });
   }
 
-  /** 发送同账号多设备自同步密文块 */
+  /** 发送同账号多设备自同步密文块（P2-02: 显式传入空字符串/null/非法 targetDeviceId 时严格拒绝，绝不静默降级为广播） */
   syncSend(msgId: string, blocks: string[], targetDeviceId?: string): boolean {
+    if (targetDeviceId !== undefined) {
+      if (!isValidDeviceId(targetDeviceId)) {
+        return false;
+      }
+      return this.sendRaw({
+        type: "sync_send",
+        msg_id: msgId,
+        blocks,
+        target_device_id: targetDeviceId,
+      });
+    }
     return this.sendRaw({
       type: "sync_send",
       msg_id: msgId,
       blocks,
-      ...(targetDeviceId ? { target_device_id: targetDeviceId } : {}),
     });
   }
 
@@ -1202,6 +1307,14 @@ export class RelayClient {
   }
 
   renameDevice(deviceName: string, deviceId?: string, opts?: { timeoutMs?: number }): Promise<RelayDeviceOpResult> {
+    if (deviceId !== undefined && !isValidDeviceId(deviceId)) {
+      return Promise.resolve({
+        ok: false,
+        op: "device_rename",
+        deviceId: typeof deviceId === "string" ? deviceId : "",
+        error: "device_id 格式无效",
+      });
+    }
     const targetId = deviceId ?? this.getDeviceInfo?.()?.deviceId ?? "";
     if (!this.ws || this.status !== "online") {
       return Promise.resolve({ ok: false, op: "device_rename", deviceId: targetId, error: "中继未连接" });
@@ -1219,7 +1332,7 @@ export class RelayClient {
         !this.sendRaw({
           type: "device_rename",
           req_id: reqId,
-          ...(deviceId ? { device_id: deviceId } : {}),
+          ...(deviceId !== undefined ? { device_id: deviceId } : {}),
           device_name: deviceName,
         })
       ) {

@@ -186,19 +186,15 @@ export class PigeonRelayDO extends DurableObject<CloudflareRelayEnv> {
     op: string,
   ): { deviceId: string; deviceName: string } {
     let deviceId = "";
-    if (frame.device_id !== undefined) {
-      if (typeof frame.device_id !== "string") {
-        throw new RelayError("bad_frame", "device_id 格式无效", 400, { op });
+    // P2-02: 严格区分省略属性与显式 null/空字符串/非法值
+    if (Object.prototype.hasOwnProperty.call(frame, "device_id") && frame.device_id !== undefined) {
+      if (typeof frame.device_id !== "string" || !isValidDeviceId(frame.device_id)) {
+        throw new RelayError("bad_frame", "device_id 须为 8–64 位字母、数字、下划线或连字符", 400, { op });
       }
-      if (frame.device_id !== "") {
-        if (!isValidDeviceId(frame.device_id)) {
-          throw new RelayError("bad_frame", "device_id 须为 8–64 位字母、数字、下划线或连字符", 400, { op });
-        }
-        deviceId = frame.device_id;
-      }
+      deviceId = frame.device_id;
     }
     let deviceName = "";
-    if (frame.device_name !== undefined) {
+    if (Object.prototype.hasOwnProperty.call(frame, "device_name") && frame.device_name !== undefined) {
       if (typeof frame.device_name !== "string") {
         throw new RelayError("bad_frame", "device_name 格式无效", 400, { op });
       }
@@ -388,11 +384,10 @@ export class PigeonRelayDO extends DurableObject<CloudflareRelayEnv> {
     return delivered;
   }
 
-  private async issueSessionToken(fpr: string, now: number, deviceId = ""): Promise<string> {
+  private async precomputeSessionToken(): Promise<{ token: string; tokenHash: string }> {
     const token = randomHex(32);
     const tokenHash = await sha256Hex(token);
-    this.store.sessionPut(tokenHash, fpr, now, deviceId);
-    return token;
+    return { token, tokenHash };
   }
 
   private replyAuthErrorWithFreshNonce(ws: WebSocket, config: RelayConfig, code: string, message: string, now: number): void {
@@ -685,6 +680,10 @@ export class PigeonRelayDO extends DurableObject<CloudflareRelayEnv> {
     frame: Record<string, unknown>,
     now: number,
   ): Promise<void> {
+    const att = this.getAttachment(ws);
+    if (att.fpr) {
+      throw new RelayError("already_authed", "当前连接已完成认证，禁止重复握手", 400, { op: "register" });
+    }
     const requestedDiscoverable = this.parseOptionalDiscoverable(frame, "register");
     const { deviceId, deviceName } = this.parseOptionalDeviceMeta(frame, "register");
     if (config.relaySecret !== null) {
@@ -723,7 +722,6 @@ export class PigeonRelayDO extends DurableObject<CloudflareRelayEnv> {
       }
     }
 
-    const att = this.getAttachment(ws);
     if (!att.nonce) {
       this.replyAuthErrorWithFreshNonce(ws, config, "bad_nonce", "挑战已失效，请重试", now);
       return;
@@ -741,35 +739,22 @@ export class PigeonRelayDO extends DurableObject<CloudflareRelayEnv> {
       return;
     }
 
-    if (
-      deviceId &&
-      !this.store.deviceGet(parsedKey.fingerprint, deviceId) &&
-      this.store.deviceCount(parsedKey.fingerprint) >= MAX_DEVICES_PER_ACCOUNT
-    ) {
-      throw new RelayError(
-        "too_many_devices",
-        `当前账号已登记设备数量达到上限（最多 ${MAX_DEVICES_PER_ACCOUNT} 台），请先在设置中移除旧设备`,
-        400,
-        { op: "register" },
-      );
-    }
-
-    if (!this.store.nonceConsume(att.nonce, now)) {
-      this.replyAuthErrorWithFreshNonce(ws, config, "bad_nonce", "挑战已过期或已被使用，请重试", now);
-      return;
-    }
-
-    let deviceCount = this.store.deviceCount(parsedKey.fingerprint);
-    let deviceCreated = false;
-    if (deviceId) {
-      const up = this.store.deviceUpsert(
-        parsedKey.fingerprint,
-        deviceId,
-        deviceName,
-        now,
-        MAX_DEVICES_PER_ACCOUNT,
-      );
-      if (!up.ok) {
+    // P2-01 & P1-05: 在最终 SQLite 事务前先异步预计算随机令牌哈希，再单事务原子提交 nonce、设备、单调密钥束/账号与会话
+    const { token, tokenHash } = await this.precomputeSessionToken();
+    const commit = this.store.registerCommitAtomic({
+      fpr: parsedKey.fingerprint,
+      publicKey: parsedKey.normalizedKey,
+      incomingBundle: bundleRaw !== null && bundleInfo !== null ? { raw: bundleRaw, meta: bundleInfo } : null,
+      discoverable: requestedDiscoverable,
+      deviceId,
+      deviceName,
+      maxDevices: MAX_DEVICES_PER_ACCOUNT,
+      nonce: att.nonce,
+      tokenHash,
+      now,
+    });
+    if (!commit.ok) {
+      if (commit.reason === "too_many_devices") {
         throw new RelayError(
           "too_many_devices",
           `当前账号已登记设备数量达到上限（最多 ${MAX_DEVICES_PER_ACCOUNT} 台），请先在设置中移除旧设备`,
@@ -777,37 +762,30 @@ export class PigeonRelayDO extends DurableObject<CloudflareRelayEnv> {
           { op: "register" },
         );
       }
-      deviceCount = up.deviceCount;
-      deviceCreated = up.created;
+      if (commit.reason === "bad_bundle") {
+        throw new RelayError("bad_bundle", commit.message, 400, { op: "register" });
+      }
+      this.replyAuthErrorWithFreshNonce(ws, config, "bad_nonce", "挑战已过期或已被使用，请重试", now);
+      return;
     }
 
-    this.store.accountUpsert(
-      parsedKey.fingerprint,
-      parsedKey.normalizedKey,
-      bundleRaw,
-      now,
-      requestedDiscoverable,
-    );
-    const effectiveDiscoverable =
-      this.store.accountGetDiscoverable(parsedKey.fingerprint) ?? requestedDiscoverable !== false;
-    const token = await this.issueSessionToken(parsedKey.fingerprint, now, deviceId);
-    this.setAttachment(ws, { nonce: "", fpr: parsedKey.fingerprint, deviceId, inFlight: [], lastFlushedId: 0 });
+    this.setAttachment(ws, { nonce: "", fpr: parsedKey.fingerprint, deviceId: commit.deviceId, inFlight: [], lastFlushedId: 0 });
     sendJson(ws, {
       type: "register_ok",
       token,
-      discoverable: effectiveDiscoverable,
+      discoverable: commit.discoverable,
       directory_enabled: config.allowDirectory,
       device_sync_enabled: true,
-      device_id: deviceId,
-      device_count: deviceCount,
-      ...(bundleInfo ? { bundle_gen: bundleInfo.generation, bundle_hash: bundleInfo.hash } : {}),
+      device_id: commit.deviceId,
+      device_count: commit.deviceCount,
+      ...(commit.bundleMeta ? { bundle_gen: commit.bundleMeta.generation, bundle_hash: commit.bundleMeta.hash } : {}),
     });
 
-    if (deviceCreated) {
-      this.broadcastDevicesChanged(config, parsedKey.fingerprint, deviceCount, ws);
+    if (commit.deviceCreated) {
+      this.broadcastDevicesChanged(config, parsedKey.fingerprint, commit.deviceCount, ws);
     }
     this.pushGroupStates(ws, parsedKey.fingerprint);
-    this.flushQueue(ws, parsedKey.fingerprint, deviceId, now);
+    this.flushQueue(ws, parsedKey.fingerprint, commit.deviceId, now);
   }
 
   private async handleAuth(
@@ -816,6 +794,10 @@ export class PigeonRelayDO extends DurableObject<CloudflareRelayEnv> {
     frame: Record<string, unknown>,
     now: number,
   ): Promise<void> {
+    const att = this.getAttachment(ws);
+    if (att.fpr) {
+      throw new RelayError("already_authed", "当前连接已完成认证，禁止重复握手", 400, { op: "auth" });
+    }
     const requestedDiscoverable = this.parseOptionalDiscoverable(frame, "auth");
     const { deviceId, deviceName } = this.parseOptionalDeviceMeta(frame, "auth");
     const fpr = normalizeFpr(typeof frame.fingerprint === "string" ? frame.fingerprint : "");
@@ -843,7 +825,6 @@ export class PigeonRelayDO extends DurableObject<CloudflareRelayEnv> {
       throw new RelayError("bad_key", "存储公钥与指纹不匹配", 400, { op: "auth" });
     }
 
-    const att = this.getAttachment(ws);
     if (!att.nonce) {
       this.replyAuthErrorWithFreshNonce(ws, config, "bad_nonce", "挑战已失效，请重试", now);
       return;
@@ -871,25 +852,25 @@ export class PigeonRelayDO extends DurableObject<CloudflareRelayEnv> {
       }
     }
 
-    if (deviceId && !this.store.deviceGet(fpr, deviceId) && this.store.deviceCount(fpr) >= MAX_DEVICES_PER_ACCOUNT) {
-      throw new RelayError(
-        "too_many_devices",
-        `当前账号已登记设备数量达到上限（最多 ${MAX_DEVICES_PER_ACCOUNT} 台），请先在设置中移除旧设备`,
-        400,
-        { op: "auth" },
-      );
-    }
-
-    if (!this.store.nonceConsume(att.nonce, now)) {
-      this.replyAuthErrorWithFreshNonce(ws, config, "bad_nonce", "挑战已过期或已被使用，请重试", now);
-      return;
-    }
-
-    let deviceCount = this.store.deviceCount(fpr);
-    let deviceCreated = false;
-    if (deviceId) {
-      const up = this.store.deviceUpsert(fpr, deviceId, deviceName, now, MAX_DEVICES_PER_ACCOUNT);
-      if (!up.ok) {
+    // P2-01 & P1-05: 预计算随机令牌哈希后单事务原子提交 nonce、设备、单调密钥束/可见性与会话
+    const { token, tokenHash } = await this.precomputeSessionToken();
+    const commit = this.store.authCommitAtomic({
+      fpr,
+      incomingBundle: bundleRaw !== null && bundleInfo !== null ? { raw: bundleRaw, meta: bundleInfo } : null,
+      discoverable: requestedDiscoverable,
+      deviceId,
+      deviceName,
+      maxDevices: MAX_DEVICES_PER_ACCOUNT,
+      nonce: att.nonce,
+      tokenHash,
+      now,
+    });
+    if (!commit.ok) {
+      if (commit.reason === "unknown_account") {
+        sendJson(ws, { type: "error", code: "unknown_account", message: "账号不存在，请先注册", op: "auth" });
+        return;
+      }
+      if (commit.reason === "too_many_devices") {
         throw new RelayError(
           "too_many_devices",
           `当前账号已登记设备数量达到上限（最多 ${MAX_DEVICES_PER_ACCOUNT} 台），请先在设置中移除旧设备`,
@@ -897,38 +878,31 @@ export class PigeonRelayDO extends DurableObject<CloudflareRelayEnv> {
           { op: "auth" },
         );
       }
-      deviceCount = up.deviceCount;
-      deviceCreated = up.created;
+      if (commit.reason === "bad_bundle") {
+        throw new RelayError("bad_bundle", commit.message, 400, { op: "auth" });
+      }
+      this.replyAuthErrorWithFreshNonce(ws, config, "bad_nonce", "挑战已过期或已被使用，请重试", now);
+      return;
     }
 
-    if (bundleRaw !== null) {
-      this.store.accountUpdateBundle(fpr, bundleRaw, now);
-    }
-    if (requestedDiscoverable !== undefined) {
-      this.store.accountSetDiscoverable(fpr, requestedDiscoverable, now);
-    }
-    const effectiveDiscoverable = this.store.accountGetDiscoverable(fpr) ?? true;
-
-    const token = await this.issueSessionToken(fpr, now, deviceId);
-    this.setAttachment(ws, { nonce: "", fpr, deviceId, inFlight: [], lastFlushedId: 0 });
-    const queued = this.store.queueCount(fpr, now, deviceId);
+    this.setAttachment(ws, { nonce: "", fpr, deviceId: commit.deviceId, inFlight: [], lastFlushedId: 0 });
     sendJson(ws, {
       type: "auth_ok",
       token,
-      queued,
-      discoverable: effectiveDiscoverable,
+      queued: commit.queued,
+      discoverable: commit.discoverable,
       directory_enabled: config.allowDirectory,
       device_sync_enabled: true,
-      device_id: deviceId,
-      device_count: deviceCount,
-      ...(bundleInfo ? { bundle_gen: bundleInfo.generation, bundle_hash: bundleInfo.hash } : {}),
+      device_id: commit.deviceId,
+      device_count: commit.deviceCount,
+      ...(commit.bundleMeta ? { bundle_gen: commit.bundleMeta.generation, bundle_hash: commit.bundleMeta.hash } : {}),
     });
 
-    if (deviceCreated) {
-      this.broadcastDevicesChanged(config, fpr, deviceCount, ws);
+    if (commit.deviceCreated) {
+      this.broadcastDevicesChanged(config, fpr, commit.deviceCount, ws);
     }
     this.pushGroupStates(ws, fpr);
-    this.flushQueue(ws, fpr, deviceId, now);
+    this.flushQueue(ws, fpr, commit.deviceId, now);
   }
 
   private async handleUpdateBundle(
@@ -950,11 +924,14 @@ export class PigeonRelayDO extends DurableObject<CloudflareRelayEnv> {
         op: "update_bundle",
       });
     }
-    this.store.accountUpdateBundle(fpr, bundleRaw, now);
+    const res = this.store.accountUpdateBundleMonotonic(fpr, bundleRaw, bundleInfo, now);
+    if (!res.ok) {
+      throw new RelayError(res.reason, res.message, 400, { op: "update_bundle" });
+    }
     sendJson(ws, {
       type: "bundle_ok",
-      generation: bundleInfo.generation,
-      hash: bundleInfo.hash,
+      generation: res.bundleMeta.generation,
+      hash: res.bundleMeta.hash,
     });
   }
 
@@ -964,6 +941,9 @@ export class PigeonRelayDO extends DurableObject<CloudflareRelayEnv> {
     frame: Record<string, unknown>,
     now: number,
   ): Promise<void> {
+    if (this.getAttachment(ws).fpr) {
+      throw new RelayError("already_authed", "当前连接已完成认证，禁止重复握手", 400, { op: "resume" });
+    }
     const requestedDiscoverable = this.parseOptionalDiscoverable(frame, "resume");
     const { deviceId: requestedDeviceId, deviceName } = this.parseOptionalDeviceMeta(frame, "resume");
     const token = typeof frame.token === "string" ? frame.token.trim() : "";
@@ -1016,24 +996,18 @@ export class PigeonRelayDO extends DurableObject<CloudflareRelayEnv> {
       return;
     }
 
-    let effectiveDeviceId = "";
-    let deviceCount = this.store.deviceCount(fpr);
-    let deviceCreated = false;
-    if (session.deviceId) {
-      if (requestedDeviceId && requestedDeviceId !== session.deviceId) {
-        this.replyAuthErrorWithFreshNonce(ws, config, "bad_token", "会话令牌与设备不匹配，请重新认证", now);
-        return;
-      }
-      if (!this.store.deviceGet(fpr, session.deviceId)) {
-        this.store.sessionDelete(tokenHash);
-        this.replyAuthErrorWithFreshNonce(ws, config, "bad_token", "会话关联设备已被移除，请重新认证", now);
-        return;
-      }
-      effectiveDeviceId = session.deviceId;
-      this.store.deviceUpsert(fpr, effectiveDeviceId, deviceName, now, MAX_DEVICES_PER_ACCOUNT);
-    } else if (requestedDeviceId) {
-      const up = this.store.deviceUpsert(fpr, requestedDeviceId, deviceName, now, MAX_DEVICES_PER_ACCOUNT);
-      if (!up.ok) {
+    const commit = this.store.resumeCommitAtomic({
+      tokenHash,
+      fpr,
+      sessionDeviceId: session.deviceId,
+      requestedDeviceId,
+      deviceName,
+      discoverable: requestedDiscoverable,
+      maxDevices: MAX_DEVICES_PER_ACCOUNT,
+      now,
+    });
+    if (!commit.ok) {
+      if (commit.reason === "too_many_devices") {
         throw new RelayError(
           "too_many_devices",
           `当前账号已登记设备数量达到上限（最多 ${MAX_DEVICES_PER_ACCOUNT} 台），请先在设置中移除旧设备`,
@@ -1041,35 +1015,34 @@ export class PigeonRelayDO extends DurableObject<CloudflareRelayEnv> {
           { op: "resume" },
         );
       }
-      effectiveDeviceId = requestedDeviceId;
-      deviceCount = up.deviceCount;
-      deviceCreated = up.created;
-      this.store.sessionUpdateDevice(tokenHash, effectiveDeviceId);
+      this.replyAuthErrorWithFreshNonce(
+        ws,
+        config,
+        "bad_token",
+        commit.reason === "bad_token" ? commit.message : "会话已失效，请重新认证",
+        now,
+      );
+      return;
     }
 
-    if (requestedDiscoverable !== undefined) {
-      this.store.accountSetDiscoverable(fpr, requestedDiscoverable, now);
-    }
-    const effectiveDiscoverable = this.store.accountGetDiscoverable(fpr) ?? true;
-
-    this.setAttachment(ws, { nonce: "", fpr, deviceId: effectiveDeviceId, inFlight: [], lastFlushedId: 0 });
-    const queued = this.store.queueCount(fpr, now, effectiveDeviceId);
+    this.setAttachment(ws, { nonce: "", fpr, deviceId: commit.deviceId, inFlight: [], lastFlushedId: 0 });
     sendJson(ws, {
       type: "auth_ok",
       token,
-      queued,
-      discoverable: effectiveDiscoverable,
+      queued: commit.queued,
+      discoverable: commit.discoverable,
       directory_enabled: config.allowDirectory,
       device_sync_enabled: true,
-      device_id: effectiveDeviceId,
-      device_count: deviceCount,
+      device_id: commit.deviceId,
+      device_count: commit.deviceCount,
+      ...(commit.bundleMeta ? { bundle_gen: commit.bundleMeta.generation, bundle_hash: commit.bundleMeta.hash } : {}),
     });
 
-    if (deviceCreated) {
-      this.broadcastDevicesChanged(config, fpr, deviceCount, ws);
+    if (commit.deviceCreated) {
+      this.broadcastDevicesChanged(config, fpr, commit.deviceCount, ws);
     }
     this.pushGroupStates(ws, fpr);
-    this.flushQueue(ws, fpr, effectiveDeviceId, now);
+    this.flushQueue(ws, fpr, commit.deviceId, now);
   }
 
   private async handleSend(
@@ -1277,7 +1250,9 @@ export class PigeonRelayDO extends DurableObject<CloudflareRelayEnv> {
     }
 
     let targets: string[];
-    const explicitTarget = frame.target_device_id !== undefined && frame.target_device_id !== null;
+    // P2-02: 仅省略 target_device_id 属性时允许兄弟广播；显式 null / 空字符串 / 非法值一律拒收 bad_frame（零入队）
+    const explicitTarget =
+      Object.prototype.hasOwnProperty.call(frame, "target_device_id") && frame.target_device_id !== undefined;
     if (explicitTarget) {
       if (typeof frame.target_device_id !== "string" || !isValidDeviceId(frame.target_device_id)) {
         throw new RelayError("bad_frame", "target_device_id 格式无效", 400, {

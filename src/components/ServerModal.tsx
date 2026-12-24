@@ -61,6 +61,8 @@ export default function ServerModal({ onClose }: { onClose: () => void }) {
   const [inviteName, setInviteName] = useState("");
   const [showSecret, setShowSecret] = useState(false);
   const [hiddenDraft, setHiddenDraft] = useState<{ scope: string; value: boolean; opGen: number } | null>(null);
+  // P1-04: 追踪用户是否主动点击过当前中继的隐藏复选框；未交互时手动连接绝不发送 discoverable:true 覆盖已有隐藏账号
+  const [hiddenTouchedScope, setHiddenTouchedScope] = useState<string | null>(null);
   const toggleOpGenRef = useRef(0);
   const currentScopeRef = useRef(canonicalRelayScope(relayUrl));
   const [busy, setBusy] = useState<"probe" | "connect" | null>(null);
@@ -78,6 +80,7 @@ export default function ServerModal({ onClose }: { onClose: () => void }) {
         setSecret("");
         setSecretScopeUrl("");
         setHiddenDraft(null);
+        setHiddenTouchedScope(null);
         setInviteName("");
         setPreview(null);
       }
@@ -137,6 +140,7 @@ export default function ServerModal({ onClose }: { onClose: () => void }) {
           toggleOpGenRef.current += 1;
           currentScopeRef.current = inviteScope;
           setHiddenDraft(null);
+          setHiddenTouchedScope(null);
         }
         setUrl(invite.url);
         setSecret(invite.secret);
@@ -158,6 +162,7 @@ export default function ServerModal({ onClose }: { onClose: () => void }) {
       toggleOpGenRef.current += 1;
       currentScopeRef.current = nextScope;
       setHiddenDraft(null);
+      setHiddenTouchedScope(null);
     }
     setUrl(value);
   }
@@ -169,6 +174,7 @@ export default function ServerModal({ onClose }: { onClose: () => void }) {
     setSecret("");
     setSecretScopeUrl("");
     setHiddenDraft(null);
+    setHiddenTouchedScope(null);
     setInviteName("");
     setPreview(null);
     setLocalError("");
@@ -194,6 +200,7 @@ export default function ServerModal({ onClose }: { onClose: () => void }) {
         toggleOpGenRef.current += 1;
         currentScopeRef.current = nextScope;
         setHiddenDraft(null);
+        setHiddenTouchedScope(null);
       }
       setUrl(normalized);
       const info = await probeRelay(normalized);
@@ -226,6 +233,7 @@ export default function ServerModal({ onClose }: { onClose: () => void }) {
           ? secret.trim()
           : "";
       const storedHidden = getRelayHiddenForUrl ? getRelayHiddenForUrl(normalized) : false;
+      const userTouchedThisScope = hiddenTouchedScope === nextScope;
       const effectiveHidden =
         hiddenDraft && hiddenDraft.scope === nextScope && hiddenDraft.opGen === toggleOpGenRef.current
           ? hiddenDraft.value
@@ -234,7 +242,13 @@ export default function ServerModal({ onClose }: { onClose: () => void }) {
       setUrl(normalized);
       setSecret(effectiveSecret);
       setSecretScopeUrl(nextScope);
-      connectRelay(normalized, effectiveSecret, { hidden: effectiveHidden });
+      // P1-04: 仅当用户主动修改过本中继的隐藏复选框时才传递显式 { hidden } 覆盖服务端偏好；
+      // 未交互时省略 opts（store.tsx 会对本地已保存 hidden:true 的地址继续自动发 discoverable:false 保零暴露，否则省略 discoverable）。
+      if (userTouchedThisScope) {
+        connectRelay(normalized, effectiveSecret, { hidden: effectiveHidden });
+      } else {
+        connectRelay(normalized, effectiveSecret);
+      }
     } catch (e) {
       const msg = String(e).replace(/^Error:\s*/, "");
       setLocalError(msg);
@@ -300,6 +314,7 @@ export default function ServerModal({ onClose }: { onClose: () => void }) {
     }
     const opGen = ++toggleOpGenRef.current;
     currentScopeRef.current = normalized;
+    setHiddenTouchedScope(normalized);
     setHiddenDraft({ scope: normalized, value: nextHidden, opGen });
     if (setRelayHidden) {
       await setRelayHidden(nextHidden, normalized);

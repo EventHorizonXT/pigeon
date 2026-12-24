@@ -125,10 +125,18 @@ fn ipc_wire_contract() {
         "FailedUnlockResult":FailedUnlockResult { count:1, reached_limit:false, workspace_epoch:"epoch".into() },
         "SettingsGuardResult":SettingsGuardResult { workspace_epoch:"epoch".into() },
         "Contact":request::<db::Contact>(json!({"id":1,"name":"Alice","publicKey":public,"fingerprint":fpr,"verified":true,"createdAt":1})),
-        "Group":request::<db::Group>(json!({"id":"g","name":"group","creator":fpr,"members":[fpr],"createdAt":1})),
+        "ContactDeleteResult":request::<db::ContactDeleteResult>(json!({"deleted":true,"reason":null})),
+        "Group":request::<db::Group>(json!({"id":"g","name":"group","creator":fpr,"members":[fpr],"membershipUnverified":false,"createdAt":1})),
         "Message":request::<db::Message>(json!({
             "id":1,"contactId":1,"groupId":null,"direction":"in","body":"text","msgId":"m","blocks":["a"],
-            "signatureOk":true,"status":"local","senderFpr":fpr,"createdAt":1
+            "signatureOk":true,"status":"local","senderFpr":fpr,"channel":"relay","createdAt":1
+        })),
+        "MessageInsertResult":request::<db::MessageInsertResult>(json!({
+            "message":{
+                "id":1,"contactId":1,"groupId":null,"direction":"in","body":"text","msgId":"m","blocks":["a"],
+                "signatureOk":true,"status":"local","senderFpr":fpr,"channel":"relay","createdAt":1
+            },
+            "inserted":true
         })),
         "PartialMessage":request::<PartialMessage>(json!({"msgId":"m","total":1,"received":"{}","contextContactId":1,"createdAt":1})),
         "PersistedFileTransfer":request::<PersistedFileTransfer>(json!({

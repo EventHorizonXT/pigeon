@@ -870,31 +870,138 @@ export function createMockTauriDb(): {
       case "contacts_list":
         return db.contacts.map((c) => ({ ...c }));
       case "contact_add": {
-        const c = { ...(args.contact as Contact), id: db.nextContactId++ };
+        if (typeof args.rendererId === "string" && typeof args.lockGen === "number") {
+          ensureRendererAndGen(args.rendererId, args.lockGen);
+        }
+        assertActiveWriteSession(typeof args.expectedSessionToken === "number" ? args.expectedSessionToken : undefined);
+        ensureEpochMatches(args.expectedEpoch, false);
+        const raw = args.contact as Contact;
+        const clockEntry = (args.clockEntry as SettingEntry | null | undefined) ?? null;
+        const normFpr =
+          typeof raw.fingerprint === "string" && raw.fingerprint.replace(/\s+/g, "")
+            ? raw.fingerprint.replace(/\s+/g, "").toLowerCase()
+            : null;
+        if (normFpr) {
+          const dup = db.contacts.find(
+            (x) =>
+              typeof x.fingerprint === "string" &&
+              x.fingerprint.replace(/\s+/g, "").toLowerCase() === normFpr,
+          );
+          if (dup) return { ...dup };
+        }
+        const c: Contact = { ...raw, fingerprint: normFpr, id: db.nextContactId++ };
         db.contacts.push(c);
+        if (clockEntry) db.settings.set(clockEntry.key, clockEntry.value);
         return { ...c };
       }
       case "contact_update": {
-        const c = args.contact as Contact;
+        if (typeof args.rendererId === "string" && typeof args.lockGen === "number") {
+          ensureRendererAndGen(args.rendererId, args.lockGen);
+        }
+        assertActiveWriteSession(typeof args.expectedSessionToken === "number" ? args.expectedSessionToken : undefined);
+        ensureEpochMatches(args.expectedEpoch, false);
+        const raw = args.contact as Contact;
+        const clockEntry = (args.clockEntry as SettingEntry | null | undefined) ?? null;
+        const normFpr =
+          typeof raw.fingerprint === "string" && raw.fingerprint.replace(/\s+/g, "")
+            ? raw.fingerprint.replace(/\s+/g, "").toLowerCase()
+            : null;
+        if (
+          normFpr &&
+          db.contacts.some(
+            (x) =>
+              x.id !== raw.id &&
+              typeof x.fingerprint === "string" &&
+              x.fingerprint.replace(/\s+/g, "").toLowerCase() === normFpr,
+          )
+        ) {
+          throw new Error("联系人指纹冲突：已存在相同指纹的其他联系人");
+        }
+        const c: Contact = { ...raw, fingerprint: normFpr };
         db.contacts = db.contacts.map((x) => (x.id === c.id ? { ...c } : x));
+        if (clockEntry) db.settings.set(clockEntry.key, clockEntry.value);
         return { ...c };
       }
       case "contact_delete":
+        if (typeof args.rendererId === "string" && typeof args.lockGen === "number") {
+          ensureRendererAndGen(args.rendererId, args.lockGen);
+        }
+        assertActiveWriteSession(typeof args.expectedSessionToken === "number" ? args.expectedSessionToken : undefined);
+        ensureEpochMatches(args.expectedEpoch, false);
         db.contacts = db.contacts.filter((x) => x.id !== args.id);
         db.messages = db.messages.filter((m) => m.contactId !== args.id);
         return null;
+      case "contact_delete_guarded": {
+        if (typeof args.rendererId === "string" && typeof args.lockGen === "number") {
+          ensureRendererAndGen(args.rendererId, args.lockGen);
+        }
+        assertActiveWriteSession(typeof args.expectedSessionToken === "number" ? args.expectedSessionToken : undefined);
+        ensureEpochMatches(args.expectedEpoch, false);
+        const id = Number(args.id);
+        const maxTs = typeof args.maxMessageCreatedAt === "number" ? args.maxMessageCreatedAt : null;
+        const clockEntry = (args.clockEntry as SettingEntry | null | undefined) ?? null;
+        const tombstoneEntry = (args.tombstoneEntry as SettingEntry | null | undefined) ?? null;
+        const exists = db.contacts.some((x) => x.id === id);
+        if (!exists) {
+          if (clockEntry) db.settings.set(clockEntry.key, clockEntry.value);
+          if (tombstoneEntry) db.settings.set(tombstoneEntry.key, tombstoneEntry.value);
+          return { deleted: false, reason: "not_found" };
+        }
+        if (maxTs != null) {
+          let latest = -Infinity;
+          for (const m of db.messages) {
+            if (m.contactId === id && m.createdAt > latest) latest = m.createdAt;
+          }
+          if (latest > maxTs) {
+            return { deleted: false, reason: "newer_message" };
+          }
+        }
+        db.contacts = db.contacts.filter((x) => x.id !== id);
+        db.messages = db.messages.filter((m) => m.contactId !== id);
+        if (clockEntry) db.settings.set(clockEntry.key, clockEntry.value);
+        if (tombstoneEntry) db.settings.set(tombstoneEntry.key, tombstoneEntry.value);
+        return { deleted: true, reason: null };
+      }
       case "messages_list": {
         const cid = args.contactId as number | null | undefined;
         return db.messages
           .filter((m) => (cid == null ? m.contactId == null && m.groupId == null : m.contactId === cid))
-          .map((m) => ({ ...m }));
+          .map((m) => ({ ...m, channel: m.channel ?? null }));
       }
       case "messages_list_by_group":
-        return db.messages.filter((m) => m.groupId === args.groupId).map((m) => ({ ...m }));
-      case "message_add": {
-        const m = { ...(args.message as Message), id: db.nextMsgId++ };
+        return db.messages
+          .filter((m) => m.groupId === args.groupId)
+          .map((m) => ({ ...m, channel: m.channel ?? null }));
+      case "message_add":
+      case "message_add_if_absent": {
+        if (typeof args.rendererId === "string" && typeof args.lockGen === "number") {
+          ensureRendererAndGen(args.rendererId, args.lockGen);
+        }
+        assertActiveWriteSession(typeof args.expectedSessionToken === "number" ? args.expectedSessionToken : undefined);
+        ensureEpochMatches(args.expectedEpoch, false);
+        const raw = args.message as Message;
+        const trimmedMsgId = typeof raw.msgId === "string" ? raw.msgId.trim() : "";
+        const normChannel = raw.channel ?? null;
+        if (trimmedMsgId) {
+          const existing = db.messages.find((x) => {
+            if ((x.msgId ?? "").trim() !== trimmedMsgId) return false;
+            if ((x.contactId ?? null) !== (raw.contactId ?? null)) return false;
+            if ((x.groupId ?? null) !== (raw.groupId ?? null)) return false;
+            if (x.direction !== raw.direction) return false;
+            if (raw.groupId != null && raw.direction === "in") {
+              return (x.senderFpr ?? "").toLowerCase() === (raw.senderFpr ?? "").toLowerCase();
+            }
+            return true;
+          });
+          if (existing) {
+            const outMsg = { ...existing, channel: existing.channel ?? null };
+            return cmd === "message_add_if_absent" ? { message: outMsg, inserted: false } : outMsg;
+          }
+        }
+        const m: Message = { ...raw, msgId: trimmedMsgId, channel: normChannel, id: db.nextMsgId++ };
         db.messages.push(m);
-        return { ...m };
+        const outMsg = { ...m };
+        return cmd === "message_add_if_absent" ? { message: outMsg, inserted: true } : outMsg;
       }
       case "message_delete":
         db.messages = db.messages.filter((m) => m.id !== args.id);
@@ -915,13 +1022,23 @@ export function createMockTauriDb(): {
           (args.senderFpr == null || m.senderFpr == null || m.senderFpr.toLowerCase() === String(args.senderFpr).toLowerCase()) &&
           (args.groupId == null || m.groupId == null || m.groupId === args.groupId));
       case "groups_list":
-        return db.groups.map((g) => ({ ...g }));
+        return db.groups.map((g) => ({ ...g, membershipUnverified: Boolean(g.membershipUnverified) }));
       case "group_upsert": {
-        const g = args.group as Group;
+        if (typeof args.rendererId === "string" && typeof args.lockGen === "number") {
+          ensureRendererAndGen(args.rendererId, args.lockGen);
+        }
+        assertActiveWriteSession(typeof args.expectedSessionToken === "number" ? args.expectedSessionToken : undefined);
+        ensureEpochMatches(args.expectedEpoch, false);
+        const g: Group = { ...(args.group as Group), membershipUnverified: Boolean((args.group as Group)?.membershipUnverified) };
         db.groups = [...db.groups.filter((x) => x.id !== g.id), { ...g }];
         return { ...g };
       }
       case "group_delete":
+        if (typeof args.rendererId === "string" && typeof args.lockGen === "number") {
+          ensureRendererAndGen(args.rendererId, args.lockGen);
+        }
+        assertActiveWriteSession(typeof args.expectedSessionToken === "number" ? args.expectedSessionToken : undefined);
+        ensureEpochMatches(args.expectedEpoch, false);
         db.groups = db.groups.filter((x) => x.id !== args.id);
         db.messages = db.messages.filter((m) => m.groupId !== args.id);
         return null;

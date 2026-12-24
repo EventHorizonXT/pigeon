@@ -83,12 +83,19 @@ export interface NetworkBlockLimits {
   maxBodyBytes?: number;
 }
 
+/** 保守默认私人中继分块上限（与默认自建 Rust pigeon-relay 128 块 × 8,192 字节严格对齐，同时兼容 Workers） */
+export const DEFAULT_RELAY_BLOCK_LIMITS: Readonly<NetworkBlockLimits> = {
+  maxBlocks: 128,
+  maxBlockBytes: 8192,
+};
+
 /**
  * 计算满足服务端单块 UTF-8 字节上限的最大原始块字节数（扣减信封头尾、Base64 4/3 膨胀与 76 列换行）。
  */
-export function maxRawChunkForBlockLimit(maxBlockBytes: number): number {
-  // 信封固定文本长度约 115B（BEGIN + ID + BLOCK + CRC + END + 换行），留 180B 裕量
-  const availableEncoded = Math.max(256, maxBlockBytes - 180);
+export function maxRawChunkForBlockLimit(maxBlockBytes: number, msgIdLen = 8): number {
+  // 信封固定文本长度约 107B + msgIdLen（BEGIN + ID + BLOCK + CRC + END + 换行），额外留 96B 裕量
+  const overhead = 160 + Math.max(8, msgIdLen);
+  const availableEncoded = Math.max(256, maxBlockBytes - overhead);
   // 76 字符每行多 1 字节 '\n' → 有效 Base64 字符占比约 76/77；每 4 Base64 字符编码 3 原始字节
   const maxB64Chars = Math.floor((availableEncoded * WRAP) / (WRAP + 1));
   return Math.max(64, Math.floor(maxB64Chars / 4) * 3);
@@ -106,7 +113,8 @@ export function splitMessageForNetwork(
   if (!Number.isFinite(limits.maxBlocks) || limits.maxBlocks < 1 || !Number.isFinite(limits.maxBlockBytes) || limits.maxBlockBytes < 1) {
     throw new Error("无效的服务端分块限制（maxBlocks 与 maxBlockBytes 必须大于 0）");
   }
-  const safeMaxChunk = maxRawChunkForBlockLimit(limits.maxBlockBytes);
+  const stableMsgId = opts?.msgId ?? randomMsgId();
+  const safeMaxChunk = maxRawChunkForBlockLimit(limits.maxBlockBytes, stableMsgId.length);
   const minNeededChunk = Math.ceil(Math.max(1, binary.length) / Math.max(1, limits.maxBlocks));
   if (minNeededChunk > safeMaxChunk) {
     throw new Error(
@@ -117,12 +125,11 @@ export function splitMessageForNetwork(
   if (chunkSize < minNeededChunk) {
     chunkSize = minNeededChunk;
   }
-  const stableMsgId = opts?.msgId ?? randomMsgId();
   let drafts = splitMessage(binary, { chunkSize, msgId: stableMsgId });
   const enc = new TextEncoder();
-  // 防御性校验：万一某块 UTF-8 字节略超上限，微调缩小重试
+  // 防御性校验：严格保证完整序列化信封 UTF-8 字节长度（含头尾、CRC32、换行与 Base64）绝不超限
   while (drafts.some((d) => enc.encode(d.text).byteLength > limits.maxBlockBytes) && chunkSize > 64) {
-    chunkSize = Math.max(64, chunkSize - 64);
+    chunkSize = Math.max(64, chunkSize - 32);
     drafts = splitMessage(binary, { chunkSize, msgId: stableMsgId });
   }
   if (drafts.some((d) => enc.encode(d.text).byteLength > limits.maxBlockBytes)) {

@@ -37,9 +37,30 @@ const { DatabaseSync } = createRequire(import.meta.url)("node:sqlite") as {
   };
 };
 
-function createSqliteAdapter(): SqlStorageLike {
+function createSqliteAdapter(): SqlStorageLike & { transactionSync: <T>(fn: () => T) => T; execRaw: (sql: string) => void } {
   const db = new DatabaseSync(":memory:");
+  let spSeq = 0;
   return {
+    execRaw(sql: string) {
+      db.exec(sql);
+    },
+    transactionSync<T>(fn: () => T): T {
+      const sp = `sp_${++spSeq}`;
+      db.exec(`SAVEPOINT ${sp}`);
+      try {
+        const res = fn();
+        db.exec(`RELEASE SAVEPOINT ${sp}`);
+        return res;
+      } catch (err) {
+        try {
+          db.exec(`ROLLBACK TO SAVEPOINT ${sp}`);
+          db.exec(`RELEASE SAVEPOINT ${sp}`);
+        } catch {
+          // ignore
+        }
+        throw err;
+      }
+    },
     exec<T extends Record<string, SqlStorageValueLike> = Record<string, SqlStorageValueLike>>(
       query: string,
       ...bindings: unknown[]
@@ -114,6 +135,9 @@ function createHarness(envOverrides: Partial<CloudflareRelayEnv> = {}) {
   const ctx = {
     storage: {
       sql,
+      transactionSync<T>(fn: () => T): T {
+        return sql.transactionSync(fn);
+      },
       async getAlarm() {
         return alarmAt;
       },
@@ -216,18 +240,33 @@ function canonicalJson(value: unknown): string {
   return `{${entries.join(",")}}`;
 }
 
+interface BundleAnchorKeys {
+  edSk: Uint8Array;
+  dsa: { publicKey: Uint8Array; secretKey: Uint8Array };
+  xSk?: Uint8Array;
+  kem?: { publicKey: Uint8Array; secretKey: Uint8Array };
+}
+
+function makeBundleAnchorKeys(withFixedEncap = false): BundleAnchorKeys {
+  return {
+    edSk: crypto.getRandomValues(new Uint8Array(32)),
+    dsa: ml_dsa65.keygen(),
+    ...(withFixedEncap ? { xSk: crypto.getRandomValues(new Uint8Array(32)), kem: ml_kem768.keygen() } : {}),
+  };
+}
+
 async function makeSignedBundle(
   user: TestUser,
   overrides?: Record<string, unknown>,
-  opts?: { gen?: number; omitSigs?: boolean; omitPgpSig?: boolean; createdAt?: number },
+  opts?: { gen?: number; omitSigs?: boolean; omitPgpSig?: boolean; createdAt?: number; anchor?: BundleAnchorKeys },
 ): Promise<string> {
-  const edSk = crypto.getRandomValues(new Uint8Array(32));
+  const edSk = opts?.anchor?.edSk ?? crypto.getRandomValues(new Uint8Array(32));
   const edPk = bytesToBase64(ed25519.getPublicKey(edSk));
-  const xSk = crypto.getRandomValues(new Uint8Array(32));
+  const xSk = opts?.anchor?.xSk ?? crypto.getRandomValues(new Uint8Array(32));
   const xPk = bytesToBase64(x25519.getPublicKey(xSk));
-  const dsa = ml_dsa65.keygen();
+  const dsa = opts?.anchor?.dsa ?? ml_dsa65.keygen();
   const mldsaPk = bytesToBase64(dsa.publicKey);
-  const kem = ml_kem768.keygen();
+  const kem = opts?.anchor?.kem ?? ml_kem768.keygen();
   const kemPk = bytesToBase64(kem.publicKey);
   const gen = (overrides?.gen as number | undefined) ?? opts?.gen ?? 1;
   const enc = new TextEncoder();
@@ -874,7 +913,8 @@ describe("Cloudflare Workers Relay (PigeonRelayDO)", () => {
     const bConn = await h.openSocket();
     const cConn = await h.openSocket();
 
-    const b1 = await makeSignedBundle(alice, undefined, { gen: 1 });
+    const aliceAnchor = makeBundleAnchorKeys();
+    const b1 = await makeSignedBundle(alice, undefined, { gen: 1, anchor: aliceAnchor });
     const regA = await h.send(aConn.ws, {
       type: "register",
       fingerprint: alice.fpr,
@@ -894,8 +934,8 @@ describe("Cloudflare Workers Relay (PigeonRelayDO)", () => {
       bundle: b1,
     });
 
-    // P1-04: update_bundle upgrades to gen 2 and second client observes gen 2
-    const b2 = await makeSignedBundle(alice, undefined, { gen: 2 });
+    // P1-04: update_bundle upgrades to gen 2 (same PQ anchor) and second client observes gen 2
+    const b2 = await makeSignedBundle(alice, undefined, { gen: 2, anchor: aliceAnchor });
     const upd = await h.send(aConn.ws, { type: "update_bundle", bundle: b2 });
     expect(upd[0]).toMatchObject({ type: "bundle_ok", generation: 2 });
     await h.send(bConn.ws, {
@@ -2080,5 +2120,409 @@ describe("Cloudflare Workers Relay (PigeonRelayDO)", () => {
     expect(e2[0]).toMatchObject({ type: "error", code: "not_authed", op: "device_rename", req_id: "unauth-dr" });
     const e3 = await h.send(unauth.ws, { type: "device_revoke", req_id: "unauth-rv", device_id: "a_r1_dev_001" });
     expect(e3[0]).toMatchObject({ type: "error", code: "not_authed", op: "device_revoke", req_id: "unauth-rv" });
+  });
+
+  it("P1-05 / P2-01 / P2-02: monotonic BundleV2, atomic auth commit rollback, and strict null/empty device targeting", async () => {
+    const h = createHarness({ RELAY_SECRET: "r2-sec", QUEUE_MAX: "20" });
+    const uA = await makeUser("mono-alice");
+    const uB = await makeUser("mono-bob");
+    const anchor = makeBundleAnchorKeys();
+    const otherAnchor = makeBundleAnchorKeys();
+    const b1 = await makeSignedBundle(uA, undefined, { gen: 1, anchor });
+    const b2 = await makeSignedBundle(uA, undefined, { gen: 2, anchor });
+    const b2Conflict = await makeSignedBundle(uA, undefined, { gen: 2, anchor });
+    const bOther = await makeSignedBundle(uA, undefined, { gen: 3, anchor: otherAnchor });
+    const b2Info = await validateBundle(b2, uA.fpr);
+
+    // 1) P1-05: register gen 1 -> update_bundle gen 2
+    const a1 = await h.openSocket();
+    const regA1 = await h.send(a1.ws, {
+      type: "register",
+      fingerprint: uA.fpr,
+      public_key: uA.pub,
+      bundle: b1,
+      sig_b64: await signDetachedB64(uA.priv, authPayload("pigeon-register", uA.fpr, String(a1.hello.nonce))),
+      secret: "r2-sec",
+      device_id: "mono_dev_001",
+      device_name: "Dev1",
+    });
+    const b1Info = await validateBundle(b1, uA.fpr);
+    expect(regA1[0]).toMatchObject({ type: "register_ok", bundle_gen: 1, bundle_hash: b1Info.hash });
+
+    // R2-P0-01: re-sign identical gen-1 keys after 1.1s (different pgpSig/sigs bytes) -> fresh signed auth MUST succeed & retain stored hash!
+    await new Promise((r) => setTimeout(r, 1100));
+    const b1Parsed = JSON.parse(b1) as Record<string, unknown>;
+    const b1Resigned = await makeSignedBundle(
+      uA,
+      {
+        edPk: b1Parsed.edPk,
+        mldsaPk: b1Parsed.mldsaPk,
+        kemPk: b1Parsed.kemPk,
+        xPk: b1Parsed.xPk,
+        pqFpr: b1Parsed.pqFpr,
+        pqAnchor: b1Parsed.pqAnchor,
+      },
+      { gen: 1, anchor },
+    );
+    const b1ResignedInfo = await validateBundle(b1Resigned, uA.fpr);
+    expect(b1ResignedInfo.hash).not.toBe(b1Info.hash);
+    const aResign = await h.openSocket();
+    const authResign = await h.send(aResign.ws, {
+      type: "auth",
+      fingerprint: uA.fpr,
+      sig_b64: await signDetachedB64(uA.priv, authPayload("pigeon-auth", uA.fpr, String(aResign.hello.nonce))),
+      bundle: b1Resigned,
+      device_id: "mono_dev_resign",
+    });
+    expect(authResign[0]).toMatchObject({ type: "auth_ok", bundle_gen: 1, bundle_hash: b1Info.hash });
+    aResign.ws.close();
+    a1.ws.drain();
+
+    // Explicit update_bundle with equivalent re-signed gen-1 bundle succeeds
+    const upd1Resign = await h.send(a1.ws, { type: "update_bundle", bundle: b1Resigned });
+    expect(upd1Resign[0]).toEqual({ type: "bundle_ok", generation: 1, hash: b1ResignedInfo.hash });
+
+    // True same-gen conflicting key material (different kemPk/xPk) STILL rejected on both auth & update_bundle
+    const b1TrueConflict = await makeSignedBundle(uA, undefined, { gen: 1, anchor });
+    const upd1Conflict = await h.send(a1.ws, { type: "update_bundle", bundle: b1TrueConflict });
+    expect(upd1Conflict[0]).toMatchObject({ type: "error", code: "bad_bundle", op: "update_bundle" });
+    const aConflict = await h.openSocket();
+    const auth1Conflict = await h.send(aConflict.ws, {
+      type: "auth",
+      fingerprint: uA.fpr,
+      sig_b64: await signDetachedB64(uA.priv, authPayload("pigeon-auth", uA.fpr, String(aConflict.hello.nonce))),
+      bundle: b1TrueConflict,
+      device_id: "mono_dev_c1",
+    });
+    expect(auth1Conflict[0]).toMatchObject({ type: "error", code: "bad_bundle", op: "auth" });
+    aConflict.ws.close();
+
+    const upd2 = await h.send(a1.ws, { type: "update_bundle", bundle: b2 });
+    expect(upd2[0]).toEqual({ type: "bundle_ok", generation: 2, hash: b2Info.hash });
+
+    // Reject lower gen, conflicting same-gen hash, and different PQ anchor on update_bundle
+    for (const bad of [b1, b2Conflict, bOther]) {
+      const r = await h.send(a1.ws, { type: "update_bundle", bundle: bad });
+      expect(r[0]).toMatchObject({ type: "error", code: "bad_bundle", op: "update_bundle" });
+    }
+
+    // Older backup sibling signs in with gen 1 -> auth succeeds, retains gen 2, returns bundle_gen=2 & b2 hash!
+    const aOld = await h.openSocket();
+    const authOld = await h.send(aOld.ws, {
+      type: "auth",
+      fingerprint: uA.fpr,
+      sig_b64: await signDetachedB64(uA.priv, authPayload("pigeon-auth", uA.fpr, String(aOld.hello.nonce))),
+      bundle: b1,
+      device_id: "mono_dev_old",
+      device_name: "OldBackup",
+    });
+    expect(authOld[0]).toMatchObject({ type: "auth_ok", bundle_gen: 2, bundle_hash: b2Info.hash });
+    const oldToken = String(authOld[0].token);
+
+    // Verify lookup STILL returns b2 (gen 2, NOT rolled back to gen 1)
+    a1.ws.drain();
+    const kl = await h.send(a1.ws, { type: "key_lookup", fingerprint: uA.fpr });
+    expect(kl[0]).toMatchObject({ type: "key", fingerprint: uA.fpr, bundle: b2 });
+
+    // Auth omitting bundle retains gen 2 and reports bundle_gen=2
+    const aOmit = await h.openSocket();
+    const authOmit = await h.send(aOmit.ws, {
+      type: "auth",
+      fingerprint: uA.fpr,
+      sig_b64: await signDetachedB64(uA.priv, authPayload("pigeon-auth", uA.fpr, String(aOmit.hello.nonce))),
+      device_id: "mono_dev_omt",
+    });
+    expect(authOmit[0]).toMatchObject({ type: "auth_ok", bundle_gen: 2, bundle_hash: b2Info.hash });
+
+    // Resume returns stored bundle_gen=2 & bundle_hash
+    aOld.ws.close();
+    const aRes = await h.openSocket();
+    const resOld = await h.send(aRes.ws, { type: "resume", token: oldToken, device_id: "mono_dev_old" });
+    expect(resOld[0]).toMatchObject({ type: "auth_ok", bundle_gen: 2, bundle_hash: b2Info.hash });
+
+    // R3-P1-01: higher-generation BundleV2 MUST preserve existing signed self-revocation on BOTH update_bundle AND fresh auth!
+    const selfRevUnsigned = {
+      v: 1,
+      subject: uA.fpr,
+      by: uA.fpr,
+      at: 1_700_000_123_000,
+      reason: "self_compromised",
+    };
+    const revPayload = new TextEncoder().encode(canonicalJson(selfRevUnsigned));
+    const selfRev = {
+      ...selfRevUnsigned,
+      sigs: {
+        ed: bytesToBase64(ed25519.sign(revPayload, anchor.edSk)),
+        pq: bytesToBase64(ml_dsa65.sign(revPayload, anchor.dsa.secretKey)),
+      },
+    };
+    const b2Parsed = JSON.parse(b2) as Record<string, unknown>;
+    const b2WithRev = await makeSignedBundle(
+      uA,
+      {
+        edPk: b2Parsed.edPk,
+        mldsaPk: b2Parsed.mldsaPk,
+        kemPk: b2Parsed.kemPk,
+        xPk: b2Parsed.xPk,
+        pqFpr: b2Parsed.pqFpr,
+        pqAnchor: b2Parsed.pqAnchor,
+        revocations: [selfRev],
+      },
+      { gen: 2, anchor },
+    );
+    // Auth with different PQ anchor or conflicting same-gen hash (while stored is gen 2) -> rejected bad_bundle
+    for (const bad of [bOther, b2Conflict]) {
+      const aBad = await h.openSocket();
+      const resBad = await h.send(aBad.ws, {
+        type: "auth",
+        fingerprint: uA.fpr,
+        sig_b64: await signDetachedB64(uA.priv, authPayload("pigeon-auth", uA.fpr, String(aBad.hello.nonce))),
+        bundle: bad,
+        device_id: "mono_dev_bad",
+      });
+      expect(resBad[0]).toMatchObject({ type: "error", code: "bad_bundle", op: "auth" });
+      aBad.ws.close();
+    }
+
+    const b2WithRevInfo = await validateBundle(b2WithRev, uA.fpr);
+    a1.ws.drain();
+    const upd2Rev = await h.send(a1.ws, { type: "update_bundle", bundle: b2WithRev });
+    expect(upd2Rev[0]).toEqual({ type: "bundle_ok", generation: 2, hash: b2WithRevInfo.hash });
+
+    // Register fresh peer to verify key_lookup visibility (leave uB clean for P2-01 rollback check below)
+    const uPeer = await makeUser("mono-peer-lookup");
+    const bPeer = await h.openSocket();
+    const regPeer = await h.send(bPeer.ws, {
+      type: "register",
+      fingerprint: uPeer.fpr,
+      public_key: uPeer.pub,
+      sig_b64: await signDetachedB64(uPeer.priv, authPayload("pigeon-register", uPeer.fpr, String(bPeer.hello.nonce))),
+      secret: "r2-sec",
+      device_id: "peer_b_rev_check",
+    });
+    expect(regPeer[0]).toMatchObject({ type: "register_ok" });
+
+    // Gen 3 WITHOUT self-revocation -> MUST reject bad_bundle on BOTH update_bundle AND fresh auth!
+    const b3NoRev = await makeSignedBundle(uA, { revocations: [] }, { gen: 3, anchor });
+    a1.ws.drain();
+    const upd3Drop = await h.send(a1.ws, { type: "update_bundle", bundle: b3NoRev });
+    expect(upd3Drop[0]).toMatchObject({ type: "error", code: "bad_bundle", op: "update_bundle" });
+
+    const aDropAuth = await h.openSocket();
+    const auth3Drop = await h.send(aDropAuth.ws, {
+      type: "auth",
+      fingerprint: uA.fpr,
+      sig_b64: await signDetachedB64(uA.priv, authPayload("pigeon-auth", uA.fpr, String(aDropAuth.hello.nonce))),
+      bundle: b3NoRev,
+      device_id: "mono_dev_drop_rev",
+    });
+    expect(auth3Drop[0]).toMatchObject({ type: "error", code: "bad_bundle", op: "auth" });
+    aDropAuth.ws.close();
+
+    // New peer lookup STILL sees gen 2 with the self-revocation intact!
+    const klBefore = await h.send(bPeer.ws, { type: "key_lookup", fingerprint: uA.fpr });
+    const klBeforeParsed = JSON.parse(String(klBefore[0].bundle)) as { gen: number; revocations: unknown[] };
+    expect(klBeforeParsed.gen).toBe(2);
+    expect(klBeforeParsed.revocations).toHaveLength(1);
+
+    // Gen 3 PRESERVING self-revocation -> succeeds on update_bundle!
+    const b3WithRev = await makeSignedBundle(uA, { revocations: [selfRev] }, { gen: 3, anchor });
+    const b3WithRevInfo = await validateBundle(b3WithRev, uA.fpr);
+    a1.ws.drain();
+    const upd3Ok = await h.send(a1.ws, { type: "update_bundle", bundle: b3WithRev });
+    expect(upd3Ok[0]).toEqual({ type: "bundle_ok", generation: 3, hash: b3WithRevInfo.hash });
+
+    // Gen 4 PRESERVING self-revocation -> succeeds on fresh auth and new peer sees gen 4 + self-revocation!
+    const b4WithRev = await makeSignedBundle(uA, { revocations: [selfRev] }, { gen: 4, anchor });
+    const b4WithRevInfo = await validateBundle(b4WithRev, uA.fpr);
+    const a4Auth = await h.openSocket();
+    const auth4Ok = await h.send(a4Auth.ws, {
+      type: "auth",
+      fingerprint: uA.fpr,
+      sig_b64: await signDetachedB64(uA.priv, authPayload("pigeon-auth", uA.fpr, String(a4Auth.hello.nonce))),
+      bundle: b4WithRev,
+      device_id: "mono_dev_gen4_rev",
+    });
+    expect(auth4Ok[0]).toMatchObject({ type: "auth_ok", bundle_gen: 4, bundle_hash: b4WithRevInfo.hash });
+    a4Auth.ws.close();
+
+    const klAfter = await h.send(bPeer.ws, { type: "key_lookup", fingerprint: uA.fpr });
+    const klAfterParsed = JSON.parse(String(klAfter[0].bundle)) as { gen: number; revocations: Array<{ subject: string }> };
+    expect(klAfterParsed.gen).toBe(4);
+    expect(klAfterParsed.revocations).toHaveLength(1);
+    expect(klAfterParsed.revocations[0].subject).toBe(uA.fpr);
+    bPeer.ws.close();
+
+    // 2) P2-02: explicit null / empty target_device_id & device_id rejected bad_frame with zero enqueue/rename
+    a1.ws.drain();
+    aOmit.ws.drain();
+    aRes.ws.drain();
+    const nullSync = await h.send(a1.ws, {
+      type: "sync_send",
+      msg_id: "CF-NULL-TGT",
+      target_device_id: null,
+      blocks: ["s"],
+    });
+    expect(nullSync[0]).toMatchObject({ type: "error", code: "bad_frame", op: "sync_send", msg_id: "CF-NULL-TGT" });
+    const emptySync = await h.send(a1.ws, {
+      type: "sync_send",
+      msg_id: "CF-EMPTY-TGT",
+      target_device_id: "",
+      blocks: ["s"],
+    });
+    expect(emptySync[0]).toMatchObject({ type: "error", code: "bad_frame", op: "sync_send", msg_id: "CF-EMPTY-TGT" });
+    expect(aOmit.ws.drain()).toEqual([]);
+    expect(aRes.ws.drain()).toEqual([]);
+
+    const nullRen = await h.send(a1.ws, {
+      type: "device_rename",
+      req_id: "cf-rn-null",
+      device_id: null,
+      device_name: "Bad",
+    });
+    expect(nullRen[0]).toMatchObject({ type: "error", code: "bad_frame", op: "device_rename", req_id: "cf-rn-null" });
+    const emptyRen = await h.send(a1.ws, {
+      type: "device_rename",
+      req_id: "cf-rn-empty",
+      device_id: "",
+      device_name: "Bad2",
+    });
+    expect(emptyRen[0]).toMatchObject({ type: "error", code: "bad_frame", op: "device_rename", req_id: "cf-rn-empty" });
+    const listAfterBadRen = await h.send(a1.ws, { type: "device_list", req_id: "cf-dl" });
+    const d1 = (listAfterBadRen[0].devices as Array<Record<string, unknown>>).find((d) => d.device_id === "mono_dev_001");
+    expect(d1?.device_name).toBe("Dev1");
+
+    const nullRegDev = await h.openSocket();
+    const eNullDev = await h.send(nullRegDev.ws, {
+      type: "auth",
+      fingerprint: uA.fpr,
+      sig_b64: "AAAA",
+      device_id: null,
+    });
+    expect(eNullDev[0]).toMatchObject({ type: "error", code: "bad_frame", op: "auth" });
+
+    // 3) P2-01: injected SQLite session insert failure rolls back ENTIRE register / auth commit atomically
+    h.sql.execRaw(
+      "CREATE TRIGGER fail_cf_sessions BEFORE INSERT ON sessions BEGIN SELECT RAISE(ABORT, 'injected_cf_sess_err'); END;",
+    );
+    const bFailSock = await h.openSocket();
+    const bFailRes = await h.send(bFailSock.ws, {
+      type: "register",
+      fingerprint: uB.fpr,
+      public_key: uB.pub,
+      sig_b64: await signDetachedB64(uB.priv, authPayload("pigeon-register", uB.fpr, String(bFailSock.hello.nonce))),
+      secret: "r2-sec",
+      discoverable: false,
+      device_id: "bob_fail_001",
+      device_name: "FailDev",
+    });
+    expect(bFailRes[0]).toMatchObject({ type: "error", code: "internal" });
+    expect(h.sql.exec("SELECT * FROM accounts WHERE fingerprint = ?", uB.fpr).toArray()).toHaveLength(0);
+    expect(h.sql.exec("SELECT * FROM devices WHERE fingerprint = ?", uB.fpr).toArray()).toHaveLength(0);
+    expect(h.sql.exec("SELECT * FROM sessions WHERE fingerprint = ?", uB.fpr).toArray()).toHaveLength(0);
+    // Nonce must ALSO have rolled back and remain usable!
+    expect(h.sql.exec("SELECT * FROM nonces WHERE nonce = ?", String(bFailSock.hello.nonce)).toArray()).toHaveLength(1);
+
+    // Drop trigger -> same socket & nonce now succeeds cleanly
+    h.sql.execRaw("DROP TRIGGER fail_cf_sessions;");
+    const bOkRes = await h.send(bFailSock.ws, {
+      type: "register",
+      fingerprint: uB.fpr,
+      public_key: uB.pub,
+      sig_b64: await signDetachedB64(uB.priv, authPayload("pigeon-register", uB.fpr, String(bFailSock.hello.nonce))),
+      secret: "r2-sec",
+      discoverable: true,
+      device_id: "bob_fail_001",
+      device_name: "OkDev",
+    });
+    expect(bOkRes[0]).toMatchObject({ type: "register_ok", device_id: "bob_fail_001", discoverable: true });
+
+    // Re-enable trigger for auth failure rollback check
+    h.sql.execRaw(
+      "CREATE TRIGGER fail_cf_sessions BEFORE INSERT ON sessions BEGIN SELECT RAISE(ABORT, 'injected_cf_auth_err'); END;",
+    );
+    const bAuthFail = await h.openSocket();
+    const bAuthFailRes = await h.send(bAuthFail.ws, {
+      type: "auth",
+      fingerprint: uB.fpr,
+      sig_b64: await signDetachedB64(uB.priv, authPayload("pigeon-auth", uB.fpr, String(bAuthFail.hello.nonce))),
+      discoverable: false,
+      device_id: "bob_fail_002",
+    });
+    expect(bAuthFailRes[0]).toMatchObject({ type: "error", code: "internal" });
+    expect(h.sql.exec("SELECT * FROM devices WHERE fingerprint = ?", uB.fpr).toArray()).toHaveLength(1);
+    expect(h.sql.exec<{ discoverable: number }>("SELECT discoverable FROM accounts WHERE fingerprint = ?", uB.fpr).one().discoverable).toBe(1);
+    h.sql.execRaw("DROP TRIGGER fail_cf_sessions;");
+  });
+
+  it("P1-01: client-bounded armored sync envelopes (Phase A text, history-req, max batch, 192 KiB image chunk) accepted by Workers Relay", async () => {
+    const h = createHarness({ RELAY_SECRET: "p101-sec" });
+    const uA = await makeUser("AliceP101");
+    const s1 = await h.openSocket();
+    const s2 = await h.openSocket();
+
+    const r1 = await h.send(s1.ws, {
+      type: "register",
+      fingerprint: uA.fpr,
+      public_key: uA.pub,
+      sig_b64: await signDetachedB64(uA.priv, authPayload("pigeon-register", uA.fpr, String(s1.hello.nonce))),
+      secret: "p101-sec",
+      device_id: "cf_p101_001",
+      device_name: "Dev1",
+    });
+    expect(r1[0]).toMatchObject({ type: "register_ok", device_id: "cf_p101_001" });
+
+    const r2 = await h.send(s2.ws, {
+      type: "auth",
+      fingerprint: uA.fpr,
+      sig_b64: await signDetachedB64(uA.priv, authPayload("pigeon-auth", uA.fpr, String(s2.hello.nonce))),
+      device_id: "cf_p101_002",
+      device_name: "Dev2",
+    });
+    expect(r2[0]).toMatchObject({ type: "auth_ok", device_id: "cf_p101_002" });
+    s1.ws.drain();
+    s2.ws.drain();
+
+    const buildArmoredBlocks = (msgId: string, rawBytes: number): string[] => {
+      const rawChunk = 5880;
+      const total = Math.max(1, Math.ceil(rawBytes / rawChunk));
+      const out: string[] = [];
+      let rem = rawBytes;
+      for (let idx = 1; idx <= total; idx += 1) {
+        const take = Math.min(rem, rawChunk);
+        rem -= take;
+        const b64Len = Math.ceil(take / 3) * 4;
+        const lines: string[] = [];
+        for (let off = 0; off < b64Len; off += 64) {
+          lines.push("A".repeat(Math.min(64, b64Len - off)));
+        }
+        const block = `-----BEGIN PIGEON MSG ${msgId} ${idx}/${total} CRC32=deadbeef-----\n${lines.join("\n")}\n-----END PIGEON MSG-----`;
+        expect(new TextEncoder().encode(block).byteLength).toBeLessThanOrEqual(8192);
+        out.push(block);
+      }
+      expect(out.length).toBeLessThanOrEqual(128);
+      return out;
+    };
+
+    const fixtures: Array<[string, number]> = [
+      ["PHASEA01", 14_500],
+      ["HISTREQ1", 14_800],
+      ["MAXBAT01", 270_000],
+      ["IMGCHK01", 268_000],
+    ];
+    for (const [msgId, rawBytes] of fixtures) {
+      const blocks = buildArmoredBlocks(msgId, rawBytes);
+      const res = await h.send(s1.ws, {
+        type: "sync_send",
+        msg_id: msgId,
+        target_device_id: "cf_p101_002",
+        blocks,
+      });
+      expect(res[0]).toMatchObject({ type: "sync_ack", msg_id: msgId, delivered: 1, queued: 0 });
+      const delivered = s2.ws.drain().find((f) => f.type === "sync_message");
+      expect(delivered).toMatchObject({ type: "sync_message", msg_id: msgId });
+      expect((delivered!.blocks as string[]).length).toBe(blocks.length);
+      await h.send(s2.ws, { type: "ack", ids: [delivered!.queue_id] });
+    }
   });
 });

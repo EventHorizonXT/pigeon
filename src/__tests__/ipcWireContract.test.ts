@@ -219,18 +219,25 @@ it.each(["Rust serde", "mockTauriDb"])("%s → real native unlock, rotation, sea
   await pgp.lockIdentityAsync();
   if (source === "mockTauriDb") compareShape(mock.db.pqSessionStatus(), t.PqSessionStatus, "pqSessionStatus");
 
-  const contact = await tauri.contactAdd(t.Contact);
-  await tauri.contactUpdate(contact);
+  const contact = await tauri.contactAdd(t.Contact, undefined, undefined, t.SettingEntry);
+  await tauri.contactUpdate(contact, undefined, undefined, t.SettingEntry);
   await tauri.contactsList();
   await tauri.groupUpsert(t.Group);
   await tauri.groupsList();
   const row = await tauri.messageAdd(t.Message as Message);
+  await tauri.messageAddIfAbsent({ ...(t.Message as Message), msgId: "m2" });
   await tauri.messagesList(contact.id);
   await tauri.messagesListByGroup("g");
   await tauri.messageSetStatus(row.id, "sent");
   await tauri.messageUpdateBody(row.id, "updated");
   await tauri.messageExists(row.msgId, fingerprint, "g");
   await tauri.messageDelete(row.id);
+  const contactForGuardedDelete = await tauri.contactAdd({ ...t.Contact, fingerprint: "b".repeat(40) });
+  await tauri.contactDeleteGuarded(contactForGuardedDelete.id, {
+    maxMessageCreatedAt: 100,
+    clockEntry: t.SettingEntry,
+    tombstoneEntry: t.SettingEntry,
+  });
   await tauri.contactDelete(contact.id);
   await tauri.groupDelete("g");
   await tauri.partialUpsert(t.PartialMessage);

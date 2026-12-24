@@ -432,9 +432,10 @@ describe("RelayClient ↔ 协议替身（真实 PGP 挑战签名）", () => {
     expect(socketCount).toBe(countAfterFatal);
     expect(activeSocket).toBeTruthy();
 
-    // Stale async signDetachedB64 guard after disconnect()
+    // Stale async signDetachedB64 guard after disconnect() (R5-P2-04: deterministic manual release)
+    let releaseSign!: (sig: string) => void;
     const deferredSign = new Promise<string>((resolve) => {
-      setTimeout(() => resolve("stale-sig"), 40);
+      releaseSign = resolve;
     });
     const signSpy = vi.spyOn(pgp, "signDetachedB64").mockReturnValueOnce(deferredSign);
     const sentAfterDisconnect: string[] = [];
@@ -464,7 +465,8 @@ describe("RelayClient ↔ 协议替身（真实 PGP 挑战签名）", () => {
     client2.connect("wss://relay.example.workers.dev");
     await waitUntil(() => signSpy.mock.calls.length === 1);
     client2.disconnect();
-    await wait(60);
+    releaseSign("stale-sig");
+    await wait(30);
     expect(sentAfterDisconnect).toHaveLength(0);
     signSpy.mockRestore();
 

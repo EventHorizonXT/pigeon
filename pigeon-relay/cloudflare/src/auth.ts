@@ -1,7 +1,7 @@
 // 密码学鉴权工具：常量时间口令比较、严格规范 Base64、单块 OpenPGP 公钥生命周期校验、分离签名与 BundleV2 交叉验签
 import * as openpgp from "openpgp";
 import { ed25519 } from "@noble/curves/ed25519.js";
-import { sha512 } from "@noble/hashes/sha2.js";
+import { sha256, sha512 } from "@noble/hashes/sha2.js";
 import { sha3_256 } from "@noble/hashes/sha3.js";
 import { ml_dsa65 } from "@noble/post-quantum/ml-dsa.js";
 import { isValidFpr, normalizeFpr } from "./config.js";
@@ -519,6 +519,73 @@ function pqIdentityAnchor(keys: { edPk: string; mldsaPk: string }): string {
 export interface ValidatedBundleInfo {
   generation: number;
   hash: string;
+  anchor: string;
+  /** R2-P0-01: 核心密钥材料摘要（排除易变签名 sigs/pgpSig、createdAt、certs、revocations） */
+  materialHash: string;
+  /** 规范化排序后的证书集合 */
+  certs: string[];
+  /** 规范化排序后的吊销声明集合 */
+  revocations: string[];
+}
+
+function extractCanonicalSet(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  const set = new Set<string>();
+  for (const item of raw) {
+    set.add(canonicalJson(item));
+  }
+  return [...set].sort();
+}
+
+function computeBundleMaterialHash(obj: Record<string, unknown>): string {
+  const core: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(obj)) {
+    if (k === "sigs" || k === "pgpSig" || k === "createdAt" || k === "certs" || k === "revocations") {
+      continue;
+    }
+    if (k === "pgpFpr" && typeof v === "string") {
+      core[k] = normalizeFpr(v);
+    } else if (k === "pgp" && typeof v === "string") {
+      core[k] = v.replace(/\r\n/g, "\n").trim();
+    } else {
+      core[k] = v;
+    }
+  }
+  if (!("kemPrevPk" in core)) core.kemPrevPk = null;
+  if (!("xPrevPk" in core)) core.xPrevPk = null;
+  return bytesToHex(sha256(encoder.encode(canonicalJson(core))));
+}
+
+/** 同步提取已入库 BundleV2 的代次、规范摘要、核心材料摘要与证书/吊销集合（供单事务单调校验使用，P1-05 / R2-P0-01） */
+export function inspectStoredBundleMeta(rawBundle: string | null | undefined): ValidatedBundleInfo | null {
+  if (typeof rawBundle !== "string") return null;
+  const trimmed = rawBundle.trim();
+  if (!trimmed) return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch {
+    return null;
+  }
+  if (!isPlainObject(parsed)) return null;
+  let generation = 1;
+  if (
+    typeof parsed.gen === "number" &&
+    Number.isSafeInteger(parsed.gen) &&
+    parsed.gen >= 1 &&
+    parsed.gen <= MAX_BUNDLE_GEN
+  ) {
+    generation = parsed.gen;
+  }
+  const anchor =
+    typeof parsed.edPk === "string" && parsed.edPk && typeof parsed.mldsaPk === "string" && parsed.mldsaPk
+      ? pqIdentityAnchor({ edPk: parsed.edPk, mldsaPk: parsed.mldsaPk })
+      : "";
+  const hash = bytesToHex(sha256(encoder.encode(canonicalJson(parsed))));
+  const materialHash = computeBundleMaterialHash(parsed);
+  const certs = extractCanonicalSet(parsed.certs);
+  const revocations = extractCanonicalSet(parsed.revocations);
+  return { generation, hash, anchor, materialHash, certs, revocations };
 }
 
 /**
@@ -674,7 +741,11 @@ export async function validateBundle(
   }
 
   const hash = await sha256Hex(canonicalJson(parsed));
-  return { generation: gen, hash };
+  const anchor = pqIdentityAnchor({ edPk, mldsaPk });
+  const materialHash = computeBundleMaterialHash(obj);
+  const certs = extractCanonicalSet(obj.certs);
+  const revocations = extractCanonicalSet(obj.revocations);
+  return { generation: gen, hash, anchor, materialHash, certs, revocations };
 }
 
 function sanitizeDisplayNameText(raw: string, maxChars: number): string {

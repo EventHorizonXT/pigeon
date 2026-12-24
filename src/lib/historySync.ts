@@ -7,7 +7,7 @@ import { normalizeFpr } from "./bundle";
 import { isValidDeviceId, MAX_SYNC_TEXT_CHARS, sanitizeDeviceName } from "./deviceSync";
 import { encodeAttachmentMessage, parseAttachmentMessage } from "./fileTransfer";
 import { randomSeed } from "./pq";
-import type { Direction, Message } from "./types";
+import type { Direction, Message, MessageChannel } from "./types";
 
 export const HISTORY_SYNC_ROOM_PREFIX = "relay-history-sync:";
 export const HISTORY_SESSION_TTL_MS = 2 * 60 * 1000;
@@ -26,6 +26,7 @@ const SESSION_ID_RE = /^[0-9a-f]{32}$/;
 const GROUP_ID_RE = /^g_[a-z0-9_-]{4,64}$/i;
 const MSG_ID_RE = /^[^\u0000-\u001f\u007f]{1,128}$/;
 const VALID_STATUS_SET = new Set<Message["status"]>(["local", "sending", "sent", "queued", "partial", "failed"]);
+const VALID_CHANNEL_SET = new Set<MessageChannel>(["relay", "room", "offline"]);
 const VALID_REJECT_REASONS = new Set<HistoryRejectReason>(["denied", "busy", "expired", "cancelled", "error"]);
 const utf8Encoder = new TextEncoder();
 
@@ -73,6 +74,8 @@ export interface HistorySyncContact {
   publicKey: string;
   verified: boolean;
   createdAt: number;
+  /** 可选联系人编辑修订时间戳（P1-06）；缺失时表示旧版快照或尚无修订记录，绝不以 createdAt 充当编辑时间 */
+  updatedAt?: number;
 }
 
 export interface HistorySyncGroup {
@@ -94,6 +97,8 @@ export interface HistorySyncMessage {
   status: Message["status"];
   senderFpr: string;
   createdAt: number;
+  /** 可选传输来源标记（P1-02）；旧版未标记消息保持省略，绝不伪造 */
+  channel?: MessageChannel;
 }
 
 export interface HistoryReqPayload {
@@ -117,6 +122,10 @@ export interface HistoryAcceptPayload {
   totalContacts: number;
   totalGroups: number;
   totalMessages: number;
+  omittedContacts?: number;
+  omittedGroups?: number;
+  omittedMessages?: number;
+  truncatedByBatchCap?: boolean;
 }
 
 export interface HistoryRejectPayload {
@@ -161,6 +170,19 @@ export interface HistoryDonePayload {
   totalContacts: number;
   totalGroups: number;
   totalMessages: number;
+  omittedContacts?: number;
+  omittedGroups?: number;
+  omittedMessages?: number;
+  truncatedByBatchCap?: boolean;
+}
+
+export interface HistoryDoneAckPayload {
+  v: 1;
+  kind: "pigeon-history-done-ack";
+  sessionId: string;
+  fromDeviceId: string;
+  toDeviceId: string;
+  totalBatches: number;
 }
 
 export interface HistoryCancelPayload {
@@ -179,6 +201,7 @@ export type HistorySyncPayload =
   | HistoryBatchPayload
   | HistoryBatchAckPayload
   | HistoryDonePayload
+  | HistoryDoneAckPayload
   | HistoryCancelPayload;
 
 export interface IncomingHistorySyncState {
@@ -193,6 +216,12 @@ export interface IncomingHistorySyncState {
   totalContacts: number;
   totalGroups: number;
   totalMessages: number;
+  omittedContacts?: number;
+  omittedGroups?: number;
+  omittedMessages?: number;
+  truncatedByBatchCap?: boolean;
+  /** 区分“中继已接收完成帧”与“新设备端到端确认完成”（P1-16） */
+  deliveryState?: "pending" | "relay_accepted" | "receiver_confirmed";
   error?: string | null;
 }
 
@@ -213,6 +242,10 @@ export interface OutgoingHistorySyncState {
   totalContacts: number;
   totalGroups: number;
   totalMessages: number;
+  omittedContacts?: number;
+  omittedGroups?: number;
+  omittedMessages?: number;
+  truncatedByBatchCap?: boolean;
   error?: string | null;
 }
 
@@ -279,6 +312,10 @@ export function packHistoryBatches(
   totalContacts: number;
   totalGroups: number;
   totalMessages: number;
+  omittedContacts: number;
+  omittedGroups: number;
+  omittedMessages: number;
+  truncatedByBatchCap: boolean;
 } {
   const safeMaxBatches = Math.max(0, Math.min(HISTORY_MAX_BATCHES, Math.floor(maxBatches)));
   const safeTarget = Math.min(HISTORY_BATCH_MAX_BYTES - 512, Math.max(2048, targetBytes));
@@ -321,12 +358,18 @@ export function packHistoryBatches(
   let totalContacts = 0;
   let totalGroups = 0;
   let totalMessages = 0;
+  let omittedContacts = 0;
+  let omittedGroups = 0;
+  let omittedMessages = 0;
+  let truncatedByBatchCap = false;
+
+  type PushOutcome = "added" | "oversized" | "cap_reached";
 
   const pushItem = (
     bucket: "contacts" | "groups" | "messages",
     item: HistorySyncContact | HistorySyncGroup | HistorySyncMessage,
-  ) => {
-    if (rawBatches.length >= safeMaxBatches) return false;
+  ): PushOutcome => {
+    if (rawBatches.length >= safeMaxBatches) return "cap_reached";
     const addToCurrent = () => {
       if (bucket === "contacts") curContacts.push(item as HistorySyncContact);
       else if (bucket === "groups") curGroups.push(item as HistorySyncGroup);
@@ -342,47 +385,109 @@ export function packHistoryBatches(
 
     if (curItems >= HISTORY_MAX_ITEMS_PER_BATCH) {
       flush();
-      if (rawBatches.length >= safeMaxBatches) return false;
+      if (rawBatches.length >= safeMaxBatches) return "cap_reached";
     }
     addToCurrent();
     if (currentBytes() > safeTarget) {
       popFromCurrent();
       if (curItems > 0) {
         flush();
-        if (rawBatches.length >= safeMaxBatches) return false;
+        if (rawBatches.length >= safeMaxBatches) return "cap_reached";
         addToCurrent();
         if (currentBytes() > HISTORY_BATCH_MAX_BYTES - 256) {
-          // 单条记录自身超过批上限，安全跳过以免产出非法批次
+          // 单条记录自身超过批上限，安全跳过并精确计入遗漏
           popFromCurrent();
-          return false;
+          return "oversized";
         }
       } else {
         // 单条记录自身超过安全目标，仅在不超过硬上限时允许独立成批
         addToCurrent();
         if (currentBytes() > HISTORY_BATCH_MAX_BYTES - 256) {
           popFromCurrent();
-          return false;
+          return "oversized";
         }
       }
     }
-    return true;
+    return "added";
   };
 
-  for (const c of snapshot.contacts) {
-    if (rawBatches.length >= safeMaxBatches) break;
-    if (pushItem("contacts", c)) totalContacts += 1;
+  // P1-17: 打包前逐条使用与接收端完全等价的 parseHistory* 规则校验（含 MAX_SYNC_TEXT_CHARS），
+  // 确保任何产出批次均必然被 parseHistorySyncPayload 接受，且所有跳过/截断均有精确计数。
+  for (let i = 0; i < snapshot.contacts.length; i += 1) {
+    const valid = parseHistoryContact(snapshot.contacts[i]);
+    if (!valid) {
+      omittedContacts += 1;
+      continue;
+    }
+    const res = pushItem("contacts", valid);
+    if (res === "added") {
+      totalContacts += 1;
+    } else if (res === "cap_reached") {
+      truncatedByBatchCap = true;
+      omittedContacts += snapshot.contacts.length - i;
+      break;
+    } else {
+      omittedContacts += 1;
+    }
   }
-  for (const g of snapshot.groups) {
-    if (rawBatches.length >= safeMaxBatches) break;
-    if (pushItem("groups", g)) totalGroups += 1;
+
+  for (let i = 0; i < snapshot.groups.length; i += 1) {
+    if (truncatedByBatchCap) {
+      omittedGroups += snapshot.groups.length - i;
+      break;
+    }
+    const valid = parseHistoryGroup(snapshot.groups[i]);
+    if (!valid) {
+      omittedGroups += 1;
+      continue;
+    }
+    const res = pushItem("groups", valid);
+    if (res === "added") {
+      totalGroups += 1;
+    } else if (res === "cap_reached") {
+      truncatedByBatchCap = true;
+      omittedGroups += snapshot.groups.length - i;
+      break;
+    } else {
+      omittedGroups += 1;
+    }
   }
+
   const sortedMsgs = [...snapshot.messages].sort((a, b) => a.createdAt - b.createdAt);
-  for (const m of sortedMsgs) {
-    if (rawBatches.length >= safeMaxBatches) break;
-    if (pushItem("messages", m)) totalMessages += 1;
+  for (let i = 0; i < sortedMsgs.length; i += 1) {
+    if (truncatedByBatchCap) {
+      omittedMessages += sortedMsgs.length - i;
+      break;
+    }
+    const valid = parseHistoryMessage(sortedMsgs[i]);
+    if (!valid) {
+      omittedMessages += 1;
+      continue;
+    }
+    const res = pushItem("messages", valid);
+    if (res === "added") {
+      totalMessages += 1;
+    } else if (res === "cap_reached") {
+      truncatedByBatchCap = true;
+      omittedMessages += sortedMsgs.length - i;
+      break;
+    } else {
+      omittedMessages += 1;
+    }
   }
-  if (rawBatches.length < safeMaxBatches) {
-    flush();
+
+  if (curItems > 0) {
+    if (rawBatches.length < safeMaxBatches) {
+      flush();
+    } else {
+      truncatedByBatchCap = true;
+      omittedContacts += curContacts.length;
+      omittedGroups += curGroups.length;
+      omittedMessages += curMessages.length;
+      totalContacts = Math.max(0, totalContacts - curContacts.length);
+      totalGroups = Math.max(0, totalGroups - curGroups.length);
+      totalMessages = Math.max(0, totalMessages - curMessages.length);
+    }
   }
 
   const totalBatches = rawBatches.length;
@@ -399,7 +504,16 @@ export function packHistoryBatches(
     ...(b.messages.length > 0 ? { messages: b.messages } : {}),
   }));
 
-  return { batches, totalContacts, totalGroups, totalMessages };
+  return {
+    batches,
+    totalContacts,
+    totalGroups,
+    totalMessages,
+    omittedContacts,
+    omittedGroups,
+    omittedMessages,
+    truncatedByBatchCap,
+  };
 }
 
 export function encodeHistorySyncPayload(payload: HistorySyncPayload): string {
@@ -414,6 +528,11 @@ function parseHistoryContact(raw: unknown): HistorySyncContact | null {
   if (typeof c.publicKey !== "string" || !c.publicKey.trim()) return null;
   if (typeof c.verified !== "boolean") return null;
   if (!isSafeTimestamp(c.createdAt)) return null;
+  let updatedAt: number | undefined;
+  if (c.updatedAt !== undefined) {
+    if (!isSafeTimestamp(c.updatedAt)) return null;
+    updatedAt = c.updatedAt;
+  }
   const fingerprint = normalizeFpr(c.fingerprint);
   return {
     fingerprint,
@@ -421,6 +540,7 @@ function parseHistoryContact(raw: unknown): HistorySyncContact | null {
     publicKey: c.publicKey.trim(),
     verified: c.verified,
     createdAt: c.createdAt,
+    ...(updatedAt !== undefined ? { updatedAt } : {}),
   };
 }
 
@@ -462,6 +582,11 @@ function parseHistoryMessage(raw: unknown): HistorySyncMessage | null {
   if (typeof m.status !== "string" || !VALID_STATUS_SET.has(m.status as Message["status"])) return null;
   if (!isValidFprHex(m.senderFpr)) return null;
   if (!isSafeTimestamp(m.createdAt)) return null;
+  let channel: MessageChannel | undefined;
+  if (m.channel !== undefined) {
+    if (typeof m.channel !== "string" || !VALID_CHANNEL_SET.has(m.channel as MessageChannel)) return null;
+    channel = m.channel as MessageChannel;
+  }
   if (m.targetType === "dm") {
     if (!isValidFprHex(m.peerFpr)) return null;
     return {
@@ -474,6 +599,7 @@ function parseHistoryMessage(raw: unknown): HistorySyncMessage | null {
       status: m.status as Message["status"],
       senderFpr: normalizeFpr(m.senderFpr),
       createdAt: m.createdAt,
+      ...(channel ? { channel } : {}),
     };
   }
   if (typeof m.groupId !== "string" || !GROUP_ID_RE.test(m.groupId.trim())) return null;
@@ -487,6 +613,7 @@ function parseHistoryMessage(raw: unknown): HistorySyncMessage | null {
     status: m.status as Message["status"],
     senderFpr: normalizeFpr(m.senderFpr),
     createdAt: m.createdAt,
+    ...(channel ? { channel } : {}),
   };
 }
 
@@ -537,6 +664,10 @@ export function parseHistorySyncPayload(raw: string): HistorySyncPayload | null 
       if (!isSafeNonNegInt(obj.totalContacts)) return null;
       if (!isSafeNonNegInt(obj.totalGroups)) return null;
       if (!isSafeNonNegInt(obj.totalMessages)) return null;
+      const omittedContacts = isSafeNonNegInt(obj.omittedContacts) ? obj.omittedContacts : undefined;
+      const omittedGroups = isSafeNonNegInt(obj.omittedGroups) ? obj.omittedGroups : undefined;
+      const omittedMessages = isSafeNonNegInt(obj.omittedMessages) ? obj.omittedMessages : undefined;
+      const truncatedByBatchCap = typeof obj.truncatedByBatchCap === "boolean" ? obj.truncatedByBatchCap : undefined;
       return {
         ...base,
         kind: "pigeon-history-accept",
@@ -544,6 +675,10 @@ export function parseHistorySyncPayload(raw: string): HistorySyncPayload | null 
         totalContacts: obj.totalContacts,
         totalGroups: obj.totalGroups,
         totalMessages: obj.totalMessages,
+        ...(omittedContacts !== undefined ? { omittedContacts } : {}),
+        ...(omittedGroups !== undefined ? { omittedGroups } : {}),
+        ...(omittedMessages !== undefined ? { omittedMessages } : {}),
+        ...(truncatedByBatchCap !== undefined ? { truncatedByBatchCap } : {}),
       };
     }
 
@@ -630,6 +765,10 @@ export function parseHistorySyncPayload(raw: string): HistorySyncPayload | null 
       if (!isSafeNonNegInt(obj.totalContacts)) return null;
       if (!isSafeNonNegInt(obj.totalGroups)) return null;
       if (!isSafeNonNegInt(obj.totalMessages)) return null;
+      const omittedContacts = isSafeNonNegInt(obj.omittedContacts) ? obj.omittedContacts : undefined;
+      const omittedGroups = isSafeNonNegInt(obj.omittedGroups) ? obj.omittedGroups : undefined;
+      const omittedMessages = isSafeNonNegInt(obj.omittedMessages) ? obj.omittedMessages : undefined;
+      const truncatedByBatchCap = typeof obj.truncatedByBatchCap === "boolean" ? obj.truncatedByBatchCap : undefined;
       return {
         ...base,
         kind: "pigeon-history-done",
@@ -637,6 +776,19 @@ export function parseHistorySyncPayload(raw: string): HistorySyncPayload | null 
         totalContacts: obj.totalContacts,
         totalGroups: obj.totalGroups,
         totalMessages: obj.totalMessages,
+        ...(omittedContacts !== undefined ? { omittedContacts } : {}),
+        ...(omittedGroups !== undefined ? { omittedGroups } : {}),
+        ...(omittedMessages !== undefined ? { omittedMessages } : {}),
+        ...(truncatedByBatchCap !== undefined ? { truncatedByBatchCap } : {}),
+      };
+    }
+
+    case "pigeon-history-done-ack": {
+      if (!isSafeNonNegInt(obj.totalBatches, HISTORY_MAX_BATCHES)) return null;
+      return {
+        ...base,
+        kind: "pigeon-history-done-ack",
+        totalBatches: obj.totalBatches,
       };
     }
 
