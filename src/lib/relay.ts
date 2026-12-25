@@ -168,6 +168,12 @@ export interface RelayPushWebhookResult {
   error?: string;
 }
 
+export type RelayKeyLookupResult =
+  | { status: "found"; publicKey: string | null; bundle: string | null; material: string }
+  | { status: "not_found" }
+  | { status: "timeout" }
+  | { status: "offline" };
+
 export type RelayBundlePublishResult =
   | { status: "confirmed"; generation: number; hash: string }
   | { status: "unsupported"; message: string }
@@ -736,7 +742,7 @@ export class RelayClient {
     this.keyWaiters.clear();
     for (const waiters of pendingKeySets) {
       for (const entry of [...waiters]) {
-        entry.finish(null);
+        entry.finish({ status: "offline" });
       }
     }
     this.deviceSyncEnabled = false;
@@ -1186,8 +1192,12 @@ export class RelayClient {
           handledByWaiter = true;
           const snapshot = [...waiters];
           this.keyWaiters.delete(fpr);
+          const mat = bundle ?? publicKey;
+          const lookupResult: RelayKeyLookupResult = mat
+            ? { status: "found", publicKey, bundle, material: mat }
+            : { status: "not_found" };
           for (const entry of snapshot) {
-            entry.finish(bundle ?? publicKey);
+            entry.finish(lookupResult);
           }
         }
         this.handlers.onKey?.(fpr, publicKey, bundle, handledByWaiter);
@@ -1881,19 +1891,19 @@ export class RelayClient {
     });
   }
 
-  /** 一次性查询公钥（Promise 化，支持同指纹并发独立等待者，超时仅注销自身，绝不覆盖/误删兄弟等待者） */
-  keyLookupOnce(fingerprint: string, timeoutMs = 5000): Promise<string | null> {
+  /** 一次性查询公钥（返回明确的状态区分 found / not_found / timeout / offline；支持同指纹并发独立等待者） */
+  keyLookupOnceDetailed(fingerprint: string, timeoutMs = 5000): Promise<RelayKeyLookupResult> {
     return new Promise((resolve) => {
       const norm = fingerprint.trim().toLowerCase();
       if (!norm) {
-        resolve(null);
+        resolve({ status: "not_found" });
         return;
       }
       let done = false;
       let timer: ReturnType<typeof setTimeout> | null = null;
       const entry = {
         connGen: this.connGen,
-        finish: (pk: string | null) => {
+        finish: (res: RelayKeyLookupResult) => {
           if (done) return;
           done = true;
           if (timer) {
@@ -1905,7 +1915,7 @@ export class RelayClient {
             set.delete(entry);
             if (set.size === 0) this.keyWaiters.delete(norm);
           }
-          resolve(pk);
+          resolve(res);
         },
       };
       let set = this.keyWaiters.get(norm);
@@ -1915,12 +1925,18 @@ export class RelayClient {
       }
       set.add(entry);
       if (!this.keyLookup(norm)) {
-        entry.finish(null);
+        entry.finish({ status: "offline" });
         return;
       }
-      timer = setTimeout(() => entry.finish(null), timeoutMs);
+      timer = setTimeout(() => entry.finish({ status: "timeout" }), timeoutMs);
     });
   }
 
-  private keyWaiters = new Map<string, Set<{ connGen: number; finish: (pk: string | null) => void }>>();
+  /** 一次性查询公钥（Promise 化，支持同指纹并发独立等待者，超时仅注销自身，绝不覆盖/误删兄弟等待者） */
+  async keyLookupOnce(fingerprint: string, timeoutMs = 5000): Promise<string | null> {
+    const res = await this.keyLookupOnceDetailed(fingerprint, timeoutMs);
+    return res.status === "found" ? res.material : null;
+  }
+
+  private keyWaiters = new Map<string, Set<{ connGen: number; finish: (res: RelayKeyLookupResult) => void }>>();
 }

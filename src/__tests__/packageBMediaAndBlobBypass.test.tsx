@@ -1018,4 +1018,80 @@ describe("Package B1 & B3 — StoreProvider E2E blob bypass, fallback & ServerMo
     expect(getHostsForBlob2).toEqual(["relay-a.example", "relay-a.example"]);
     expect(mock.db.fileTransfers.has(sid2)).toBe(false);
   }, 35000);
+
+  it("M-1a: multi-chunk queued attachment stays queued until every queued chunk receives late delivered, then upgrades parent to sent in memory and DB", async () => {
+    vi.stubGlobal("WebSocket", FakeRelaySocket as unknown as typeof WebSocket);
+    let store!: ReturnType<typeof useStore>;
+    function Harness() {
+      store = useStore();
+      return null;
+    }
+    render(
+      <StoreProvider allowInsecureRoomUrls>
+        <Harness />
+      </StoreProvider>,
+    );
+    await waitFor(() => expect(store.ready).toBe(true));
+
+    const pass = "m1a-multi-chunk-pass";
+    await act(async () => {
+      await store.createIdentity({ name: "Alice", email: "a@example.org", passphrase: pass, curve: "curve25519" });
+      await store.setSetting("useRelayBlobBypass", false);
+    });
+    const bobKey = await pgp.generateIdentity({ name: "Bob", email: "b@example.org", passphrase: pass });
+    let bobContact!: Awaited<ReturnType<typeof store.addContactFromKey>>;
+    await act(async () => {
+      bobContact = await store.addContactFromKey(bobKey.publicKey, "Bob");
+    });
+
+    act(() => store.connectRelay("wss://relay-m1a.example"));
+    const ws = FakeRelaySocket.last!;
+    const origSend = ws.send.bind(ws);
+    const queuedSendMsgIds: string[] = [];
+    ws.send = (data: string) => {
+      origSend(data);
+      const frame = JSON.parse(data);
+      if (frame.type === "key_lookup") {
+        ws.emit({ type: "key", fingerprint: frame.fingerprint, public_key: bobKey.publicKey, bundle: null });
+      } else if (frame.type === "send") {
+        queuedSendMsgIds.push(String(frame.msg_id));
+        ws.emit({ type: "sent_ack", msg_id: frame.msg_id, to: frame.to, queued: true });
+      }
+    };
+    await act(async () => {
+      ws.emit({ type: "hello", server_name: "RelayM1a", nonce: "nm1a" });
+      await waitFor(() => expect(ws.sent.some((f) => f.type === "auth" || f.type === "register" || f.type === "resume")).toBe(true));
+      ws.emit({ type: "auth_ok", token: "tok_m1a", queued: 0 });
+    });
+    await waitFor(() => expect(store.relayStatus).toBe("online"));
+
+    // 450 KiB -> 1 manifest + 3 chunks = 4 queued packets
+    const payload = new Uint8Array(450 * 1024);
+    payload.fill(0x3c);
+    await act(async () => {
+      await store.sendFile({ contact: bobContact }, { name: "multi-late-delivered.bin", type: "application/octet-stream", data: payload });
+    });
+    expect(queuedSendMsgIds).toHaveLength(4);
+
+    const findParentMem = () =>
+      (store.messages[String(bobContact.id)] ?? []).find((m) => m.body.includes("multi-late-delivered.bin"));
+    const parentInitial = findParentMem()!;
+    expect(parentInitial.status).toBe("queued");
+    expect(mock.db.messages.find((m) => m.id === parentInitial.id)?.status).toBe("queued");
+
+    const bobFpr = bobKey.fingerprint.toLowerCase();
+    // Deliver manifest + first 2 chunks AFTER sendFile finished -> parent MUST stay queued until final chunk delivers
+    for (let i = 0; i < 3; i++) {
+      await act(async () => {
+        ws.emit({ type: "delivered", msg_id: queuedSendMsgIds[i], to: bobFpr });
+      });
+      expect(findParentMem()?.status).toBe("queued");
+    }
+    // Deliver final chunk -> parent monotonically upgrades to "sent" in both memory and DB!
+    await act(async () => {
+      ws.emit({ type: "delivered", msg_id: queuedSendMsgIds[3], to: bobFpr });
+    });
+    await waitFor(() => expect(findParentMem()?.status).toBe("sent"));
+    expect(mock.db.messages.find((m) => m.id === parentInitial.id)?.status).toBe("sent");
+  }, 25000);
 });

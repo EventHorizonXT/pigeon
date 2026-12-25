@@ -763,4 +763,155 @@ describe("Package C1, C3 & C4 — Auto prekey rotation (single vs multi-device),
     const qrCard = await screen.findByTestId("relay-qr-card");
     expect(qrCard.querySelector("svg path")).toBeTruthy();
   }, 45000);
+
+  it("I-1a: fails closed on tampered/unverified bundle (never caches ok:true), stale >=24h PQ contact lookup timeout/empty, and relay switch mid-lookup for DM and group", async () => {
+    vi.stubGlobal("WebSocket", FakeRelaySocket as unknown as typeof WebSocket);
+    let store!: ReturnType<typeof useStore>;
+    function Harness() {
+      store = useStore();
+      return null;
+    }
+    render(
+      <StoreProvider allowInsecureRoomUrls>
+        <Harness />
+      </StoreProvider>,
+    );
+    await waitFor(() => expect(store.ready).toBe(true));
+
+    const pass = "i1a-fail-closed-pass";
+    await act(async () => {
+      await store.createIdentity({ name: "Alice", email: "a@example.org", passphrase: pass, curve: "curve25519" });
+    });
+
+    const gen = await openpgp.generateKey({
+      type: "ecc",
+      curve: "curve25519Legacy",
+      userIDs: [{ name: "Bob", email: "b@example.org" }],
+      format: "armored",
+    });
+    const privKeyObj = await openpgp.readPrivateKey({ armoredKey: gen.privateKey });
+    const bobFpr = privKeyObj.getFingerprint().toLowerCase();
+    const kr1 = createKeyring();
+    const signBinding = async (kr: typeof kr1) => {
+      const payload = bundlePgpBindingPayload({
+        v: 2,
+        pgpFpr: bobFpr,
+        edPk: kr.edPk,
+        mldsaPk: kr.mldsaPk,
+        kemPk: kr.kem.pk,
+        xPk: kr.kem.xPk,
+        gen: kr.gen ?? 1,
+      });
+      const msg = await openpgp.createMessage({ binary: payload });
+      const sigBin = await openpgp.sign({ message: msg, signingKeys: privKeyObj, detached: true, format: "binary" });
+      let binStr = "";
+      for (const byte of sigBin as Uint8Array) binStr += String.fromCharCode(byte);
+      return btoa(binStr);
+    };
+    const b1 = buildBundle({ pgpPublic: gen.publicKey, pgpFpr: bobFpr, pgpSig: await signBinding(kr1), keyring: kr1 });
+    const kr2 = rotateKeyring(kr1, 14);
+    const b2 = buildBundle({ pgpPublic: gen.publicKey, pgpFpr: bobFpr, pgpSig: await signBinding(kr2), keyring: kr2 });
+    const rogueKr = createKeyring();
+    const rogueBundle = buildBundle({ pgpPublic: gen.publicKey, pgpFpr: bobFpr, gen: 9, keyring: rogueKr });
+
+    let bobContact!: Awaited<ReturnType<typeof store.addContactFromKey>>;
+    await act(async () => {
+      bobContact = await store.addContactFromKey(JSON.stringify(b1), "Bob");
+    });
+
+    type LookupMode = "rogue" | "valid_b2" | "empty" | "timeout" | "hold";
+    let mode: LookupMode = "rogue";
+    let lookupCalls = 0;
+
+    const connectTo = async (wsUrl: string, tok: string) => {
+      act(() => store.connectRelay(wsUrl));
+      const ws = FakeRelaySocket.last!;
+      const origSend = ws.send.bind(ws);
+      ws.send = (data: string) => {
+        origSend(data);
+        const frame = JSON.parse(data);
+        if (frame.type === "key_lookup") {
+          lookupCalls += 1;
+          if (mode === "rogue") {
+            ws.emit({ type: "key", fingerprint: frame.fingerprint, public_key: gen.publicKey, bundle: JSON.stringify(rogueBundle) });
+          } else if (mode === "valid_b2") {
+            ws.emit({ type: "key", fingerprint: frame.fingerprint, public_key: gen.publicKey, bundle: JSON.stringify(b2) });
+          } else if (mode === "empty") {
+            ws.emit({ type: "key", fingerprint: frame.fingerprint, public_key: null, bundle: null });
+          }
+          // "timeout" & "hold": deliberately do not reply
+        } else if (frame.type === "send") {
+          ws.emit({ type: "sent_ack", msg_id: frame.msg_id, to: frame.to, queued: false });
+        }
+      };
+      await act(async () => {
+        ws.emit({ type: "hello", server_name: wsUrl, nonce: `n_${tok}` });
+        await waitFor(() => expect(ws.sent.some((f) => f.type === "auth" || f.type === "register" || f.type === "resume")).toBe(true));
+        ws.emit({ type: "auth_ok", token: tok, queued: 0 });
+      });
+      await waitFor(() => expect(store.relayStatus).toBe("online"));
+      return ws;
+    };
+
+    const ws1 = await connectTo("wss://relay-i1a-1.example", "tok1");
+    ws1.sent.length = 0;
+
+    // 1. Rogue/mismatched-anchor bundle -> MUST reject send & NOT cache ok:true!
+    mode = "rogue";
+    await expect(store.sendMessage(bobContact, "must-abort-rogue")).rejects.toThrow(/校验失败/);
+    expect(ws1.sent.filter((f) => f.type === "send")).toHaveLength(0);
+    expect(lookupCalls).toBe(1);
+
+    // Next attempt immediately re-queries key_lookup (proving failed merge was NOT cached as ok:true) and succeeds on valid gen-2!
+    mode = "valid_b2";
+    await act(async () => {
+      await store.sendMessage(bobContact, "ok-after-valid");
+    });
+    expect(lookupCalls).toBe(2);
+    expect(ws1.sent.filter((f) => f.type === "send")).toHaveLength(1);
+
+    // 2. Stale >= 24h PQ contact (simulate lock/unlock with 22-day-old contact.createdAt) + empty or timeout -> MUST fail closed!
+    const dbBob = mock.db.contacts.find((c) => c.id === bobContact.id)!;
+    dbBob.createdAt = Date.now() - 22 * 86_400_000;
+    act(() => store.lock());
+    await act(async () => {
+      await store.unlock(pass);
+    });
+    const staleBob = store.contacts.find((c) => c.id === bobContact.id)!;
+    const ws2 = await connectTo("wss://relay-i1a-2.example", "tok2");
+    ws2.sent.length = 0;
+
+    mode = "empty";
+    await expect(store.sendMessage(staleBob, "stale-empty-abort")).rejects.toThrow(/无法从中继确认/);
+    expect(ws2.sent.filter((f) => f.type === "send")).toHaveLength(0);
+
+    mode = "timeout";
+    await expect(store.sendMessage(staleBob, "stale-timeout-abort")).rejects.toThrow(/无法从中继确认/);
+    expect(ws2.sent.filter((f) => f.type === "send")).toHaveLength(0);
+
+    // 3. Relay switch during pending key_lookup aborts BOTH DM and Group sends with 0 frames to either relay!
+    await act(async () => {
+      ws2.emit({
+        type: "group_state",
+        group_id: "g_i1a_switch",
+        name: "SwitchGrp",
+        creator: store.identity!.fingerprint.toLowerCase(),
+        members: [store.identity!.fingerprint.toLowerCase(), bobFpr],
+      });
+    });
+    await waitFor(() => expect(store.groups.some((g) => g.id === "g_i1a_switch")).toBe(true));
+    const grp = store.groups.find((g) => g.id === "g_i1a_switch")!;
+
+    mode = "hold";
+    ws2.sent.length = 0;
+    const dmSwitchOutcome = store.sendMessage(staleBob, "dm-mid-switch").then(() => null, (e) => e as Error);
+    const grpSwitchOutcome = store.sendGroupMessage(grp, "grp-mid-switch").then(() => null, (e) => e as Error);
+    await waitFor(() => expect(ws2.sent.some((f) => f.type === "key_lookup" && f.fingerprint === bobFpr)).toBe(true));
+
+    const ws3 = await connectTo("wss://relay-i1a-3.example", "tok3");
+    expect((await dmSwitchOutcome)?.message).toMatch(/中继连接已切换或断开/);
+    expect((await grpSwitchOutcome)?.message).toMatch(/中继连接已切换或断开/);
+    expect(ws2.sent.filter((f) => f.type === "send")).toHaveLength(0);
+    expect(ws3.sent.filter((f) => f.type === "send")).toHaveLength(0);
+  }, 35000);
 });

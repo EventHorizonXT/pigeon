@@ -1241,10 +1241,41 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
   >(new Map());
   /** 提前到达的 delivered 回执暂存（msgId -> ts），用于单调合并单清单附件等仍在 sending 的消息状态（M-1） */
   const earlyDeliveredReceiptsRef = useRef<Map<string, number>>(new Map());
-  /** 联系人密钥束最新核验缓存（fpr -> { client, connGen, at, ok }），用于发送前刷新宽限期外已滚动的联系人密钥束（I-1） */
+  /** M-1a: 已落定 queued 的多片/单清单附件子包 msgId -> 父消息映射（有界 <= 200），支持晚到 chunk delivered 单调升级父气泡 */
+  const pendingAttachmentDeliveryRef = useRef<
+    Map<
+      string,
+      {
+        targetKey: string;
+        msgRecordId: number;
+        remainingQueuedMsgIds: Set<string>;
+        createdAt: number;
+      }
+    >
+  >(new Map());
+  const attachmentPacketToParentRef = useRef<Map<string, string>>(new Map());
+  const clearPendingAttachmentDelivery = useCallback((storageId?: string) => {
+    if (storageId !== undefined) {
+      const rec = pendingAttachmentDeliveryRef.current.get(storageId);
+      if (rec) {
+        for (const pid of rec.remainingQueuedMsgIds) {
+          if (attachmentPacketToParentRef.current.get(pid) === storageId) {
+            attachmentPacketToParentRef.current.delete(pid);
+          }
+        }
+        pendingAttachmentDeliveryRef.current.delete(storageId);
+      }
+      return;
+    }
+    pendingAttachmentDeliveryRef.current.clear();
+    attachmentPacketToParentRef.current.clear();
+  }, []);
+  /** 联系人密钥束最新核验缓存（fpr -> { client, connGen, at, ok }），用于发送前刷新宽限期外已滚动的联系人密钥束（I-1 / I-1a） */
   const contactBundleRefreshedAtRef = useRef<
     Map<string, { client: RelayClient; connGen: number; at: number; ok: boolean }>
   >(new Map());
+  /** 联系人密钥束最近一次经密码学验证确认有效的时间戳（用于结合最小 WFS 宽限期 24h 判断是否可能已过期，I-1a） */
+  const contactBundleLastConfirmedAtRef = useRef<Map<string, number>>(new Map());
   const inFlightPreSendBundleRefreshRef = useRef<Map<string, Promise<void>>>(new Map());
   const startIncomingBlobBypassDownloadRef = useRef<
     ((
@@ -3350,6 +3381,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       // 严格仅在 sigOk && contextOk && sbAuthentic 全部成立后才处理 sb 带来的状态副作用（P0-4）
       if (r.sbAuthentic && seal.sb) {
         const sb = seal.sb;
+        contactBundleLastConfirmedAtRef.current.set(normSealFrom, Date.now());
         if (relayClientRef.current?.status === "online") {
           contactBundleRefreshedAtRef.current.set(normSealFrom, {
             client: relayClientRef.current,
@@ -3540,6 +3572,16 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         if (dup) {
           contactsRef.current = fresh;
           setContacts(fresh);
+          const dupBundle = parseContactBundle(dup);
+          const incomingInsp = inspectKeyMaterial(storedKey);
+          if (
+            dupBundle &&
+            incomingInsp.kind === "bundle-v2" &&
+            dupBundle.kemPk === incomingInsp.bundle.kemPk &&
+            dupBundle.xPk === incomingInsp.bundle.xPk
+          ) {
+            contactBundleLastConfirmedAtRef.current.set(fingerprint, Date.now());
+          }
           if (!opts?.skipPendingDrain) drainPendingRelayMessages({ senderFpr: fingerprint });
           return dup;
         }
@@ -3625,6 +3667,9 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
           contactClockVersionRef.current += 1;
         }
         if (!isCallCurrent()) throw new Error("会话已锁定或已切换，已取消添加联系人");
+        if (parseContactBundle(contact)) {
+          contactBundleLastConfirmedAtRef.current.set(fingerprint, Date.now());
+        }
         contactsRef.current = [...contactsRef.current.filter((x) => x.id !== contact.id), contact];
         setContacts(contactsRef.current);
         setMessages((m) => ({ ...m, [String(contact.id)]: m[String(contact.id)] ?? [] }));
@@ -3664,80 +3709,133 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
     ],
   );
 
-  /** I-1: 校验并合并中继返回的联系人密钥束（支持经典 PGP→PQ 升级，以及既有 PQ 联系人同身份锚更高代次滚动；严禁降级、换锚或丢弃吊销声明） */
+  /** I-1 / I-1a: 校验并合并中继返回的联系人密钥材料，严格区分升级/最新/服务端滞后/缺失抗量子束/校验拒绝，绝不把非法或伪造响应标为有效缓存 */
   const mergeVerifiedRelayBundleForContact = useCallback(
     async (
       normFpr: string,
-      rawBundle: string,
+      rawMaterial: string,
       guard: {
         isCurrent: () => boolean;
         startEpoch: number;
         wsEpoch: string;
         writeToken: number | null;
       },
-    ): Promise<boolean> => {
-      const trimmed = rawBundle.trim();
-      if (!normFpr || !trimmed || !guard.isCurrent()) return false;
+    ): Promise<"upgraded" | "up_to_date" | "stale_server" | "missing_bundle" | "rejected" | "session_changed"> => {
+      if (!guard.isCurrent()) return "session_changed";
+      const trimmed = rawMaterial.trim();
+      if (!normFpr || !trimmed) return "rejected";
       const existing = contactsRef.current.find((c) => normalizeFpr(c.fingerprint) === normFpr);
-      if (!existing) return false;
+      if (!existing) return "rejected";
       const insp = inspectKeyMaterial(trimmed);
-      if (insp.kind !== "bundle-v2") return false;
       const existingBundle = parseContactBundle(existing);
+
       if (existingBundle) {
+        if (insp.kind === "pgp-v1") {
+          const info = await pgp.inspectPublicKey(insp.pgpArmor).catch(() => null);
+          if (!guard.isCurrent()) return "session_changed";
+          if (!info || normalizeFpr(info.fingerprint) !== normFpr) return "rejected";
+          return "missing_bundle";
+        }
+        if (insp.kind !== "bundle-v2") return "rejected";
         if (pqIdentityAnchor(existingBundle) !== pqIdentityAnchor(insp.bundle)) {
-          return false;
+          return "rejected";
         }
-        if ((insp.bundle.gen ?? 1) <= (existingBundle.gen ?? 1)) {
-          return false;
-        }
-      }
-      const check = await verifyBundleIntegrity(insp.bundle, {
-        expectedFpr: normFpr,
-        requirePgpSig: existingBundle ? Boolean(existingBundle.pgpSig) : true,
-      });
-      if (!guard.isCurrent() || !check.ok) return false;
-      let merged = false;
-      await withContactFprLock(normFpr, async () => {
-        await withContactClockWriteLock(async () => {
-          if (!guard.isCurrent()) return;
-          const freshList = await tauri.contactsList();
-          if (!guard.isCurrent()) return;
-          const cur = freshList.find((x) => normalizeFpr(x.fingerprint) === normFpr);
-          if (!cur) return;
-          const curBundle = parseContactBundle(cur);
-          let nextPublicKey = trimmed;
-          let nextVerified = cur.verified;
-          if (curBundle) {
-            if (pqIdentityAnchor(curBundle) !== pqIdentityAnchor(insp.bundle)) return;
-            if ((insp.bundle.gen ?? 1) <= (curBundle.gen ?? 1)) return;
-            const curRevs = curBundle.revocations ?? [];
-            const incRevSet = new Set((insp.bundle.revocations ?? []).map((rev) => canonicalJson(rev)));
-            if (!curRevs.every((rev) => incRevSet.has(canonicalJson(rev)))) return;
-            nextPublicKey = JSON.stringify(insp.bundle);
-          } else {
-            // 经典 PGP 联系人升级为 PQ 密钥束时，安全码由 v1 升级为 v2，重置 verified 等待核验
-            nextVerified = false;
-          }
-          if (cur.publicKey === nextPublicKey && cur.verified === nextVerified) return;
-          const updated = await withSameSessionEpochRetry(
-            guard.startEpoch,
-            guard.writeToken,
-            guard.wsEpoch,
-            (ep) => tauri.contactUpdate({ ...cur, publicKey: nextPublicKey, verified: nextVerified }, ep, guard.writeToken ?? undefined),
-          );
-          if (!guard.isCurrent()) return;
-          contactClockVersionRef.current += 1;
-          contactsRef.current = contactsRef.current.map((x) => (x.id === updated.id ? updated : x));
-          setContacts(contactsRef.current);
-          merged = true;
+        const check = await verifyBundleIntegrity(insp.bundle, {
+          expectedFpr: normFpr,
+          requirePgpSig: Boolean(existingBundle.pgpSig),
         });
-      });
-      return merged;
+        if (!guard.isCurrent()) return "session_changed";
+        if (!check.ok) return "rejected";
+        const incGen = insp.bundle.gen ?? 1;
+        const curGen = existingBundle.gen ?? 1;
+        if (incGen < curGen) {
+          return "stale_server";
+        }
+        if (incGen === curGen) {
+          if (insp.bundle.kemPk !== existingBundle.kemPk || insp.bundle.xPk !== existingBundle.xPk) {
+            return "rejected";
+          }
+          contactBundleLastConfirmedAtRef.current.set(normFpr, Date.now());
+          return "up_to_date";
+        }
+        // incGen > curGen: 校验吊销声明单调不丢失
+        const preRevs = existingBundle.revocations ?? [];
+        const preIncSet = new Set((insp.bundle.revocations ?? []).map((rev) => canonicalJson(rev)));
+        if (!preRevs.every((rev) => preIncSet.has(canonicalJson(rev)))) {
+          return "rejected";
+        }
+      } else {
+        if (insp.kind === "pgp-v1") {
+          const info = await pgp.inspectPublicKey(insp.pgpArmor).catch(() => null);
+          if (!guard.isCurrent()) return "session_changed";
+          if (!info || normalizeFpr(info.fingerprint) !== normFpr) return "rejected";
+          return "up_to_date";
+        }
+        if (insp.kind !== "bundle-v2") return "rejected";
+        const check = await verifyBundleIntegrity(insp.bundle, {
+          expectedFpr: normFpr,
+          requirePgpSig: true,
+        });
+        if (!guard.isCurrent()) return "session_changed";
+        if (!check.ok) return "rejected";
+      }
+
+      const outcome = await withContactFprLock(normFpr, async () =>
+        withContactClockWriteLock(
+          async (): Promise<"upgraded" | "up_to_date" | "stale_server" | "rejected" | "session_changed"> => {
+            if (!guard.isCurrent()) return "session_changed";
+            const freshList = await tauri.contactsList();
+            if (!guard.isCurrent()) return "session_changed";
+            const cur = freshList.find((x) => normalizeFpr(x.fingerprint) === normFpr);
+            if (!cur) return "rejected";
+            const curBundle = parseContactBundle(cur);
+            let nextPublicKey = trimmed;
+            let nextVerified = cur.verified;
+            if (curBundle) {
+              if (pqIdentityAnchor(curBundle) !== pqIdentityAnchor(insp.bundle)) return "rejected";
+              const incGen = insp.bundle.gen ?? 1;
+              const latestGen = curBundle.gen ?? 1;
+              if (incGen < latestGen) return "stale_server";
+              if (incGen === latestGen) {
+                if (insp.bundle.kemPk !== curBundle.kemPk || insp.bundle.xPk !== curBundle.xPk) {
+                  return "rejected";
+                }
+                return "up_to_date";
+              }
+              const curRevs = curBundle.revocations ?? [];
+              const incRevSet = new Set((insp.bundle.revocations ?? []).map((rev) => canonicalJson(rev)));
+              if (!curRevs.every((rev) => incRevSet.has(canonicalJson(rev)))) return "rejected";
+              nextPublicKey = JSON.stringify(insp.bundle);
+            } else {
+              // 经典 PGP 联系人升级为 PQ 密钥束时，安全码由 v1 升级为 v2，重置 verified 等待核验
+              nextVerified = false;
+            }
+            if (cur.publicKey === nextPublicKey && cur.verified === nextVerified) {
+              return "up_to_date";
+            }
+            const updated = await withSameSessionEpochRetry(
+              guard.startEpoch,
+              guard.writeToken,
+              guard.wsEpoch,
+              (ep) => tauri.contactUpdate({ ...cur, publicKey: nextPublicKey, verified: nextVerified }, ep, guard.writeToken ?? undefined),
+            );
+            if (!guard.isCurrent()) return "session_changed";
+            contactClockVersionRef.current += 1;
+            contactsRef.current = contactsRef.current.map((x) => (x.id === updated.id ? updated : x));
+            setContacts(contactsRef.current);
+            return "upgraded";
+          },
+        ),
+      );
+      if (outcome === "upgraded" || outcome === "up_to_date") {
+        contactBundleLastConfirmedAtRef.current.set(normFpr, Date.now());
+      }
+      return outcome;
     },
     [withContactClockWriteLock, withContactFprLock, withSameSessionEpochRetry],
   );
 
-  /** I-1: 经私人中继发送私聊/群聊/文件前，核验并合并久未刷新的联系人更新代次密钥束，防止默认 WFS 跨宽限期后用过期预钥加密 */
+  /** I-1 / I-1a: 经私人中继发送私聊/群聊/文件前，核验并合并久未刷新的联系人更新代次密钥束；仅在校验通过后写入成功 TTL，对篡改/换锚响应及已超过最小宽限期(24h)且无法确认刷新的旧 PQ 束 fail-closed 中止发送 */
   const ensureFreshContactBundlesForRelaySend = useCallback(
     async (targetFprs: string[], explicitClient?: RelayClient | null): Promise<void> => {
       const client = explicitClient ?? relayClientRef.current;
@@ -3749,19 +3847,29 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       const myFpr = normalizeFpr(identityRef.current?.fingerprint);
       const CONTACT_BUNDLE_FRESH_TTL_MS = 5 * 60_000;
       const CONTACT_BUNDLE_TIMEOUT_COOLDOWN_MS = 15_000;
+      const MIN_WFS_GRACE_WINDOW_MS = 86_400_000; // 最小可配宽限期 1 天：低于此时长不因网络抖动误杀新加联系人，达到/超过时严格 fail-closed
       const PRE_SEND_KEY_LOOKUP_TIMEOUT_MS = 1000;
       const now = Date.now();
       const staleFprs: string[] = [];
       for (const raw of targetFprs) {
         const norm = normalizeFpr(raw);
         if (!norm || norm === myFpr || staleFprs.includes(norm)) continue;
-        if (!contactsRef.current.some((c) => normalizeFpr(c.fingerprint) === norm)) continue;
+        const contact = contactsRef.current.find((c) => normalizeFpr(c.fingerprint) === norm);
+        if (!contact) continue;
+        const isPqContact = Boolean(parseContactBundle(contact));
+        const lastConfirmedAt = Math.max(
+          contact.createdAt || 0,
+          contactBundleLastConfirmedAtRef.current.get(norm) || 0,
+        );
+        const potentiallyExpired = isPqContact && (lastConfirmedAt <= 0 || now - lastConfirmedAt >= MIN_WFS_GRACE_WINDOW_MS);
         const cached = contactBundleRefreshedAtRef.current.get(norm);
         if (
           cached &&
           cached.client === client &&
           cached.connGen === connGen &&
-          now - cached.at < (cached.ok ? CONTACT_BUNDLE_FRESH_TTL_MS : CONTACT_BUNDLE_TIMEOUT_COOLDOWN_MS)
+          (cached.ok
+            ? now - cached.at < CONTACT_BUNDLE_FRESH_TTL_MS
+            : !potentiallyExpired && now - cached.at < CONTACT_BUNDLE_TIMEOUT_COOLDOWN_MS)
         ) {
           continue;
         }
@@ -3785,26 +3893,75 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
           let job!: Promise<void>;
           job = (async () => {
             try {
-              const material = await client.keyLookupOnce(norm, PRE_SEND_KEY_LOOKUP_TIMEOUT_MS);
-              if (!isRefreshCurrent()) return;
-              if (material) {
-                await mergeVerifiedRelayBundleForContact(norm, material, {
+              const lookup = await client.keyLookupOnceDetailed(norm, PRE_SEND_KEY_LOOKUP_TIMEOUT_MS);
+              if (!isRefreshCurrent()) {
+                throw new Error("中继连接已切换或断开，请重试发送");
+              }
+              const contact = contactsRef.current.find((c) => normalizeFpr(c.fingerprint) === norm);
+              if (!contact) return;
+              const contactName = contact.name || norm.slice(0, 8);
+              const isPqContact = Boolean(parseContactBundle(contact));
+              const lastConfirmedAt = Math.max(
+                contact.createdAt || 0,
+                contactBundleLastConfirmedAtRef.current.get(norm) || 0,
+              );
+              const potentiallyExpired =
+                isPqContact && (lastConfirmedAt <= 0 || Date.now() - lastConfirmedAt >= MIN_WFS_GRACE_WINDOW_MS);
+
+              if (lookup.status === "offline") {
+                throw new Error("中继连接已切换或断开，请重试发送");
+              }
+              if (lookup.status === "found") {
+                const mergeRes = await mergeVerifiedRelayBundleForContact(norm, lookup.material, {
                   isCurrent: isRefreshCurrent,
                   startEpoch,
                   wsEpoch,
                   writeToken,
                 });
-              }
-              if (isRefreshCurrent()) {
+                if (mergeRes === "session_changed" || !isRefreshCurrent()) {
+                  throw new Error("中继连接已切换或断开，请重试发送");
+                }
+                if (mergeRes === "rejected") {
+                  contactBundleRefreshedAtRef.current.delete(norm);
+                  throw new Error(
+                    `中继返回的联系人「${contactName}」密钥束校验失败（疑似被篡改、降级或身份已变更），已中止发送`,
+                  );
+                }
+                if (mergeRes === "missing_bundle") {
+                  contactBundleRefreshedAtRef.current.delete(norm);
+                  if (potentiallyExpired) {
+                    throw new Error(
+                      `无法从中继确认联系人「${contactName}」的最新抗量子密钥束（服务端未返回抗量子束），旧封装预钥可能已过期，已中止发送`,
+                    );
+                  }
+                  return;
+                }
+                // 仅在密码学校验通过（upgraded / up_to_date / stale_server）后写入成功缓存 TTL
                 contactBundleRefreshedAtRef.current.set(norm, {
                   client,
                   connGen,
                   at: Date.now(),
-                  ok: material !== null,
+                  ok: true,
+                });
+                return;
+              }
+
+              // timeout 或 not_found：严禁写入 ok: true 缓存；若联系人旧 PQ 密钥束已超最小宽限期（≥24h），fail-closed 中止发送！
+              if (potentiallyExpired) {
+                contactBundleRefreshedAtRef.current.delete(norm);
+                const reason = lookup.status === "timeout" ? "查询超时" : "中继未返回记录";
+                throw new Error(
+                  `无法从中继确认联系人「${contactName}」的最新抗量子密钥束（${reason}），旧封装预钥可能已过宽限期，已中止发送，请稍后重试`,
+                );
+              }
+              if (lookup.status === "timeout") {
+                contactBundleRefreshedAtRef.current.set(norm, {
+                  client,
+                  connGen,
+                  at: Date.now(),
+                  ok: false,
                 });
               }
-            } catch {
-              // 刷新失败不阻断发送；保持现有本地缓存公钥继续加密
             } finally {
               if (inFlightPreSendBundleRefreshRef.current.get(dedupeKey) === job) {
                 inFlightPreSendBundleRefreshRef.current.delete(dedupeKey);
@@ -3854,23 +4011,25 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
 
       const material = bundle?.trim() || publicKey;
       if (material) {
-        if (lookupCtx) {
-          contactBundleRefreshedAtRef.current.set(norm, {
-            client: lookupCtx.client,
-            connGen: lookupCtx.connGen,
-            at: Date.now(),
-            ok: true,
-          });
-        }
         const existing = contactsRef.current.find((c) => normalizeFpr(c.fingerprint) === norm);
         if (existing) {
-          // P1-15 & P1-07 & P1-09 & I-1: 既支持经典 PGP 联系人自动升级为抗量子密钥束，也支持既有 PQ 联系人验签合并同身份锚的更高代次密钥束
-          if (bundle && bundle.trim()) {
-            await mergeVerifiedRelayBundleForContact(norm, bundle.trim(), {
-              isCurrent: isLookupSessionCurrent,
-              startEpoch,
-              wsEpoch,
-              writeToken,
+          // P1-15 & P1-07 & P1-09 & I-1/I-1a: 仅在验签、同锚与单调规则全部通过后才合并并写入成功缓存
+          const mergeRes = await mergeVerifiedRelayBundleForContact(norm, material, {
+            isCurrent: isLookupSessionCurrent,
+            startEpoch,
+            wsEpoch,
+            writeToken,
+          });
+          if (
+            lookupCtx &&
+            isLookupSessionCurrent() &&
+            (mergeRes === "upgraded" || mergeRes === "up_to_date" || mergeRes === "stale_server")
+          ) {
+            contactBundleRefreshedAtRef.current.set(norm, {
+              client: lookupCtx.client,
+              connGen: lookupCtx.connGen,
+              at: Date.now(),
+              ok: true,
             });
           }
         } else {
@@ -3887,6 +4046,15 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
               },
             });
             if (!isLookupSessionCurrent()) return;
+            contactBundleLastConfirmedAtRef.current.set(norm, Date.now());
+            if (lookupCtx) {
+              contactBundleRefreshedAtRef.current.set(norm, {
+                client: lookupCtx.client,
+                connGen: lookupCtx.connGen,
+                at: Date.now(),
+                ok: true,
+              });
+            }
             refreshPresence([contact.fingerprint ?? ""]);
           } catch {
             /* 拒绝无效、会话中止或指纹不匹配的服务器公钥 */
@@ -9293,7 +9461,9 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       bypassDownloadsInFlightRef.current.clear();
       activeFileTransfersRef.current = 0;
       earlyDeliveredReceiptsRef.current.clear();
+      clearPendingAttachmentDelivery();
       contactBundleRefreshedAtRef.current.clear();
+      contactBundleLastConfirmedAtRef.current.clear();
       inFlightPreSendBundleRefreshRef.current.clear();
       for (const ctrl of statusPollAbortersRef.current.values()) ctrl.abort();
       statusPollAbortersRef.current.clear();
@@ -9939,6 +10109,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       contactBundleRefreshedAtRef.current.clear();
       inFlightPreSendBundleRefreshRef.current.clear();
       earlyDeliveredReceiptsRef.current.clear();
+      clearPendingAttachmentDelivery();
       clearPendingRelayMessages();
 
       const configSeq = ++relayConfigSeqRef.current;
@@ -10287,6 +10458,26 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
           },
           onDelivered: (msgId, to) => {
             if (!isBoundClientCurrent()) return;
+            // M-1a: 优先检查已落定 queued 的多片/单清单附件子包（manifest + chunks）映射；
+            // 仅当该附件全部已排队子包均收到 delivered 后才单调升级父气泡状态为 sent，绝不提前误标也不丢失晚到 chunk 回执！
+            const mappedParentSid = attachmentPacketToParentRef.current.get(msgId);
+            if (mappedParentSid) {
+              attachmentPacketToParentRef.current.delete(msgId);
+              const parent = pendingAttachmentDeliveryRef.current.get(mappedParentSid);
+              if (parent) {
+                parent.remainingQueuedMsgIds.delete(msgId);
+                if (parent.remainingQueuedMsgIds.size === 0) {
+                  pendingAttachmentDeliveryRef.current.delete(mappedParentSid);
+                  const curParentMsg = (messagesRef.current[parent.targetKey] ?? []).find(
+                    (x) => x.id === parent.msgRecordId,
+                  );
+                  if (curParentMsg && curParentMsg.direction === "out" && curParentMsg.status === "queued") {
+                    setMessageStatusLocal(parent.targetKey, curParentMsg.id, "sent");
+                  }
+                }
+                return;
+              }
+            }
             const trimmedTo = to.trim().toLowerCase();
             if (!trimmedTo) return;
             let targetKey: string | null = null;
@@ -10619,6 +10810,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
     contactBundleRefreshedAtRef.current.clear();
     inFlightPreSendBundleRefreshRef.current.clear();
     earlyDeliveredReceiptsRef.current.clear();
+    clearPendingAttachmentDelivery();
     clearPendingRelayMessages();
     clearSyncRuntimeBuffers();
     relayDeviceSyncEnabledRef.current = false;
@@ -18010,9 +18202,15 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       const sendWriteToken = activeWriteTokenRef.current;
       const myFpr = normalizeFpr(identityRef.current.fingerprint);
       const peerFpr = normalizeFpr(contact.fingerprint);
-      // I-1: 经私人中继发私聊前核验并合并联系人更高代次密钥束，防止跨宽限期仍用过期预钥加密
+      const sendRelayClient = legacyOnline ? relayClientRef.current : null;
+      const sendRelayConnGen = sendRelayClient?.getConnectionGen() ?? -1;
+      const sendRelaySessionGen = legacyOnline ? relayConnGenRef.current : -1;
+      // I-1 / I-1a: 经私人中继发私聊前核验并合并联系人更高代次密钥束，并在 await 后严格核对同一 client/connGen
       if (legacyOnline && peerFpr) {
-        await ensureFreshContactBundlesForRelaySend([peerFpr]);
+        if (!sendRelayClient || sendRelayClient.status !== "online") {
+          throw new Error("中继连接已断开，请先重连后再发送");
+        }
+        await ensureFreshContactBundlesForRelaySend([peerFpr], sendRelayClient);
         if (
           sessionEpochRef.current !== sendStartEpoch ||
           activeWriteTokenRef.current !== sendWriteToken ||
@@ -18020,6 +18218,14 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
           !identityRef.current
         ) {
           throw new Error("会话已锁定或已切换，发送已中止");
+        }
+        if (
+          relayClientRef.current !== sendRelayClient ||
+          relayConnGenRef.current !== sendRelaySessionGen ||
+          sendRelayClient.getConnectionGen() !== sendRelayConnGen ||
+          sendRelayClient.status !== "online"
+        ) {
+          throw new Error("中继连接已切换或断开，请重试发送");
         }
         if (identityRevoked(identityRef.current)) throw new Error("本身份已被吊销，无法发送消息");
       }
@@ -18179,11 +18385,17 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         throw new Error("群房间里目前只有你，先复制邀请链接邀请成员加入");
       }
 
-      // I-1: 经私人中继群发前核验并合并久未通信成员的更高代次密钥束
+      // I-1 / I-1a: 经私人中继群发前核验并合并久未通信成员的更高代次密钥束，并在 await 后严格核对同一 client/connGen
       if (!boundEp && relayStatusRef.current === "online") {
         const groupSendEpoch = sessionEpochRef.current;
         const groupWriteToken = activeWriteTokenRef.current;
-        await ensureFreshContactBundlesForRelaySend(otherFprs);
+        const groupRelayClient = relayClientRef.current;
+        const groupRelayConnGen = groupRelayClient?.getConnectionGen() ?? -1;
+        const groupRelaySessionGen = relayConnGenRef.current;
+        if (!groupRelayClient || groupRelayClient.status !== "online") {
+          throw new Error("中继连接已断开，请先重连后再发送群消息");
+        }
+        await ensureFreshContactBundlesForRelaySend(otherFprs, groupRelayClient);
         if (
           sessionEpochRef.current !== groupSendEpoch ||
           activeWriteTokenRef.current !== groupWriteToken ||
@@ -18191,6 +18403,14 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
           !identityRef.current
         ) {
           throw new Error("会话已锁定或已切换，群消息发送已中止");
+        }
+        if (
+          relayClientRef.current !== groupRelayClient ||
+          relayConnGenRef.current !== groupRelaySessionGen ||
+          groupRelayClient.getConnectionGen() !== groupRelayConnGen ||
+          groupRelayClient.status !== "online"
+        ) {
+          throw new Error("中继连接已切换或断开，群消息发送已中止，请重试");
         }
         assertGroupMembershipStillCurrent();
       }
@@ -18689,6 +18909,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
   const cancelFileTransfer = useCallback(
     (transferKey: string) => {
       tombstonedStorageIdsRef.current.add(transferKey);
+      clearPendingAttachmentDelivery(transferKey);
       const ctrl = fileAbortersRef.current.get(transferKey);
       let matchedIncomingSid: string | null = null;
       let matchedIncomingFileId: string | null = null;
@@ -19690,21 +19911,43 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
 
         if (viaNetwork) {
           updateFileTransfer(storageId, { completedChunks: totalChunks, stage: "ready", status: "ready", error: null });
-          // M-1: 若全部已排队的包（如单清单旁路附件）在 sending 阶段已收到 delivered 回执，单调合并最终状态为 "sent"，且绝不降级已到达的 "read"/"sent"
+          // M-1 & M-1a: 消费 sending 期间已抵达的 delivered 回执；若仍有未确认送达的子包，则登记有界映射供后续 chunk delivered 单调升级父气泡状态
           let finalStatus: Message["status"] = overallStatus;
-          if (
-            finalStatus === "queued" &&
-            queuedPacketMsgIds.length > 0 &&
-            queuedPacketMsgIds.every((id) => earlyDeliveredReceiptsRef.current.has(id))
-          ) {
+          const remainingQueued: string[] = [];
+          for (const id of queuedPacketMsgIds) {
+            if (earlyDeliveredReceiptsRef.current.has(id)) {
+              earlyDeliveredReceiptsRef.current.delete(id);
+            } else {
+              remainingQueued.push(id);
+            }
+          }
+          if (finalStatus === "queued" && queuedPacketMsgIds.length > 0 && remainingQueued.length === 0) {
             finalStatus = "sent";
-            for (const id of queuedPacketMsgIds) earlyDeliveredReceiptsRef.current.delete(id);
           }
           const curLiveMsg = (messagesRef.current[msgKey] ?? []).find((x) => x.id === msg!.id);
           if (curLiveMsg?.status === "read") {
             finalStatus = "read";
           } else if (finalStatus === "queued" && curLiveMsg?.status === "sent") {
             finalStatus = "sent";
+          }
+          if (finalStatus === "queued" && remainingQueued.length > 0) {
+            if (pendingAttachmentDeliveryRef.current.size >= 200) {
+              const oldestSid = pendingAttachmentDeliveryRef.current.keys().next().value;
+              if (oldestSid !== undefined) clearPendingAttachmentDelivery(oldestSid);
+            }
+            clearPendingAttachmentDelivery(storageId);
+            const remainingSet = new Set(remainingQueued);
+            pendingAttachmentDeliveryRef.current.set(storageId, {
+              targetKey: msgKey,
+              msgRecordId: msg!.id,
+              remainingQueuedMsgIds: remainingSet,
+              createdAt: Date.now(),
+            });
+            for (const pid of remainingSet) {
+              attachmentPacketToParentRef.current.set(pid, storageId);
+            }
+          } else {
+            clearPendingAttachmentDelivery(storageId);
           }
           setMessageStatusLocal(msgKey, msg!.id, finalStatus);
           // 私人中继附件同步镜像（独立于 pigeon-room）：小图（≤ 2 MiB 且开启开关）附带加密分片；其余仅发占位元数据
@@ -19898,6 +20141,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
     },
     [
       beginActiveFileTransfer,
+      clearPendingAttachmentDelivery,
       contactSecurity,
       emitSelfSyncPayload,
       endActiveFileTransfer,
