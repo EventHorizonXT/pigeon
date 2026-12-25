@@ -1,0 +1,51 @@
+[package]
+name = "pigeon-core-fuzz"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+serde_json = "1"
+pigeon-core = { path = ".." }
+
+[[bin]]
+name = "envelope_parse"
+path = "fuzz_targets/envelope_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "file_v1_decode"
+path = "fuzz_targets/file_v1_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "seal_v2_parse"
+path = "fuzz_targets/seal_v2_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "bundle_v2_verify"
+path = "fuzz_targets/bundle_v2_verify.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "pgp_packets"
+path = "fuzz_targets/pgp_packets.rs"
+test = false
+doc = false
+bench = false
+
+[workspace]
+members = ["."]

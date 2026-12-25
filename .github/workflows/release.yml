@@ -178,7 +178,7 @@ jobs:
           | **Android** | \`Pigeon_${TAG}_android_arm64.apk\` | Android arm64 正式签名包（仅手动预发布流水线允许生成隔离包名 \`app.pigeon.desktop.test\` 的 \`_test_signed.apk\`） |
           | **iOS** | \`Pigeon_${TAG}_ios_arm64_unsigned.ipa\` | iOS 16.4+ 未签名测试包（可用 AltStore / Sideloadly / Xcode 个人证书重签安装） |
           | **鸿蒙 HarmonyOS & Web PWA** | \`Pigeon_${TAG}_harmony_project.zip\` & \`Pigeon_${TAG}_web_pwa.zip\` | 鸿蒙工程已内置最新 \`rawfile/dist\`，DevEco Studio 打开即可签出 \`.hap\`；Web PWA 支持首次访问后离线冷启动 |
-          | **完整性校验** | \`SHA256SUMS.txt\` | 所有已上传发行产物的 SHA-256 校验和 |
+          | **完整性与构建溯源** | \`SHA256SUMS.txt\` + SLSA | 所有发行产物附带 SHA-256 校验和与 GitHub Artifact Attestations（可用 \`gh attestation verify <文件> --repo ${REPO}\` 验真） |
           EOF
 
       - name: 创建或更新草稿 GitHub Release（仅在全平台构建与测试通过后再公开发布，P1-23）
@@ -628,6 +628,10 @@ jobs:
     needs: [prepare-release, verify-gate, windows, linux, macos, android, ios, web-and-harmony]
     if: ${{ !failure() && !cancelled() }}
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/download-artifact@v4
         with:
@@ -697,6 +701,10 @@ jobs:
           draft: true
           prerelease: ${{ needs.prepare-release.outputs.is_prerelease == 'true' }}
           files: all-artifacts/SHA256SUMS.txt
+      - name: 生成 SLSA 构建溯源证明（GitHub Artifact Attestations）
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: "all-artifacts/*"
       - name: 核验 Release 资产与 SHA256SUMS.txt 集合完全一致后再转正发布（P1-23）
         env:
           GH_TOKEN: ${{ github.token }}

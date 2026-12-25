@@ -5,6 +5,9 @@ node_modules/
 dist/
 release/
 pigeon-core/target/
+pigeon-core/fuzz/target/
+pigeon-core/fuzz/artifacts/
+pigeon-core/fuzz/corpus/
 src-tauri/target/
 src-tauri/gen/
 pigeon-relay/target/

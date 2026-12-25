@@ -2,7 +2,10 @@
 
 <img src="public/icons/pigeon.svg" alt="从信封里探出头的小信鸽" align="right" width="96" />
 
-> 基于 OpenPGP 与抗量子混合密码（X25519 + ML-KEM-768 / Ed25519 + ML-DSA-65）的端到端加密聊天工具 —— **只需 1 个 Cloudflare Worker（私人中继），即可在应用层不限群组数量承载私聊与加密群聊（实际规模受 Cloudflare 平台配额约束）。**
+**[简体中文](README.md)** · **[English](README.en.md)** · **[使用手册 Wiki](https://github.com/EventHorizonXT/pigeon/wiki)** · **[威胁模型 THREAT_MODEL](THREAT_MODEL.md)** · **[安全策略 SECURITY](SECURITY.md)**
+
+> **高信任本地客户端 + 自托管零信任中继 + 零服务器离线密文块**
+> 基于 OpenPGP 与抗量子混合密码（**X25519 + ML-KEM-768 / Ed25519 + ML-DSA-65**）的全平台端到端加密聊天与文件传输工具。只需 **1 个 Cloudflare Worker（免费计划可起步）** 即可承载全部私聊与多群聊，也可完全脱离服务器发送离线密文块与 `.pigeon-file`。
 
 <p align="left">
   <a href="https://deploy.workers.cloudflare.com/?url=https://github.com/EventHorizonXT/pigeon/tree/main/pigeon-relay/cloudflare">
@@ -18,122 +21,108 @@
   </a>
 </p>
 
-**核心原则：加密在本地完成，服务器不可信。** 消息在发送端完成端到端加密与抗量子双签后，可自动切分为带消息 ID 与 CRC32 校验的密文块——推荐默认部署 **1 个 Cloudflare Workers 私人中继**（免费计划可起步，应用层不限群组数量，实际规模受 Cloudflare 平台配额约束）承载私聊与多个加密群聊；也可按需使用 **独立单房间（`pigeon-room/{cloudflare,vercel}`）** 获得物理级单房间高隔离/管理员审批群，或自建 **Rust/Docker 中继**，甚至零服务器离线复制粘贴密文块。服务器永远看不到明文内容。
+---
+
+## 一图看懂架构
+
+```mermaid
+flowchart LR
+  subgraph Local["受信任本地客户端（纯 Rust pigeon-core + 硬件/OS 密钥库）"]
+    UI["桌面 / Android / iOS / Web / 鸿蒙<br/>多身份沙箱 · RAM 密封 · Argon2id"]
+    Crypto["OpenPGP + X25519/ML-KEM-768<br/>Ed25519/ML-DSA-65 · PigeonFile v1"]
+    UI <-->|"仅传句柄与密文"| Crypto
+  end
+
+  subgraph Untrusted["零信任中继层（服务器永远打不开明文）"]
+    CF["Cloudflare Workers 私人中继（默认推荐）<br/>1 Worker = 全部私聊 + 多群聊 + 多端同步"]
+    RS["Rust / Docker 自建中继<br/>单二进制 VPS / NAS"]
+    RM["独立单房间（高隔离 / 管理员审批）"]
+  end
+
+  OFF["零服务器离线模式<br/>文字密文块 / .pigeon-file"]
+
+  Crypto <-->|"E2EE 密文 + 零明文离线唤醒"| CF
+  Crypto <-->|"E2EE 密文 + 零明文离线唤醒"| RS
+  Crypto <-->|"E2EE 密文（一部署一房间）"| RM
+  Crypto <-->|"借任意渠道中转"| OFF
+```
 
 ---
 
-## 一键部署（推荐默认：Cloudflare Workers 私人中继）
+## 3 分钟上手
 
-> **同中继成员发现与「在此中继中隐藏我」隐私控制**：私密中继（配置 `RELAY_SECRET` 或 `ALLOWED_FPRS`）默认开启成员目录，公开开放中继（`ALLOW_PUBLIC_RELAY=true` 且无口令/白名单）默认关闭（可用 `ALLOW_DIRECTORY` 显式覆盖；自建 Rust 中继支持 `--disable-directory`）。支持在「添加联系人 → 同中继成员」和「新建房间 → 私人中继群聊」中浏览、搜索并一键添加（每次添加均本机重新拉取公钥材料并派生核验 OpenPGP 指纹，忽略服务端昵称；若对方附带 `BundleV2` 密钥束，则额外校验 Ed25519 + ML-DSA-65 双自签名与 PGP 绑定签名）；用户可在「私人中继」弹窗按中继地址独立开启「在此中继中隐藏我」（握手首帧即生效、零暴露窗口，隐藏后仍可通过主动分享的完整指纹精确查找）。
+1. **安装本地客户端**：前往 **[GitHub Releases](https://github.com/EventHorizonXT/pigeon/releases/latest)** 下载对应平台安装包（支持通过 `SHA256SUMS.txt` 与 `gh attestation verify` 核验构建溯源）。
+2. **1 分钟部署私人中继（推荐默认）**：点击上方 **Deploy Workers Relay to Cloudflare**，在 Worker 设置中填入 `RELAY_NAME` 与加密 Secret `RELAY_SECRET`（可选 `ALLOWED_FPRS` 白名单）；也可自建 Rust/Docker 中继，或完全不连服务器使用离线密文模式。
+3. **连接并邀请好友**：在 App 侧栏点击「私人中继」填入域名与口令，复制 `pigeon://relay?...` 邀请链接发给对方；添加联系人后通过语音或当面核对 **60 位安全码 v2** 标记「已验证」，即可开始端到端加密聊天、发图与传文件。
 
-所有部署模板子目录均已完全自包含，可直接通过按钮一键克隆部署：
+完整图文教程、多设备历史迁移、独立审批群与常见问题详见 **[GitHub Wiki 使用手册](https://github.com/EventHorizonXT/pigeon/wiki)**。
 
-| 方案 | 模型与特点 | 适合场景 | 一键部署 |
-| --- | --- | --- | --- |
-| **Cloudflare Workers 私人中继**（推荐默认） | **1 个 Worker = 全部私聊 + 应用层不限群组数**（受 Cloudflare 平台配额约束）；内置 Durable Objects SQLite + WebSocket Hibernation；支持 `RELAY_SECRET`、`ALLOWED_FPRS` 与 `pigeon://relay?...` 邀请链接 | 绝大多数个人、家庭、小团队日常主力（零 VPS、零外置数据库） | [![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/EventHorizonXT/pigeon/tree/main/pigeon-relay/cloudflare) |
-| **独立单房间 · Cloudflare Workers**（进阶高隔离） | **1 个 Worker = 1 个独立私聊（满 2 人锁房）或审批群**（支持 `JOIN_APPROVAL`、`ADMIN_FPRS`、`ALLOWED_FPRS`） | 需要物理级单房间隔离、审批入群或阅后即删项目的场景 | [![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/EventHorizonXT/pigeon/tree/main/pigeon-room/cloudflare) |
-| **独立单房间 · Vercel**（进阶备选） | 单入口 Serverless Function + Upstash Redis / Vercel KV、HTTP 自适应同步（客户端自动识别） | 偏好 Vercel 托管的独立单房间部署 | [![Deploy with Vercel](https://vercel.com/button)](https://vercel.com/new/clone?repository-url=https%3A%2F%2Fgithub.com%2FEventHorizonXT%2Fpigeon%2Ftree%2Fmain%2Fpigeon-room%2Fvercel&project-name=pigeon-room&repository-name=pigeon-room&env=ROOM_MODE,ROOM_NAME,ROOM_SECRET,UPSTASH_REDIS_REST_URL,UPSTASH_REDIS_REST_TOKEN,REDIS_KEY_PREFIX&envDescription=%E9%85%8D%E7%BD%AE%E6%88%BF%E9%97%B4%E7%B1%BB%E5%9E%8B%EF%BC%88dm%20%E6%88%96%20group%EF%BC%89%E3%80%81%E5%90%8D%E7%A7%B0%E3%80%81%E9%AB%98%E7%86%B5%E5%8A%A0%E5%85%A5%E5%8F%A3%E4%BB%A4%E4%BB%A5%E5%8F%8A%20Upstash%20Redis%20REST%20%E5%87%AD%E8%AF%81&envLink=https%3A%2F%2Fgithub.com%2FEventHorizonXT%2Fpigeon%2Fblob%2Fmain%2Fpigeon-room%2Fvercel%2FREADME.md) |
+---
 
-> **推荐默认使用步骤（1 分钟）**：
-> 1. 在密鸽 App 侧栏底部点击「**私人中继**」→ 切换到「**1 分钟部署 Workers 中继（推荐）**」，查看自动生成的高熵 `RELAY_SECRET`；
-> 2. 点击上方 **Deploy Workers Relay to Cloudflare**（或 App 内一键部署按钮），部署后在 Worker 的 *Settings → Variables and Secrets* 添加 `RELAY_NAME` 与加密 Secret `RELAY_SECRET`（可选 `ALLOWED_FPRS`）；
-> 3. 回到 App「**连接私人中继**」粘贴域名与口令即可连接；连接成功后一键复制 `pigeon://relay?...` 邀请链接发给好友，对方在「**加入房间**」粘贴即可接入；
-> 4. 点击侧栏「**新建房间**」→「**私人中继群聊（推荐）**」，即可随时创建多个加密群组（应用层不限群组数量，实际规模受平台配额约束）！
+## 核心特性一览
 
-详细配置与本地 CLI 部署参见 [pigeon-relay/cloudflare/README.md](pigeon-relay/cloudflare/README.md)、[pigeon-relay/README.md](pigeon-relay/README.md)、[pigeon-room/cloudflare/README.md](pigeon-room/cloudflare/README.md) 与 [pigeon-room/vercel/README.md](pigeon-room/vercel/README.md)。
+- **抗量子混合加密与标准 OpenPGP 互通**：`X25519 + ML-KEM-768`（FIPS 203）混合封装、`Ed25519 + ML-DSA-65`（FIPS 204）双签 AND 组合、60 位安全码 v2、组织证书链（`root → admin → member`）与双签吊销。
+- **纯 Rust 内核 + 硬件/OS 密钥库 + 多身份沙箱**：原生端核心密码学驻留 `#![forbid(unsafe_code)]` 纯 Rust `pigeon-core`（RAM 随机掩码密封、`mlock` 锁页、禁用核心转储）；数据库封装密钥托管于 Apple Keychain / Android StrongBox·TEE / Windows DPAPI / Linux Secret Service；支持 Argon2id 口令保护与同设备多身份物理隔离。
+- **零信任自托管拓扑自由混用**：1 个 Cloudflare Worker 承载全部私聊、多群聊、多设备实时同步与 6 位验证码历史迁移；按需混用独立单房间审批群、自建 Rust/Docker 中继，或零服务器离线密文块 / `.pigeon-file` 流式加密文件。
+- **现代日常加密通讯体验**：Signal 风格端到端加密已读回执（双向互惠开关）、桌面/Web 零明文系统通知、双中继可选 Bark/ntfy/Webhook 零明文离线唤醒（严格 SSRF 防御）、移动端输入法防遮挡，以及应用内零信任防篡改更新（`gh-proxy.com` / `ghproxy.net` / GitHub 三线路自由切换 + 本机双次常量时间 SHA-256 校验）。
+
+---
+
+## 与主流端到端加密方案的坦诚对比
+
+| 维度 | **密鸽 Pigeon** | **Signal** | **SimpleX** | **Matrix (Element)** | **Delta Chat** |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **账号依赖** | 零手机号/零邮箱，纯本地密钥身份 | 需手机号注册 | 零身份标识 | 需 Homeserver 账号 | 依赖既有邮箱服务器 |
+| **自托管门槛** | **极低**（1 个免费 CF Worker 或单二进制 Rust） | 极高（基本不可自托管） | 中等（需独立 VPS 部署 SMP/XFTP） | 较高（Synapse/PostgreSQL 运维） | 复用邮箱（或自建 Chatmail） |
+| **零服务器离线密文** | **原生支持**（文本密文块 + `.pigeon-file`） | 不支持 | 不支持 | 不支持 | 不支持 |
+| **抗量子加密** | **X25519 + ML-KEM-768 & Ed25519 + ML-DSA-65** | PQXDH（ML-KEM-1024） | 已引入 PQ 混合封装 | 实验/演进中 | 依赖 OpenPGP/Autocrypt |
+| **前向保密取舍** | 封装预钥滚动（14 天宽限，规划自动周期轮换），保住离线与多端同步 | Double Ratchet（逐条前向保密） | Double Ratchet | Megolm / Olm | 无逐条棘轮 |
+| **定位取舍** | **本地高信任重客户端 + 零信任私人中继**，专注私密小圈子与弱网/离线场景 | 大众实时加密 IM 标杆 | 极致隐藏关系图谱元数据 | 联邦制开放协作生态 | 依托邮件基础设施的加密聊天 |
+
+详细安全假设、可见元数据范围与已知局限请阅读 **[THREAT_MODEL.md](THREAT_MODEL.md)**。
 
 ---
 
 ## 全平台客户端下载
 
-前往 **[GitHub Releases 最新版本](https://github.com/EventHorizonXT/pigeon/releases/latest)** 获取全部 6 大平台客户端：
+前往 **[GitHub Releases 最新版本](https://github.com/EventHorizonXT/pigeon/releases/latest)**（所有产物附带 `SHA256SUMS.txt` 与 GitHub SLSA 构建溯源证明）：
 
-| 平台 | 架构 / 产物格式 | 说明 |
+| 平台 | 产物格式 | 说明 |
 | --- | --- | --- |
-| **Windows** | `x86_64` `.msi` / `.exe` (NSIS) | Windows 10/11 原生 Tauri 2 桌面客户端 |
-| **Linux** | `x86_64` `.deb` / `.rpm` / `.AppImage` | Ubuntu / Debian / Fedora / 通用 Linux 桌面客户端 |
-| **macOS** | Universal (`Apple Silicon + Intel`) & `arm64` `.dmg` | macOS 13.0+，原生应用包（当前测试版未公证，详见 [RELEASE.md](RELEASE.md)） |
-| **Android** | `arm64-v8a` `.apk` | Android 原生客户端（Tauri 2 Mobile） |
-| **iOS** | `arm64` 未签名 `.ipa` & `.xcarchive` | iOS 16.4+，可用 AltStore / Sideloadly / Xcode 个人证书重签安装 |
-| **鸿蒙 HarmonyOS / Web PWA** | `harmony_project.zip`（含最新 `rawfile/dist`）& `web_pwa.zip` | 鸿蒙 ArkWeb 工程（DevEco Studio 一键签出 `.hap`）及离线 PWA（IndexedDB 持久化） |
+| **Windows** | `x86_64` `.msi` / `_setup.exe` | Windows 10/11 原生 Tauri 2 客户端（支持应用内 SHA-256 校验更新） |
+| **Linux** | `x86_64` `.deb` / `.rpm` / `.AppImage` | Ubuntu / Debian / Fedora / 通用 Linux（支持应用内校验更新） |
+| **macOS** | Universal & `arm64` `.dmg` | macOS 13.0+（当前未公证，首次运行右键「打开」；支持应用内校验更新） |
+| **Android** | `arm64-v8a` `.apk` | 正式签名包（支持 StrongBox/TEE 与应用内校验更新） |
+| **iOS** | `arm64` 未签名 `.ipa` & `.xcarchive` | iOS 16.4+（可用 AltStore / Sideloadly / Xcode 个人证书重签安装） |
+| **HarmonyOS / Web PWA** | `harmony_project.zip` & `web_pwa.zip` | 鸿蒙工程内置 `rawfile/dist`（DevEco Studio 签出 `.hap`）；PWA 支持离线冷启动 |
 
 ---
 
-## 仓库结构
+## 仓库结构与本地开发
 
 ```text
-pigeon/                 全平台客户端（Tauri 2 + React + openpgp.js + 抗量子 PigeonSeal v2）
-pigeon-relay/           私人中继服务端（1 实例 = 全部私聊 + 应用层不限群组数，受宿主配额约束）
-  ├── cloudflare/       推荐默认：独立可一键部署 Cloudflare Workers + Durable Objects SQLite + WS Hibernation
-  └── src/              进阶自建：Rust 单二进制服务端（MIT，Docker / VPS 可部署）
-pigeon-room/            进阶独立单房间中继（一部署 = 一物理隔离私聊或审批群）
-  ├── core/             平台无关 TypeScript 协议核心（源码唯一真源，npm run sync:core 同步到双端）
-  ├── cloudflare/       独立可一键部署：Cloudflare Workers + Durable Objects SQLite + WS Hibernation
-  └── vercel/           独立可一键部署：Vercel Serverless Function + Upstash Redis / Vercel KV
-harmony/                鸿蒙 HarmonyOS NEXT（API 12+）ArkTS + ArkWeb 容器工程
+pigeon-core/            纯 Rust 抗量子密码与协议内核（#![forbid(unsafe_code)]，含 fuzz/ 模糊测试靶场）
+src/ + src-tauri/       全平台客户端（React + Tauri 2 + 硬件 Keystore + 零信任更新器）
+pigeon-relay/           私人中继（cloudflare/ 一键部署 Worker + src/ 自建 Rust 单二进制）
+pigeon-room/            进阶独立单房间（core/ + cloudflare/ + vercel/）
+harmony/                鸿蒙 HarmonyOS NEXT（API 12+）ArkTS + ArkWeb 工程
 ```
-
-## 核心特性
-
-**加密与密钥**
-- **经典层**：Ed25519（签名）+ X25519（加密）ECC 密钥，可选 NIST P-256；口令保护（s2k + AES-256 / 24 字节 XChaCha20-Poly1305）；标准 `.asc` 导入导出
-- **抗量子层（PigeonPQ v1 / PigeonSeal v2）**：混合加密 **X25519 + ML-KEM-768**（FIPS 203）→ XChaCha20-Poly1305；签名 **Ed25519 + ML-DSA-65**（FIPS 204）双签 AND 组合——经典与抗量子两类算法任一存活即安全
-- **密钥滚动与吊销**：封装预钥一键滚动（14 天旧钥解密宽限期），自吊销与上级吊销双签广播
-- **组织信任链与防中间人**：root → admin → member 证书链、稳定抗量子身份锚 `pqAnchor`（`pqIdentityAnchor`，SHA3-256）、60 位安全码 v2 核验、房间绑定 `room_scope` + `bundleHash` 防重放 v2 挑战签名
-
-**零服务器分块传输 & 端到端加密文件 & Serverless 单房间**
-- **端到端加密文件与图片（PigeonFile v1 / PGA2）**：192 KiB 流式分片 XChaCha20-Poly1305 AEAD 加密 + AAD 防篡改绑定 + 整文件 SHA-256 校验，支持跨重启断点续收与本机 `PGA2` 静态帧加密（单文件上限 1,000,000 分片）；在线经 Cloudflare Workers / Vercel / 经典 Rust 中继逐片直投（默认配额因后端而异：Workers 私人中继与独立单房间为单收件人 500 条 / 16 MiB / 7 天，独立单房间另有 `SYNC_MAX_BYTES <= 1,500,000 B` 单页同步响应预算；经典 Rust `pigeon-relay` 为单收件人 500 条 / 7 天，无 16 MiB 字节上限；均需在接收入队且 TTL 到期前完成检索 ACK），离线流式导出/导入 `.pigeon-file` 密文文件（原生与 File System Access API 确认落盘并标记「已导出密文文件」，Android `content://` 文档导出在提交前先于应用私有目录暂存并核对完整字节数，预检失败或中途取消不会打开或截断原文档；进入最终系统 DocumentProvider 流式提交写入后如遇外部存储写入故障则受 Android SAF 非事务模型限制无法自动回滚原件；无 File System Access API 的浏览器回退内存导出上限 64 MiB 并明确标记「已触发浏览器下载」，旧版离线 JSON 格式导入上限 32 MiB）
-- **无服务器密文块**：自动分块、序号与 CRC32 校验，乱序/重复/缺块可检测与补发
-- **Serverless 单房间**：`ROOM_MODE=dm` 满 2 人自动锁房、`ROOM_MODE=group` 群聊（支持成员目录与消息双重字节预算分页，环境变量 `SYNC_MAX_BYTES` 强制封顶 `1,500,000 B`（约 `1.43 MiB`），入队准入固定按最大成员上限预留 `online` 列表与信封余量、超限返回 `HTTP 413`；仅历史遗留超大行在省略成员与全额 `1,500,000 B` 上限下仍无法装入时才返回紧凑 `oversized` 墓碑防队头阻塞；在队列非空时扩容 `MAX_MEMBERS` 或调低 `SYNC_MAX_BYTES` 会保留待收消息而不会自动删信，建议调小 `SYNC_MAX_BYTES` 前先清空队列）、默认 fail-closed 访问控制（必须配置 `ROOM_SECRET` 或 `ALLOWED_FPRS`）、显式 `ack` 防丢消息
-- **经典多房间中继（`pigeon-relay`）**：Rust 单二进制，支持 WebSocket 实时直投、全路径先持久化再直推防断连丢信、有界在途窗口 + 显式批量 `ack` 与离线 7 天队列
-
-**锁屏门禁与数据保护**
-- **锁屏门禁**：创建身份强制设置访问口令，锁屏界面零外部网络请求、常规启动不读取私钥或消息正文（旧版浏览器 IndexedDB 首次升至 v4 时需一次性读取本地 `identity` 回填门禁元信息，此后零读取）；支持闲置超时锁定与切后台立即锁定
-- **本地数据抹除保护**：支持配置备用抹除口令与连续输错次数阈值（类似 iPhone 抹掉数据机制），触发时彻底销毁本机私钥、SQLite（`PRAGMA secure_delete = ON; VACUUM; PRAGMA wal_checkpoint(TRUNCATE);`）/IndexedDB 消息记录与本地附件文件，并无缝重置为初始演示态工作区
-
-**版本发行规则（CalVer）**
-- 常规功能更新按日期编号（如 `26.12.15`），同日功能合并发行一次；紧急安全性修复使用 `-fixN` 后缀（如 `26.12.15-fix1`）即时发布。
-
-## 本地开发与验证
 
 ```bash
-# 1. 前端与客户端测试（含密码学、密钥束、房间客户端、IndexedDB 与 UI 测试）
-npm install
-npm run typecheck
-npm test
+# 前端类型检查、测试与构建
+npm install && npm run typecheck && npm test && npm run build
 
-# 2. Cloudflare Workers 私人中继（推荐默认）
-cd pigeon-relay/cloudflare && npm install
-npm run typecheck
-npm test
-npm run dry-run
+# Rust 核心库、桌面后端与中继测试
+(cd pigeon-core && cargo clippy --locked --all-targets -- -D warnings && cargo test --locked --all-targets)
+(cd src-tauri && cargo clippy --locked --all-targets -- -D warnings && cargo test --locked)
+(cd pigeon-relay && cargo test --locked --features testing)
 
-# 3. Serverless 独立单房间（校验 core 同步 + CF SQLite DO + Vercel Upstash Redis + CF dry-run）
-cd ../../pigeon-room && npm install
-npm run check:sync
-npm run typecheck
-npm test
-npm run dry-run:cloudflare
-
-# 4. Rust 后端（Tauri 本地库 + 自建 Rust 中继服务端）
-cd ../src-tauri && cargo test
-cd ../pigeon-relay && cargo test --features testing
-
-# 5. 本地启动桌面客户端或 Web/PWA 预览（真实 IndexedDB 持久化与真实加解密）
-npm run tauri dev
-npm run dev
+# Cloudflare Workers 私人中继与独立单房间测试
+(cd pigeon-relay/cloudflare && npm install && npm run typecheck && npm test && npm run dry-run)
+(cd pigeon-room && npm install && npm test)
 ```
 
-## 应用图标
-
-密鸽使用一枚陶土橙信鸽图标。首次启动、会话空白页和等候页共用[悬停动效](docs/assets/pigeon-hover.gif)，在系统开启「减少动态效果」时保持静止。动效定义见 [pigeon.js](src/icons/pigeon.js)，所用引擎按 [Kubai Icons License](src/icons/kubai/LICENSE) 授权。
-
-在仓库根目录运行 `node src-tauri/icons/gen-icon.mjs`，即可从[静态 SVG](public/icons/pigeon.svg) 重新生成 Tauri、PWA 和鸿蒙图标。
-
-## 安全模型
-
-- 服务器不可信：仅转发客户端加密好的密文块；身份指纹从公钥派生；挑战签名绑定 `room_scope` 与 `bundleHash`；会话令牌只存 SHA-256 哈希
-- 服务端可见的元数据范围：连接 IP/时间、房间成员指纹列表、离线队列消息条数与密文体积（无法读取任何消息明文、文件名或附件内容）
-- 本地静态保护范围与升级迁移：解锁后的私钥仅驻内存；消息正文、房间节点配置、会话令牌、文件传输日志与本地附件均通过抗量子身份私钥 HKDF 派生的本机数据密钥加密存储（缺失或锁定时 fail-closed 拒绝明文回退，锁屏立即覆零内存密钥，清空/抹除同步粉碎 SQLite WAL 与 IndexedDB；从 `v26.12.15` 升级时保留存量附件并在解锁后流式校验迁移为 `PGA2` 静态密文，若检测到旧附件本身摘要不符或损坏则原样保留不丢弃并提示用户）。联系人昵称、指纹、消息时间戳与投递状态等结构化索引元数据仍以本地数据库字段形式受系统/浏览器沙箱保护，并在抹除时随库一并销毁。Web/PWA 支持首访后离线冷启动。
-
-详见 [RELEASE.md](RELEASE.md) 了解各平台安装包签名说明与自建编译步骤。
+更多说明：
+- 发行与签名细节：[RELEASE.md](RELEASE.md)
+- 各中继与单房间部署手册：[Workers 私人中继](pigeon-relay/cloudflare/README.md) · [Rust 中继](pigeon-relay/README.md) · [CF 单房间](pigeon-room/cloudflare/README.md) · [Vercel 单房间](pigeon-room/vercel/README.md)
+- 应用图标：陶土橙信鸽[悬停动效](docs/assets/pigeon-hover.gif)定义见 [pigeon.js](src/icons/pigeon.js)（遵循 [Kubai Icons License](src/icons/kubai/LICENSE)），可运行 `node src-tauri/icons/gen-icon.mjs` 从 [pigeon.svg](public/icons/pigeon.svg) 重新生成全平台图标。
