@@ -192,16 +192,21 @@ jobs:
 
           端到端抗量子加密聊天工具（**X25519 + ML-KEM-768 / Ed25519 + ML-DSA-65**）· 服务器不可信设计 · **私人中继（推荐默认）与独立单房间自由混用**。
 
-          ### 本版重点安全加固与体验升级
-          - **硬件/系统密钥库托管（全平台）**：原生端将封装密钥原子迁移至系统安全硬件/密钥库（macOS / iOS Keychain \`WhenUnlockedThisDeviceOnly\` + iOS \`NSFileProtectionComplete\`、Android StrongBox / TEE + 禁用云备份与数据提取、Windows DPAPI、Linux Secret Service），回读校验一致后覆写清理旧磁盘密钥，并在设置页诚实展示当前安全态势。
-          - **多身份物理沙箱、RAM 密封托管与 Argon2id**：支持同设备多身份物理目录隔离与单活切换；纯 Rust 内核采用随机掩码 RAM 密封与释放清零，客户端进程启用禁用核心转储（\`RLIMIT_CORE=0\` / Linux·Android \`PR_SET_DUMPABLE=0\` / Apple 正式版 \`PT_DENY_ATTACH\`）；新口令验证与完整备份升级至 Argon2id（完全向后兼容既有 v1 备份与数据）。
-          - **应用内零信任防篡改更新（macOS / Windows / Linux / Android）**：支持 \`gh-proxy.com\` → \`ghproxy.net\` → GitHub 直连自动回退（也可切换仅 GitHub 直连）；仅信任 GitHub 官方发布 API 提供的预期 SHA-256，逐跳校验重定向与 DNS 固定防内网探测，下载与安装前双次常量时间 SHA-256 核验防篡改（iOS 未签名 \`.ipa\` 保持浏览器下载重签）。
-          - **移动端体验、零明文通知与 Signal 风格加密已读回执**：
-            - 修复 iOS WKWebView / Safari 与 Android 15 edge-to-edge 软键盘遮挡输入框问题（\`visualViewport\` + Android \`adjustResize\` / IME insets）；
-            - 新增桌面/Web 零明文系统通知，以及 Workers / Rust 双中继可选 Bark / ntfy / Webhook 零明文离线唤醒推送（仅真实新离线消息触发、15 秒原子冷却、严格 SSRF 防御）；
-            - 新增端到端加密已读回执（遵循双向互惠规则，单勾排队 / 灰双勾已送达 / 高亮双勾已读）；
-            - 顶栏联系人在线态与通道图标去歧义、紧凑化「密文块」入口、大文件背压流控与 Apple HIG / Telegram 风格紧凑气泡精修。
-          - **端到端加密文件与离线密文（PigeonFile v1 / PGA2）**：192 KiB 流式分片 XChaCha20-Poly1305 AEAD 加密、整文件 SHA-256 校验、跨重启断点续收与离线 \`.pigeon-file\` 传输。
+          ### 本版重点新特性与安全加固
+          - **开源信任基建、SLSA 构建溯源与核心模糊测试**：
+            - 新增 [THREAT_MODEL.md](https://github.com/${REPO}/blob/main/THREAT_MODEL.md) 与 [SECURITY.md](https://github.com/${REPO}/blob/main/SECURITY.md)，完整透明界定信任边界、中继元数据可见性与私密漏洞披露流程，同步重构中英双语 README；
+            - 全平台发行产物正式接入 **GitHub SLSA Artifact Attestations** 构建溯源证明，配合 \`SHA256SUMS.txt\` 双重验真；
+            - \`pigeon-core/fuzz/\` 新增 5 个 LibFuzzer 解析器靶场与稳定版 CI / MSRV 1.85 冒烟回归，检验 \`#![forbid(unsafe_code)]\` 下对畸形输入的抗崩溃能力。
+          - **加密大对象旁路（\`PGB1\`）、发图智能压缩与中继水位可视化**：
+            - Workers（可选 R2 \`BLOBS\` 绑定）与 Rust 中继（\`<data_dir>/blobs\`，可用 \`--disable-blobs\` 关闭）支持可选加密大对象旁路：客户端对大于 192 KiB 的文件在本地逐片 \`PigeonFile v1\` AEAD 加密并打包为 \`PGB1\` 直传 \`/blobs\`，WS 队列仅投递 1 条签名清单；未启用或不可用时自动无缝回退 192 KiB 队列分片直投；
+            - 客户端发送图片默认启用本机智能压缩（长边 1920px 转 WebP，自动跳过 GIF / APNG / 动态 WebP / SVG 与低收益图片），支持在设置中随时切换「发送原图」；
+            - 服务器设置新增中继离线队列条数/体积水位进度条、手动刷新与大对象旁路状态指示。
+          - **窗口级前向保密（WFS）、分档随机填充、离线配网二维码与 UnifiedPush**：
+            - 单设备在线模式下支持按周期（默认 7 天，可关 / 7 / 14 / 30 天）自动滚动 \`X25519 + ML-KEM-768\` 封装预钥，并对超宽限期（默认 14 天，1–30 天可配）的过期旧子私钥自动清理覆零；多设备模式下自动暂停防锁死；发消息前自动向中继校验并合并联系人最新密钥束，防跨宽限期加密到过期子钥；
+            - \`PigeonSeal v2\` 默认启用向后兼容的分档随机填充（\`512 B / 2048 B / 8192 B\`），掩蔽短消息精确长度；
+            - 内置零依赖离线 ISO/IEC 18004 二维码生成，支持一键配网并可选附带邀请人指纹与 \`BundleV2\` 摘要防中继掉包；
+            - 双中继离线唤醒推送新增 **UnifiedPush** 支持（固定零明文 \`pigeon_wakeup\` 脉冲，RFC 8030 \`404\`/\`410\` 自动清理，严格 SSRF 防御）。
+          - **传输与可靠性纵深加固**：全程绑定外发文件与清单至同一中继连接及代次，强化入站旁路下载重连恢复与活跃传输期间的密钥维护协调，补齐上传中取消入口、早到/晚到分片投递回执合并与 R2 缺绑安全保留索引。
 
           ### 一键部署你自己的私人中继或独立单房间
 
