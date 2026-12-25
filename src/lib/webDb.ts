@@ -1577,16 +1577,12 @@ export async function webDbInvoke<T>(cmd: string, args: Record<string, unknown> 
         const store = tx.objectStore(STORE_MESSAGES);
         const existing = await reqPromise<Message | undefined>(store.get(id));
         if (existing) {
-          // 单调状态守卫：事务内禁止出站 read/sent 状态发生逆向回退
+          // 单调状态守卫：事务内禁止出站 read 回退至任意非 read（含 local），亦禁止 sent 回退至 sending/queued/partial/local
           const isDowngrade =
             existing.direction === "out" &&
-            ((existing.status === "read" &&
-              (status === "sending" ||
-                status === "queued" ||
-                status === "sent" ||
-                status === "partial" ||
-                status === "failed")) ||
-              (existing.status === "sent" && (status === "sending" || status === "queued" || status === "partial")));
+            ((existing.status === "read" && status !== "read") ||
+              (existing.status === "sent" &&
+                (status === "sending" || status === "queued" || status === "partial" || status === "local")));
           if (!isDowngrade) {
             await reqPromise(store.put({ ...existing, status }));
           }

@@ -1916,15 +1916,15 @@ pub fn message_set_status_guarded(
         .map_err(|e| e.to_string())?;
     let res = (|| -> Result<(), String> {
         let _ = check_expected_epoch(conn, expected_epoch)?;
-        // 单调状态守卫：存储事务内禁止出站已读消息回退，亦禁止已送达(sent)回退至 sending/queued/partial
+        // 单调状态守卫：存储事务内禁止出站已读消息回退至任意非 read 状态（含 local），亦禁止已送达(sent)回退至 sending/queued/partial/local
         conn.execute(
             "UPDATE messages
                 SET status = ?1
               WHERE id = ?2
                 AND NOT (
                   direction = 'out' AND (
-                    (status = 'read' AND ?1 IN ('sending', 'queued', 'sent', 'partial', 'failed'))
-                    OR (status = 'sent' AND ?1 IN ('sending', 'queued', 'partial'))
+                    (status = 'read' AND ?1 != 'read')
+                    OR (status = 'sent' AND ?1 IN ('sending', 'queued', 'partial', 'local'))
                   )
                 )",
             params![status, id],
@@ -4973,16 +4973,16 @@ mod tests {
         assert_eq!(messages_list(&conn, Some(c.id)).unwrap()[0].status, "queued");
         message_set_status(&conn, out_msg.id, "sent").unwrap();
         assert_eq!(messages_list(&conn, Some(c.id)).unwrap()[0].status, "sent");
-        // Outgoing sent MUST NOT downgrade to queued / sending / partial
-        message_set_status(&conn, out_msg.id, "queued").unwrap();
-        message_set_status(&conn, out_msg.id, "sending").unwrap();
-        message_set_status(&conn, out_msg.id, "partial").unwrap();
+        // Outgoing sent MUST NOT downgrade to queued / sending / partial / local
+        for stale in ["queued", "sending", "partial", "local"] {
+            message_set_status(&conn, out_msg.id, stale).unwrap();
+        }
         assert_eq!(messages_list(&conn, Some(c.id)).unwrap()[0].status, "sent");
 
-        // Advance sent -> read; outgoing read MUST NOT downgrade to sent / queued / failed
+        // Advance sent -> read; outgoing read MUST NOT downgrade to ANY non-read status (including local)
         message_set_status(&conn, out_msg.id, "read").unwrap();
         assert_eq!(messages_list(&conn, Some(c.id)).unwrap()[0].status, "read");
-        for stale in ["sent", "queued", "sending", "partial", "failed"] {
+        for stale in ["sent", "queued", "sending", "partial", "failed", "local"] {
             message_set_status(&conn, out_msg.id, stale).unwrap();
         }
         assert_eq!(messages_list(&conn, Some(c.id)).unwrap()[0].status, "read");

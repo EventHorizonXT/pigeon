@@ -1211,14 +1211,12 @@ export function createMockTauriDb(): {
         if (m) {
           const isDowngrade =
             m.direction === "out" &&
-            ((m.status === "read" &&
-              (nextStatus === "sending" ||
-                nextStatus === "queued" ||
-                nextStatus === "sent" ||
-                nextStatus === "partial" ||
-                nextStatus === "failed")) ||
+            ((m.status === "read" && nextStatus !== "read") ||
               (m.status === "sent" &&
-                (nextStatus === "sending" || nextStatus === "queued" || nextStatus === "partial")));
+                (nextStatus === "sending" ||
+                  nextStatus === "queued" ||
+                  nextStatus === "partial" ||
+                  nextStatus === "local")));
           if (!isDowngrade) m.status = nextStatus;
         }
         return null;

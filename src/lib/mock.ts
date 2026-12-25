@@ -459,14 +459,9 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
       if (target) {
         const isDowngrade =
           target.direction === "out" &&
-          ((target.status === "read" &&
-            (nextStatus === "sending" ||
-              nextStatus === "queued" ||
-              nextStatus === "sent" ||
-              nextStatus === "partial" ||
-              nextStatus === "failed")) ||
+          ((target.status === "read" && nextStatus !== "read") ||
             (target.status === "sent" &&
-              (nextStatus === "sending" || nextStatus === "queued" || nextStatus === "partial")));
+              (nextStatus === "sending" || nextStatus === "queued" || nextStatus === "partial" || nextStatus === "local")));
         if (!isDowngrade) target.status = nextStatus;
       }
       return delay(null as unknown as T);

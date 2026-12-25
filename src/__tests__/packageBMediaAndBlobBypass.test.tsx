@@ -2260,10 +2260,154 @@ describe("Package B1 & B3 — StoreProvider E2E blob bypass, fallback & ServerMo
     blockSettingsC2.mockRestore();
     blockBodyC2.mockRestore();
 
-    // 8d. Round-6 Minor 2: Storage-layer monotonic status guard blocks downgrading outgoing "read" -> "sent"
+    // 8d. Round-6/7 Minor 2: Storage-layer monotonic status guard blocks downgrading outgoing "read" -> "sent" or "local"
     await tauri.messageSetStatus(msgC.id, "read");
     expect(mock.db.messages.find((m) => m.id === msgC.id)?.status).toBe("read");
     await tauri.messageSetStatus(msgC.id, "sent");
+    await tauri.messageSetStatus(msgC.id, "local");
     expect(mock.db.messages.find((m) => m.id === msgC.id)?.status).toBe("read");
+
+    // 9a. Round-7 Important A: sending parent (queued write failed) receives ALL delivered while sent write ALSO fails ->
+    //     lock/unlock MUST converge to "sent" (NEVER overwrite to "failed"), including when unlock's first sent write fails transiently!
+    const s1Ids: string[] = [];
+    const ws9a = await connectRelaySession("wss://relay-r7-9a.example", "tok_r7_9a", (ws, frame) => {
+      s1Ids.push(String(frame.msg_id));
+      ws.emit({ type: "sent_ack", msg_id: frame.msg_id, to: frame.to, queued: true });
+    });
+    const blockAllStatus9a = vi.spyOn(tauri, "messageSetStatus").mockImplementation(async (id, st, ep, tok) => {
+      if (st === "queued" || st === "sent") throw new Error("sqlite busy on 9a status");
+      return origSetStatus(id, st, ep, tok);
+    });
+    await act(async () => {
+      await store.sendFile({ contact: bobContact }, { name: "r7-sending-complete.bin", type: "application/octet-stream", data: new Uint8Array(1024).fill(0x91) });
+    });
+    const msgS1 = (store.messages[String(bobContact.id)] ?? []).find((m) => m.body.includes("r7-sending-complete.bin"))!;
+    expect(msgS1.status).toBe("sending");
+    expect(mock.db.messages.find((m) => m.id === msgS1.id)?.status).toBe("sending");
+    // Emit ALL delivered while BOTH queued and sent DB writes fail!
+    await act(async () => {
+      ws9a.emit({ type: "delivered", msg_id: s1Ids[0], to: bobFpr });
+      ws9a.emit({ type: "delivered", msg_id: s1Ids[1], to: bobFpr });
+    });
+    await waitFor(() => {
+      const liveS1 = (store.messages[String(bobContact.id)] ?? []).find((m) => m.id === msgS1.id);
+      expect(liveS1 ? parseAttachmentMessage(liveS1.body)?.pendingReceiptIds : undefined).toEqual([]);
+    });
+    act(() => store.lock());
+    await waitFor(() => expect(store.unlocked).toBe(false));
+    blockAllStatus9a.mockRestore();
+
+    // Fail sent write throughout unlock -> MUST stay "sending" (NOT "failed" or fake "sent"), then retry to "sent" once unblocked!
+    let unlockS1SentFails = 0;
+    let blockUnlockSentS1 = true;
+    const flakyUnlockS1 = vi.spyOn(tauri, "messageSetStatus").mockImplementation(async (id, st, ep, tok) => {
+      if (id === msgS1.id && st === "sent" && blockUnlockSentS1) {
+        unlockS1SentFails += 1;
+        throw new Error("transient unlock sent busy on S1");
+      }
+      return origSetStatus(id, st, ep, tok);
+    });
+    await act(async () => {
+      await store.unlock(pass);
+    });
+    await waitFor(() => expect(store.unlocked).toBe(true));
+    expect(unlockS1SentFails).toBeGreaterThanOrEqual(1);
+    expect(mock.db.messages.find((m) => m.id === msgS1.id)?.status).toBe("sending");
+    expect((store.messages[String(bobContact.id)] ?? []).find((m) => m.id === msgS1.id)?.status).toBe("sending");
+    blockUnlockSentS1 = false;
+    await waitFor(
+      () => {
+        expect(mock.db.messages.find((m) => m.id === msgS1.id)?.status).toBe("sent");
+        expect((store.messages[String(bobContact.id)] ?? []).find((m) => m.id === msgS1.id)?.status).toBe("sent");
+      },
+      { timeout: 3000 },
+    );
+    flakyUnlockS1.mockRestore();
+
+    // 9b. Round-7 Important B: VERY FIRST main snapshot fails continuously -> manifest delivered writes [chunk0] to body ->
+    //     MUST NOT release "queued" because baseTrackerPersisted === false (stays "sending" and converges cleanly to "failed" on reload!)
+    const f1Ids: string[] = [];
+    const ws9b = await connectRelaySession("wss://relay-r7-9b.example", "tok_r7_9b", (ws, frame) => {
+      f1Ids.push(String(frame.msg_id));
+      ws.emit({ type: "sent_ack", msg_id: frame.msg_id, to: frame.to, queued: true });
+    });
+    const blockFirstSnap9b = vi.spyOn(tauri, "settingsSet").mockImplementation(async (k, v, ep, tok) => {
+      if (k === "pendingAttachmentDeliveriesEnc") throw new Error("sqlite busy from first snapshot");
+      return origSettingsSet(k, v, ep, tok);
+    });
+    await act(async () => {
+      await store.sendFile({ contact: bobContact }, { name: "r7-first-snap-fail.bin", type: "application/octet-stream", data: new Uint8Array(1024).fill(0x92) });
+    });
+    const msgF1 = (store.messages[String(bobContact.id)] ?? []).find((m) => m.body.includes("r7-first-snap-fail.bin"))!;
+    expect(msgF1.status).toBe("sending");
+    // Emit partial manifest delivered while settingsSet is STILL down -> body writes [f1Ids[1]], but baseTrackerPersisted is STILL false!
+    await act(async () => {
+      ws9b.emit({ type: "delivered", msg_id: f1Ids[0], to: bobFpr });
+    });
+    await waitFor(() => {
+      const liveF1 = (store.messages[String(bobContact.id)] ?? []).find((m) => m.id === msgF1.id);
+      expect(liveF1 ? parseAttachmentMessage(liveF1.body)?.pendingReceiptIds : undefined).toEqual([f1Ids[1]]);
+    });
+    await new Promise((r) => setTimeout(r, 350));
+    // MUST remain "sending" (NEVER commit unroutable "queued" without baseTrackerPersisted!)
+    expect(mock.db.messages.find((m) => m.id === msgF1.id)?.status).toBe("sending");
+    expect((store.messages[String(bobContact.id)] ?? []).find((m) => m.id === msgF1.id)?.status).toBe("sending");
+    act(() => store.lock());
+    await waitFor(() => expect(store.unlocked).toBe(false));
+    blockFirstSnap9b.mockRestore();
+    await act(async () => {
+      await store.unlock(pass);
+    });
+    await waitFor(() => expect(store.unlocked).toBe(true));
+    expect(mock.db.messages.find((m) => m.id === msgF1.id)?.status).toBe("failed");
+
+    // 9c. Round-7 Minor 4 residual: If a queued attachment's tracker is evicted/removed while its partial-receipt fallback is pending,
+    //     non-forced fallback MUST abort and NEVER write pendingReceiptIds: [] (which would falsely report "sent" on reload)!
+    const e1Ids: string[] = [];
+    const ws9c = await connectRelaySession("wss://relay-r7-9c-a.example", "tok_r7_9ca", (ws, frame) => {
+      e1Ids.push(String(frame.msg_id));
+      ws.emit({ type: "sent_ack", msg_id: frame.msg_id, to: frame.to, queued: true });
+    });
+    await act(async () => {
+      await store.sendFile({ contact: bobContact }, { name: "r7-evict-partial.bin", type: "application/octet-stream", data: new Uint8Array(1024).fill(0x93) });
+    });
+    const msgE1 = (store.messages[String(bobContact.id)] ?? []).find((m) => m.body.includes("r7-evict-partial.bin"))!;
+    expect(msgE1.status).toBe("queued");
+
+    let releaseBlockedSnap!: () => void;
+    let blockedSnapEntered = false;
+    const pauseSnapFail = vi.spyOn(tauri, "settingsSet").mockImplementation(async (k, v, ep, tok) => {
+      if (k === "pendingAttachmentDeliveriesEnc") {
+        if (!blockedSnapEntered) {
+          blockedSnapEntered = true;
+          await new Promise<void>((resolve) => {
+            releaseBlockedSnap = resolve;
+          });
+        }
+        throw new Error("sqlite busy on E1 partial delta");
+      }
+      return origSettingsSet(k, v, ep, tok);
+    });
+    await act(async () => {
+      ws9c.emit({ type: "delivered", msg_id: e1Ids[0], to: bobFpr });
+    });
+    await waitFor(() => expect(blockedSnapEntered).toBe(true));
+    // Switch relay while E1's partial persist is paused -> removes E1's tracker from pendingAttachmentDeliveryRef!
+    await connectRelaySession("wss://relay-r7-9c-b.example", "tok_r7_9cb");
+    releaseBlockedSnap();
+    await new Promise((r) => setTimeout(r, 150));
+    pauseSnapFail.mockRestore();
+    // E1 MUST NOT have pendingReceiptIds: [] written onto its body!
+    const liveE1After = (store.messages[String(bobContact.id)] ?? []).find((m) => m.id === msgE1.id)!;
+    const parsedE1After = parseAttachmentMessage(liveE1After.body)!;
+    expect(parsedE1After.pendingReceiptIds).not.toEqual([]);
+    // Reload -> MUST NOT falsely become "sent"!
+    act(() => store.lock());
+    await waitFor(() => expect(store.unlocked).toBe(false));
+    await act(async () => {
+      await store.unlock(pass);
+    });
+    await waitFor(() => expect(store.unlocked).toBe(true));
+    expect((store.messages[String(bobContact.id)] ?? []).find((m) => m.id === msgE1.id)?.status).toBe("queued");
   }, 60000);
 });

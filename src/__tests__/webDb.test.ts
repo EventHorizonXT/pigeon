@@ -553,13 +553,13 @@ describe("Web/PWA IndexedDB 持久化存储（P0-1 & P1-13）", () => {
     expect(await curSt()).toBe("queued");
     await setSt("sent");
     expect(await curSt()).toBe("sent");
-    await setSt("queued");
-    await setSt("sending");
-    await setSt("partial");
+    for (const stale of ["queued", "sending", "partial", "local"]) {
+      await setSt(stale);
+    }
     expect(await curSt()).toBe("sent");
     await setSt("read");
     expect(await curSt()).toBe("read");
-    for (const stale of ["sent", "queued", "sending", "partial", "failed"]) {
+    for (const stale of ["sent", "queued", "sending", "partial", "failed", "local"]) {
       await setSt(stale);
     }
     expect(await curSt()).toBe("read");
