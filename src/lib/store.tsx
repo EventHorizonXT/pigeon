@@ -1241,14 +1241,17 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
   >(new Map());
   /** 提前到达的 delivered 回执暂存（msgId -> ts），用于单调合并单清单附件等仍在 sending 的消息状态（M-1） */
   const earlyDeliveredReceiptsRef = useRef<Map<string, number>>(new Map());
-  /** M-1a: 已落定 queued 的多片/单清单附件子包 msgId -> 父消息映射（有界 <= 200），支持晚到 chunk delivered 单调升级父气泡 */
+  /** M-1a: 附件发送全周期（从发 manifest 起至全部已排队子包送达）的子包 msgId -> 父消息映射（有界 <= 200），杜绝 manifest delivered 提前置 sent 或晚到 chunk 回执丢失 */
   const pendingAttachmentDeliveryRef = useRef<
     Map<
       string,
       {
         targetKey: string;
         msgRecordId: number;
+        sending: boolean;
+        trackedPacketMsgIds: Set<string>;
         remainingQueuedMsgIds: Set<string>;
+        deliveredMsgIds: Set<string>;
         createdAt: number;
       }
     >
@@ -1258,7 +1261,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
     if (storageId !== undefined) {
       const rec = pendingAttachmentDeliveryRef.current.get(storageId);
       if (rec) {
-        for (const pid of rec.remainingQueuedMsgIds) {
+        for (const pid of rec.trackedPacketMsgIds) {
           if (attachmentPacketToParentRef.current.get(pid) === storageId) {
             attachmentPacketToParentRef.current.delete(pid);
           }
@@ -3927,16 +3930,20 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                     `中继返回的联系人「${contactName}」密钥束校验失败（疑似被篡改、降级或身份已变更），已中止发送`,
                   );
                 }
-                if (mergeRes === "missing_bundle") {
+                if (mergeRes === "missing_bundle" || mergeRes === "stale_server") {
                   contactBundleRefreshedAtRef.current.delete(norm);
                   if (potentiallyExpired) {
+                    const reason =
+                      mergeRes === "stale_server"
+                        ? "中继返回了低于本地记录的旧代次密钥束"
+                        : "服务端未返回抗量子束";
                     throw new Error(
-                      `无法从中继确认联系人「${contactName}」的最新抗量子密钥束（服务端未返回抗量子束），旧封装预钥可能已过期，已中止发送`,
+                      `无法从中继确认联系人「${contactName}」的最新抗量子密钥束（${reason}），旧封装预钥可能已过期，已中止发送`,
                     );
                   }
                   return;
                 }
-                // 仅在密码学校验通过（upgraded / up_to_date / stale_server）后写入成功缓存 TTL
+                // 仅在密码学校验通过且确认不落后于本地代次（upgraded / up_to_date）后写入成功缓存 TTL
                 contactBundleRefreshedAtRef.current.set(norm, {
                   client,
                   connGen,
@@ -4023,7 +4030,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
           if (
             lookupCtx &&
             isLookupSessionCurrent() &&
-            (mergeRes === "upgraded" || mergeRes === "up_to_date" || mergeRes === "stale_server")
+            (mergeRes === "upgraded" || mergeRes === "up_to_date")
           ) {
             contactBundleRefreshedAtRef.current.set(norm, {
               client: lookupCtx.client,
@@ -10458,16 +10465,16 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
           },
           onDelivered: (msgId, to) => {
             if (!isBoundClientCurrent()) return;
-            // M-1a: 优先检查已落定 queued 的多片/单清单附件子包（manifest + chunks）映射；
-            // 仅当该附件全部已排队子包均收到 delivered 后才单调升级父气泡状态为 sent，绝不提前误标也不丢失晚到 chunk 回执！
+            // M-1a: 优先检查发送中及已落定 queued 的附件子包（manifest + chunks）统一映射；
+            // 发送中拦截 manifest delivered 绝不提前置 sent，仅当发送结束且全部已排队子包均确认送达后单调升级父气泡为 sent！
             const mappedParentSid = attachmentPacketToParentRef.current.get(msgId);
             if (mappedParentSid) {
-              attachmentPacketToParentRef.current.delete(msgId);
               const parent = pendingAttachmentDeliveryRef.current.get(mappedParentSid);
               if (parent) {
+                parent.deliveredMsgIds.add(msgId);
                 parent.remainingQueuedMsgIds.delete(msgId);
-                if (parent.remainingQueuedMsgIds.size === 0) {
-                  pendingAttachmentDeliveryRef.current.delete(mappedParentSid);
+                if (!parent.sending && parent.remainingQueuedMsgIds.size === 0) {
+                  clearPendingAttachmentDelivery(mappedParentSid);
                   const curParentMsg = (messagesRef.current[parent.targetKey] ?? []).find(
                     (x) => x.id === parent.msgRecordId,
                   );
@@ -10477,6 +10484,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                 }
                 return;
               }
+              attachmentPacketToParentRef.current.delete(msgId);
             }
             const trimmedTo = to.trim().toLowerCase();
             if (!trimmedTo) return;
@@ -19764,6 +19772,22 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         };
 
         if (viaNetwork) {
+          // M-1a: 从发送 manifest 起即登记有界附件投递跟踪器（sending: true），确保 manifest 与全部 chunk 的 delivered 统一收口且绝不在分片发送期间提前置 sent
+          if (pendingAttachmentDeliveryRef.current.size >= 200) {
+            const oldestSid = pendingAttachmentDeliveryRef.current.keys().next().value;
+            if (oldestSid !== undefined) clearPendingAttachmentDelivery(oldestSid);
+          }
+          clearPendingAttachmentDelivery(storageId);
+          pendingAttachmentDeliveryRef.current.set(storageId, {
+            targetKey: msgKey,
+            msgRecordId: msg!.id,
+            sending: true,
+            trackedPacketMsgIds: new Set([manifestMsgId]),
+            remainingQueuedMsgIds: new Set(),
+            deliveredMsgIds: new Set(),
+            createdAt: Date.now(),
+          });
+          attachmentPacketToParentRef.current.set(manifestMsgId, storageId);
           const st = await sendPacket(manifestMsgId, manifestBlocks);
           if (st === "queued") queuedPacketMsgIds.push(manifestMsgId);
           overallStatus = worstDeliveryStatus(overallStatus, st);
@@ -19849,6 +19873,11 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                 ctB64: enc.ctB64,
               };
               const chunkMsgId = randomMsgId();
+              const activeTrack = pendingAttachmentDeliveryRef.current.get(storageId);
+              if (activeTrack) {
+                activeTrack.trackedPacketMsgIds.add(chunkMsgId);
+                attachmentPacketToParentRef.current.set(chunkMsgId, storageId);
+              }
               const chunkBinary = await sealPayloadText(JSON.stringify(chunkPayload), chunkMsgId);
               checkAborted();
               const chunkBlocks = splitMessageForNetwork(chunkBinary, netLimits, {
@@ -19911,13 +19940,14 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
 
         if (viaNetwork) {
           updateFileTransfer(storageId, { completedChunks: totalChunks, stage: "ready", status: "ready", error: null });
-          // M-1 & M-1a: 消费 sending 期间已抵达的 delivered 回执；若仍有未确认送达的子包，则登记有界映射供后续 chunk delivered 单调升级父气泡状态
+          // M-1 & M-1a: 汇总发送期间收到的全部子包（manifest + chunks）delivered 回执；若仍有未送达的排队子包，切换为 sending=false 继续等待全部送达后再升级父气泡
+          const tracker = pendingAttachmentDeliveryRef.current.get(storageId);
           let finalStatus: Message["status"] = overallStatus;
           const remainingQueued: string[] = [];
           for (const id of queuedPacketMsgIds) {
-            if (earlyDeliveredReceiptsRef.current.has(id)) {
-              earlyDeliveredReceiptsRef.current.delete(id);
-            } else {
+            const deliveredViaTracker = tracker?.deliveredMsgIds.has(id) ?? false;
+            const deliveredEarly = earlyDeliveredReceiptsRef.current.delete(id);
+            if (!deliveredViaTracker && !deliveredEarly) {
               remainingQueued.push(id);
             }
           }
@@ -19927,24 +19957,45 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
           const curLiveMsg = (messagesRef.current[msgKey] ?? []).find((x) => x.id === msg!.id);
           if (curLiveMsg?.status === "read") {
             finalStatus = "read";
-          } else if (finalStatus === "queued" && curLiveMsg?.status === "sent") {
-            finalStatus = "sent";
           }
           if (finalStatus === "queued" && remainingQueued.length > 0) {
-            if (pendingAttachmentDeliveryRef.current.size >= 200) {
-              const oldestSid = pendingAttachmentDeliveryRef.current.keys().next().value;
-              if (oldestSid !== undefined) clearPendingAttachmentDelivery(oldestSid);
-            }
-            clearPendingAttachmentDelivery(storageId);
             const remainingSet = new Set(remainingQueued);
-            pendingAttachmentDeliveryRef.current.set(storageId, {
-              targetKey: msgKey,
-              msgRecordId: msg!.id,
-              remainingQueuedMsgIds: remainingSet,
-              createdAt: Date.now(),
-            });
-            for (const pid of remainingSet) {
-              attachmentPacketToParentRef.current.set(pid, storageId);
+            if (tracker) {
+              tracker.sending = false;
+              tracker.remainingQueuedMsgIds = remainingSet;
+              // 保留 manifestMsgId 与 remainingQueued 在映射中，防止晚到重复 manifest delivered 穿透常规路径提前置 sent
+              for (const pid of [...tracker.trackedPacketMsgIds]) {
+                if (pid !== manifestMsgId && !remainingSet.has(pid)) {
+                  tracker.trackedPacketMsgIds.delete(pid);
+                  if (attachmentPacketToParentRef.current.get(pid) === storageId) {
+                    attachmentPacketToParentRef.current.delete(pid);
+                  }
+                }
+              }
+              tracker.trackedPacketMsgIds.add(manifestMsgId);
+              attachmentPacketToParentRef.current.set(manifestMsgId, storageId);
+              for (const pid of remainingSet) {
+                tracker.trackedPacketMsgIds.add(pid);
+                attachmentPacketToParentRef.current.set(pid, storageId);
+              }
+            } else {
+              if (pendingAttachmentDeliveryRef.current.size >= 200) {
+                const oldestSid = pendingAttachmentDeliveryRef.current.keys().next().value;
+                if (oldestSid !== undefined) clearPendingAttachmentDelivery(oldestSid);
+              }
+              const tracked = new Set([manifestMsgId, ...remainingSet]);
+              pendingAttachmentDeliveryRef.current.set(storageId, {
+                targetKey: msgKey,
+                msgRecordId: msg!.id,
+                sending: false,
+                trackedPacketMsgIds: tracked,
+                remainingQueuedMsgIds: remainingSet,
+                deliveredMsgIds: new Set(),
+                createdAt: Date.now(),
+              });
+              for (const pid of tracked) {
+                attachmentPacketToParentRef.current.set(pid, storageId);
+              }
             }
           } else {
             clearPendingAttachmentDelivery(storageId);
@@ -20097,6 +20148,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
           : undefined;
         return { fileId, storageId, offlineBlob, offlineFileName, exportedPath, deliveryKind };
       } catch (err) {
+        clearPendingAttachmentDelivery(storageId);
         if (exportWriter) {
           await exportWriter.abort().catch(() => {});
           exportWriter = null;

@@ -819,7 +819,7 @@ describe("Package C1, C3 & C4 — Auto prekey rotation (single vs multi-device),
       bobContact = await store.addContactFromKey(JSON.stringify(b1), "Bob");
     });
 
-    type LookupMode = "rogue" | "valid_b2" | "empty" | "timeout" | "hold";
+    type LookupMode = "rogue" | "valid_b2" | "stale_b1" | "empty" | "timeout" | "hold";
     let mode: LookupMode = "rogue";
     let lookupCalls = 0;
 
@@ -836,6 +836,8 @@ describe("Package C1, C3 & C4 — Auto prekey rotation (single vs multi-device),
             ws.emit({ type: "key", fingerprint: frame.fingerprint, public_key: gen.publicKey, bundle: JSON.stringify(rogueBundle) });
           } else if (mode === "valid_b2") {
             ws.emit({ type: "key", fingerprint: frame.fingerprint, public_key: gen.publicKey, bundle: JSON.stringify(b2) });
+          } else if (mode === "stale_b1") {
+            ws.emit({ type: "key", fingerprint: frame.fingerprint, public_key: gen.publicKey, bundle: JSON.stringify(b1) });
           } else if (mode === "empty") {
             ws.emit({ type: "key", fingerprint: frame.fingerprint, public_key: null, bundle: null });
           }
@@ -887,6 +889,16 @@ describe("Package C1, C3 & C4 — Auto prekey rotation (single vs multi-device),
 
     mode = "timeout";
     await expect(store.sendMessage(staleBob, "stale-timeout-abort")).rejects.toThrow(/无法从中继确认/);
+    expect(ws2.sent.filter((f) => f.type === "send")).toHaveLength(0);
+
+    // 2b. Round-3 I-1a: Server returns valid older gen-1 bundle (stale_server) while local has >=24h old gen-2 -> MUST fail closed AND NOT cache ok:true!
+    mode = "stale_b1";
+    const callsBeforeStaleServer = lookupCalls;
+    await expect(store.sendMessage(staleBob, "stale-server-gen-abort")).rejects.toThrow(/旧代次密钥束/);
+    expect(ws2.sent.filter((f) => f.type === "send")).toHaveLength(0);
+    // Repeat immediately -> must re-query key_lookup (proving stale_server was NOT cached as ok:true!)
+    await expect(store.sendMessage(staleBob, "stale-server-gen-abort-2")).rejects.toThrow(/旧代次密钥束/);
+    expect(lookupCalls).toBe(callsBeforeStaleServer + 2);
     expect(ws2.sent.filter((f) => f.type === "send")).toHaveLength(0);
 
     // 3. Relay switch during pending key_lookup aborts BOTH DM and Group sends with 0 frames to either relay!

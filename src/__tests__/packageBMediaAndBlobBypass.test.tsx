@@ -1093,5 +1093,52 @@ describe("Package B1 & B3 — StoreProvider E2E blob bypass, fallback & ServerMo
     });
     await waitFor(() => expect(findParentMem()?.status).toBe("sent"));
     expect(mock.db.messages.find((m) => m.id === parentInitial.id)?.status).toBe("sent");
+
+    // Round-3 M-1a timing test: manifest gets delivered IMMEDIATELY while chunks are still sending (and/or after parent settles to queued),
+    // yet chunks 0..2 are queued -> parent MUST stay "queued" until ALL 3 chunks deliver, then upgrade cleanly to "sent"!
+    const queuedSendMsgIds2: string[] = [];
+    ws.send = (data: string) => {
+      origSend(data);
+      const frame = JSON.parse(data);
+      if (frame.type === "key_lookup") {
+        ws.emit({ type: "key", fingerprint: frame.fingerprint, public_key: bobKey.publicKey, bundle: null });
+      } else if (frame.type === "send") {
+        queuedSendMsgIds2.push(String(frame.msg_id));
+        const isManifest = queuedSendMsgIds2.length === 1;
+        ws.emit({ type: "sent_ack", msg_id: frame.msg_id, to: frame.to, queued: !isManifest });
+        if (isManifest) {
+          // Emit manifest delivered mid-flight while chunks are still being sent!
+          setTimeout(() => {
+            ws.emit({ type: "delivered", msg_id: frame.msg_id, to: frame.to });
+          }, 5);
+        }
+      }
+    };
+    await act(async () => {
+      await store.sendFile({ contact: bobContact }, { name: "manifest-early-chunk-late.bin", type: "application/octet-stream", data: payload });
+    });
+    expect(queuedSendMsgIds2).toHaveLength(4);
+    const findParent2 = () =>
+      (store.messages[String(bobContact.id)] ?? []).find((m) => m.body.includes("manifest-early-chunk-late.bin"));
+    // Even though manifest got delivered during sending, 3 chunks are still queued -> MUST be "queued"!
+    expect(findParent2()?.status).toBe("queued");
+    // Even a duplicate late manifest delivered MUST NOT prematurely flip parent to "sent"!
+    await act(async () => {
+      ws.emit({ type: "delivered", msg_id: queuedSendMsgIds2[0], to: bobFpr });
+    });
+    expect(findParent2()?.status).toBe("queued");
+    // Deliver chunks 0 & 1 -> still queued
+    for (const idx of [1, 2]) {
+      await act(async () => {
+        ws.emit({ type: "delivered", msg_id: queuedSendMsgIds2[idx], to: bobFpr });
+      });
+      expect(findParent2()?.status).toBe("queued");
+    }
+    // Deliver final chunk 2 -> upgrades parent monotonically to "sent" in memory & DB!
+    await act(async () => {
+      ws.emit({ type: "delivered", msg_id: queuedSendMsgIds2[3], to: bobFpr });
+    });
+    await waitFor(() => expect(findParent2()?.status).toBe("sent"));
+    expect(mock.db.messages.find((m) => m.id === findParent2()!.id)?.status).toBe("sent");
   }, 25000);
 });
