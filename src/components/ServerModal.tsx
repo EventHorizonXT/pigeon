@@ -76,14 +76,40 @@ export default function ServerModal({ onClose }: { onClose: () => void }) {
   const currentScopeRef = useRef(canonicalRelayScope(relayUrl));
   const [busy, setBusy] = useState<"probe" | "connect" | null>(null);
   const [refreshingStats, setRefreshingStats] = useState(false);
+  const [statsRefreshError, setStatsRefreshError] = useState<string | null>(null);
+  const [statsUpdatedAt, setStatsUpdatedAt] = useState<number | null>(null);
   const [preview, setPreview] = useState<RelayHealthInfo | null>(null);
   const [localError, setLocalError] = useState("");
 
   useEffect(() => {
-    if (relayStatus === "online" && refreshRelayQueueStats) {
-      void refreshRelayQueueStats().catch(() => {});
+    if (relayQueueStats) {
+      setStatsUpdatedAt(Date.now());
+      setStatsRefreshError(null);
     }
-  }, [relayStatus, refreshRelayQueueStats]);
+  }, [relayQueueStats]);
+
+  useEffect(() => {
+    setStatsRefreshError(null);
+    if (relayStatus !== "online") {
+      setStatsUpdatedAt(null);
+      return;
+    }
+    if (refreshRelayQueueStats) {
+      let active = true;
+      void refreshRelayQueueStats()
+        .then((res) => {
+          if (!active) return;
+          if (res) {
+            setStatsUpdatedAt(Date.now());
+            setStatsRefreshError(null);
+          }
+        })
+        .catch(() => {});
+      return () => {
+        active = false;
+      };
+    }
+  }, [relayStatus, relayUrl, refreshRelayQueueStats]);
 
   useEffect(() => {
     const prev = prevRelayUrlRef.current;
@@ -447,42 +473,44 @@ export default function ServerModal({ onClose }: { onClose: () => void }) {
             )}
           </div>
 
-          {online && showQrInvite && !qrSvg && (
-            <p className="hint rounded-xl border border-line bg-linen/60 px-3.5 py-2.5 text-clay">
-              当前邀请链接超出二维码容量上限，请直接点击「复制中继邀请链接」或取消附带指纹与密钥束摘要。
-            </p>
-          )}
-
-          {online && showQrInvite && qrSvg && (
+          {online && showQrInvite && (
             <div
-              className="flex flex-col sm:flex-row items-center gap-4 rounded-xl border border-line bg-paper p-3.5"
-              data-testid="relay-qr-card"
+              className="rounded-xl border border-line bg-paper p-3.5 space-y-3"
+              data-testid={qrSvg ? "relay-qr-card" : "relay-qr-overflow"}
             >
-              <svg
-                role="img"
-                aria-label="私人中继配网二维码"
-                viewBox={`0 0 ${qrSvg.viewBoxSize} ${qrSvg.viewBoxSize}`}
-                width={208}
-                height={208}
-                className="shrink-0 rounded-lg bg-white p-2 border border-line"
-              >
-                <rect width="100%" height="100%" fill="#ffffff" />
-                <path d={qrSvg.pathD} fill="#141413" />
-              </svg>
-              <div className="min-w-0 flex-1 space-y-2 text-xs text-body">
-                <div className="font-semibold text-ink">本机离线生成 · 配网邀请二维码</div>
-                <p className="leading-5 text-muted">
-                  扫码或在「私人中继 / 加入房间」粘贴邀请链接，即可自动配置中继地址与口令，绝不经由任何第三方二维码服务。
+              {qrSvg ? (
+                <div className="flex flex-col sm:flex-row items-center gap-4">
+                  <svg
+                    role="img"
+                    aria-label="私人中继配网二维码"
+                    viewBox={`0 0 ${qrSvg.viewBoxSize} ${qrSvg.viewBoxSize}`}
+                    width={208}
+                    height={208}
+                    className="shrink-0 rounded-lg bg-white p-2 border border-line"
+                  >
+                    <rect width="100%" height="100%" fill="#ffffff" />
+                    <path d={qrSvg.pathD} fill="#141413" />
+                  </svg>
+                  <div className="min-w-0 flex-1 space-y-2 text-xs text-body">
+                    <div className="font-semibold text-ink">本机离线生成 · 配网邀请二维码</div>
+                    <p className="leading-5 text-muted">
+                      扫码或在「私人中继 / 加入房间」粘贴邀请链接，即可自动配置中继地址与口令，绝不经由任何第三方二维码服务。
+                    </p>
+                  </div>
+                </div>
+              ) : (
+                <p className="hint text-clay">
+                  当前邀请链接超出二维码容量上限，请直接点击「复制中继邀请链接」或取消下方附带指纹与密钥束摘要。
                 </p>
-                <label className="flex items-center gap-2 text-ink cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={includeMyIdentityInQr}
-                    onChange={(e) => setIncludeMyIdentityInQr(e.target.checked)}
-                  />
-                  <span>附带我的指纹与密钥束防篡改摘要</span>
-                </label>
-              </div>
+              )}
+              <label className="flex items-center gap-2 text-xs text-ink cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={includeMyIdentityInQr}
+                  onChange={(e) => setIncludeMyIdentityInQr(e.target.checked)}
+                />
+                <span>附带我的指纹与密钥束防篡改摘要</span>
+              </label>
             </div>
           )}
 
@@ -509,8 +537,16 @@ export default function ServerModal({ onClose }: { onClose: () => void }) {
                       disabled={refreshingStats}
                       onClick={async () => {
                         setRefreshingStats(true);
+                        setStatsRefreshError(null);
                         try {
-                          await refreshRelayQueueStats();
+                          const fresh = await refreshRelayQueueStats();
+                          if (fresh) {
+                            setStatsUpdatedAt(Date.now());
+                          } else {
+                            setStatsRefreshError("刷新水位超时或中继暂不支持查询，以下为上次缓存数据");
+                          }
+                        } catch {
+                          setStatsRefreshError("刷新水位失败，以下为上次缓存数据");
                         } finally {
                           setRefreshingStats(false);
                         }
@@ -531,10 +567,12 @@ export default function ServerModal({ onClose }: { onClose: () => void }) {
                 return (
                   <div className="space-y-1">
                     <div className="flex flex-wrap items-center justify-between gap-2 text-muted tabular-nums">
-                      <span>离线队列：{relayQueueStats.count} / {relayQueueStats.maxCount} 条</span>
+                      <span>
+                        离线队列：{relayQueueStats.count} / {relayQueueStats.maxCount} 条（{countPct}%）
+                      </span>
                       <span>
                         体积：{formatFileSize(relayQueueStats.bytes)} /{" "}
-                        {unlimitedBytes ? "无上限" : formatFileSize(relayQueueStats.maxBytes)}（{maxPct}%）
+                        {unlimitedBytes ? "无上限" : `${formatFileSize(relayQueueStats.maxBytes)}（${bytePct}%）`}
                       </span>
                     </div>
                     <div
@@ -557,9 +595,19 @@ export default function ServerModal({ onClose }: { onClose: () => void }) {
                         }}
                       />
                     </div>
+                    {statsUpdatedAt && !statsRefreshError && (
+                      <div className="text-[11px] text-muted tabular-nums">
+                        最近采样：{new Date(statsUpdatedAt).toLocaleTimeString("zh-CN", { hour12: false })}
+                      </div>
+                    )}
                   </div>
                 );
               })()}
+              {statsRefreshError && (
+                <p className="text-[11px] text-clay" role="status">
+                  {statsRefreshError}
+                </p>
+              )}
             </div>
           )}
 

@@ -26,4 +26,4 @@ cargo +nightly fuzz run bundle_v2_verify -- -max_total_time=60
 cargo +nightly fuzz run pgp_packets -- -max_total_time=60
 ```
 
-Stable-Rust CI also runs deterministic real-wire-seed + mutation coverage over all five parser boundaries via `cargo test --locked --test fuzz_smoke` (with assertions ensuring every deep parser branch is actually reached).
+Stable-Rust CI also runs a fixed-seed mutation smoke suite over all five parser boundaries via `cargo test --locked --test fuzz_smoke`, combining static byte-exact fixtures and freshly generated real-wire seeds (with assertions confirming core parser and verification paths are reached).

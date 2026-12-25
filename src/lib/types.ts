@@ -179,6 +179,9 @@ export interface FileTransferState {
   fileId: string;
   /** 本地隔离存储 ID（按发送者 + fileId 派生，防止跨发送者碰撞，P1-10） */
   storageId?: string;
+  /** 所属会话标识（用于在消息气泡落库前的哈希/上传阶段仍能展示带取消入口的待发卡片） */
+  contactId?: number | null;
+  groupId?: string | null;
   name: string;
   mime: string;
   size: number;

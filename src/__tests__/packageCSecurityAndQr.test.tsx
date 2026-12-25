@@ -2,17 +2,22 @@
 import React from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import * as openpgp from "openpgp";
 import { encodeQrMatrix, qrMatrixToSvgPath } from "../lib/qrcode";
 import { buildRelayInvite, parseRelayInvite } from "../lib/roomInvite";
 import {
   buildBundle,
   bundleInviteIdentityHash,
+  bundlePgpBindingPayload,
   createKeyring,
   protectKeyringWebCrypto,
+  pruneExpiredRetiringEpochs,
   rotateKeyring,
   unb64,
   unprotectKeyringWebCrypto,
 } from "../lib/bundle";
+import { parseBlocks, assemble } from "../lib/envelope";
+import { parseSeal } from "../lib/km";
 import { openSealV2, sealPaddingTargetBytes, sealV2 } from "../lib/seal";
 import { createMockTauriDb } from "./mockTauriDb";
 import { StoreProvider, useStore } from "../lib/store";
@@ -521,4 +526,241 @@ describe("Package C1, C3 & C4 — Auto prekey rotation (single vs multi-device),
     expect(onKeyCalls).toEqual([{ fpr: targetFpr, handledByWaiter: true }]);
     client.disconnect();
   });
+
+  it("I-1 & M-3: refreshes rotated peer bundles before DM/group/file sends past grace period (preserving verified) and keeps QR identity checkbox accessible on overflow", async () => {
+    vi.stubGlobal("WebSocket", FakeRelaySocket as unknown as typeof WebSocket);
+    let store!: ReturnType<typeof useStore>;
+    function Harness() {
+      store = useStore();
+      return null;
+    }
+    const { rerender } = render(
+      <StoreProvider allowInsecureRoomUrls>
+        <Harness />
+      </StoreProvider>,
+    );
+    await waitFor(() => expect(store.ready).toBe(true));
+
+    const pass = "i1-m3-test-pass";
+    await act(async () => {
+      await store.createIdentity({ name: "Alice", email: "a@example.org", passphrase: pass, curve: "curve25519" });
+    });
+
+    // Helper: create a standalone peer identity with gen-1 bundle, then rotate -> gen-2 & prune gen-1 (simulating day 22 past 14-day grace period!)
+    const makeRotatedPeer = async (name: string, email: string) => {
+      const generated = await openpgp.generateKey({
+        type: "ecc",
+        curve: "curve25519Legacy",
+        userIDs: [{ name, email }],
+        format: "armored",
+      });
+      const privKeyObj = await openpgp.readPrivateKey({ armoredKey: generated.privateKey });
+      const fpr = privKeyObj.getFingerprint().toLowerCase();
+      const pgpId = { publicKey: generated.publicKey, privateKey: generated.privateKey, fingerprint: fpr };
+      const kr1 = createKeyring();
+      const signBinding = async (kr: typeof kr1) => {
+        const gen = kr.gen ?? 1;
+        const payload = bundlePgpBindingPayload({
+          v: 2,
+          pgpFpr: fpr,
+          edPk: kr.edPk,
+          mldsaPk: kr.mldsaPk,
+          kemPk: kr.kem.pk,
+          xPk: kr.kem.xPk,
+          gen,
+        });
+        const msg = await openpgp.createMessage({ binary: payload });
+        const sigBin = await openpgp.sign({
+          message: msg,
+          signingKeys: privKeyObj,
+          detached: true,
+          format: "binary",
+        });
+        let binStr = "";
+        for (const byte of sigBin as Uint8Array) binStr += String.fromCharCode(byte);
+        return btoa(binStr);
+      };
+      const b1 = buildBundle({
+        pgpPublic: pgpId.publicKey,
+        pgpFpr: pgpId.fingerprint,
+        pgpSig: await signBinding(kr1),
+        keyring: kr1,
+      });
+      const kr2Full = rotateKeyring(kr1, 14);
+      const kr2Pruned = pruneExpiredRetiringEpochs(kr2Full, Date.now() + 22 * 86_400_000)!;
+      expect(kr2Pruned).toBeTruthy();
+      const b2 = buildBundle({
+        pgpPublic: pgpId.publicKey,
+        pgpFpr: pgpId.fingerprint,
+        pgpSig: await signBinding(kr2Pruned),
+        keyring: kr2Pruned,
+      });
+      return { fpr, pgpId, kr1, kr2Pruned, b1, b2, signBinding };
+    };
+
+    const bob = await makeRotatedPeer("Bob", "b@example.org");
+    const carol = await makeRotatedPeer("Carol", "c@example.org");
+
+    // Baseline proof: encrypting with Bob's stale gen-1 bundle CANNOT be opened by Bob after gen-1 was pruned
+    const aliceKrCheck = createKeyring();
+    const staleSeal = sealV2("stale-msg", { fpr: "a".repeat(40), keyring: aliceKrCheck }, [{ fpr: bob.fpr, bundle: bob.b1 }]);
+    expect(() =>
+      openSealV2(staleSeal, { fpr: bob.fpr, keyring: bob.kr2Pruned }, { edPk: aliceKrCheck.edPk, mldsaPk: aliceKrCheck.mldsaPk }),
+    ).toThrow();
+
+    // Alice saves Bob & Carol at initial gen-1 (and marks Bob verified:true)
+    let bobContact!: Awaited<ReturnType<typeof store.addContactFromKey>>;
+    await act(async () => {
+      bobContact = await store.addContactFromKey(JSON.stringify(bob.b1), "Bob");
+      await store.setContactVerified(bobContact.id, true);
+      await store.addContactFromKey(JSON.stringify(carol.b1), "Carol");
+    });
+    expect(store.contacts.find((c) => c.id === bobContact.id)?.verified).toBe(true);
+
+    const serverBundles = new Map<string, { pub: string; bundle: string }>([
+      [bob.fpr, { pub: bob.pgpId.publicKey, bundle: JSON.stringify(bob.b2) }],
+      [carol.fpr, { pub: carol.pgpId.publicKey, bundle: JSON.stringify(carol.b2) }],
+    ]);
+
+    const attachRelayResponder = (ws: FakeRelaySocket) => {
+      const origSend = ws.send.bind(ws);
+      ws.send = (data: string) => {
+        origSend(data);
+        const frame = JSON.parse(data);
+        if (frame.type === "key_lookup") {
+          const entry = serverBundles.get(String(frame.fingerprint).toLowerCase());
+          ws.emit({
+            type: "key",
+            fingerprint: frame.fingerprint,
+            public_key: entry?.pub ?? null,
+            bundle: entry?.bundle ?? null,
+          });
+        } else if (frame.type === "send") {
+          ws.emit({ type: "sent_ack", msg_id: frame.msg_id, to: frame.to, queued: false });
+        }
+      };
+    };
+
+    const connectRelayWithSecret = async (secret: string, serverName: string) => {
+      act(() => store.connectRelay("wss://relay-i1.example", secret));
+      const ws = FakeRelaySocket.last!;
+      attachRelayResponder(ws);
+      await act(async () => {
+        ws.emit({ type: "hello", server_name: serverName, nonce: `n_${secret.slice(0, 6)}` });
+        await waitFor(() => expect(ws.sent.some((f) => f.type === "auth" || f.type === "register" || f.type === "resume")).toBe(true));
+        ws.emit({ type: "auth_ok", token: "tok_i1", queued: 0, device_sync_enabled: true, device_count: 1 });
+      });
+      await waitFor(() => expect(store.relayStatus).toBe("online"));
+      return ws;
+    };
+
+    const ws1 = await connectRelayWithSecret("sec_i1_1", "RelayI1");
+    const aliceBundleFrame = ws1.sent.find((f) => typeof f.bundle === "string" && f.bundle.length > 0);
+    const aliceMeta = aliceBundleFrame ? JSON.parse(String(aliceBundleFrame.bundle)) : null;
+    expect(aliceMeta?.edPk).toBeTruthy();
+    expect(aliceMeta?.mldsaPk).toBeTruthy();
+
+    // 1. DM: Alice sends to Bob (cached gen-1) -> pre-send key_lookup merges gen-2, preserves verified:true, Bob opens cleanly!
+    ws1.sent.length = 0;
+    await act(async () => {
+      await store.sendMessage(bobContact, "day-22-dm");
+    });
+    expect(ws1.sent.some((f) => f.type === "key_lookup" && f.fingerprint === bob.fpr)).toBe(true);
+    const updatedBob = store.contacts.find((c) => c.id === bobContact.id)!;
+    expect(JSON.parse(updatedBob.publicKey!).gen).toBe(2);
+    expect(updatedBob.verified).toBe(true);
+    const dmSendFrame = ws1.sent.find((f) => f.type === "send" && f.to === bob.fpr)!;
+    const dmAsm = assemble(parseBlocks((dmSendFrame.blocks as string[]).join("\n\n")).blocks);
+    const dmOpened = openSealV2(parseSeal(dmAsm.binary!), { fpr: bob.fpr, keyring: bob.kr2Pruned }, {
+      edPk: aliceMeta.edPk,
+      mldsaPk: aliceMeta.mldsaPk,
+    });
+    expect(dmOpened.text).toBe("day-22-dm");
+
+    // 2. Group: create relay group [Alice, Bob, Carol] -> sendGroupMessage refreshes Carol from gen-1 to gen-2 -> Carol opens cleanly!
+    await act(async () => {
+      ws1.emit({
+        type: "group_state",
+        group_id: "g_i1_test",
+        name: "WFS Group",
+        creator: store.identity!.fingerprint.toLowerCase(),
+        members: [store.identity!.fingerprint.toLowerCase(), bob.fpr, carol.fpr],
+      });
+    });
+    await waitFor(() => expect(store.groups.some((g) => g.id === "g_i1_test")).toBe(true));
+    const grp = store.groups.find((g) => g.id === "g_i1_test")!;
+    ws1.sent.length = 0;
+    await act(async () => {
+      await store.sendGroupMessage(grp, "day-22-group");
+    });
+    expect(ws1.sent.some((f) => f.type === "key_lookup" && f.fingerprint === carol.fpr)).toBe(true);
+    const grpFrame = ws1.sent.find((f) => f.type === "send" && f.to === "g_i1_test")!;
+    const grpAsm = assemble(parseBlocks((grpFrame.blocks as string[]).join("\n\n")).blocks);
+    const carolOpened = openSealV2(parseSeal(grpAsm.binary!), { fpr: carol.fpr, keyring: carol.kr2Pruned }, {
+      edPk: aliceMeta.edPk,
+      mldsaPk: aliceMeta.mldsaPk,
+    });
+    expect(carolOpened.text).toBe("day-22-group");
+
+    // 3. File: Bob rotates again to gen-3 & prunes gen-2 -> Alice reconnects -> sendFile refreshes Bob to gen-3 -> Bob decrypts file manifest!
+    const kr3Full = rotateKeyring(bob.kr2Pruned, 14);
+    const kr3Pruned = pruneExpiredRetiringEpochs(kr3Full, Date.now() + 45 * 86_400_000)!;
+    const b3 = buildBundle({
+      pgpPublic: bob.pgpId.publicKey,
+      pgpFpr: bob.pgpId.fingerprint,
+      pgpSig: await bob.signBinding(kr3Pruned),
+      keyring: kr3Pruned,
+    });
+    serverBundles.set(bob.fpr, { pub: bob.pgpId.publicKey, bundle: JSON.stringify(b3) });
+
+    // M-3 simultaneously: reconnect with 56x "鸽" name + 32-char secret so QR overflows when identity is attached
+    const longName = "鸽".repeat(56);
+    const secret32 = "s".repeat(32);
+    const ws2 = await connectRelayWithSecret(secret32, longName);
+    ws2.sent.length = 0;
+    await act(async () => {
+      await store.sendFile(
+        { contact: bobContact },
+        { name: "day45.txt", type: "text/plain", data: new TextEncoder().encode("fresh-gen3-file") },
+      );
+    });
+    expect(ws2.sent.some((f) => f.type === "key_lookup" && f.fingerprint === bob.fpr)).toBe(true);
+    const fileManifestFrame = ws2.sent.find((f) => f.type === "send" && f.to === bob.fpr)!;
+    const fileAsm = assemble(parseBlocks((fileManifestFrame.blocks as string[]).join("\n\n")).blocks);
+    const fileOpened = openSealV2(parseSeal(fileAsm.binary!), { fpr: bob.fpr, keyring: kr3Pruned }, {
+      edPk: aliceMeta.edPk,
+      mldsaPk: aliceMeta.mldsaPk,
+    });
+    expect(JSON.parse(fileOpened.text).name).toBe("day45.txt");
+
+    // Passive forged key frame with different pqIdentityAnchor MUST be rejected (Bob stays at gen 3)
+    const rogueKr = createKeyring();
+    const rogueBundle = buildBundle({
+      pgpPublic: bob.pgpId.publicKey,
+      pgpFpr: bob.pgpId.fingerprint,
+      gen: 99,
+      keyring: rogueKr,
+    });
+    await act(async () => {
+      ws2.emit({ type: "key", fingerprint: bob.fpr, public_key: bob.pgpId.publicKey, bundle: JSON.stringify(rogueBundle) });
+    });
+    await new Promise((r) => setTimeout(r, 60));
+    expect(JSON.parse(store.contacts.find((c) => c.id === bobContact.id)!.publicKey!).gen).toBe(3);
+
+    // M-3: ServerModal QR overflow keeps identity checkbox accessible so user can uncheck and recover QR!
+    rerender(
+      <StoreProvider allowInsecureRoomUrls>
+        <Harness />
+        <ServerModal onClose={() => {}} />
+      </StoreProvider>,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "邀请二维码" }));
+    await screen.findByTestId("relay-qr-overflow");
+    const checkbox = screen.getByLabelText("附带我的指纹与密钥束防篡改摘要") as HTMLInputElement;
+    expect(checkbox.checked).toBe(true);
+    fireEvent.click(checkbox);
+    expect(checkbox.checked).toBe(false);
+    const qrCard = await screen.findByTestId("relay-qr-card");
+    expect(qrCard.querySelector("svg path")).toBeTruthy();
+  }, 45000);
 });

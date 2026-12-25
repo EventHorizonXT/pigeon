@@ -7,7 +7,7 @@ import { compareMessagesChronologically, type UnreadAnchor } from "../lib/messag
 import { Avatar, BackButton, Icon, PigeonIcon, Spinner, roomStatusLabel, transportLabel } from "./common";
 import { InviteButton } from "./RoomWaitingView";
 import { parseContactBundle } from "../lib/km";
-import { parseAttachmentMessage } from "../lib/fileTransfer";
+import { formatFileSize, parseAttachmentMessage } from "../lib/fileTransfer";
 import { maybeCompressImageFile } from "../lib/imageCompress";
 import MessageBubble, { type MessageGroupPosition } from "./MessageBubble";
 import { pasteText } from "../lib/platform";
@@ -138,6 +138,8 @@ export default function ChatView({
     sendMessage,
     sendGroupMessage,
     sendFile,
+    fileTransfers,
+    cancelFileTransfer,
     importOfflineEncryptedFile,
     receivePaste,
     unlocked,
@@ -157,6 +159,27 @@ export default function ChatView({
   } = useStore();
 
   const list = contact ? messages[String(contact.id)] ?? [] : group ? messages[group.id] ?? [] : [];
+  const pendingOutgoingTransfers = useMemo(() => {
+    const renderedKeys = new Set<string>();
+    for (const m of list) {
+      if (m.direction !== "out") continue;
+      const att = parseAttachmentMessage(m.body);
+      if (!att) continue;
+      if (att.storageId) renderedKeys.add(att.storageId);
+      if (att.fileId) renderedKeys.add(att.fileId);
+    }
+    return Object.values(fileTransfers ?? {}).filter((t) => {
+      if (t.direction !== "out" || t.status !== "sending") return false;
+      const belongsHere = group
+        ? t.groupId === group.id
+        : contact
+          ? t.contactId === contact.id
+          : false;
+      if (!belongsHere) return false;
+      const sid = t.storageId ?? t.fileId;
+      return !renderedKeys.has(sid) && !renderedKeys.has(t.fileId);
+    });
+  }, [contact, fileTransfers, group, list]);
   const listRef = useRef(list);
   listRef.current = list;
   const convKey = contact ? `chat:${contact.id}` : group ? `group:${group.id}` : null;
@@ -848,7 +871,7 @@ export default function ChatView({
             onScroll={handleMessageScroll}
           >
             <div className="message-stream">
-              {list.length === 0 && !visiblePartials.length && (
+              {list.length === 0 && !visiblePartials.length && pendingOutgoingTransfers.length === 0 && (
                 <div className="empty-chat">
                   <PigeonIcon />
                   <h2>{group ? "还没有群消息" : "还没有消息"}</h2>
@@ -889,6 +912,65 @@ export default function ChatView({
                   ))}
                 </section>
               ))}
+              {pendingOutgoingTransfers.map((transfer) => {
+                const transferKey = transfer.storageId ?? transfer.fileId;
+                const total = Math.max(1, transfer.totalChunks || 1);
+                const completed = Math.min(total, transfer.completedChunks || 0);
+                const pct = Math.min(100, Math.round((completed / total) * 100));
+                const stageLabel =
+                  transfer.stage === "hashing"
+                    ? "正在校验并加密本地副本…"
+                    : transfer.stage === "verifying"
+                      ? "正在校验文件完整性…"
+                      : "正在加密上传文件…";
+                return (
+                  <div
+                    key={transferKey}
+                    className="message-row out single"
+                    data-testid="pending-upload-card"
+                  >
+                    <div className="bubble out attachment-bubble">
+                      <div className="attachment-card">
+                        <div className="flex items-center gap-2.5 min-w-0">
+                          <div className="attachment-file-icon">
+                            <Icon name="paperclip" size={18} />
+                          </div>
+                          <div className="min-w-0 flex-1">
+                            <div className="truncate text-sm font-medium text-ink">{transfer.name}</div>
+                            <div className="mt-0.5 flex flex-wrap items-center gap-x-2 text-xs text-muted tabular-nums">
+                              <span>{formatFileSize(transfer.size)}</span>
+                              {total > 1 && <span>· {total} 片</span>}
+                            </div>
+                          </div>
+                          <button
+                            type="button"
+                            className="quiet-action shrink-0 text-clay"
+                            onClick={() => cancelFileTransfer(transferKey)}
+                          >
+                            取消
+                          </button>
+                        </div>
+                        <div className="attachment-progress-wrap" role="status" aria-live="polite">
+                          <div
+                            className="attachment-progress"
+                            role="progressbar"
+                            aria-label={stageLabel}
+                            aria-valuemin={0}
+                            aria-valuemax={100}
+                            aria-valuenow={pct}
+                          >
+                            <div className="attachment-progress-bar" style={{ width: `${pct}%` }} />
+                          </div>
+                          <div className="mt-1 flex items-center justify-between text-[0.75rem] text-muted tabular-nums">
+                            <span>{stageLabel}</span>
+                            <span className="font-mono">{completed}/{total} · {pct}%</span>
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                );
+              })}
             </div>
           </div>
 

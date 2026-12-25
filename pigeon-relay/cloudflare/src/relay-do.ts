@@ -463,19 +463,22 @@ export class PigeonRelayDO extends DurableObject<CloudflareRelayEnv> {
   }
 
   private async purgeExpiredBlobs(now: number): Promise<boolean> {
+    if (!this.env.BLOBS) {
+      // I-5: 部署时若移除可选 R2 绑定，严禁删除 SQLite 索引行，避免残留 R2 对象永久失联；
+      // 保留索引由 alarm() 按小时级退避重试（hasExpiringRecords() 仍为 true），恢复绑定后自动清理。
+      return false;
+    }
     const rawExpired = this.store.blobListExpired(now, BLOB_PURGE_BATCH_SIZE + this.activeBlobUploadIds.size);
     const expiredIds = rawExpired
       .filter((id) => !this.activeBlobUploadIds.has(id))
       .slice(0, BLOB_PURGE_BATCH_SIZE);
     if (expiredIds.length === 0) return false;
-    if (this.env.BLOBS) {
-      try {
-        // 单次批量删除（仅消耗 1 次子请求），绝不触发 Workers 免费计划 50 次子请求上限；
-        // 且仅在 R2 批量删除成功后再删 SQLite 记录，防止删除失败造成 R2 永久孤儿对象。
-        await this.env.BLOBS.delete(expiredIds.map((id) => `blobs/${id}`));
-      } catch {
-        return true;
-      }
+    try {
+      // 单次批量删除（仅消耗 1 次子请求），绝不触发 Workers 免费计划 50 次子请求上限；
+      // 且仅在 R2 批量删除成功后再删 SQLite 记录，防止删除失败造成 R2 永久孤儿对象。
+      await this.env.BLOBS.delete(expiredIds.map((id) => `blobs/${id}`));
+    } catch {
+      return true;
     }
     for (const id of expiredIds) {
       this.store.blobDelete(id);

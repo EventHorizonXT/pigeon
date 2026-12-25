@@ -30,7 +30,7 @@
   - **密钥束（`BundleV2`）**：通过稳定抗量子身份锚 `pqAnchor`（SHA3-256）、Ed25519 + ML-DSA-65 双自签名及 PGP 绑定签名将经典指纹与抗量子公钥密码学绑定。
 - **端到端加密文件（`PigeonFile v1` / `PGB1` / `PGA2`）**：
   - 192 KiB 流式分片 `XChaCha20-Poly1305` 加密，每片 AAD 绑定 `fileId / chunkIdx / totalChunks / fileSha256`，接收端重组前执行整文件 SHA-256 核验；
-  - 对大于 192 KiB 的多片文件，若私人中继启用可选 R2 / 本地磁盘旁路且客户端开启旁路开关，本机打包为 `PGB1` 密文容器直传 `/blobs`，WS 队列仅投递单条经发件人双签绑定 `blobId / blobSize / blobSha256` 的轻量清单（需收发双方均为支持 PGB1 的版本；关闭设置或中继未启用时自动回退 192 KiB 队列分片直投）；
+  - 对大于 192 KiB 的多片文件，若私人中继启用可选 R2 / 本地磁盘旁路且客户端开启旁路开关，本机打包为 `PGB1` 密文容器直传 `/blobs`，WS 队列仅投递单条绑定 `blobId / blobSize / blobSha256` 的轻量清单（v2 抗量子路径下由发件人 Ed25519 + ML-DSA-65 双签并加密，兼容纯 PGP 联系人路径下由 OpenPGP 签名并加密；需收发双方均为支持 PGB1 的版本；关闭设置或中继未启用时自动回退 192 KiB 队列分片直投）；
   - 本机落盘使用独立 `PGA2` 静态认证帧加密；图片发送前可选本机智能压缩（WebP / 1920px，自动跳过 GIF、APNG、动态 WebP、SVG 及不支持 WebP 编码时的透明图）。
 - **端到端加密已读回执**：
   - 以独立加密控制帧 `pigeon-read-receipt` 经 `PigeonSeal v2` / 签名 PGP 通道传输，中继不可见；遵循双向互惠开关（关闭后既不外发也不区分显示）。
@@ -90,5 +90,5 @@
 
 - **跨语言黄金向量回归**：`pigeon-core` 与 TypeScript 实现之间维护 3 套双向字节级黄金向量测试（`interop_vectors`、`phase2_interop`、`phase3_interop`），每次 CI 强制验证。
 - **IPC 契约守卫**：自动化测试验证前端 `src/lib/db.ts`、`mockTauriDb` 与 Rust `src-tauri/src/lib.rs` 注册的全部 Tauri IPC 命令及参数/返回值线缆格式完全一致。
-- **解析器模糊测试与对抗回归**：`pigeon-core/fuzz/` 提供针对信封分块、`PigeonFile v1`、`PigeonSeal v2`、`BundleV2`/证书链/吊销与 OpenPGP 消息/签名的 LibFuzzer 靶场，`pigeon-core/tests/fuzz_smoke.rs` 在每次稳定版 CI 与 MSRV 1.85 中基于真实线缆种子执行确定性变异回归测试（并强制断言所有深层解析分支均被命中），确保 `#![forbid(unsafe_code)]` 下对任意恶意字节流零 panic。
+- **解析器模糊测试与对抗回归**：`pigeon-core/fuzz/` 提供针对信封分块、`PigeonFile v1`、`PigeonSeal v2`、`BundleV2`/证书链/吊销与 OpenPGP 消息/签名的 LibFuzzer 靶场，`pigeon-core/tests/fuzz_smoke.rs` 在每次稳定版 CI 与 MSRV 1.85 中基于静态固定样本及真实线缆种子执行固定种子变异冒烟回归（并断言核心解析与验签路径均被命中），配合持续 `cargo-fuzz` 检验 `#![forbid(unsafe_code)]` 下对畸形输入流的抗崩溃能力。
 - **多轮独立只读对抗审计**：各阶段均经过独立只读对抗审计与全量回归闭环；目前尚未委托外部第三方商业安全公司出具公开正式审计报告。

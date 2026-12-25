@@ -1,6 +1,9 @@
-//! Deterministic stable-Rust adversarial fuzz smoke suite mirroring all 5 `pigeon-core/fuzz/`
-//! LibFuzzer targets so every CI and MSRV 1.85 run verifies panic-freedom on hostile inputs
-//! AND asserts that every deep parser & cryptographic verification branch is actually reached.
+//! Stable-Rust adversarial fuzz smoke suite mirroring all 5 `pigeon-core/fuzz/` LibFuzzer targets
+//! so every CI and MSRV 1.85 run verifies panic-freedom across fixed-seed mutations of static
+//! wire fixtures and freshly constructed protocol seeds, while asserting that core parser and
+//! cryptographic verification paths are reached.
+//! (Note: freshly constructed ciphertext seeds draw random nonces/salts via `OsRng`, while the
+//! static fixture bytes and XorShift64 mutation schedule are fixed across runs.)
 
 use pigeon_core::bundle::{
     build_bundle, bundle_canonical_hash_value, find_active_revocation,
@@ -344,6 +347,12 @@ fn build_real_and_adversarial_seeds(
         b"{}".to_vec(),
         b"[]".to_vec(),
         b"null".to_vec(),
+        // Static byte-exact wire regression fixtures (zero OsRng dependency across runs)
+        b"-----BEGIN PIGEON MESSAGE-----\nID: FIX00001 PART: 1/1\n\nYWJj\n-----END PIGEON MESSAGE-----".to_vec(),
+        b"PIGEON-FILE-V1\nM:1:1:FIX00001:YWJj\nC:0:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA:BBBBBBBBBBBBBBBBBBBBBB==".to_vec(),
+        br#"{"v":1,"alg":"PBKDF2-SHA256","iter":10000,"saltB64":"AQEBAQEBAQEBAQEBAQEBAQ==","hashB64":"AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI="}"#.to_vec(),
+        b"PGA2\x00\x00\x00\x00\x00\x00\x00\x01\x01".to_vec(),
+        b"PGS2\x00\x00\x00\x02{}".to_vec(),
         env_text.into_bytes(),
         seal_bytes,
         offline_file.into_bytes(),

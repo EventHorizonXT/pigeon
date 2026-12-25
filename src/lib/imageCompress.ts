@@ -44,8 +44,39 @@ function replaceExtForMime(name: string, mime: string): string {
   return `${name}${ext}`;
 }
 
-/** 检查容器头以识别并跳过动态 WebP（VP8X 动画位 / ANIM 块）与动态 PNG（APNG 的 acTL 块） */
-export function isAnimatedWebpOrApngBytes(header: Uint8Array): boolean {
+const MAX_PNG_CHUNK_HOPS = 512;
+
+type PngAnimProbeResult = "animated" | "static" | "truncated";
+
+function isPngSignature(bytes: Uint8Array): boolean {
+  return (
+    bytes.byteLength >= 8 &&
+    bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47 &&
+    bytes[4] === 0x0d && bytes[5] === 0x0a && bytes[6] === 0x1a && bytes[7] === 0x0a
+  );
+}
+
+function probePngHeaderAnimation(header: Uint8Array): PngAnimProbeResult {
+  let off = 8;
+  const view = new DataView(header.buffer, header.byteOffset, header.byteLength);
+  while (off + 12 <= header.byteLength) {
+    const chunkLen = view.getUint32(off, false);
+    const tag =
+      String.fromCharCode(header[off + 4], header[off + 5], header[off + 6], header[off + 7]);
+    if (tag === "acTL") return "animated";
+    if (tag === "IDAT") return "static";
+    const next = off + 12 + chunkLen;
+    if (next <= off || next > header.byteLength) return "truncated";
+    off = next;
+  }
+  return "truncated";
+}
+
+/**
+ * 检查容器头以识别并跳过动态 WebP（VP8X 动画位 / ANIM 块）与动态 PNG（APNG 的 acTL 块）。
+ * 若传入截断头部（`isTruncated = true`）且未能到达 IDAT / 图像帧块，则按保守策略视为可能含动画以保留原图。
+ */
+export function isAnimatedWebpOrApngBytes(header: Uint8Array, isTruncated = false): boolean {
   // WebP: "RIFF" <4B size> "WEBP" ...
   if (
     header.byteLength >= 16 &&
@@ -61,33 +92,46 @@ export function isAnimatedWebpOrApngBytes(header: Uint8Array): boolean {
       if (tag === "ANIM") return true;
       if (tag === "VP8X" && chunkLen >= 1 && off + 9 <= header.byteLength) {
         if ((header[off + 8] & 0x02) !== 0) return true;
+        return false;
       }
+      if (tag === "VP8 " || tag === "VP8L") return false;
       const next = off + 8 + chunkLen + (chunkLen & 1);
-      if (next <= off || next > header.byteLength) break;
+      if (next <= off || next > header.byteLength) return isTruncated;
       off = next;
     }
-    return false;
+    return isTruncated;
   }
   // PNG: 89 50 4E 47 0D 0A 1A 0A -> scan chunks until IDAT; acTL before IDAT means APNG
-  if (
-    header.byteLength >= 24 &&
-    header[0] === 0x89 && header[1] === 0x50 && header[2] === 0x4e && header[3] === 0x47 &&
-    header[4] === 0x0d && header[5] === 0x0a && header[6] === 0x1a && header[7] === 0x0a
-  ) {
-    let off = 8;
-    const view = new DataView(header.buffer, header.byteOffset, header.byteLength);
-    while (off + 12 <= header.byteLength) {
-      const chunkLen = view.getUint32(off, false);
-      const tag =
-        String.fromCharCode(header[off + 4], header[off + 5], header[off + 6], header[off + 7]);
-      if (tag === "acTL") return true;
-      if (tag === "IDAT") return false;
-      const next = off + 12 + chunkLen;
-      if (next <= off || next > header.byteLength) break;
-      off = next;
-    }
+  if (isPngSignature(header)) {
+    const res = probePngHeaderAnimation(header);
+    if (res === "animated") return true;
+    if (res === "static") return false;
+    return isTruncated;
   }
   return false;
+}
+
+/** 仅按块头 8 字节跳转，跨越超大 ICC/iTXt/XMP 元数据块探测至 IDAT；若结构异常或未见 IDAT 则保守返回 true 保留原图 */
+async function probeFullPngForApng(file: File): Promise<boolean> {
+  let off = 8;
+  const totalSize = file.size;
+  for (let hop = 0; hop < MAX_PNG_CHUNK_HOPS; hop += 1) {
+    if (off + 12 > totalSize) return true;
+    const headSlice = file.slice(off, off + 8);
+    if (typeof headSlice.arrayBuffer !== "function") return true;
+    const ab = await headSlice.arrayBuffer();
+    if (ab.byteLength < 8) return true;
+    const head = new Uint8Array(ab);
+    const view = new DataView(ab);
+    const chunkLen = view.getUint32(0, false);
+    const tag = String.fromCharCode(head[4], head[5], head[6], head[7]);
+    if (tag === "acTL") return true;
+    if (tag === "IDAT") return false;
+    const next = off + 12 + chunkLen;
+    if (!Number.isSafeInteger(next) || next <= off || next > totalSize) return true;
+    off = next;
+  }
+  return true;
 }
 
 async function isAnimatedRasterFile(file: File): Promise<boolean> {
@@ -100,9 +144,20 @@ async function isAnimatedRasterFile(file: File): Promise<boolean> {
     const slice = file.slice(0, 262_144);
     const ab = typeof slice.arrayBuffer === "function" ? await slice.arrayBuffer() : null;
     if (!ab) return false;
-    return isAnimatedWebpOrApngBytes(new Uint8Array(ab));
+    const bytes = new Uint8Array(ab);
+    const truncated = file.size > bytes.byteLength;
+    if (isPngSignature(bytes)) {
+      const res = probePngHeaderAnimation(bytes);
+      if (res === "animated") return true;
+      if (res === "static") return false;
+      if (truncated) {
+        return await probeFullPngForApng(file);
+      }
+      return false;
+    }
+    return isAnimatedWebpOrApngBytes(bytes, truncated);
   } catch {
-    return false;
+    return true;
   }
 }
 

@@ -2726,6 +2726,31 @@ impl BlobUploadGuard {
             self.state.0.active_blob_uploads.lock().unwrap().remove(&self.blob_id);
         }
     }
+
+    async fn cleanup_now(&mut self) {
+        if self.disarmed {
+            return;
+        }
+        self.disarmed = true;
+        self.state.0.active_blob_uploads.lock().unwrap().remove(&self.blob_id);
+        {
+            let db = self.state.0.db.lock().unwrap();
+            let _ = db.blob_delete(&self.blob_id);
+        }
+        let temp = self.temp_path.take();
+        let final_p = self.final_path.take();
+        if temp.is_some() || final_p.is_some() {
+            let _ = tokio::task::spawn_blocking(move || {
+                if let Some(p) = temp {
+                    let _ = std::fs::remove_file(p);
+                }
+                if let Some(p) = final_p {
+                    let _ = std::fs::remove_file(p);
+                }
+            })
+            .await;
+        }
+    }
 }
 
 impl Drop for BlobUploadGuard {
@@ -3224,15 +3249,18 @@ pub async fn serve(state: AppState, port: u16) -> Result<ServerHandle, String> {
             .and_then(|r| r);
 
         if let Some((code, err_code, msg)) = stream_err {
+            upload_guard.cleanup_now().await;
             return json_cors_response(code, json!({ "error": { "code": err_code, "message": msg } }));
         }
         if let Err(e) = writer_res {
+            upload_guard.cleanup_now().await;
             return json_cors_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 json!({ "error": { "code": "internal", "message": format!("写入加密大对象失败: {e}") } }),
             );
         }
         if total_size == 0 {
+            upload_guard.cleanup_now().await;
             return json_cors_response(
                 StatusCode::BAD_REQUEST,
                 json!({ "error": { "code": "bad_request", "message": "请求体不能为空" } }),
@@ -3247,6 +3275,7 @@ pub async fn serve(state: AppState, port: u16) -> Result<ServerHandle, String> {
             .map_err(|e| e.to_string())
             .and_then(|r| r.map_err(|e| e.to_string()));
         if let Err(e) = rename_res {
+            upload_guard.cleanup_now().await;
             return json_cors_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 json!({ "error": { "code": "internal", "message": format!("提交加密大对象文件失败: {e}") } }),

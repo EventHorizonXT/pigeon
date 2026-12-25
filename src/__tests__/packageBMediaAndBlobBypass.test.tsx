@@ -18,6 +18,7 @@ import { createMockTauriDb } from "./mockTauriDb";
 import { StoreProvider, useStore } from "../lib/store";
 import * as pgp from "../lib/pgp";
 import type { WebSocketLike } from "../lib/relay";
+import ChatView from "../components/ChatView";
 import ServerModal from "../components/ServerModal";
 
 let mock = createMockTauriDb();
@@ -27,12 +28,14 @@ vi.mock("@tauri-apps/api/core", () => ({
 
 class FakeRelaySocket implements WebSocketLike {
   static last: FakeRelaySocket | null = null;
+  url: string;
   sent: Array<Record<string, unknown>> = [];
   onopen: (() => void) | null = null;
   onmessage: ((ev: { data: unknown }) => void) | null = null;
   onclose: (() => void) | null = null;
   onerror: (() => void) | null = null;
-  constructor() {
+  constructor(url = "") {
+    this.url = url;
     FakeRelaySocket.last = this;
   }
   send(data: string) {
@@ -576,4 +579,443 @@ describe("Package B1 & B3 — StoreProvider E2E blob bypass, fallback & ServerMo
       holdBlobDownloadId = null;
     }
   }, 30000);
+
+  it("M-4: detects APNG even when >256 KiB metadata precedes acTL and treats truncated PNG headers conservatively", async () => {
+    const buildPngWithChunks = (chunks: Array<{ tag: string; dataLen: number }>) => {
+      const totalLen = 8 + chunks.reduce((acc, c) => acc + 12 + c.dataLen, 0);
+      const out = new Uint8Array(totalLen);
+      out.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a], 0);
+      const view = new DataView(out.buffer);
+      let off = 8;
+      for (const c of chunks) {
+        view.setUint32(off, c.dataLen, false);
+        for (let i = 0; i < 4; i++) out[off + 4 + i] = c.tag.charCodeAt(i);
+        off += 12 + c.dataLen;
+      }
+      return out;
+    };
+
+    // APNG whose acTL sits AFTER a 270 KiB tEXt metadata block (beyond the 256 KiB initial sample)
+    const largeMetaApng = buildPngWithChunks([
+      { tag: "IHDR", dataLen: 13 },
+      { tag: "tEXt", dataLen: 270_000 },
+      { tag: "acTL", dataLen: 8 },
+      { tag: "IDAT", dataLen: 64 },
+      { tag: "IEND", dataLen: 0 },
+    ]);
+    // Truncated 256 KiB header check conservatively returns true
+    expect(isAnimatedWebpOrApngBytes(largeMetaApng.slice(0, 262_144), true)).toBe(true);
+    // Full-file maybeCompressImageFile hops chunks past 256 KiB, finds acTL, and preserves original without invoking encoder
+    const encodeApngSpy = vi.fn(async () => ({ blob: new Blob([new Uint8Array(100)], { type: "image/webp" }), mime: "image/webp" }));
+    const apngFile = new File([largeMetaApng], "large-meta.png", { type: "image/png" });
+    const apngRes = await maybeCompressImageFile(apngFile, { enabled: true, encodeImpl: encodeApngSpy });
+    expect(apngRes.compressed).toBe(false);
+    expect(apngRes.file).toBe(apngFile);
+    expect(encodeApngSpy).not.toHaveBeenCalled();
+
+    // Static PNG with >256 KiB metadata before IDAT is NOT misclassified as animated -> invokes encoder cleanly
+    const encodeStaticSpy = vi.fn(async () => ({ blob: new Blob([new Uint8Array(100)], { type: "image/webp" }), mime: "image/webp" }));
+    const largeMetaStaticPng = buildPngWithChunks([
+      { tag: "IHDR", dataLen: 13 },
+      { tag: "tEXt", dataLen: 270_000 },
+      { tag: "IDAT", dataLen: 64 },
+      { tag: "IEND", dataLen: 0 },
+    ]);
+    const staticFile = new File([largeMetaStaticPng], "large-static.png", { type: "image/png" });
+    const staticRes = await maybeCompressImageFile(staticFile, { enabled: true, encodeImpl: encodeStaticSpy });
+    expect(encodeStaticSpy).toHaveBeenCalledTimes(1);
+    expect(staticRes.compressed).toBe(true);
+  });
+
+  it("I-2, M-1, M-2 & M-5: cancels during POST /blobs, aborts on relay switch A->B (0 frames to B), merges early delivered receipt, and shows bytePct & refresh failure", async () => {
+    vi.stubGlobal("WebSocket", FakeRelaySocket as unknown as typeof WebSocket);
+    let releaseHoldPost: (() => void) | null = null;
+    let holdNextPost = false;
+    let postAbortedCount = 0;
+    const postHosts: string[] = [];
+
+    const fetchStub = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const method = (init?.method ?? "GET").toUpperCase();
+      if (url.endsWith("/blobs") && method === "POST") {
+        postHosts.push(new URL(url).host);
+        if (holdNextPost) {
+          await new Promise<void>((resolve, reject) => {
+            const onAbort = () => {
+              postAbortedCount += 1;
+              reject(new DOMException("Aborted", "AbortError"));
+            };
+            if (init?.signal?.aborted) {
+              onAbort();
+              return;
+            }
+            init?.signal?.addEventListener("abort", onAbort, { once: true });
+            releaseHoldPost = () => {
+              init?.signal?.removeEventListener("abort", onAbort);
+              resolve();
+            };
+          });
+        }
+        const bytes = init?.body instanceof Uint8Array ? init.body : new Uint8Array(await new Response(init?.body).arrayBuffer());
+        return new Response(
+          JSON.stringify({ blob_id: "ab".repeat(16), size: bytes.byteLength, sha256: sha256BytesHex(bytes), expires_at: Date.now() + 3600_000 }),
+          { status: 201, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return new Response("not found", { status: 404 });
+    });
+    vi.stubGlobal("fetch", fetchStub);
+
+    let store!: ReturnType<typeof useStore>;
+    function Harness() {
+      store = useStore();
+      return null;
+    }
+    const { rerender } = render(
+      <StoreProvider allowInsecureRoomUrls>
+        <Harness />
+      </StoreProvider>,
+    );
+    await waitFor(() => expect(store.ready).toBe(true));
+
+    const pass = "i2-m1-m2-m5-pass";
+    await act(async () => {
+      await store.createIdentity({ name: "Alice", email: "a@example.org", passphrase: pass, curve: "curve25519" });
+    });
+    const bobKey = await pgp.generateIdentity({ name: "Bob", email: "b@example.org", passphrase: pass });
+    let bobContact!: Awaited<ReturnType<typeof store.addContactFromKey>>;
+    await act(async () => {
+      bobContact = await store.addContactFromKey(bobKey.publicKey, "Bob");
+    });
+
+    const connectTo = async (wsUrl: string, token: string) => {
+      act(() => store.connectRelay(wsUrl));
+      const ws = FakeRelaySocket.last!;
+      await act(async () => {
+        ws.emit({ type: "hello", server_name: wsUrl, nonce: `n_${token}` });
+        await waitFor(() => expect(ws.sent.some((f) => f.type === "auth" || f.type === "register" || f.type === "resume")).toBe(true));
+        ws.emit({
+          type: "auth_ok",
+          token,
+          queued: 0,
+          blob_bypass_enabled: true,
+          blob_max_bytes: 64 * 1024 * 1024,
+          queue_stats: { count: 90, max_count: 100, bytes: 1024, max_bytes: 10240 },
+        });
+      });
+      await waitFor(() => expect(store.relayStatus).toBe("online"));
+      ws.sent.length = 0;
+      return ws;
+    };
+
+    const wsA = await connectTo("wss://relay-a.example", "tok_a");
+    // Render ChatView so M-2 cancel button during POST /blobs is exercised in real UI
+    rerender(
+      <StoreProvider allowInsecureRoomUrls>
+        <Harness />
+        <ChatView contact={bobContact} input="" setInput={() => {}} />
+      </StoreProvider>,
+    );
+
+    const payload = new Uint8Array(450 * 1024);
+    payload.fill(0x5a);
+
+    // M-2: Cancel while POST /blobs is pending -> cancel button visible & aborts HTTP upload with 0 WS frames
+    holdNextPost = true;
+    releaseHoldPost = null;
+    const cancelOutcome = store
+      .sendFile({ contact: bobContact }, { name: "cancel-upload.bin", type: "application/octet-stream", data: payload })
+      .then(() => null, (e) => e as Error);
+    // Ensure key_lookup doesn't stall
+    await waitFor(() => {
+      const kl = wsA.sent.find((f) => f.type === "key_lookup");
+      if (kl) wsA.emit({ type: "key", fingerprint: String(kl.fingerprint), public_key: bobKey.publicKey, bundle: null });
+      expect(releaseHoldPost).toBeTruthy();
+    }, { timeout: 5000 });
+    const cancelBtn = await screen.findByRole("button", { name: "取消" });
+    fireEvent.click(cancelBtn);
+    expect((await cancelOutcome)?.message).toMatch(/取消/);
+    expect(postAbortedCount).toBe(1);
+    expect(wsA.sent.filter((f) => f.type === "send")).toHaveLength(0);
+
+    // I-2: Switch from Relay A -> Relay B while POST /blobs to Relay A is pending -> 0 frames to A, 0 frames to B, message failed & retryable
+    holdNextPost = true;
+    releaseHoldPost = null;
+    wsA.sent.length = 0;
+    const switchOutcome = store
+      .sendFile({ contact: bobContact }, { name: "switch-relay.bin", type: "application/octet-stream", data: payload })
+      .then(() => null, (e) => e as Error);
+    await waitFor(() => expect(releaseHoldPost).toBeTruthy(), { timeout: 5000 });
+
+    const wsB = await connectTo("wss://relay-b.example", "tok_b");
+    expect((await switchOutcome)?.message).toMatch(/中继连接已切换/);
+    expect(wsA.sent.filter((f) => f.type === "send")).toHaveLength(0);
+    expect(wsB.sent.filter((f) => f.type === "send")).toHaveLength(0);
+    const failedMsg = (store.messages[String(bobContact.id)] ?? []).find((m) => m.body.includes("switch-relay.bin"));
+    expect(failedMsg?.status).toBe("failed");
+
+    // M-1: Single-manifest bypass file receives sent_ack(queued:true), then delivered 10ms later while still sending -> final status MUST be "sent" in both memory and DB!
+    holdNextPost = false;
+    wsB.sent.length = 0;
+    const origSendB = wsB.send.bind(wsB);
+    wsB.send = (data: string) => {
+      origSendB(data);
+      const frame = JSON.parse(data);
+      if (frame.type === "key_lookup") {
+        wsB.emit({ type: "key", fingerprint: frame.fingerprint, public_key: bobKey.publicKey, bundle: null });
+      }
+      if (frame.type === "send") {
+        wsB.emit({ type: "sent_ack", msg_id: frame.msg_id, to: frame.to, queued: true });
+        setTimeout(() => {
+          wsB.emit({ type: "delivered", msg_id: frame.msg_id, to: frame.to });
+        }, 10);
+      }
+    };
+    await act(async () => {
+      await store.sendFile({ contact: bobContact }, { name: "fast-delivered.bin", type: "application/octet-stream", data: payload });
+    });
+    const deliveredMem = (store.messages[String(bobContact.id)] ?? []).find((m) => m.body.includes("fast-delivered.bin"));
+    expect(deliveredMem?.status).toBe("sent");
+    const deliveredDb = mock.db.messages.find((m) => m.id === deliveredMem?.id);
+    expect(deliveredDb?.status).toBe("sent");
+
+    // M-5: ServerModal displays bytePct (10%) separately from countPct (90%) and surfaces refresh failure
+    rerender(
+      <StoreProvider allowInsecureRoomUrls>
+        <Harness />
+        <ServerModal onClose={() => {}} />
+      </StoreProvider>,
+    );
+    const capCard = await screen.findByTestId("relay-capacity-card");
+    expect(capCard.textContent).toContain("90 / 100 条（90%）");
+    expect(capCard.textContent).toContain("（10%）");
+    expect(capCard.querySelector('[role="progressbar"]')?.getAttribute("aria-valuenow")).toBe("90");
+    // Click refresh while wsB does not answer queue_stats -> wait for timeout/null warning
+    wsB.send = (data: string) => origSendB(data);
+    fireEvent.click(screen.getByRole("button", { name: "刷新水位" }));
+    await waitFor(
+      () => expect(capCard.textContent).toContain("刷新水位超时"),
+      { timeout: 7000 },
+    );
+  }, 35000);
+
+  it("I-2 (inbound sourceRelayUrl), I-3 (manual reconnect resumes hung GET) & I-4 (mid-transfer retiring-key prune succeeds despite workspaceEpoch bump)", async () => {
+    vi.stubGlobal("WebSocket", FakeRelaySocket as unknown as typeof WebSocket);
+    const rxPlain = new Uint8Array(FILE_CHUNK_SIZE + 50_000);
+    for (let i = 0; i < rxPlain.length; i++) rxPlain[i] = (i * 29 + 3) & 0xff;
+    const rxSha = sha256BytesHex(rxPlain);
+    const rxFileId = generateFileId();
+    const rxFileKey = generateFileKey();
+    const rxC0 = encryptFileChunkRaw({ fileKey: rxFileKey, fileId: rxFileId, idx: 0, totalChunks: 2, fileSha256: rxSha, plaintext: rxPlain.slice(0, FILE_CHUNK_SIZE) });
+    const rxC1 = encryptFileChunkRaw({ fileKey: rxFileKey, fileId: rxFileId, idx: 1, totalChunks: 2, fileSha256: rxSha, plaintext: rxPlain.slice(FILE_CHUNK_SIZE) });
+    const rxPgb1 = packEncryptedBlobContainer([
+      { idx: 0, nonce: rxC0.nonce, ciphertext: rxC0.ciphertext },
+      { idx: 1, nonce: rxC1.nonce, ciphertext: rxC1.ciphertext },
+    ]);
+    const rxBlobSha = sha256BytesHex(rxPgb1);
+    const rxBlobId1 = "10".repeat(16);
+    const rxBlobId2 = "20".repeat(16);
+
+    let get1Aborted = false;
+    let releaseGet2: (() => void) | null = null;
+    let getCallsForBlob1 = 0;
+    const getHostsForBlob2: string[] = [];
+    let failBlob2Once = true;
+
+    const fetchStub = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const u = new URL(url);
+      if (u.pathname === `/blobs/${rxBlobId1}`) {
+        getCallsForBlob1 += 1;
+        if (getCallsForBlob1 === 1) {
+          // Hang GET #1 until aborted by manual reconnect (I-3)
+          await new Promise<void>((_res, reject) => {
+            init?.signal?.addEventListener("abort", () => {
+              get1Aborted = true;
+              reject(new DOMException("Aborted", "AbortError"));
+            }, { once: true });
+          });
+        }
+        // Hold GET #2 briefly so we can run pruneExpiredRetiringKeys() mid-transfer (I-4)
+        await new Promise<void>((resolve) => {
+          releaseGet2 = resolve;
+        });
+        return new Response(rxPgb1, { status: 200 });
+      }
+      if (u.pathname === `/blobs/${rxBlobId2}`) {
+        getHostsForBlob2.push(u.host);
+        if (failBlob2Once) {
+          failBlob2Once = false;
+          return new Response("unavailable", { status: 503 });
+        }
+        return new Response(rxPgb1, { status: 200 });
+      }
+      return new Response("not found", { status: 404 });
+    });
+    vi.stubGlobal("fetch", fetchStub);
+
+    let store!: ReturnType<typeof useStore>;
+    function Harness() {
+      store = useStore();
+      return null;
+    }
+    render(
+      <StoreProvider allowInsecureRoomUrls>
+        <Harness />
+      </StoreProvider>,
+    );
+    await waitFor(() => expect(store.ready).toBe(true));
+
+    const pass = "i3-i4-test-pass";
+    await act(async () => {
+      await store.createIdentity({ name: "Alice", email: "a@example.org", passphrase: pass, curve: "curve25519" });
+      // Rotate once so Alice has a retiring key we can prune mid-download (I-4)
+      await store.rotateKeys({ graceDays: 1, silent: true });
+    });
+    const bobKey = await pgp.generateIdentity({ name: "Bob", email: "b@example.org", passphrase: pass });
+    await act(async () => {
+      await store.addContactFromKey(bobKey.publicKey, "Bob");
+    });
+    const aliceFpr = store.identity!.fingerprint.toLowerCase();
+    const alicePub = store.identity!.publicKey;
+    const bobFpr = bobKey.fingerprint.toLowerCase();
+    const dmRoomId = `relay-dm:${[aliceFpr, bobFpr].sort().join(":")}`;
+
+    const connectRelayUrl = async (wsUrl: string, token: string) => {
+      act(() => store.connectRelay(wsUrl));
+      const ws = FakeRelaySocket.last!;
+      await act(async () => {
+        ws.emit({ type: "hello", server_name: wsUrl, nonce: `n_${token}` });
+        await waitFor(() => expect(ws.sent.some((f) => f.type === "auth" || f.type === "register" || f.type === "resume")).toBe(true));
+        ws.emit({
+          type: "auth_ok",
+          token,
+          queued: 0,
+          blob_bypass_enabled: true,
+          blob_max_bytes: 64 * 1024 * 1024,
+        });
+      });
+      await waitFor(() => expect(store.relayStatus).toBe("online"));
+      return ws;
+    };
+
+    const wsA1 = await connectRelayUrl("wss://relay-a.example", "tok_a1");
+
+    const emitManifest = async (ws: FakeRelaySocket, fileId: string, blobId: string, msgId: string, qid: number) => {
+      const mJson = JSON.stringify({
+        kind: "pigeon-file-manifest",
+        v: 1,
+        fileId,
+        name: `${msgId}.bin`,
+        mime: "application/octet-stream",
+        size: rxPlain.byteLength,
+        chunkSize: FILE_CHUNK_SIZE,
+        totalChunks: 2,
+        sha256: rxSha,
+        fileKeyB64: b64(rxFileKey),
+        blobBypass: { blobId, blobSha256: rxBlobSha, blobSize: rxPgb1.byteLength },
+      });
+      const enc = pgp.encodePgpContext({ text: mJson, from: bobFpr, roomId: dmRoomId, msgId, recipients: [aliceFpr], ts: Date.now() });
+      const ct = await pgp.encryptAndSignWithKey(enc, alicePub, bobKey.privateKey, pass);
+      const blocks = splitMessage(ct, { chunkSize: 1200, msgId }).map((b) => b.text);
+      await act(async () => {
+        ws.emit({ type: "message", from: bobFpr, msg_id: msgId, blocks, queue_id: qid, queued_at: Date.now() });
+      });
+    };
+
+    await emitManifest(wsA1, rxFileId, rxBlobId1, "I3_MAN_1", 11);
+    await waitFor(() => expect(getCallsForBlob1).toBe(1), { timeout: 5000 });
+
+    // I-3: Manually disconnect & reconnect to the SAME Relay A while GET #1 is still pending
+    act(() => store.disconnectRelay());
+    await connectRelayUrl("wss://relay-a.example", "tok_a2");
+    await waitFor(() => {
+      expect(get1Aborted).toBe(true);
+      expect(getCallsForBlob1).toBe(2);
+      expect(releaseGet2).toBeTruthy();
+    }, { timeout: 5000 });
+
+    // I-4: Trigger retiring-key prune mid-download (bumps mock.db.workspaceEpoch!), then let GET #2 write chunks & finalize
+    const epochBeforePrune = mock.db.workspaceEpoch;
+    await act(async () => {
+      const pruned = await store.pruneExpiredRetiringKeys!(Date.now() + 3 * 86_400_000);
+      expect(pruned).toBe(true);
+    });
+    expect(mock.db.workspaceEpoch).not.toBe(epochBeforePrune);
+
+    (releaseGet2 as unknown as () => void)();
+    let sid1 = "";
+    await waitFor(() => {
+      const entry = Object.values(store.fileTransfers).find((t) => t.fileId === rxFileId);
+      expect(entry?.status).toBe("ready");
+      sid1 = entry?.storageId ?? "";
+    }, { timeout: 5000 });
+    expect(mock.db.fileTransfers.has(sid1)).toBe(false);
+
+    // I-2 (inbound sourceRelayUrl): Receive manifest #2 on Relay A (initial GET fails 503) -> switch to Relay B -> ZERO GETs to B -> switch back to A -> completes!
+    const rxFileId2 = generateFileId();
+    const rx2C0 = encryptFileChunkRaw({ fileKey: rxFileKey, fileId: rxFileId2, idx: 0, totalChunks: 2, fileSha256: rxSha, plaintext: rxPlain.slice(0, FILE_CHUNK_SIZE) });
+    const rx2C1 = encryptFileChunkRaw({ fileKey: rxFileKey, fileId: rxFileId2, idx: 1, totalChunks: 2, fileSha256: rxSha, plaintext: rxPlain.slice(FILE_CHUNK_SIZE) });
+    const rx2Pgb1 = packEncryptedBlobContainer([
+      { idx: 0, nonce: rx2C0.nonce, ciphertext: rx2C0.ciphertext },
+      { idx: 1, nonce: rx2C1.nonce, ciphertext: rx2C1.ciphertext },
+    ]);
+    const rx2BlobSha = sha256BytesHex(rx2Pgb1);
+    const origFetch = fetchStub.getMockImplementation()!;
+    fetchStub.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (new URL(url).pathname === `/blobs/${rxBlobId2}`) {
+        getHostsForBlob2.push(new URL(url).host);
+        if (failBlob2Once) {
+          failBlob2Once = false;
+          return new Response("unavailable", { status: 503 });
+        }
+        return new Response(rx2Pgb1, { status: 200 });
+      }
+      return origFetch(input, init);
+    });
+
+    const m2Json = JSON.stringify({
+      kind: "pigeon-file-manifest",
+      v: 1,
+      fileId: rxFileId2,
+      name: "source-bound.bin",
+      mime: "application/octet-stream",
+      size: rxPlain.byteLength,
+      chunkSize: FILE_CHUNK_SIZE,
+      totalChunks: 2,
+      sha256: rxSha,
+      fileKeyB64: b64(rxFileKey),
+      blobBypass: { blobId: rxBlobId2, blobSha256: rx2BlobSha, blobSize: rx2Pgb1.byteLength },
+    });
+    const enc2 = pgp.encodePgpContext({ text: m2Json, from: bobFpr, roomId: dmRoomId, msgId: "I2_IN_MAN", recipients: [aliceFpr], ts: Date.now() });
+    const ct2 = await pgp.encryptAndSignWithKey(enc2, alicePub, bobKey.privateKey, pass);
+    const blocks2 = splitMessage(ct2, { chunkSize: 1200, msgId: "I2_IN_MAN" }).map((b) => b.text);
+    await act(async () => {
+      FakeRelaySocket.last!.emit({ type: "message", from: bobFpr, msg_id: "I2_IN_MAN", blocks: blocks2, queue_id: 12, queued_at: Date.now() });
+    });
+
+    let sid2 = "";
+    await waitFor(() => {
+      const entry = Object.values(store.fileTransfers).find((t) => t.fileId === rxFileId2);
+      expect(entry?.status).toBe("error");
+      sid2 = entry?.storageId ?? "";
+    }, { timeout: 5000 });
+    expect(getHostsForBlob2).toEqual(["relay-a.example"]);
+
+    // Switch to Relay B -> neither auto-resume nor manual retry hits Relay B!
+    await connectRelayUrl("wss://relay-b.example", "tok_b2");
+    await act(async () => {
+      await store.retryIncomingFileDownload!(sid2);
+    });
+    expect(getHostsForBlob2).toEqual(["relay-a.example"]);
+
+    // Switch back to Relay A -> auto-resume downloads from Relay A & completes!
+    await connectRelayUrl("wss://relay-a.example", "tok_a3");
+    await waitFor(() => {
+      expect(store.fileTransfers[sid2]?.status).toBe("ready");
+    }, { timeout: 5000 });
+    expect(getHostsForBlob2).toEqual(["relay-a.example", "relay-a.example"]);
+    expect(mock.db.fileTransfers.has(sid2)).toBe(false);
+  }, 35000);
 });

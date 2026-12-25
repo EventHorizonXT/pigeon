@@ -3442,4 +3442,81 @@ describe("Cloudflare Workers Relay (PigeonRelayDO)", () => {
       nowSpy.mockRestore();
     }
   });
+
+  it("I-5: preserves expired blob SQLite index rows when optional BLOBS binding is temporarily absent, then cleans R2 and SQLite once restored", async () => {
+    const bucketMap = new Map<string, Uint8Array>();
+    let deleteCalls = 0;
+    const mockBucket = {
+      async put(key: string, value: ArrayBuffer | ArrayBufferView | ReadableStream | string) {
+        if (typeof value === "string") {
+          bucketMap.set(key, new TextEncoder().encode(value));
+        } else if (value instanceof ArrayBuffer) {
+          bucketMap.set(key, new Uint8Array(value));
+        } else if (ArrayBuffer.isView(value)) {
+          bucketMap.set(key, new Uint8Array(value.buffer, value.byteOffset, value.byteLength));
+        } else {
+          const buf = await new Response(value).arrayBuffer();
+          bucketMap.set(key, new Uint8Array(buf));
+        }
+      },
+      async get(key: string) {
+        const bytes = bucketMap.get(key);
+        if (!bytes) return null;
+        return { body: new ReadableStream({ start(c) { c.enqueue(bytes); c.close(); } }), size: bytes.byteLength };
+      },
+      async delete(key: string | string[]) {
+        deleteCalls += 1;
+        for (const k of Array.isArray(key) ? key : [key]) bucketMap.delete(k);
+      },
+    };
+
+    const h = createHarness({
+      RELAY_SECRET: "i5-sec",
+      BLOBS: mockBucket as unknown as R2Bucket,
+      BLOB_TTL_SECS: "60",
+    });
+    const sAlice = await h.openSocket();
+    const regFrames = await h.send(sAlice.ws, {
+      type: "register",
+      fingerprint: alice.fpr,
+      public_key: alice.pub,
+      sig_b64: await signDetachedB64(alice.priv, authPayload("pigeon-register", alice.fpr, String(sAlice.hello.nonce))),
+      secret: "i5-sec",
+      device_id: "cf_i5_alice_01",
+    });
+    const aliceToken = String(regFrames[0].token);
+
+    const up = await h.relay.fetch(
+      new Request("https://relay.example/blobs", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${aliceToken}` },
+        body: new Uint8Array([1, 2, 3, 4]),
+      }),
+    );
+    expect(up.status).toBe(201);
+    const { blob_id, expires_at } = (await up.json()) as { blob_id: string; expires_at: number };
+    expect(bucketMap.has(`blobs/${blob_id}`)).toBe(true);
+
+    // Temporarily remove optional BLOBS binding (simulating a redeploy without R2 bound)
+    const relayInternal = h.relay as unknown as { env: { BLOBS?: unknown } };
+    relayInternal.env.BLOBS = undefined;
+    const futureNow = expires_at + 5_000;
+    const nowSpy = vi.spyOn(Date, "now").mockReturnValue(futureNow);
+    try {
+      await h.relay.alarm();
+      expect(deleteCalls).toBe(0);
+      // SQLite row and R2 object MUST remain tracked (no permanent orphan!)
+      expect(h.sql.exec("SELECT blob_id FROM blobs").toArray()).toHaveLength(1);
+      expect(bucketMap.has(`blobs/${blob_id}`)).toBe(true);
+
+      // Restore BLOBS binding -> alarm now batch-deletes R2 object and removes SQLite row
+      relayInternal.env.BLOBS = mockBucket;
+      await h.relay.alarm();
+      expect(deleteCalls).toBe(1);
+      expect(bucketMap.size).toBe(0);
+      expect(h.sql.exec("SELECT blob_id FROM blobs").toArray()).toHaveLength(0);
+    } finally {
+      nowSpy.mockRestore();
+    }
+  });
 });
