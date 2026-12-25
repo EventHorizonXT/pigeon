@@ -1148,6 +1148,21 @@ export default function SettingsView({ initialTab }: { initialTab?: SettingsTab 
                         }}
                       />
                     </div>
+                    <div className="border-t border-line pt-3">
+                      <Switch
+                        label="发图本地智能压缩（WebP / 1920px）"
+                        description="开启后发大图前先在本机转为轻量 WebP 节省中继配额与流量（自动跳过动图 GIF 与 SVG）；关闭后始终发送原图。"
+                        checked={settings.compressImages !== false}
+                        onChange={async (next) => {
+                          try {
+                            await setSetting("compressImages", next);
+                            toast(next ? "已开启发图本地智能压缩" : "已切换为默认发送原图", "success");
+                          } catch {
+                            toast("未能保存图片压缩设置，请重试", "error");
+                          }
+                        }}
+                      />
+                    </div>
                   </div>
 
                   <div className="protection-card space-y-3">

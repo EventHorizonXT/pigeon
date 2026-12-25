@@ -1,5 +1,6 @@
 // 私人中继中心：Tab 1 连接私人中继（Workers / Rust），Tab 2 1 分钟部署 Cloudflare Workers 中继（推荐默认）
 import React, { useEffect, useId, useRef, useState } from "react";
+import { formatFileSize } from "../lib/fileTransfer";
 import { openExternalUrl } from "../lib/platform";
 import { useStore } from "../lib/store";
 import { normalizeRelayUrl, type RelayHealthInfo } from "../lib/relay";
@@ -39,6 +40,9 @@ export default function ServerModal({ onClose }: { onClose: () => void }) {
     relayServerHidden = null,
     relayDirectoryEnabled = null,
     relayVisibilityBusy = false,
+    relayBlobBypass,
+    relayQueueStats = null,
+    refreshRelayQueueStats,
     getRelayHiddenForUrl,
     setRelayHidden,
     probeRelay,
@@ -66,8 +70,15 @@ export default function ServerModal({ onClose }: { onClose: () => void }) {
   const toggleOpGenRef = useRef(0);
   const currentScopeRef = useRef(canonicalRelayScope(relayUrl));
   const [busy, setBusy] = useState<"probe" | "connect" | null>(null);
+  const [refreshingStats, setRefreshingStats] = useState(false);
   const [preview, setPreview] = useState<RelayHealthInfo | null>(null);
   const [localError, setLocalError] = useState("");
+
+  useEffect(() => {
+    if (relayStatus === "online" && refreshRelayQueueStats) {
+      void refreshRelayQueueStats().catch(() => {});
+    }
+  }, [relayStatus, refreshRelayQueueStats]);
 
   useEffect(() => {
     const prev = prevRelayUrlRef.current;
@@ -392,6 +403,77 @@ export default function ServerModal({ onClose }: { onClose: () => void }) {
               <CopyButton text={relayInvite} label="复制中继邀请链接" title="复制 pigeon://relay 邀请链接发给好友" />
             )}
           </div>
+
+          {online && (
+            <div className="rounded-xl border border-line bg-linen/60 px-3.5 py-2.5 text-xs space-y-2" data-testid="relay-capacity-card">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="font-medium text-ink">中继队列水位与大文件旁路</span>
+                <div className="flex items-center gap-2">
+                  <span
+                    className={
+                      relayBlobBypass?.enabled
+                        ? "rounded-full bg-sage px-2 py-0.5 text-[11px] font-medium text-safe"
+                        : "rounded-full bg-paper px-2 py-0.5 text-[11px] text-muted border border-line"
+                    }
+                  >
+                    {relayBlobBypass?.enabled
+                      ? `大对象旁路已启用（上限 ${formatFileSize(relayBlobBypass.maxBytes)}）`
+                      : "未启用 R2/磁盘旁路（自动走 192 KiB 分片）"}
+                  </span>
+                  {refreshRelayQueueStats && (
+                    <button
+                      type="button"
+                      className="quiet-action text-[11px] px-1.5 py-0.5"
+                      disabled={refreshingStats}
+                      onClick={async () => {
+                        setRefreshingStats(true);
+                        try {
+                          await refreshRelayQueueStats();
+                        } finally {
+                          setRefreshingStats(false);
+                        }
+                      }}
+                    >
+                      {refreshingStats ? "刷新中…" : "刷新水位"}
+                    </button>
+                  )}
+                </div>
+              </div>
+              {relayQueueStats && (() => {
+                const countPct = Math.min(100, Math.round((relayQueueStats.count / Math.max(1, relayQueueStats.maxCount)) * 100));
+                const bytePct = Math.min(100, Math.round((relayQueueStats.bytes / Math.max(1, relayQueueStats.maxBytes)) * 100));
+                const maxPct = Math.max(countPct, bytePct);
+                return (
+                  <div className="space-y-1">
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-muted tabular-nums">
+                      <span>离线队列：{relayQueueStats.count} / {relayQueueStats.maxCount} 条</span>
+                      <span>体积：{formatFileSize(relayQueueStats.bytes)} / {formatFileSize(relayQueueStats.maxBytes)}（{maxPct}%）</span>
+                    </div>
+                    <div
+                      className="attachment-progress"
+                      role="progressbar"
+                      aria-label="中继离线队列水位"
+                      aria-valuemin={0}
+                      aria-valuemax={100}
+                      aria-valuenow={maxPct}
+                    >
+                      <div
+                        className="attachment-progress-bar"
+                        style={{
+                          width: `${maxPct}%`,
+                          ...(maxPct >= 90
+                            ? { background: "var(--color-danger)" }
+                            : maxPct >= 70
+                              ? { background: "var(--color-clay)" }
+                              : {}),
+                        }}
+                      />
+                    </div>
+                  </div>
+                );
+              })()}
+            </div>
+          )}
 
           {displayError && (
             <p className="error" role="alert">

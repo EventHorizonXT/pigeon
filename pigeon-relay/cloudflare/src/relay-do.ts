@@ -39,8 +39,21 @@ import {
   type PushKind,
 } from "./push.js";
 
+export interface RelayR2ObjectLike {
+  body: ReadableStream<Uint8Array> | null;
+  arrayBuffer(): Promise<ArrayBuffer>;
+}
+
+export interface RelayR2BucketLike {
+  put(key: string, value: ArrayBuffer | ArrayBufferView | ReadableStream<Uint8Array> | string): Promise<unknown>;
+  get(key: string): Promise<RelayR2ObjectLike | null>;
+  delete(key: string | string[]): Promise<void>;
+}
+
 export interface CloudflareRelayEnv extends RelayEnvVars {
   RELAY: DurableObjectNamespace<PigeonRelayDO>;
+  /** 可选 Cloudflare R2 绑定：启用后支持端到端加密大对象旁路（未绑定自动回退 192 KiB 队列分片） */
+  BLOBS?: RelayR2BucketLike;
 }
 
 interface WsAttachment {
@@ -63,12 +76,16 @@ const ACK_RATE_LIMIT_PER_SEC = 300;
 const MAX_GROUP_NAME_CHARS = 64;
 const MAX_MSG_ID_LEN = 128;
 const MAX_PRESENCE_FPRS = 256;
+const MAX_BLOBS_PER_UPLOADER = 100;
+const MAX_BLOB_BYTES_PER_UPLOADER = 512 * 1024 * 1024;
+const BLOB_ID_RE = /^[0-9a-f]{32}$/;
 const encoder = new TextEncoder();
 
 const CORS_HEADERS: Record<string, string> = {
   "Access-Control-Allow-Origin": "*",
-  "Access-Control-Allow-Methods": "GET, OPTIONS",
-  "Access-Control-Allow-Headers": "Content-Type",
+  "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+  "Access-Control-Allow-Headers": "Authorization, Content-Type",
+  "Access-Control-Expose-Headers": "X-Pigeon-Blob-Sha256",
 };
 
 function jsonResponse(body: unknown, status = 200): Response {
@@ -418,8 +435,94 @@ export class PigeonRelayDO extends DurableObject<CloudflareRelayEnv> {
     return att.fpr;
   }
 
+  private async purgeExpiredBlobs(now: number): Promise<void> {
+    const expiredIds = this.store.blobListExpired(now, 64);
+    if (expiredIds.length === 0) return;
+    if (this.env.BLOBS) {
+      await Promise.all(
+        expiredIds.map(async (id) => {
+          try {
+            await this.env.BLOBS?.delete(`blobs/${id}`);
+          } catch {
+            // R2 临时删除失败时仍由下次周期重试
+          }
+        }),
+      );
+    }
+    for (const id of expiredIds) {
+      this.store.blobDelete(id);
+    }
+  }
+
+  private async authenticateHttpBearer(
+    request: Request,
+    config: RelayConfig,
+  ): Promise<{ fingerprint: string; deviceId: string }> {
+    const authHeader = request.headers.get("Authorization") ?? "";
+    const m = /^Bearer\s+([^\s]+)$/i.exec(authHeader.trim());
+    if (!m || m[1].length > 256) {
+      throw new RelayError("not_authed", "缺少有效的 Bearer 会话令牌", 401);
+    }
+    const tokenHash = await sha256Hex(m[1]);
+    const sess = this.store.sessionGet(tokenHash);
+    if (!sess) {
+      throw new RelayError("bad_token", "会话令牌无效或已失效", 401);
+    }
+    if (sess.deviceId && !this.store.deviceGet(sess.fingerprint, sess.deviceId)) {
+      this.store.sessionDelete(tokenHash);
+      throw new RelayError("bad_token", "关联设备已被移除，请重新认证", 401);
+    }
+    if (config.allowedFprs && !config.allowedFprs.has(sess.fingerprint)) {
+      throw new RelayError("not_allowed", "你的指纹不在该中继白名单内", 403);
+    }
+    return sess;
+  }
+
+  private async readBoundedBody(request: Request, maxBytes: number): Promise<Uint8Array> {
+    const clRaw = request.headers.get("Content-Length");
+    if (clRaw !== null) {
+      const cl = Number(clRaw);
+      if (Number.isFinite(cl) && cl > maxBytes) {
+        throw new RelayError("blob_too_large", `加密大对象超过上限（${maxBytes} B）`, 413);
+      }
+    }
+    if (!request.body) {
+      throw new RelayError("bad_request", "请求体为空", 400);
+    }
+    const reader = request.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value || value.byteLength === 0) continue;
+        total += value.byteLength;
+        if (total > maxBytes) {
+          await reader.cancel().catch(() => {});
+          throw new RelayError("blob_too_large", `加密大对象超过上限（${maxBytes} B）`, 413);
+        }
+        chunks.push(value);
+      }
+    } finally {
+      reader.releaseLock();
+    }
+    if (total === 0) {
+      throw new RelayError("bad_request", "请求体不能为空", 400);
+    }
+    const out = new Uint8Array(total);
+    let offset = 0;
+    for (const c of chunks) {
+      out.set(c, offset);
+      offset += c.byteLength;
+    }
+    return out;
+  }
+
   override async alarm(): Promise<void> {
-    this.store.purgeExpired(Date.now());
+    const now = Date.now();
+    this.store.purgeExpired(now);
+    await this.purgeExpiredBlobs(now);
     if (this.store.hasExpiringRecords()) {
       await this.ctx.storage.setAlarm(Date.now() + 3600_000);
     }
@@ -438,6 +541,7 @@ export class PigeonRelayDO extends DurableObject<CloudflareRelayEnv> {
       if (config.allowedFprs) {
         this.enforceAllowedFprsOnAllSockets(config.allowedFprs);
       }
+      const blobBypassEnabled = Boolean(this.env.BLOBS);
 
       if (path === "/" || path === "/health") {
         // 严格零泄露：仅返回公开能力声明，绝不暴露账号、群组或指纹信息
@@ -451,10 +555,97 @@ export class PigeonRelayDO extends DurableObject<CloudflareRelayEnv> {
           directory_enabled: config.allowDirectory,
           device_sync_enabled: true,
           push_wakeup_enabled: true,
+          blob_bypass_enabled: blobBypassEnabled,
+          blob_max_bytes: blobBypassEnabled ? config.blobMaxBytes : 0,
           limits: {
             max_blocks: config.maxBlocks,
             max_block_bytes: config.maxBlockBytes,
             max_group_members: config.maxGroupMembers,
+            queue_max: config.queueMax,
+            max_queue_bytes_per_recipient: config.maxQueueBytesPerRecipient,
+          },
+        });
+      }
+
+      if (path === "/blobs" && request.method === "POST") {
+        if (!this.env.BLOBS) {
+          return jsonResponse({ error: { code: "blob_disabled", message: "当前中继未绑定 R2 密文大对象存储" } }, 501);
+        }
+        const sess = await this.authenticateHttpBearer(request, config);
+        const now = Date.now();
+        await this.purgeExpiredBlobs(now);
+        const usage = this.store.blobUsageByUploader(sess.fingerprint, now);
+        if (usage.count >= MAX_BLOBS_PER_UPLOADER || usage.bytes >= MAX_BLOB_BYTES_PER_UPLOADER) {
+          return jsonResponse({ error: { code: "blob_quota_exceeded", message: "当前账号加密大对象暂存配额已满，请稍后再试" } }, 413);
+        }
+        const bytes = await this.readBoundedBody(request, config.blobMaxBytes);
+        if (usage.bytes + bytes.byteLength > MAX_BLOB_BYTES_PER_UPLOADER) {
+          return jsonResponse({ error: { code: "blob_quota_exceeded", message: "当前账号加密大对象总字节配额已满" } }, 413);
+        }
+        const blobId = randomHex(16);
+        const digestBuf = await crypto.subtle.digest("SHA-256", bytes);
+        const sha256 = [...new Uint8Array(digestBuf)].map((b) => b.toString(16).padStart(2, "0")).join("");
+        const expiresAt = now + config.blobTtlSecs * 1000;
+        await this.env.BLOBS.put(`blobs/${blobId}`, bytes);
+        try {
+          this.store.blobPut({
+            blobId,
+            uploaderFpr: sess.fingerprint,
+            size: bytes.byteLength,
+            sha256,
+            createdAt: now,
+            expiresAt,
+          });
+          await this.ensureCleanupAlarm();
+        } catch (metaErr) {
+          await this.env.BLOBS.delete(`blobs/${blobId}`).catch(() => {});
+          throw metaErr;
+        }
+        return jsonResponse(
+          {
+            blob_id: blobId,
+            size: bytes.byteLength,
+            sha256,
+            expires_at: expiresAt,
+          },
+          201,
+        );
+      }
+
+      if (path.startsWith("/blobs/") && request.method === "GET") {
+        if (!this.env.BLOBS) {
+          return jsonResponse({ error: { code: "blob_disabled", message: "当前中继未绑定 R2 密文大对象存储" } }, 501);
+        }
+        await this.authenticateHttpBearer(request, config);
+        const blobId = path.slice("/blobs/".length);
+        if (!BLOB_ID_RE.test(blobId)) {
+          return jsonResponse({ error: { code: "bad_blob_id", message: "无效的大对象 ID" } }, 400);
+        }
+        const meta = this.store.blobGet(blobId);
+        const now = Date.now();
+        if (!meta) {
+          return jsonResponse({ error: { code: "not_found", message: "加密大对象不存在或已过期" } }, 404);
+        }
+        if (meta.expiresAt <= now) {
+          await this.env.BLOBS.delete(`blobs/${blobId}`).catch(() => {});
+          this.store.blobDelete(blobId);
+          return jsonResponse({ error: { code: "not_found", message: "加密大对象已过期" } }, 404);
+        }
+        const obj = await this.env.BLOBS.get(`blobs/${blobId}`);
+        if (!obj) {
+          this.store.blobDelete(blobId);
+          return jsonResponse({ error: { code: "not_found", message: "加密大对象已缺失" } }, 404);
+        }
+        const body = obj.body ?? (await obj.arrayBuffer());
+        return new Response(body, {
+          status: 200,
+          headers: {
+            "Content-Type": "application/octet-stream",
+            "Content-Length": String(meta.size),
+            "Cache-Control": "no-store",
+            "X-Content-Type-Options": "nosniff",
+            "X-Pigeon-Blob-Sha256": meta.sha256,
+            ...CORS_HEADERS,
           },
         });
       }
@@ -542,7 +733,8 @@ export class PigeonRelayDO extends DurableObject<CloudflareRelayEnv> {
       safeOp === "device_list" ||
       safeOp === "device_rename" ||
       safeOp === "device_revoke" ||
-      safeOp === "set_push_webhook"
+      safeOp === "set_push_webhook" ||
+      safeOp === "queue_stats"
         ? { op: safeOp, ...(safeReqId !== undefined ? { req_id: safeReqId } : {}) }
         : safeOp === "send" || safeOp === "sync_send"
           ? { op: safeOp, ...(safeMsgId !== undefined ? { msg_id: safeMsgId } : {}) }
@@ -633,6 +825,10 @@ export class PigeonRelayDO extends DurableObject<CloudflareRelayEnv> {
         }
         case "set_push_webhook": {
           this.handleSetPushWebhook(ws, config, frame);
+          return;
+        }
+        case "queue_stats": {
+          this.handleQueueStats(ws, config, frame);
           return;
         }
         default: {
@@ -791,6 +987,8 @@ export class PigeonRelayDO extends DurableObject<CloudflareRelayEnv> {
     this.setAttachment(ws, { nonce: "", fpr: parsedKey.fingerprint, deviceId: commit.deviceId, inFlight: [], lastFlushedId: 0 });
     const devRow = commit.deviceId ? this.store.deviceGet(parsedKey.fingerprint, commit.deviceId) : null;
     const pushEnabled = Boolean(devRow?.pushUrl);
+    const blobBypassEnabled = Boolean(this.env.BLOBS);
+    const qUsage = this.store.queueUsage(parsedKey.fingerprint, now, commit.deviceId);
     sendJson(ws, {
       type: "register_ok",
       token,
@@ -800,6 +998,14 @@ export class PigeonRelayDO extends DurableObject<CloudflareRelayEnv> {
       push_wakeup_enabled: true,
       push_enabled: pushEnabled,
       ...(pushEnabled && devRow?.pushKind ? { push_kind: devRow.pushKind } : {}),
+      blob_bypass_enabled: blobBypassEnabled,
+      blob_max_bytes: blobBypassEnabled ? config.blobMaxBytes : 0,
+      queue_stats: {
+        count: qUsage.count,
+        max_count: config.queueMax,
+        bytes: qUsage.bytes,
+        max_bytes: config.maxQueueBytesPerRecipient,
+      },
       device_id: commit.deviceId,
       device_count: commit.deviceCount,
       ...(commit.bundleMeta ? { bundle_gen: commit.bundleMeta.generation, bundle_hash: commit.bundleMeta.hash } : {}),
@@ -912,6 +1118,8 @@ export class PigeonRelayDO extends DurableObject<CloudflareRelayEnv> {
     this.setAttachment(ws, { nonce: "", fpr, deviceId: commit.deviceId, inFlight: [], lastFlushedId: 0 });
     const authDevRow = commit.deviceId ? this.store.deviceGet(fpr, commit.deviceId) : null;
     const authPushEnabled = Boolean(authDevRow?.pushUrl);
+    const authBlobEnabled = Boolean(this.env.BLOBS);
+    const authQueueUsage = this.store.queueUsage(fpr, now, commit.deviceId);
     sendJson(ws, {
       type: "auth_ok",
       token,
@@ -922,6 +1130,14 @@ export class PigeonRelayDO extends DurableObject<CloudflareRelayEnv> {
       push_wakeup_enabled: true,
       push_enabled: authPushEnabled,
       ...(authPushEnabled && authDevRow?.pushKind ? { push_kind: authDevRow.pushKind } : {}),
+      blob_bypass_enabled: authBlobEnabled,
+      blob_max_bytes: authBlobEnabled ? config.blobMaxBytes : 0,
+      queue_stats: {
+        count: authQueueUsage.count,
+        max_count: config.queueMax,
+        bytes: authQueueUsage.bytes,
+        max_bytes: config.maxQueueBytesPerRecipient,
+      },
       device_id: commit.deviceId,
       device_count: commit.deviceCount,
       ...(commit.bundleMeta ? { bundle_gen: commit.bundleMeta.generation, bundle_hash: commit.bundleMeta.hash } : {}),
@@ -1057,6 +1273,8 @@ export class PigeonRelayDO extends DurableObject<CloudflareRelayEnv> {
     this.setAttachment(ws, { nonce: "", fpr, deviceId: commit.deviceId, inFlight: [], lastFlushedId: 0 });
     const authDevRow = commit.deviceId ? this.store.deviceGet(fpr, commit.deviceId) : null;
     const authPushEnabled = Boolean(authDevRow?.pushUrl);
+    const resumeBlobEnabled = Boolean(this.env.BLOBS);
+    const resumeQueueUsage = this.store.queueUsage(fpr, now, commit.deviceId);
     sendJson(ws, {
       type: "auth_ok",
       token,
@@ -1067,6 +1285,14 @@ export class PigeonRelayDO extends DurableObject<CloudflareRelayEnv> {
       push_wakeup_enabled: true,
       push_enabled: authPushEnabled,
       ...(authPushEnabled && authDevRow?.pushKind ? { push_kind: authDevRow.pushKind } : {}),
+      blob_bypass_enabled: resumeBlobEnabled,
+      blob_max_bytes: resumeBlobEnabled ? config.blobMaxBytes : 0,
+      queue_stats: {
+        count: resumeQueueUsage.count,
+        max_count: config.queueMax,
+        bytes: resumeQueueUsage.bytes,
+        max_bytes: config.maxQueueBytesPerRecipient,
+      },
       device_id: commit.deviceId,
       device_count: commit.deviceCount,
       ...(commit.bundleMeta ? { bundle_gen: commit.bundleMeta.generation, bundle_hash: commit.bundleMeta.hash } : {}),
@@ -1626,6 +1852,48 @@ export class PigeonRelayDO extends DurableObject<CloudflareRelayEnv> {
       ...(reqId !== undefined ? { req_id: reqId } : {}),
       enabled: true,
       kind,
+    });
+  }
+
+  private handleQueueStats(
+    ws: WebSocket,
+    config: RelayConfig,
+    frame: Record<string, unknown>,
+  ): void {
+    const reqId =
+      frame.req_id === undefined
+        ? undefined
+        : typeof frame.req_id === "string" && [...frame.req_id].length <= 64
+          ? frame.req_id
+          : null;
+    if (reqId === null) {
+      throw new RelayError("bad_frame", "req_id 格式无效", 400, { op: "queue_stats" });
+    }
+    const errExtra = (): Record<string, unknown> => ({
+      op: "queue_stats",
+      ...(reqId !== undefined ? { req_id: reqId } : {}),
+    });
+    let from: string;
+    try {
+      from = this.requireAuthedAllowed(ws, config);
+    } catch (err) {
+      if (err instanceof RelayError) {
+        throw new RelayError(err.code, err.message, err.httpStatus, { ...(err.extra ?? {}), ...errExtra() });
+      }
+      throw err;
+    }
+    const att = this.getAttachment(ws);
+    const usage = this.store.queueUsage(from, Date.now(), att.deviceId);
+    const blobEnabled = Boolean(this.env.BLOBS);
+    sendJson(ws, {
+      type: "queue_stats_ok",
+      ...(reqId !== undefined ? { req_id: reqId } : {}),
+      count: usage.count,
+      max_count: config.queueMax,
+      bytes: usage.bytes,
+      max_bytes: config.maxQueueBytesPerRecipient,
+      blob_bypass_enabled: blobEnabled,
+      blob_max_bytes: blobEnabled ? config.blobMaxBytes : 0,
     });
   }
 

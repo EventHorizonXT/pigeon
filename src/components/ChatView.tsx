@@ -8,6 +8,7 @@ import { Avatar, BackButton, Icon, PigeonIcon, Spinner, roomStatusLabel, transpo
 import { InviteButton } from "./RoomWaitingView";
 import { parseContactBundle } from "../lib/km";
 import { parseAttachmentMessage } from "../lib/fileTransfer";
+import { maybeCompressImageFile } from "../lib/imageCompress";
 import MessageBubble, { type MessageGroupPosition } from "./MessageBubble";
 import { pasteText } from "../lib/platform";
 import ContactDetail from "./ContactDetail";
@@ -151,6 +152,7 @@ export default function ChatView({
     endpointsForContact,
     reconnectRoomEndpoint,
     contactSecurity,
+    settings,
     setView,
   } = useStore();
 
@@ -583,9 +585,12 @@ export default function ChatView({
     try {
       let captionUsed = false;
       for (let i = 0; i < normalFiles.length; i++) {
+        const prepared = await maybeCompressImageFile(normalFiles[i], {
+          enabled: settings?.compressImages !== false,
+        });
         const res = await sendFile(
           { contact, group, preferredEndpointId: endpoint?.id },
-          normalFiles[i],
+          prepared.file,
           { caption: !captionUsed && captionDraft ? captionDraft : undefined },
         );
         if (res.exportedPath !== null && !captionUsed && captionDraft) {

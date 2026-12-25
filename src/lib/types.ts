@@ -101,6 +101,18 @@ export interface UpdateProgressEvent {
   note: string;
 }
 
+export interface RelayQueueStats {
+  count: number;
+  maxCount: number;
+  bytes: number;
+  maxBytes: number;
+}
+
+export interface RelayBlobBypassInfo {
+  enabled: boolean;
+  maxBytes: number;
+}
+
 export interface AppSettings {
   /** 密文块原始字节大小 */
   blockSize: number;
@@ -110,6 +122,8 @@ export interface AppSettings {
   lockOnBlur: boolean;
   /** 多端同步时自动传输 ≤ 2 MiB 图片 */
   syncSmallImages?: boolean;
+  /** 发送图片时默认本地智能压缩（WebP/JPEG，可随时切原图） */
+  compressImages?: boolean;
   /** 端到端加密已读回执（遵循双向互惠规则） */
   readReceipts: boolean;
   /** 零明文系统通知 */
@@ -125,6 +139,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   autoLockMins: 0,
   lockOnBlur: false,
   syncSmallImages: true,
+  compressImages: true,
   readReceipts: true,
   desktopNotifications: true,
   updateDownloadMode: "gh-proxy.com",

@@ -37,6 +37,14 @@ pub struct Config {
     pub max_group_members: usize,
     /// 是否开放同中继成员目录查询
     pub allow_directory: bool,
+    /// 是否启用本地磁盘加密大对象旁路（默认开启，可通过 --disable-blobs 关闭）
+    pub blob_enabled: bool,
+    /// 单个加密大对象上限（字节，默认 64 MiB）
+    pub blob_max_bytes: usize,
+    /// 中继全局加密大对象总暂存上限（字节，默认 2 GiB）
+    pub blob_max_total_bytes: u64,
+    /// 加密大对象保留时长（秒，默认 7 天）
+    pub blob_ttl_secs: i64,
 }
 
 impl Default for Config {
@@ -51,8 +59,20 @@ impl Default for Config {
             max_block_bytes: 8192,
             max_group_members: 128,
             allow_directory: true,
+            blob_enabled: true,
+            blob_max_bytes: 64 * 1024 * 1024,
+            blob_max_total_bytes: 2 * 1024 * 1024 * 1024,
+            blob_ttl_secs: 7 * 24 * 3600,
         }
     }
+}
+
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+pub struct QueueStatsSummary {
+    pub count: usize,
+    pub max_count: usize,
+    pub bytes: usize,
+    pub max_bytes: usize,
 }
 
 // ---------- 协议帧 ----------
@@ -196,6 +216,11 @@ pub enum ClientFrame {
         #[serde(default)]
         kind: Option<String>,
     },
+    /// 查询当前设备的离线队列水位与加密大对象旁路状态
+    QueueStats {
+        #[serde(default)]
+        req_id: Option<String>,
+    },
     /// P0-11: 显式确认离线队列消息已本地可靠落库，服务端据此删除队列行
     Ack { ids: Vec<i64> },
 }
@@ -213,6 +238,9 @@ pub enum ServerFrame {
         push_enabled: bool,
         #[serde(skip_serializing_if = "Option::is_none")]
         push_kind: Option<String>,
+        blob_bypass_enabled: bool,
+        blob_max_bytes: usize,
+        queue_stats: QueueStatsSummary,
         device_id: String,
         device_count: usize,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -230,6 +258,9 @@ pub enum ServerFrame {
         push_enabled: bool,
         #[serde(skip_serializing_if = "Option::is_none")]
         push_kind: Option<String>,
+        blob_bypass_enabled: bool,
+        blob_max_bytes: usize,
+        queue_stats: QueueStatsSummary,
         device_id: String,
         device_count: usize,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -243,6 +274,16 @@ pub enum ServerFrame {
         enabled: bool,
         #[serde(skip_serializing_if = "Option::is_none")]
         kind: Option<String>,
+    },
+    QueueStatsOk {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        req_id: Option<String>,
+        count: usize,
+        max_count: usize,
+        bytes: usize,
+        max_bytes: usize,
+        blob_bypass_enabled: bool,
+        blob_max_bytes: usize,
     },
     VisibilityOk {
         discoverable: bool,
@@ -782,12 +823,13 @@ pub fn handle_frame(state: &AppState, ctx: &mut ConnCtx, raw: &str, sink: &Sink)
         | Some("device_rename")
         | Some("device_revoke")
         | Some("set_push_webhook")
+        | Some("queue_stats")
         | Some("send")
         | Some("sync_send") => env_type,
         _ => None,
     };
     let env_is_dir = env_type == Some("directory_list");
-    let env_req_id = if matches!(env_op, Some("directory_list") | Some("device_list") | Some("device_rename") | Some("device_revoke") | Some("set_push_webhook")) {
+    let env_req_id = if matches!(env_op, Some("directory_list") | Some("device_list") | Some("device_rename") | Some("device_revoke") | Some("set_push_webhook") | Some("queue_stats")) {
         raw_obj
             .as_ref()
             .and_then(|o| o.get("req_id"))
@@ -1100,17 +1142,29 @@ pub fn handle_frame(state: &AppState, ctx: &mut ConnCtx, raw: &str, sink: &Sink)
             if outcome.device_created {
                 state.broadcast_devices_changed(&fpr, outcome.device_count, Some(ctx.conn_id));
             }
-            let (push_enabled, push_kind) = if outcome.device_id.is_empty() {
-                (false, None)
-            } else {
+            let ((push_enabled, push_kind), queue_stats) = {
                 let db = state.0.db.lock().unwrap();
-                match db.device_get(&fpr, &outcome.device_id).ok().flatten() {
-                    Some(d) if !d.push_url.is_empty() => (
-                        true,
-                        Some(if d.push_kind.is_empty() { "webhook".to_string() } else { d.push_kind }),
-                    ),
-                    _ => (false, None),
-                }
+                let push_info = if outcome.device_id.is_empty() {
+                    (false, None)
+                } else {
+                    match db.device_get(&fpr, &outcome.device_id).ok().flatten() {
+                        Some(d) if !d.push_url.is_empty() => (
+                            true,
+                            Some(if d.push_kind.is_empty() { "webhook".to_string() } else { d.push_kind }),
+                        ),
+                        _ => (false, None),
+                    }
+                };
+                let (cnt, bytes) = db.queue_usage(&fpr, &outcome.device_id).unwrap_or((0, 0));
+                (
+                    push_info,
+                    QueueStatsSummary {
+                        count: cnt,
+                        max_count: state.0.config.queue_max.max(0) as usize,
+                        bytes,
+                        max_bytes: state.0.config.max_queue_bytes_per_recipient,
+                    },
+                )
             };
             let reply = ServerFrame::RegisterOk {
                 token,
@@ -1120,6 +1174,9 @@ pub fn handle_frame(state: &AppState, ctx: &mut ConnCtx, raw: &str, sink: &Sink)
                 push_wakeup_enabled: true,
                 push_enabled,
                 push_kind,
+                blob_bypass_enabled: state.0.config.blob_enabled,
+                blob_max_bytes: if state.0.config.blob_enabled { state.0.config.blob_max_bytes } else { 0 },
+                queue_stats,
                 device_id: outcome.device_id,
                 device_count: outcome.device_count,
                 bundle_gen: outcome.bundle_meta.as_ref().map(|m| m.generation),
@@ -1224,17 +1281,29 @@ pub fn handle_frame(state: &AppState, ctx: &mut ConnCtx, raw: &str, sink: &Sink)
             if outcome.device_created {
                 state.broadcast_devices_changed(&fpr, outcome.device_count, Some(ctx.conn_id));
             }
-            let (push_enabled, push_kind) = if outcome.device_id.is_empty() {
-                (false, None)
-            } else {
+            let ((push_enabled, push_kind), queue_stats) = {
                 let db = state.0.db.lock().unwrap();
-                match db.device_get(&fpr, &outcome.device_id).ok().flatten() {
-                    Some(d) if !d.push_url.is_empty() => (
-                        true,
-                        Some(if d.push_kind.is_empty() { "webhook".to_string() } else { d.push_kind }),
-                    ),
-                    _ => (false, None),
-                }
+                let push_info = if outcome.device_id.is_empty() {
+                    (false, None)
+                } else {
+                    match db.device_get(&fpr, &outcome.device_id).ok().flatten() {
+                        Some(d) if !d.push_url.is_empty() => (
+                            true,
+                            Some(if d.push_kind.is_empty() { "webhook".to_string() } else { d.push_kind }),
+                        ),
+                        _ => (false, None),
+                    }
+                };
+                let (cnt, bytes) = db.queue_usage(&fpr, &outcome.device_id).unwrap_or((outcome.queued, 0));
+                (
+                    push_info,
+                    QueueStatsSummary {
+                        count: cnt,
+                        max_count: state.0.config.queue_max.max(0) as usize,
+                        bytes,
+                        max_bytes: state.0.config.max_queue_bytes_per_recipient,
+                    },
+                )
             };
             FrameOutcome::ReplyWithFlush(ServerFrame::AuthOk {
                 token,
@@ -1245,6 +1314,9 @@ pub fn handle_frame(state: &AppState, ctx: &mut ConnCtx, raw: &str, sink: &Sink)
                 push_wakeup_enabled: true,
                 push_enabled,
                 push_kind,
+                blob_bypass_enabled: state.0.config.blob_enabled,
+                blob_max_bytes: if state.0.config.blob_enabled { state.0.config.blob_max_bytes } else { 0 },
+                queue_stats,
                 device_id: outcome.device_id,
                 device_count: outcome.device_count,
                 bundle_gen: outcome.bundle_meta.as_ref().map(|m| m.generation),
@@ -1369,17 +1441,29 @@ pub fn handle_frame(state: &AppState, ctx: &mut ConnCtx, raw: &str, sink: &Sink)
                     if outcome.device_created {
                         state.broadcast_devices_changed(&fpr, outcome.device_count, Some(ctx.conn_id));
                     }
-                    let (push_enabled, push_kind) = if outcome.device_id.is_empty() {
-                        (false, None)
-                    } else {
+                    let ((push_enabled, push_kind), queue_stats) = {
                         let db = state.0.db.lock().unwrap();
-                        match db.device_get(&fpr, &outcome.device_id).ok().flatten() {
-                            Some(d) if !d.push_url.is_empty() => (
-                                true,
-                                Some(if d.push_kind.is_empty() { "webhook".to_string() } else { d.push_kind }),
-                            ),
-                            _ => (false, None),
-                        }
+                        let push_info = if outcome.device_id.is_empty() {
+                            (false, None)
+                        } else {
+                            match db.device_get(&fpr, &outcome.device_id).ok().flatten() {
+                                Some(d) if !d.push_url.is_empty() => (
+                                    true,
+                                    Some(if d.push_kind.is_empty() { "webhook".to_string() } else { d.push_kind }),
+                                ),
+                                _ => (false, None),
+                            }
+                        };
+                        let (cnt, bytes) = db.queue_usage(&fpr, &outcome.device_id).unwrap_or((outcome.queued, 0));
+                        (
+                            push_info,
+                            QueueStatsSummary {
+                                count: cnt,
+                                max_count: state.0.config.queue_max.max(0) as usize,
+                                bytes,
+                                max_bytes: state.0.config.max_queue_bytes_per_recipient,
+                            },
+                        )
                     };
                     FrameOutcome::ReplyWithFlush(ServerFrame::AuthOk {
                         token,
@@ -1390,6 +1474,9 @@ pub fn handle_frame(state: &AppState, ctx: &mut ConnCtx, raw: &str, sink: &Sink)
                         push_wakeup_enabled: true,
                         push_enabled,
                         push_kind,
+                        blob_bypass_enabled: state.0.config.blob_enabled,
+                        blob_max_bytes: if state.0.config.blob_enabled { state.0.config.blob_max_bytes } else { 0 },
+                        queue_stats,
                         device_id: outcome.device_id,
                         device_count: outcome.device_count,
                         bundle_gen: outcome.bundle_meta.as_ref().map(|m| m.generation),
@@ -2291,6 +2378,48 @@ pub fn handle_frame(state: &AppState, ctx: &mut ConnCtx, raw: &str, sink: &Sink)
                 kind: Some(parsed_kind.as_str().to_string()),
             })
         }
+        ClientFrame::QueueStats { req_id } => {
+            if let Some(ref r) = req_id {
+                if r.chars().count() > 64 {
+                    return FrameOutcome::Reply(err_ctx(
+                        "bad_frame",
+                        "req_id 格式无效",
+                        Some("queue_stats"),
+                        None,
+                        None,
+                        None,
+                    ));
+                }
+            }
+            let Some(from) = ctx.authed_fpr.clone() else {
+                return FrameOutcome::Reply(err_ctx_req(
+                    "not_authed",
+                    "请先认证",
+                    Some("queue_stats"),
+                    req_id.as_deref(),
+                    None,
+                    None,
+                    None,
+                ));
+            };
+            let (count, bytes) = {
+                let db = state.0.db.lock().unwrap();
+                db.queue_usage(&from, &ctx.device_id).unwrap_or((0, 0))
+            };
+            FrameOutcome::Reply(ServerFrame::QueueStatsOk {
+                req_id,
+                count,
+                max_count: state.0.config.queue_max.max(0) as usize,
+                bytes,
+                max_bytes: state.0.config.max_queue_bytes_per_recipient,
+                blob_bypass_enabled: state.0.config.blob_enabled,
+                blob_max_bytes: if state.0.config.blob_enabled {
+                    state.0.config.blob_max_bytes
+                } else {
+                    0
+                },
+            })
+        }
         ClientFrame::Ack { ids } => {
             let Some(from) = ctx.authed_fpr.clone() else {
                 return FrameOutcome::Reply(err("not_authed", "请先认证"));
@@ -2519,22 +2648,356 @@ pub struct ServerHandle {
     pub shutdown: tokio::sync::watch::Sender<bool>,
 }
 
+const MAX_BLOBS_PER_UPLOADER: usize = 100;
+const MAX_BLOB_BYTES_PER_UPLOADER: u64 = 512 * 1024 * 1024;
+
+fn is_valid_blob_id(raw: &str) -> bool {
+    raw.len() == 32 && raw.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn ensure_blob_dir(data_dir: &std::path::Path) -> Result<PathBuf, String> {
+    let dir = data_dir.join("blobs");
+    if let Ok(meta) = std::fs::symlink_metadata(&dir) {
+        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+            return Err("blobs 目录路径非法（禁止符号链接）".into());
+        }
+    }
+    std::fs::create_dir_all(&dir).map_err(|e| format!("创建 blobs 目录失败: {e}"))?;
+    Ok(dir)
+}
+
+fn purge_expired_blobs_on_disk(state: &AppState) {
+    let expired = {
+        let db = state.0.db.lock().unwrap();
+        db.blob_list_expired(64).unwrap_or_default()
+    };
+    if expired.is_empty() {
+        return;
+    }
+    let dir = state.0.config.data_dir.join("blobs");
+    let db = state.0.db.lock().unwrap();
+    for id in expired {
+        if is_valid_blob_id(&id) {
+            let _ = std::fs::remove_file(dir.join(format!("{id}.bin")));
+        }
+        let _ = db.blob_delete(&id);
+    }
+}
+
+fn authenticate_http_bearer(
+    headers: &axum::http::HeaderMap,
+    state: &AppState,
+) -> Result<(String, String), (axum::http::StatusCode, &'static str, &'static str)> {
+    let raw = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .trim();
+    let Some(token) = raw.strip_prefix("Bearer ").or_else(|| raw.strip_prefix("bearer ")) else {
+        return Err((axum::http::StatusCode::UNAUTHORIZED, "not_authed", "缺少有效的 Bearer 会话令牌"));
+    };
+    let token = token.trim();
+    if token.is_empty() || token.len() > 256 || token.chars().any(char::is_whitespace) {
+        return Err((axum::http::StatusCode::UNAUTHORIZED, "not_authed", "Bearer 会话令牌格式无效"));
+    }
+    let token_hash = sha256_hex(token.as_bytes());
+    let db = state.0.db.lock().unwrap();
+    let Some((fpr, device_id)) = db.session_get(&token_hash).ok().flatten() else {
+        return Err((axum::http::StatusCode::UNAUTHORIZED, "bad_token", "会话令牌无效或已失效"));
+    };
+    if !device_id.is_empty() && db.device_get(&fpr, &device_id).ok().flatten().is_none() {
+        let _ = db.session_delete(&token_hash);
+        return Err((axum::http::StatusCode::UNAUTHORIZED, "bad_token", "关联设备已被移除，请重新认证"));
+    }
+    Ok((fpr, device_id))
+}
+
+fn with_cors_headers(mut resp: axum::response::Response) -> axum::response::Response {
+    use axum::http::HeaderValue;
+    let h = resp.headers_mut();
+    h.insert(axum::http::header::ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
+    h.insert(
+        axum::http::header::ACCESS_CONTROL_ALLOW_METHODS,
+        HeaderValue::from_static("GET, POST, OPTIONS"),
+    );
+    h.insert(
+        axum::http::header::ACCESS_CONTROL_ALLOW_HEADERS,
+        HeaderValue::from_static("Authorization, Content-Type"),
+    );
+    h.insert(
+        axum::http::header::ACCESS_CONTROL_EXPOSE_HEADERS,
+        HeaderValue::from_static("X-Pigeon-Blob-Sha256"),
+    );
+    resp
+}
+
+fn json_cors_response(status: axum::http::StatusCode, body: serde_json::Value) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    with_cors_headers((status, axum::Json(body)).into_response())
+}
+
 /// 启动服务（供 main 与集成测试使用；port = 0 表示随机端口）
 pub async fn serve(state: AppState, port: u16) -> Result<ServerHandle, String> {
+    use axum::body::Body;
     use axum::extract::ws::WebSocketUpgrade;
-    use axum::extract::{Path as AxPath, State};
-    use axum::routing::get;
+    use axum::extract::{DefaultBodyLimit, Path as AxPath, State};
+    use axum::http::{HeaderMap, HeaderValue, StatusCode};
+    use axum::response::IntoResponse;
+    use axum::routing::{get, post};
     use axum::Json as AxJson;
 
-    async fn health(State(state): State<AppState>) -> AxJson<serde_json::Value> {
-        AxJson(json!({
-            "ok": true,
-            "server": state.0.config.server_name,
-            "protocol": 1,
-            "directory_enabled": state.0.config.allow_directory,
-            "device_sync_enabled": true,
-            "push_wakeup_enabled": true,
-        }))
+    async fn cors_preflight() -> axum::response::Response {
+        with_cors_headers(StatusCode::NO_CONTENT.into_response())
+    }
+
+    async fn health(State(state): State<AppState>) -> axum::response::Response {
+        json_cors_response(
+            StatusCode::OK,
+            json!({
+                "ok": true,
+                "server": state.0.config.server_name,
+                "protocol": 1,
+                "directory_enabled": state.0.config.allow_directory,
+                "device_sync_enabled": true,
+                "push_wakeup_enabled": true,
+                "blob_bypass_enabled": state.0.config.blob_enabled,
+                "blob_max_bytes": if state.0.config.blob_enabled { state.0.config.blob_max_bytes } else { 0 },
+                "limits": {
+                    "max_blocks": state.0.config.max_blocks,
+                    "max_block_bytes": state.0.config.max_block_bytes,
+                    "max_group_members": state.0.config.max_group_members,
+                    "queue_max": state.0.config.queue_max,
+                    "max_queue_bytes_per_recipient": state.0.config.max_queue_bytes_per_recipient,
+                }
+            }),
+        )
+    }
+
+    async fn upload_blob(
+        State(state): State<AppState>,
+        headers: HeaderMap,
+        body: Body,
+    ) -> axum::response::Response {
+        if !state.0.config.blob_enabled {
+            return json_cors_response(
+                StatusCode::NOT_IMPLEMENTED,
+                json!({ "error": { "code": "blob_disabled", "message": "当前中继已禁用加密大对象旁路" } }),
+            );
+        }
+        let (fpr, _device_id) = match authenticate_http_bearer(&headers, &state) {
+            Ok(v) => v,
+            Err((code, err_code, msg)) => {
+                return json_cors_response(code, json!({ "error": { "code": err_code, "message": msg } }));
+            }
+        };
+        purge_expired_blobs_on_disk(&state);
+
+        let max_bytes = state.0.config.blob_max_bytes;
+        if let Some(cl) = headers
+            .get(axum::http::header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.parse::<usize>().ok())
+        {
+            if cl > max_bytes {
+                return json_cors_response(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    json!({ "error": { "code": "blob_too_large", "message": format!("加密大对象超过上限（{max_bytes} B）") } }),
+                );
+            }
+        }
+
+        let bytes = match axum::body::to_bytes(body, max_bytes).await {
+            Ok(b) => b,
+            Err(_) => {
+                return json_cors_response(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    json!({ "error": { "code": "blob_too_large", "message": format!("加密大对象超过上限（{max_bytes} B）") } }),
+                );
+            }
+        };
+        if bytes.is_empty() {
+            return json_cors_response(
+                StatusCode::BAD_REQUEST,
+                json!({ "error": { "code": "bad_request", "message": "请求体不能为空" } }),
+            );
+        }
+        let size = bytes.len() as u64;
+
+        {
+            let db = state.0.db.lock().unwrap();
+            let (up_cnt, up_bytes) = db.blob_usage_by_uploader(&fpr).unwrap_or((0, 0));
+            let total_bytes = db.blob_total_bytes().unwrap_or(0);
+            if up_cnt >= MAX_BLOBS_PER_UPLOADER
+                || up_bytes.saturating_add(size) > MAX_BLOB_BYTES_PER_UPLOADER
+                || total_bytes.saturating_add(size) > state.0.config.blob_max_total_bytes
+            {
+                return json_cors_response(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    json!({ "error": { "code": "blob_quota_exceeded", "message": "中继加密大对象暂存配额已满，请稍后再试" } }),
+                );
+            }
+        }
+
+        let mut id_raw = [0u8; 16];
+        rand::thread_rng().fill_bytes(&mut id_raw);
+        let blob_id = hex::encode(id_raw);
+        let sha256 = sha256_hex(&bytes);
+        let now = store::now_ms();
+        let expires_at = now.saturating_add(state.0.config.blob_ttl_secs.saturating_mul(1000));
+
+        let blob_dir = match ensure_blob_dir(&state.0.config.data_dir) {
+            Ok(d) => d,
+            Err(msg) => {
+                return json_cors_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    json!({ "error": { "code": "internal", "message": msg } }),
+                );
+            }
+        };
+        let final_path = blob_dir.join(format!("{blob_id}.bin"));
+        let temp_path = blob_dir.join(format!("{blob_id}.part"));
+        let bytes_for_disk = bytes.clone();
+        let temp_for_disk = temp_path.clone();
+        let final_for_disk = final_path.clone();
+        let write_ok = tokio::task::spawn_blocking(move || -> Result<(), String> {
+            use std::io::Write;
+            let mut opts = std::fs::OpenOptions::new();
+            opts.create_new(true).write(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut f = opts.open(&temp_for_disk).map_err(|e| e.to_string())?;
+            f.write_all(&bytes_for_disk).map_err(|e| e.to_string())?;
+            f.flush().map_err(|e| e.to_string())?;
+            drop(f);
+            std::fs::rename(&temp_for_disk, &final_for_disk).map_err(|e| e.to_string())?;
+            Ok(())
+        })
+        .await
+        .map_err(|e| e.to_string())
+        .and_then(|r| r);
+        if let Err(e) = write_ok {
+            let _ = std::fs::remove_file(&temp_path);
+            return json_cors_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                json!({ "error": { "code": "internal", "message": format!("写入加密大对象失败: {e}") } }),
+            );
+        }
+
+        let meta = store::BlobMetaRow {
+            blob_id: blob_id.clone(),
+            uploader_fpr: fpr,
+            size,
+            sha256: sha256.clone(),
+            created_at: now,
+            expires_at,
+        };
+        let db_res = {
+            let db = state.0.db.lock().unwrap();
+            db.blob_put(&meta)
+        };
+        if let Err(e) = db_res {
+            let _ = std::fs::remove_file(&final_path);
+            return json_cors_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                json!({ "error": { "code": "internal", "message": format!("保存大对象元数据失败: {e}") } }),
+            );
+        }
+
+        json_cors_response(
+            StatusCode::CREATED,
+            json!({
+                "blob_id": blob_id,
+                "size": size,
+                "sha256": sha256,
+                "expires_at": expires_at,
+            }),
+        )
+    }
+
+    async fn download_blob(
+        State(state): State<AppState>,
+        headers: HeaderMap,
+        AxPath(blob_id): AxPath<String>,
+    ) -> axum::response::Response {
+        if !state.0.config.blob_enabled {
+            return json_cors_response(
+                StatusCode::NOT_IMPLEMENTED,
+                json!({ "error": { "code": "blob_disabled", "message": "当前中继已禁用加密大对象旁路" } }),
+            );
+        }
+        if let Err((code, err_code, msg)) = authenticate_http_bearer(&headers, &state) {
+            return json_cors_response(code, json!({ "error": { "code": err_code, "message": msg } }));
+        }
+        if !is_valid_blob_id(&blob_id) {
+            return json_cors_response(
+                StatusCode::BAD_REQUEST,
+                json!({ "error": { "code": "bad_blob_id", "message": "无效的大对象 ID" } }),
+            );
+        }
+        let meta = {
+            let db = state.0.db.lock().unwrap();
+            db.blob_get(&blob_id).ok().flatten()
+        };
+        let Some(meta) = meta else {
+            return json_cors_response(
+                StatusCode::NOT_FOUND,
+                json!({ "error": { "code": "not_found", "message": "加密大对象不存在或已过期" } }),
+            );
+        };
+        let file_path = state.0.config.data_dir.join("blobs").join(format!("{blob_id}.bin"));
+        if meta.expires_at <= store::now_ms() {
+            let _ = std::fs::remove_file(&file_path);
+            let db = state.0.db.lock().unwrap();
+            let _ = db.blob_delete(&blob_id);
+            return json_cors_response(
+                StatusCode::NOT_FOUND,
+                json!({ "error": { "code": "not_found", "message": "加密大对象已过期" } }),
+            );
+        }
+        let file_path_read = file_path.clone();
+        let read_res = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, &'static str> {
+            let fs_meta = std::fs::symlink_metadata(&file_path_read).map_err(|_| "missing")?;
+            if fs_meta.file_type().is_symlink() || !fs_meta.file_type().is_file() {
+                return Err("invalid_type");
+            }
+            std::fs::read(&file_path_read).map_err(|_| "missing")
+        })
+        .await;
+        let bytes = match read_res {
+            Ok(Ok(b)) => b,
+            Ok(Err("invalid_type")) => {
+                return json_cors_response(
+                    StatusCode::NOT_FOUND,
+                    json!({ "error": { "code": "not_found", "message": "加密大对象文件类型非法" } }),
+                );
+            }
+            _ => {
+                let db = state.0.db.lock().unwrap();
+                let _ = db.blob_delete(&blob_id);
+                return json_cors_response(
+                    StatusCode::NOT_FOUND,
+                    json!({ "error": { "code": "not_found", "message": "加密大对象文件已缺失" } }),
+                );
+            }
+        };
+        let mut resp = (StatusCode::OK, bytes).into_response();
+        let h = resp.headers_mut();
+        h.insert(
+            axum::http::header::CONTENT_TYPE,
+            HeaderValue::from_static("application/octet-stream"),
+        );
+        h.insert(axum::http::header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        h.insert(
+            axum::http::header::X_CONTENT_TYPE_OPTIONS,
+            HeaderValue::from_static("nosniff"),
+        );
+        if let Ok(hv) = HeaderValue::from_str(&meta.sha256) {
+            h.insert(axum::http::HeaderName::from_static("x-pigeon-blob-sha256"), hv);
+        }
+        with_cors_headers(resp)
     }
 
     async fn key_http(State(state): State<AppState>, AxPath(fpr): AxPath<String>) -> AxJson<serde_json::Value> {
@@ -2556,10 +3019,14 @@ pub async fn serve(state: AppState, port: u16) -> Result<ServerHandle, String> {
         ws.on_upgrade(move |socket| handle_socket(socket, state))
     }
 
+    let body_cap = state.0.config.blob_max_bytes.saturating_add(4096);
     let app = axum::Router::new()
         .route("/ws", get(ws_handler))
-        .route("/health", get(health))
+        .route("/health", get(health).options(cors_preflight))
+        .route("/blobs", post(upload_blob).options(cors_preflight))
+        .route("/blobs/{blob_id}", get(download_blob).options(cors_preflight))
         .route("/keys/{fpr}", get(key_http))
+        .layer(DefaultBodyLimit::max(body_cap))
         .with_state(state.clone());
 
     let listener = tokio::net::TcpListener::bind(("0.0.0.0", port))

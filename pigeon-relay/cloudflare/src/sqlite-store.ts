@@ -32,6 +32,15 @@ export interface GroupSnapshot {
   members: string[];
 }
 
+export interface BlobMetaRow {
+  blobId: string;
+  uploaderFpr: string;
+  size: number;
+  sha256: string;
+  createdAt: number;
+  expiresAt: number;
+}
+
 export interface DeviceRow {
   fingerprint: string;
   deviceId: string;
@@ -328,6 +337,23 @@ export function migrateRelaySchema(sql: SqlStorageLike): void {
       sql.exec("ALTER TABLE devices ADD COLUMN last_push_at INTEGER NOT NULL DEFAULT 0");
     }
     sql.exec("INSERT INTO _relay_schema_migrations (id, applied_at) VALUES (6, ?)", Date.now());
+  }
+
+  if (currentVersion < 7) {
+    // v7：可选加密大对象旁路（R2 Blob 元数据索引与 TTL 清理追踪）
+    sql.exec(`
+      CREATE TABLE IF NOT EXISTS blobs (
+        blob_id TEXT PRIMARY KEY,
+        uploader_fpr TEXT NOT NULL,
+        size INTEGER NOT NULL,
+        sha256 TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        expires_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_blobs_expires ON blobs(expires_at);
+      CREATE INDEX IF NOT EXISTS idx_blobs_uploader ON blobs(uploader_fpr);
+    `);
+    sql.exec("INSERT INTO _relay_schema_migrations (id, applied_at) VALUES (7, ?)", Date.now());
   }
 }
 
@@ -1496,6 +1522,91 @@ export class RelaySqliteStore {
     return total;
   }
 
+  // ---------- 离线队列水位与加密大对象旁路 ----------
+
+  queueUsage(fpr: string, now: number, deviceId = ""): { count: number; bytes: number } {
+    this.sql.exec("DELETE FROM queue WHERE to_fpr = ? AND to_device_id = ? AND expires_at < ?", fpr, deviceId, now);
+    const row = this.sql
+      .exec<{ cnt: number; total_bytes: number }>(
+        "SELECT COUNT(*) AS cnt, COALESCE(SUM(byte_size), 0) AS total_bytes FROM queue WHERE to_fpr = ? AND to_device_id = ? AND expires_at >= ?",
+        fpr,
+        deviceId,
+        now,
+      )
+      .one();
+    return {
+      count: Number(row?.cnt ?? 0),
+      bytes: Number(row?.total_bytes ?? 0),
+    };
+  }
+
+  blobPut(meta: BlobMetaRow): void {
+    this.sql.exec(
+      "INSERT OR REPLACE INTO blobs (blob_id, uploader_fpr, size, sha256, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?)",
+      meta.blobId,
+      meta.uploaderFpr,
+      meta.size,
+      meta.sha256,
+      meta.createdAt,
+      meta.expiresAt,
+    );
+  }
+
+  blobGet(blobId: string): BlobMetaRow | null {
+    const rows = this.sql
+      .exec<{
+        blob_id: string;
+        uploader_fpr: string;
+        size: number;
+        sha256: string;
+        created_at: number;
+        expires_at: number;
+      }>(
+        "SELECT blob_id, uploader_fpr, size, sha256, created_at, expires_at FROM blobs WHERE blob_id = ?",
+        blobId,
+      )
+      .toArray();
+    if (rows.length === 0) return null;
+    const r = rows[0];
+    return {
+      blobId: r.blob_id,
+      uploaderFpr: r.uploader_fpr,
+      size: Number(r.size ?? 0),
+      sha256: r.sha256,
+      createdAt: Number(r.created_at ?? 0),
+      expiresAt: Number(r.expires_at ?? 0),
+    };
+  }
+
+  blobDelete(blobId: string): void {
+    this.sql.exec("DELETE FROM blobs WHERE blob_id = ?", blobId);
+  }
+
+  blobUsageByUploader(uploaderFpr: string, now: number): { count: number; bytes: number } {
+    const row = this.sql
+      .exec<{ cnt: number; total_bytes: number }>(
+        "SELECT COUNT(*) AS cnt, COALESCE(SUM(size), 0) AS total_bytes FROM blobs WHERE uploader_fpr = ? AND expires_at >= ?",
+        uploaderFpr,
+        now,
+      )
+      .one();
+    return {
+      count: Number(row?.cnt ?? 0),
+      bytes: Number(row?.total_bytes ?? 0),
+    };
+  }
+
+  blobListExpired(now: number, limit = 64): string[] {
+    return this.sql
+      .exec<{ blob_id: string }>(
+        "SELECT blob_id FROM blobs WHERE expires_at < ? ORDER BY expires_at ASC LIMIT ?",
+        now,
+        limit,
+      )
+      .toArray()
+      .map((r) => r.blob_id);
+  }
+
   // ---------- 定时清理 ----------
 
   purgeExpired(now: number): void {
@@ -1507,6 +1618,8 @@ export class RelaySqliteStore {
     const q = this.sql.exec<{ cnt: number }>("SELECT COUNT(*) AS cnt FROM queue").one();
     if (Number(q?.cnt ?? 0) > 0) return true;
     const n = this.sql.exec<{ cnt: number }>("SELECT COUNT(*) AS cnt FROM nonces").one();
-    return Number(n?.cnt ?? 0) > 0;
+    if (Number(n?.cnt ?? 0) > 0) return true;
+    const b = this.sql.exec<{ cnt: number }>("SELECT COUNT(*) AS cnt FROM blobs").one();
+    return Number(b?.cnt ?? 0) > 0;
   }
 }

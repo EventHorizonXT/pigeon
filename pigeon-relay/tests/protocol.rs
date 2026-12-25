@@ -3007,3 +3007,142 @@ async fn set_push_webhook_protocol_cooldown_and_revoke_clearing() {
 
     let _ = handle.shutdown.send(true);
 }
+
+#[cfg(feature = "testing")]
+#[tokio::test]
+async fn blob_bypass_http_auth_quota_and_ws_queue_stats() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = Config {
+        data_dir: dir.path().to_path_buf(),
+        server_name: "BlobRelay".into(),
+        blob_enabled: true,
+        blob_max_bytes: 1024,
+        ..Config::default()
+    };
+    let state = AppState::new(cfg, Verifier::AcceptAll).unwrap();
+    let handle = serve(state, 0).await.unwrap();
+    let port = handle.port;
+    let base = format!("http://127.0.0.1:{port}");
+    let http = reqwest::Client::new();
+
+    // /health advertises blob bypass
+    let health_text = http
+        .get(format!("{base}/health"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let health: serde_json::Value = serde_json::from_str(&health_text).unwrap();
+    assert_eq!(health["blob_bypass_enabled"], json!(true));
+    assert_eq!(health["blob_max_bytes"], json!(1024));
+
+    // Unauthenticated upload rejected 401
+    let unauth = http
+        .post(format!("{base}/blobs"))
+        .body(vec![1u8, 2, 3])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth.status().as_u16(), 401);
+
+    let alice_fpr = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let bob_fpr = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    let mut alice = TestClient::connect(port).await;
+    alice
+        .send_json(json!({
+            "type": "register", "fingerprint": alice_fpr, "public_key": "PKA",
+            "sig_b64": "dGVzdA==", "device_id": "rust_blob_alice_01"
+        }))
+        .await;
+    let reg_a = alice.expect_type("register_ok").await;
+    assert_eq!(reg_a["blob_bypass_enabled"], json!(true));
+    assert_eq!(reg_a["blob_max_bytes"], json!(1024));
+    let alice_tok = reg_a["token"].as_str().unwrap().to_string();
+
+    let mut bob = TestClient::connect(port).await;
+    bob.send_json(json!({
+        "type": "register", "fingerprint": bob_fpr, "public_key": "PKB",
+        "sig_b64": "dGVzdA==", "device_id": "rust_blob_bob_01"
+    }))
+    .await;
+    let reg_b = bob.expect_type("register_ok").await;
+    let bob_tok = reg_b["token"].as_str().unwrap().to_string();
+
+    // Oversize upload (> 1024 B) rejected 413
+    let too_big = http
+        .post(format!("{base}/blobs"))
+        .header("Authorization", format!("Bearer {alice_tok}"))
+        .body(vec![7u8; 2048])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(too_big.status().as_u16(), 413);
+
+    // Valid ciphertext upload -> 201 + Bob downloads exact bytes
+    let payload = b"PGB1\x00\x00\x00\x01encrypted-bytes-123".to_vec();
+    let up = http
+        .post(format!("{base}/blobs"))
+        .header("Authorization", format!("Bearer {alice_tok}"))
+        .body(payload.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(up.status().as_u16(), 201);
+    let up_text = up.text().await.unwrap();
+    let up_json: serde_json::Value = serde_json::from_str(&up_text).unwrap();
+    let blob_id = up_json["blob_id"].as_str().unwrap();
+    let blob_sha = up_json["sha256"].as_str().unwrap();
+    assert_eq!(blob_id.len(), 32);
+    assert_eq!(blob_sha.len(), 64);
+
+    let dl = http
+        .get(format!("{base}/blobs/{blob_id}"))
+        .header("Authorization", format!("Bearer {bob_tok}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dl.status().as_u16(), 200);
+    assert_eq!(
+        dl.headers().get("x-pigeon-blob-sha256").and_then(|v| v.to_str().ok()),
+        Some(blob_sha)
+    );
+    assert_eq!(dl.bytes().await.unwrap().as_ref(), payload.as_slice());
+
+    // Invalid blob ID rejected 400
+    let bad_id = http
+        .get(format!("{base}/blobs/invalid-id"))
+        .header("Authorization", format!("Bearer {bob_tok}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_id.status().as_u16(), 400);
+
+    // WS queue_stats reports accurate queued count & bytes
+    drop(bob);
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    alice
+        .send_json(json!({
+            "type": "send", "to": bob_fpr, "msg_id": "RUST_QS_1", "blocks": ["cipher_block_xyz"]
+        }))
+        .await;
+    let _ = alice.expect_type("sent_ack").await;
+
+    let mut bob2 = TestClient::connect(port).await;
+    bob2.send_json(json!({
+        "type": "resume", "token": bob_tok, "device_id": "rust_blob_bob_01"
+    }))
+    .await;
+    let _ = bob2.expect_type("auth_ok").await;
+    let _ = bob2.expect_type("message").await;
+    bob2.send_json(json!({ "type": "queue_stats", "req_id": "r_qs_1" })).await;
+    let qs = bob2.expect_type("queue_stats_ok").await;
+    assert_eq!(qs["req_id"], json!("r_qs_1"));
+    assert_eq!(qs["count"], json!(1));
+    assert!(qs["bytes"].as_u64().unwrap() > 0);
+    assert_eq!(qs["blob_bypass_enabled"], json!(true));
+
+    let _ = handle.shutdown.send(true);
+}

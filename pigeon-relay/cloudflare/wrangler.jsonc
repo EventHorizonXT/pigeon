@@ -21,6 +21,15 @@
       "new_sqlite_classes": ["PigeonRelayDO"]
     }
   ],
+  // 可选：启用 Cloudflare R2 密文大对象暂存旁路（免费 10 GB、零出口流量费，7 天自动过期清理）。
+  // 取消下方注释并在 Cloudflare 创建对应 Bucket 后，客户端发大文件与高清图将自动直传端到端加密对象，不再占用 DO 队列配额；
+  // 未启用时客户端自动无缝回退至 192 KiB 队列分片直投，零破坏性变更。
+  // "r2_buckets": [
+  //   {
+  //     "binding": "BLOBS",
+  //     "bucket_name": "pigeon-blobs"
+  //   }
+  // ],
   "vars": {
     // 客户端连接后显示的私人中继名称
     "RELAY_NAME": "密鸽私人中继",

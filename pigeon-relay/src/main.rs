@@ -43,9 +43,12 @@ fn main() {
             "--disable-directory" => {
                 config.allow_directory = false;
             }
+            "--disable-blobs" => {
+                config.blob_enabled = false;
+            }
             "--help" | "-h" => {
                 println!("密鸽中继 pigeon-relay — 自部署的端到端加密消息中继");
-                println!("用法: pigeon-relay [--port 7347] [--data ./data] [--name \"我的中继\"] [--disable-directory]");
+                println!("用法: pigeon-relay [--port 7347] [--data ./data] [--name \"我的中继\"] [--disable-directory] [--disable-blobs]");
                 std::process::exit(0);
             }
             other => {

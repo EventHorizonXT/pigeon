@@ -428,10 +428,14 @@ describe("Cloudflare Workers Relay (PigeonRelayDO)", () => {
       directory_enabled: true,
       device_sync_enabled: true,
       push_wakeup_enabled: true,
+      blob_bypass_enabled: false,
+      blob_max_bytes: 0,
       limits: {
         max_blocks: 512,
         max_block_bytes: 16384,
         max_group_members: 128,
+        queue_max: 2000,
+        max_queue_bytes_per_recipient: 64 * 1024 * 1024,
       },
     });
     expect(JSON.stringify(body)).not.toContain(alice.fpr);
@@ -1189,7 +1193,7 @@ describe("Cloudflare Workers Relay (PigeonRelayDO)", () => {
     migrateRelaySchema(sql); // 二次执行须完全幂等
 
     const maxVer = Number(sql.exec<{ v: number }>("SELECT MAX(id) AS v FROM _relay_schema_migrations").one().v);
-    expect(maxVer).toBe(6);
+    expect(maxVer).toBe(7);
     const accRow = sql
       .exec<{ fingerprint: string; discoverable: number }>("SELECT fingerprint, discoverable FROM accounts WHERE fingerprint = ?", alice.fpr)
       .one();
@@ -2914,6 +2918,159 @@ describe("Cloudflare Workers Relay (PigeonRelayDO)", () => {
       expect(h.sql.exec("SELECT push_url FROM devices WHERE device_id = 'cf_push_bob_01'").toArray()).toHaveLength(0);
     } finally {
       fetchSpy.mockRestore();
+    }
+  });
+
+  it("supports optional R2 encrypted blob bypass (Bearer auth, size/TTL/expiry enforcement) and queue_stats watermark", async () => {
+    const bucketMap = new Map<string, Uint8Array>();
+    const mockR2 = {
+      async put(key: string, value: ArrayBuffer | ArrayBufferView | ReadableStream<Uint8Array> | string) {
+        if (value instanceof Uint8Array) bucketMap.set(key, new Uint8Array(value));
+        else if (value instanceof ArrayBuffer) bucketMap.set(key, new Uint8Array(value));
+        else if (ArrayBuffer.isView(value)) bucketMap.set(key, new Uint8Array(value.buffer, value.byteOffset, value.byteLength));
+        else if (typeof value === "string") bucketMap.set(key, new TextEncoder().encode(value));
+      },
+      async get(key: string) {
+        const bytes = bucketMap.get(key);
+        if (!bytes) return null;
+        return {
+          body: null,
+          async arrayBuffer() {
+            return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
+          },
+        };
+      },
+      async delete(key: string | string[]) {
+        for (const k of Array.isArray(key) ? key : [key]) bucketMap.delete(k);
+      },
+    };
+
+    const h = createHarness({
+      RELAY_SECRET: "blob-sec",
+      BLOB_MAX_BYTES: "65536",
+      BLOB_TTL_SECS: "300",
+      BLOBS: mockR2,
+    });
+
+    const health = (await (await h.relay.fetch(new Request("https://relay.example/health"))).json()) as Record<string, unknown>;
+    expect(health.blob_bypass_enabled).toBe(true);
+    expect(health.blob_max_bytes).toBe(65536);
+
+    // Unauthenticated POST /blobs is strictly rejected (401)
+    const unauth = await h.relay.fetch(new Request("https://relay.example/blobs", { method: "POST", body: new Uint8Array([1, 2, 3]) }));
+    expect(unauth.status).toBe(401);
+
+    const sAlice = await h.openSocket();
+    const regA = await h.send(sAlice.ws, {
+      type: "register",
+      fingerprint: alice.fpr,
+      public_key: alice.pub,
+      sig_b64: await signDetachedB64(alice.priv, authPayload("pigeon-register", alice.fpr, String(sAlice.hello.nonce))),
+      secret: "blob-sec",
+      device_id: "cf_blob_alice_01",
+    });
+    expect(regA[0]).toMatchObject({
+      type: "register_ok",
+      blob_bypass_enabled: true,
+      blob_max_bytes: 65536,
+      queue_stats: { count: 0, max_count: 2000, bytes: 0 },
+    });
+    const aliceToken = String(regA[0].token);
+
+    const sBob = await h.openSocket();
+    const regB = await h.send(sBob.ws, {
+      type: "register",
+      fingerprint: bob.fpr,
+      public_key: bob.pub,
+      sig_b64: await signDetachedB64(bob.priv, authPayload("pigeon-register", bob.fpr, String(sBob.hello.nonce))),
+      secret: "blob-sec",
+      device_id: "cf_blob_bob_01",
+    });
+    const bobToken = String(regB[0].token);
+
+    // Oversize upload (> 65536 B) rejected with 413
+    const tooBig = await h.relay.fetch(
+      new Request("https://relay.example/blobs", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${aliceToken}` },
+        body: new Uint8Array(70_000),
+      }),
+    );
+    expect(tooBig.status).toBe(413);
+
+    // Valid ciphertext upload -> 201 with blob_id & sha256
+    const cipherBytes = new Uint8Array([0x50, 0x47, 0x42, 0x31, 9, 8, 7, 6, 5, 4]);
+    const upRes = await h.relay.fetch(
+      new Request("https://relay.example/blobs", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${aliceToken}`, "Content-Type": "application/octet-stream" },
+        body: cipherBytes,
+      }),
+    );
+    expect(upRes.status).toBe(201);
+    const upJson = (await upRes.json()) as { blob_id: string; size: number; sha256: string; expires_at: number };
+    expect(upJson.blob_id).toMatch(/^[0-9a-f]{32}$/);
+    expect(upJson.size).toBe(cipherBytes.byteLength);
+    expect(upJson.sha256).toMatch(/^[0-9a-f]{64}$/);
+    expect(bucketMap.has(`blobs/${upJson.blob_id}`)).toBe(true);
+
+    // Bob downloads with his Bearer token -> 200 exact bytes + X-Pigeon-Blob-Sha256
+    const dlRes = await h.relay.fetch(
+      new Request(`https://relay.example/blobs/${upJson.blob_id}`, {
+        method: "GET",
+        headers: { Authorization: `Bearer ${bobToken}` },
+      }),
+    );
+    expect(dlRes.status).toBe(200);
+    expect(dlRes.headers.get("X-Pigeon-Blob-Sha256")).toBe(upJson.sha256);
+    expect(new Uint8Array(await dlRes.arrayBuffer())).toEqual(cipherBytes);
+
+    // Path traversal / malformed blob ID rejected with 400
+    const badIdRes = await h.relay.fetch(
+      new Request("https://relay.example/blobs/not-a-valid-id", {
+        method: "GET",
+        headers: { Authorization: `Bearer ${bobToken}` },
+      }),
+    );
+    expect(badIdRes.status).toBe(400);
+
+    // Queue stats WS frame reports real queued count & bytes for offline recipient
+    sBob.ws.close();
+    h.sockets.delete(sBob.ws);
+    await h.send(sAlice.ws, { type: "send", to: bob.fpr, msg_id: "QS_MSG_1", blocks: ["block_payload_12345"] });
+
+    const sBob2 = await h.openSocket();
+    await h.send(sBob2.ws, {
+      type: "resume",
+      token: bobToken,
+      device_id: "cf_blob_bob_01",
+    });
+    const qsRes = await h.send(sBob2.ws, { type: "queue_stats", req_id: "qs_1" });
+    const qsOk = qsRes.find((f) => f.type === "queue_stats_ok");
+    expect(qsOk).toMatchObject({
+      type: "queue_stats_ok",
+      req_id: "qs_1",
+      count: 1,
+      max_count: 2000,
+      blob_bypass_enabled: true,
+      blob_max_bytes: 65536,
+    });
+    expect(Number(qsOk?.bytes)).toBeGreaterThan(0);
+
+    // Alarm purges expired blobs from BOTH R2 and SQLite
+    const nowSpy = vi.spyOn(Date, "now").mockReturnValue(upJson.expires_at + 1000);
+    try {
+      await h.relay.alarm();
+      expect(bucketMap.has(`blobs/${upJson.blob_id}`)).toBe(false);
+      const afterExp = await h.relay.fetch(
+        new Request(`https://relay.example/blobs/${upJson.blob_id}`, {
+          method: "GET",
+          headers: { Authorization: `Bearer ${bobToken}` },
+        }),
+      );
+      expect(afterExp.status).toBe(404);
+    } finally {
+      nowSpy.mockRestore();
     }
   });
 });

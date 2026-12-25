@@ -465,6 +465,16 @@ fn evaluate_monotonic_bundle(
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BlobMetaRow {
+    pub blob_id: String,
+    pub uploader_fpr: String,
+    pub size: u64,
+    pub sha256: String,
+    pub created_at: i64,
+    pub expires_at: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DeviceRow {
     pub fingerprint: String,
     pub device_id: String,
@@ -669,6 +679,21 @@ pub fn open(path: &Path) -> Result<Store, String> {
         "last_push_at",
         "ALTER TABLE devices ADD COLUMN last_push_at INTEGER NOT NULL DEFAULT 0",
     )?;
+    tx.execute_batch(
+        r#"
+        CREATE TABLE IF NOT EXISTS blobs (
+            blob_id TEXT PRIMARY KEY,
+            uploader_fpr TEXT NOT NULL,
+            size INTEGER NOT NULL,
+            sha256 TEXT NOT NULL,
+            created_at INTEGER NOT NULL,
+            expires_at INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_blobs_expires ON blobs(expires_at);
+        CREATE INDEX IF NOT EXISTS idx_blobs_uploader ON blobs(uploader_fpr);
+        "#,
+    )
+    .map_err(|e| e.to_string())?;
 
     let has_v5_index: bool = tx
         .query_row(
@@ -2317,6 +2342,112 @@ impl Store {
         self.0
             .execute("DELETE FROM sessions WHERE fingerprint = ?1", params![fpr])
             .map_err(|e| e.to_string())
+    }
+
+    // ---------- 离线队列水位与加密大对象元数据 ----------
+
+    pub fn queue_usage(&self, fpr: &str, device_id: &str) -> Result<(usize, usize), String> {
+        let now = now_ms();
+        self.0
+            .execute(
+                "DELETE FROM queue WHERE to_fpr = ?1 AND to_device_id = ?2 AND expires_at < ?3",
+                params![fpr, device_id, now],
+            )
+            .map_err(|e| e.to_string())?;
+        self.0
+            .query_row(
+                "SELECT COUNT(*), COALESCE(SUM(LENGTH(CAST(blocks AS BLOB))), 0) FROM queue WHERE to_fpr = ?1 AND to_device_id = ?2 AND expires_at >= ?3",
+                params![fpr, device_id, now],
+                |r| Ok((r.get::<_, i64>(0)? as usize, r.get::<_, i64>(1)? as usize)),
+            )
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn blob_put(&self, meta: &BlobMetaRow) -> Result<(), String> {
+        self.0
+            .execute(
+                "INSERT OR REPLACE INTO blobs (blob_id, uploader_fpr, size, sha256, created_at, expires_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    meta.blob_id,
+                    meta.uploader_fpr,
+                    meta.size as i64,
+                    meta.sha256,
+                    meta.created_at,
+                    meta.expires_at
+                ],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn blob_get(&self, blob_id: &str) -> Result<Option<BlobMetaRow>, String> {
+        self.0
+            .query_row(
+                "SELECT blob_id, uploader_fpr, size, sha256, created_at, expires_at FROM blobs WHERE blob_id = ?1",
+                params![blob_id],
+                |r| {
+                    Ok(BlobMetaRow {
+                        blob_id: r.get(0)?,
+                        uploader_fpr: r.get(1)?,
+                        size: r.get::<_, i64>(2)?.max(0) as u64,
+                        sha256: r.get(3)?,
+                        created_at: r.get(4)?,
+                        expires_at: r.get(5)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn blob_delete(&self, blob_id: &str) -> Result<(), String> {
+        self.0
+            .execute("DELETE FROM blobs WHERE blob_id = ?1", params![blob_id])
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn blob_usage_by_uploader(&self, uploader_fpr: &str) -> Result<(usize, u64), String> {
+        let now = now_ms();
+        self.0
+            .query_row(
+                "SELECT COUNT(*), COALESCE(SUM(size), 0) FROM blobs WHERE uploader_fpr = ?1 AND expires_at >= ?2",
+                params![uploader_fpr, now],
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?.max(0) as usize,
+                        r.get::<_, i64>(1)?.max(0) as u64,
+                    ))
+                },
+            )
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn blob_total_bytes(&self) -> Result<u64, String> {
+        let now = now_ms();
+        self.0
+            .query_row(
+                "SELECT COALESCE(SUM(size), 0) FROM blobs WHERE expires_at >= ?1",
+                params![now],
+                |r| Ok(r.get::<_, i64>(0)?.max(0) as u64),
+            )
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn blob_list_expired(&self, limit: usize) -> Result<Vec<String>, String> {
+        let now = now_ms();
+        let mut stmt = self
+            .0
+            .prepare("SELECT blob_id FROM blobs WHERE expires_at < ?1 ORDER BY expires_at ASC LIMIT ?2")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![now, limit as i64], |r| r.get::<_, String>(0))
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| e.to_string())?);
+        }
+        Ok(out)
     }
 }
 

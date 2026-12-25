@@ -3,6 +3,7 @@
 // - AAD 严格绑定 fileId + 片号 + 总片数 + 整文件 SHA-256，防止分片乱序、截断或跨文件拼接
 // - 元信息（manifest）与分片均经 PigeonSeal v2 / OpenPGP 端到端加密签名传输，兼容 Cloudflare / Vercel / 经典中继 / 离线流式 .pigeon-file
 import { sha256 } from "@noble/hashes/sha2.js";
+import { isValidBlobBypassPointer, type BlobBypassPointer } from "./blobBypass";
 import { b64, toHex, unb64 } from "./bundle";
 import { aeadDecrypt, aeadEncrypt, randomSeed } from "./pq";
 
@@ -55,6 +56,8 @@ export interface FileManifestPayload {
   sha256: string;
   fileKeyB64: string;
   caption?: string;
+  /** 可选加密大对象旁路指针（R2 / 磁盘密文容器 PGB1，受外层发件人双签绑定） */
+  blobBypass?: BlobBypassPointer;
 }
 
 export interface FileChunkPayload {
@@ -265,6 +268,36 @@ export function fileChunkAad(fileId: string, idx: number, totalChunks: number, f
   return textEncoder.encode(`pigeon-file-v1:${fileId}:${idx}/${totalChunks}:${fileSha256.toLowerCase()}`);
 }
 
+export function encryptFileChunkRaw(opts: {
+  fileKey: Uint8Array;
+  fileId: string;
+  idx: number;
+  totalChunks: number;
+  fileSha256: string;
+  plaintext: Uint8Array;
+}): { nonce: Uint8Array; ciphertext: Uint8Array } {
+  const nonce = randomSeed(24);
+  const aad = fileChunkAad(opts.fileId, opts.idx, opts.totalChunks, opts.fileSha256);
+  const ciphertext = aeadEncrypt(opts.fileKey, nonce, opts.plaintext, aad);
+  return { nonce, ciphertext };
+}
+
+export function decryptFileChunkRaw(opts: {
+  fileKey: Uint8Array;
+  fileId: string;
+  idx: number;
+  totalChunks: number;
+  fileSha256: string;
+  nonce: Uint8Array;
+  ciphertext: Uint8Array;
+}): Uint8Array {
+  if (opts.nonce.byteLength !== 24) {
+    throw new Error("文件分片 nonce 长度非法");
+  }
+  const aad = fileChunkAad(opts.fileId, opts.idx, opts.totalChunks, opts.fileSha256);
+  return aeadDecrypt(opts.fileKey, opts.nonce, opts.ciphertext, aad);
+}
+
 export function encryptFileChunk(opts: {
   fileKey: Uint8Array;
   fileId: string;
@@ -392,6 +425,15 @@ export function parseFileControlPayload(text: string): FileManifestPayload | Fil
       }
       const keyBytes = unb64(obj.fileKeyB64);
       if (keyBytes.byteLength !== 32) return null;
+      let blobBypass: BlobBypassPointer | undefined;
+      if (obj.blobBypass !== undefined) {
+        if (!isValidBlobBypassPointer(obj.blobBypass)) return null;
+        blobBypass = {
+          blobId: obj.blobBypass.blobId,
+          blobSha256: obj.blobBypass.blobSha256,
+          blobSize: obj.blobBypass.blobSize,
+        };
+      }
       return {
         kind: "pigeon-file-manifest",
         v: 1,
@@ -404,6 +446,7 @@ export function parseFileControlPayload(text: string): FileManifestPayload | Fil
         sha256: obj.sha256.toLowerCase(),
         fileKeyB64: obj.fileKeyB64,
         ...(typeof obj.caption === "string" && obj.caption.trim() ? { caption: obj.caption.trim() } : {}),
+        ...(blobBypass ? { blobBypass } : {}),
       };
     }
     if (obj.kind === "pigeon-file-chunk") {

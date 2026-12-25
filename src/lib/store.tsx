@@ -22,7 +22,9 @@ import {
   type ReplacementMessageInput,
   type PendingJoinSummary,
   type PushWebhookKind,
+  type RelayBlobBypassInfo,
   type RelayDeviceInfo,
+  type RelayQueueStats,
   type RoomEndpoint,
   type RoomEndpointRuntime,
   type RoomHealthInfo,
@@ -82,9 +84,11 @@ import {
   FILE_CHUNK_SIZE,
   NET_FILE_BLOCK_SIZE,
   decryptFileChunk,
+  decryptFileChunkRaw,
   deriveLocalStorageId,
   encodeAttachmentMessage,
   encryptFileChunk,
+  encryptFileChunkRaw,
   formatOfflineStreamChunk,
   formatOfflineStreamHeader,
   generateFileId,
@@ -194,6 +198,15 @@ import {
   type RelayStatus,
   type WebSocketLike,
 } from "./relay";
+import {
+  MAX_BLOB_BYPASS_BYTES,
+  downloadEncryptedRelayBlob,
+  packEncryptedBlobContainer,
+  unpackEncryptedBlobContainer,
+  uploadEncryptedRelayBlob,
+  type BlobBypassPointer,
+  type PackedBlobChunk,
+} from "./blobBypass";
 import { notifyNewEncryptedMessage } from "./notifications";
 import {
   MAX_READ_RECEIPT_IDS,
@@ -517,6 +530,9 @@ interface StoreValue {
   pushWakeupSupported?: boolean;
   pushWakeupEnabledOnServer?: boolean;
   savePushWebhook?: (url: string | null, kind: PushWebhookKind) => Promise<RelayPushWebhookResult>;
+  relayBlobBypass?: RelayBlobBypassInfo;
+  relayQueueStats?: RelayQueueStats | null;
+  refreshRelayQueueStats?: () => Promise<RelayQueueStats | null>;
   refreshRelayDevices: () => Promise<RelayDeviceInfo[]>;
   renameRelayDevice: (name: string, targetDeviceId?: string) => Promise<boolean>;
   revokeRelayDevice: (targetDeviceId: string) => Promise<boolean>;
@@ -721,6 +737,7 @@ const READ_RECEIPT_WATERMARKS_SETTING = "pigeon_read_receipt_watermarks_v1";
 const READ_RECEIPTS_SETTING = "readReceipts";
 const DESKTOP_NOTIFICATIONS_SETTING = "desktopNotifications";
 const UPDATE_DOWNLOAD_MODE_SETTING = "updateDownloadMode";
+const COMPRESS_IMAGES_SETTING = "compressImages";
 
 type ReceiptWatermark = { lastReadCreatedAt: number; lastReadMsgId: number };
 type ReceiptWatermarkMap = Record<string, ReceiptWatermark>;
@@ -1012,6 +1029,8 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
   const [pushWebhookKind, setPushWebhookKind] = useState<PushWebhookKind>("bark");
   const [pushWakeupSupported, setPushWakeupSupported] = useState(false);
   const [pushWakeupEnabledOnServer, setPushWakeupEnabledOnServer] = useState(false);
+  const [relayBlobBypass, setRelayBlobBypass] = useState<RelayBlobBypassInfo>({ enabled: false, maxBytes: 0 });
+  const [relayQueueStats, setRelayQueueStats] = useState<RelayQueueStats | null>(null);
   const [unverifiedImportedGroupIds, setUnverifiedImportedGroupIds] = useState<string[]>([]);
   const [incomingHistorySync, setIncomingHistorySync] = useState<IncomingHistorySyncState | null>(null);
   const [outgoingHistorySync, setOutgoingHistorySync] = useState<OutgoingHistorySyncState | null>(null);
@@ -5463,6 +5482,134 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                   throw new Error("会话在排空乱序分片期间已锁定，中止 ACK");
                 }
 
+                // 若清单携带经发件人端到端签名的加密大对象旁路指针（R2 / 磁盘 PGB1 容器），异步拉取并逐片 AEAD 验签落盘
+                if (
+                  fileCtrl.blobBypass &&
+                  opts.channel === "relay" &&
+                  incomingState.receivedIndices.size < fileCtrl.totalChunks
+                ) {
+                  const bypassPtr = fileCtrl.blobBypass;
+                  const bypassState = incomingState;
+                  const bypassEpoch = callEpoch;
+                  const bypassWsEpoch = callWsEpoch;
+                  const bypassWriteToken = callWriteToken;
+                  const bypassClient = relayClientRef.current;
+                  void (async () => {
+                    const isBypassStillValid = () =>
+                      sessionEpochRef.current === bypassEpoch &&
+                      activeWriteTokenRef.current === bypassWriteToken &&
+                      unlockedRef.current &&
+                      isLocalCryptoReady() &&
+                      relayClientRef.current === bypassClient &&
+                      !tombstonedStorageIdsRef.current.has(bypassState.storageId);
+                    try {
+                      if (!isBypassStillValid()) return;
+                      const token = bypassClient?.getActiveToken() ?? null;
+                      if (!bypassClient || !bypassClient.url || !token) {
+                        throw new Error("中继会话令牌不可用，无法下载加密大对象");
+                      }
+                      const rawPgb1 = await downloadEncryptedRelayBlob(
+                        bypassClient.url,
+                        token,
+                        bypassPtr,
+                        roomFetch,
+                      );
+                      if (!isBypassStillValid()) return;
+                      const packedChunks = unpackEncryptedBlobContainer(rawPgb1, bypassState.manifest.totalChunks);
+                      const fileKeyBytes = unb64(bypassState.manifest.fileKeyB64);
+                      if (fileKeyBytes.byteLength !== 32) {
+                        throw new Error("文件密钥长度异常");
+                      }
+                      for (const ch of packedChunks) {
+                        if (!isBypassStillValid()) return;
+                        const plain = decryptFileChunkRaw({
+                          fileKey: fileKeyBytes,
+                          fileId: bypassState.manifest.fileId,
+                          idx: ch.idx,
+                          totalChunks: bypassState.manifest.totalChunks,
+                          fileSha256: bypassState.manifest.sha256,
+                          nonce: ch.nonce,
+                          ciphertext: ch.ciphertext,
+                        });
+                        if (!isBypassStillValid()) return;
+                        const localEnc = await pqSession.encryptLocalAttachmentChunkWithSession(
+                          null,
+                          bypassState.storageId,
+                          ch.idx,
+                          plain,
+                          bypassState.manifest.totalChunks,
+                        );
+                        if (!isBypassStillValid()) return;
+                        await tauri.attachmentPutChunk(
+                          bypassState.storageId,
+                          ch.idx,
+                          bytesToBase64(localEnc),
+                          bypassWsEpoch || undefined,
+                          bypassWriteToken ?? undefined,
+                        );
+                        if (!isBypassStillValid()) return;
+                        bypassState.receivedIndices.add(ch.idx);
+                        updateFileTransfer(bypassState.storageId, {
+                          completedChunks: bypassState.receivedIndices.size,
+                          stage:
+                            bypassState.receivedIndices.size >= bypassState.manifest.totalChunks
+                              ? "verifying"
+                              : "transferring",
+                          status: "receiving",
+                        });
+                      }
+                      if (!isBypassStillValid()) return;
+                      await tauri.attachmentAssemble(
+                        bypassState.storageId,
+                        bypassState.manifest.totalChunks,
+                        bypassWsEpoch || undefined,
+                        bypassWriteToken ?? undefined,
+                      );
+                      if (!isBypassStillValid()) return;
+                      const ok = await verifyAssembledFileIntegrity(
+                        bypassState.storageId,
+                        bypassState.manifest.size,
+                        bypassState.manifest.sha256,
+                        bypassState.manifest.totalChunks,
+                      );
+                      if (!isBypassStillValid()) return;
+                      if (!ok) {
+                        throw new Error("加密大对象解密后整文件 SHA-256 校验失败");
+                      }
+                      await tauri.attachmentMarkVerified(
+                        bypassState.storageId,
+                        {
+                          format: "pga2",
+                          plainSize: bypassState.manifest.size,
+                          sha256: bypassState.manifest.sha256,
+                          totalChunks: bypassState.manifest.totalChunks,
+                        },
+                        bypassWsEpoch || undefined,
+                        bypassWriteToken ?? undefined,
+                      );
+                      if (!isBypassStillValid()) return;
+                      await persistIncomingTransfer(bypassState, "ready", true, {
+                        startEpoch: bypassEpoch,
+                        wsEpoch: bypassWsEpoch,
+                        writeToken: bypassWriteToken,
+                      });
+                      if (!isBypassStillValid()) return;
+                      updateFileTransfer(bypassState.storageId, {
+                        completedChunks: bypassState.manifest.totalChunks,
+                        stage: "ready",
+                        status: "ready",
+                        error: null,
+                      });
+                    } catch (err) {
+                      if (!isBypassStillValid()) return;
+                      updateFileTransfer(bypassState.storageId, {
+                        status: "error",
+                        error: err instanceof Error ? err.message : "下载或校验加密大对象失败",
+                      });
+                    }
+                  })();
+                }
+
                 report.addedCount++;
                 const isOpenFile =
                   (currentViewRef.current?.type === "chat" && !targetGroupId && currentViewRef.current.contactId === targetContactId) ||
@@ -8710,6 +8857,8 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       setPushWebhookKind("bark");
       setPushWakeupSupported(false);
       setPushWakeupEnabledOnServer(false);
+      setRelayBlobBypass({ enabled: false, maxBytes: 0 });
+      setRelayQueueStats(null);
       readReceiptWatermarksRef.current = {};
       sentReadReceiptMsgIdsRef.current.clear();
       pendingReadReceiptsRef.current.clear();
@@ -9187,6 +9336,8 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
               serverPushEnabledRef.current = false;
               setPushWakeupSupported(false);
               setPushWakeupEnabledOnServer(false);
+              setRelayBlobBypass({ enabled: false, maxBytes: 0 });
+              setRelayQueueStats(null);
               if (presenceTimerRef.current) {
                 clearInterval(presenceTimerRef.current);
                 presenceTimerRef.current = null;
@@ -9250,6 +9401,14 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
             serverPushEnabledRef.current = enabled;
             setPushWakeupSupported(supported);
             setPushWakeupEnabledOnServer(enabled);
+          },
+          onBlobBypassState: (info) => {
+            if (!isBoundClientCurrent()) return;
+            setRelayBlobBypass(info);
+          },
+          onQueueStats: (stats) => {
+            if (!isBoundClientCurrent()) return;
+            setRelayQueueStats(stats);
           },
           onSyncAck: (msgId, delivered, queued) => {
             if (!isBoundClientCurrent() || !msgId) return;
@@ -12277,6 +12436,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         readReceiptsRaw,
         desktopNotificationsRaw,
         updateDownloadModeRaw,
+        compressImagesRaw,
         pushWebhookEncRaw,
       ] = await Promise.all([
         tauri.settingsGet("blockSize"),
@@ -12307,6 +12467,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         tauri.settingsGet(READ_RECEIPTS_SETTING),
         tauri.settingsGet(DESKTOP_NOTIFICATIONS_SETTING),
         tauri.settingsGet(UPDATE_DOWNLOAD_MODE_SETTING),
+        tauri.settingsGet(COMPRESS_IMAGES_SETTING),
         tauri.settingsGet(PUSH_WEBHOOK_SETTING),
       ]);
       ensureStillActive();
@@ -12442,6 +12603,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         ignoredUpdateVersion: ignoredUpdateVersion ?? "",
         lockOnBlur: lockOnBlurRaw === "true" || lockOnBlurRaw === "1",
         syncSmallImages: syncSmallImagesRaw === null ? true : syncSmallImagesRaw !== "false" && syncSmallImagesRaw !== "0",
+        compressImages: compressImagesRaw === null ? true : compressImagesRaw !== "false" && compressImagesRaw !== "0",
         readReceipts: readReceiptsRaw === null ? true : readReceiptsRaw !== "false" && readReceiptsRaw !== "0",
         desktopNotifications:
           desktopNotificationsRaw === null ? true : desktopNotificationsRaw !== "false" && desktopNotificationsRaw !== "0",
@@ -15040,6 +15202,8 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       setPushWebhookKind("bark");
       setPushWakeupSupported(false);
       setPushWakeupEnabledOnServer(false);
+      setRelayBlobBypass({ enabled: false, maxBytes: 0 });
+      setRelayQueueStats(null);
       readReceiptWatermarksRef.current = {};
       sentReadReceiptMsgIdsRef.current.clear();
       pendingReadReceiptsRef.current.clear();
@@ -17933,6 +18097,90 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
 
         updateFileTransfer(storageId, { stage: "transferring", status: "sending" });
 
+        // 可选加密大对象旁路（CF R2 / Rust 磁盘）：若私人中继已启用且体积合规，本地逐片 AEAD 加密打包 PGB1 直传 /blobs，
+        // 中继 WS 队列仅投递单条轻量签名 manifest（上传失败或未启用时自动回退 192 KiB 队列分片直投）
+        let blobBypassPointer: BlobBypassPointer | undefined;
+        let streamVerifiedViaBypass = false;
+        const activeRelayClient = legacyOnline && !boundOnline ? relayClientRef.current : null;
+        const activeRelayToken = activeRelayClient?.getActiveToken() ?? null;
+        const estimatedPgb1Bytes = 8 + size + totalChunks * 48;
+        if (
+          viaNetwork &&
+          activeRelayClient &&
+          activeRelayToken &&
+          activeRelayClient.url &&
+          activeRelayClient.blobBypassEnabled &&
+          activeRelayClient.blobMaxBytes > 0 &&
+          estimatedPgb1Bytes <= activeRelayClient.blobMaxBytes &&
+          estimatedPgb1Bytes <= MAX_BLOB_BYPASS_BYTES
+        ) {
+          try {
+            const packedChunks: PackedBlobChunk[] = [];
+            const bypassStreamHasher = isStreamInput ? nobleSha256.create() : null;
+            for (let idx = 0; idx < totalChunks; idx++) {
+              checkAborted();
+              const slice = isStreamInput
+                ? await file.streamReadChunk(idx)
+                : await readSliceBytes(source!, idx * FILE_CHUNK_SIZE, FILE_CHUNK_SIZE);
+              checkAborted();
+              if (bypassStreamHasher) bypassStreamHasher.update(slice);
+              if (!verifiedLocalReady) {
+                const localEncSlice = await pqSession.encryptLocalAttachmentChunkWithSession(
+                  null,
+                  storageId,
+                  idx,
+                  slice,
+                  totalChunks,
+                );
+                checkAborted();
+                await tauri.attachmentPutChunk(
+                  storageId,
+                  idx,
+                  bytesToBase64(localEncSlice),
+                  wsEpoch || undefined,
+                  writeToken ?? undefined,
+                );
+                checkAborted();
+              }
+              const encRaw = encryptFileChunkRaw({
+                fileKey,
+                fileId,
+                idx,
+                totalChunks,
+                fileSha256,
+                plaintext: slice,
+              });
+              packedChunks.push({ idx, nonce: encRaw.nonce, ciphertext: encRaw.ciphertext });
+            }
+            if (bypassStreamHasher && toHex(bypassStreamHasher.digest()) !== fileSha256) {
+              throw new Error("流式重发附件内容摘要与原始描述符不一致");
+            }
+            streamVerifiedViaBypass = Boolean(bypassStreamHasher);
+            const containerBytes = packEncryptedBlobContainer(packedChunks);
+            checkAborted();
+            const receipt = await uploadEncryptedRelayBlob(
+              activeRelayClient.url,
+              activeRelayToken,
+              containerBytes,
+              roomFetch,
+              abortCtrl.signal,
+            );
+            checkAborted();
+            blobBypassPointer = {
+              blobId: receipt.blobId,
+              blobSha256: receipt.sha256,
+              blobSize: receipt.size,
+            };
+          } catch (bypassErr) {
+            // 若是用户取消/锁屏/摘要损坏则直接抛出；若是中继旁路网络或 5xx 故障则静默回退至 192 KiB 队列分片直投
+            const msg = bypassErr instanceof Error ? bypassErr.message : String(bypassErr);
+            if (abortCtrl.signal.aborted || msg.includes("已取消") || msg.includes("摘要与原始描述符不一致")) {
+              throw bypassErr;
+            }
+            blobBypassPointer = undefined;
+          }
+        }
+
         const manifest: FileManifestPayload = {
           kind: "pigeon-file-manifest",
           v: 1,
@@ -17945,6 +18193,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
           sha256: fileSha256,
           fileKeyB64: b64(fileKey),
           ...(opts.caption?.trim() ? { caption: opts.caption.trim() } : {}),
+          ...(blobBypassPointer ? { blobBypass: blobBypassPointer } : {}),
         };
 
         const manifestMsgId = randomMsgId();
@@ -18173,75 +18422,79 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
           pushOfflinePart(formatOfflineStreamHeader(manifestBlocks));
         }
 
-        // 3. 逐片 192 KiB 流式读取 → PGA2 静态加密落盘（如未预落盘）→ AEAD 加密 → 推送网络或流式写入离线密文（P0-09, NEW-P1-05）
-        const streamHasher = isStreamInput ? nobleSha256.create() : null;
-        for (let idx = 0; idx < totalChunks; idx++) {
-          checkAborted();
-          const slice = isStreamInput
-            ? await file.streamReadChunk(idx)
-            : await readSliceBytes(source!, idx * FILE_CHUNK_SIZE, FILE_CHUNK_SIZE);
-          checkAborted();
-          if (streamHasher) streamHasher.update(slice);
-          if (!verifiedLocalReady) {
-            const localEncSlice = await pqSession.encryptLocalAttachmentChunkWithSession(
-              null,
-              storageId,
-              idx,
-              slice,
-              totalChunks,
-            );
+        // 3. 若未走大对象旁路，则逐片 192 KiB 流式读取 → PGA2 静态加密落盘（如未预落盘）→ AEAD 加密 → 推送网络或流式写入离线密文（P0-09, NEW-P1-05）
+        const streamHasher = isStreamInput && !streamVerifiedViaBypass ? nobleSha256.create() : null;
+        if (!blobBypassPointer) {
+          for (let idx = 0; idx < totalChunks; idx++) {
             checkAborted();
-            // NEW9-P1-01: 离线与流式外发分片暂存同样强制绑定持久代次与活跃写会话令牌，锁屏瞬间立即可阻断在途晚写！
-            await tauri.attachmentPutChunk(
-              storageId,
-              idx,
-              bytesToBase64(localEncSlice),
-              wsEpoch || undefined,
-              writeToken ?? undefined,
-            );
+            const slice = isStreamInput
+              ? await file.streamReadChunk(idx)
+              : await readSliceBytes(source!, idx * FILE_CHUNK_SIZE, FILE_CHUNK_SIZE);
             checkAborted();
-          }
+            if (streamHasher) streamHasher.update(slice);
+            if (!verifiedLocalReady) {
+              const localEncSlice = await pqSession.encryptLocalAttachmentChunkWithSession(
+                null,
+                storageId,
+                idx,
+                slice,
+                totalChunks,
+              );
+              checkAborted();
+              // NEW9-P1-01: 离线与流式外发分片暂存同样强制绑定持久代次与活跃写会话令牌，锁屏瞬间立即可阻断在途晚写！
+              await tauri.attachmentPutChunk(
+                storageId,
+                idx,
+                bytesToBase64(localEncSlice),
+                wsEpoch || undefined,
+                writeToken ?? undefined,
+              );
+              checkAborted();
+            }
 
-          const enc = encryptFileChunk({
-            fileKey,
-            fileId,
-            idx,
-            totalChunks,
-            fileSha256,
-            plaintext: slice,
-          });
-
-          if (viaNetwork) {
-            const chunkPayload: FileChunkPayload = {
-              kind: "pigeon-file-chunk",
-              v: 1,
+            const enc = encryptFileChunk({
+              fileKey,
               fileId,
               idx,
               totalChunks,
-              nonceB64: enc.nonceB64,
-              ctB64: enc.ctB64,
-            };
-            const chunkMsgId = randomMsgId();
-            const chunkBinary = await sealPayloadText(JSON.stringify(chunkPayload), chunkMsgId);
-            checkAborted();
-            const chunkBlocks = splitMessageForNetwork(chunkBinary, netLimits, {
-              preferredChunkSize: NET_FILE_BLOCK_SIZE,
-              msgId: chunkMsgId,
-            }).map((b) => b.text);
-            const st = await sendPacket(chunkMsgId, chunkBlocks);
-            overallStatus = worstDeliveryStatus(overallStatus, st);
-            sentPacketCount += 1;
-          } else {
-            const line = formatOfflineStreamChunk({ idx, nonceB64: enc.nonceB64, ctB64: enc.ctB64 });
-            if (exportWriter) {
-              exportedBytes += exportEncoder.encode(line).byteLength;
-              await exportWriter.writeText(line);
-            } else if (collectOfflineBlob) {
-              pushOfflinePart(line);
-            }
-          }
+              fileSha256,
+              plaintext: slice,
+            });
 
-          updateFileTransfer(storageId, { completedChunks: idx + 1, stage: "transferring", status: "sending" });
+            if (viaNetwork) {
+              const chunkPayload: FileChunkPayload = {
+                kind: "pigeon-file-chunk",
+                v: 1,
+                fileId,
+                idx,
+                totalChunks,
+                nonceB64: enc.nonceB64,
+                ctB64: enc.ctB64,
+              };
+              const chunkMsgId = randomMsgId();
+              const chunkBinary = await sealPayloadText(JSON.stringify(chunkPayload), chunkMsgId);
+              checkAborted();
+              const chunkBlocks = splitMessageForNetwork(chunkBinary, netLimits, {
+                preferredChunkSize: NET_FILE_BLOCK_SIZE,
+                msgId: chunkMsgId,
+              }).map((b) => b.text);
+              const st = await sendPacket(chunkMsgId, chunkBlocks);
+              overallStatus = worstDeliveryStatus(overallStatus, st);
+              sentPacketCount += 1;
+            } else {
+              const line = formatOfflineStreamChunk({ idx, nonceB64: enc.nonceB64, ctB64: enc.ctB64 });
+              if (exportWriter) {
+                exportedBytes += exportEncoder.encode(line).byteLength;
+                await exportWriter.writeText(line);
+              } else if (collectOfflineBlob) {
+                pushOfflinePart(line);
+              }
+            }
+
+            updateFileTransfer(storageId, { completedChunks: idx + 1, stage: "transferring", status: "sending" });
+          }
+        } else {
+          updateFileTransfer(storageId, { completedChunks: totalChunks, stage: "transferring", status: "sending" });
         }
 
         if (streamHasher && toHex(streamHasher.digest()) !== fileSha256) {
@@ -18654,7 +18907,8 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       key === "ignoredUpdateVersion" ||
       key === "readReceipts" ||
       key === "desktopNotifications" ||
-      key === "updateDownloadMode"
+      key === "updateDownloadMode" ||
+      key === "compressImages"
     ) {
       if (!unlockedRef.current) return;
       await tauri.settingsSet(key, String(value), workspaceEpochRef.current, activeWriteTokenRef.current ?? undefined);
@@ -18663,6 +18917,16 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       await tauri.settingsSet(key, String(value));
     }
     setSettingsState((s) => ({ ...s, [key]: value }) as AppSettings);
+  }, []);
+
+  const refreshRelayQueueStats = useCallback(async (): Promise<RelayQueueStats | null> => {
+    const client = relayClientRef.current;
+    if (!client || client.status !== "online") return null;
+    const stats = await client.requestQueueStats();
+    if (stats && relayClientRef.current === client) {
+      setRelayQueueStats(stats);
+    }
+    return stats;
   }, []);
 
   const savePushWebhook = useCallback(
@@ -18984,6 +19248,8 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       setPushWebhookKind("bark");
       setPushWakeupSupported(false);
       setPushWakeupEnabledOnServer(false);
+      setRelayBlobBypass({ enabled: false, maxBytes: 0 });
+      setRelayQueueStats(null);
       readReceiptWatermarksRef.current = {};
       sentReadReceiptMsgIdsRef.current.clear();
       pendingReadReceiptsRef.current.clear();
@@ -19041,6 +19307,9 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
     pushWakeupSupported,
     pushWakeupEnabledOnServer,
     savePushWebhook,
+    relayBlobBypass,
+    relayQueueStats,
+    refreshRelayQueueStats,
     refreshRelayDevices,
     renameRelayDevice,
     revokeRelayDevice,

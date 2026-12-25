@@ -1,0 +1,286 @@
+// 加密大对象旁路容器（PGB1）与零信任中继 HTTP 传输：
+// - 客户端本地以 PigeonFile v1 逐片 XChaCha20-Poly1305 AEAD 加密打包为紧凑二进制 PGB1 容器
+// - 仅通过已认证中继 Bearer 会话令牌上传至 POST /blobs 或自 GET /blobs/:blobId 下载
+// - 下载后强制校验精确字节数与常量时间 SHA-256（由发件人端到端签名 manifest 绑定），再逐片 AEAD 解密与整文件 SHA-256 核验
+import { sha256 } from "@noble/hashes/sha2.js";
+import { toHex } from "./bundle";
+
+const PGB1_MAGIC = [0x50, 0x47, 0x42, 0x31] as const; // "PGB1"
+const NONCE_LEN = 24;
+export const MAX_BLOB_BYPASS_BYTES = 100 * 1024 * 1024; // 100 MiB protocol upper bound
+const BLOB_ID_RE = /^[0-9a-f]{32}$/;
+const SHA256_RE = /^[0-9a-f]{64}$/;
+const BLOB_HTTP_TIMEOUT_MS = 60_000;
+
+function createTimeoutAbort(external?: AbortSignal, timeoutMs = BLOB_HTTP_TIMEOUT_MS): {
+  signal: AbortSignal;
+  cleanup: () => void;
+} {
+  const ctrl = new AbortController();
+  const onExt = () => ctrl.abort();
+  if (external?.aborted) {
+    ctrl.abort();
+  } else {
+    external?.addEventListener("abort", onExt, { once: true });
+  }
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  return {
+    signal: ctrl.signal,
+    cleanup: () => {
+      clearTimeout(timer);
+      external?.removeEventListener("abort", onExt);
+    },
+  };
+}
+
+export interface BlobBypassPointer {
+  blobId: string;
+  blobSha256: string;
+  blobSize: number;
+}
+
+export interface PackedBlobChunk {
+  idx: number;
+  nonce: Uint8Array;
+  ciphertext: Uint8Array;
+}
+
+export interface UploadedBlobReceipt {
+  blobId: string;
+  size: number;
+  sha256: string;
+  expiresAt: number;
+}
+
+export function isValidBlobBypassPointer(raw: unknown): raw is BlobBypassPointer {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return false;
+  const r = raw as Record<string, unknown>;
+  return (
+    typeof r.blobId === "string" &&
+    BLOB_ID_RE.test(r.blobId) &&
+    typeof r.blobSha256 === "string" &&
+    SHA256_RE.test(r.blobSha256) &&
+    typeof r.blobSize === "number" &&
+    Number.isSafeInteger(r.blobSize) &&
+    r.blobSize > 0 &&
+    r.blobSize <= MAX_BLOB_BYPASS_BYTES
+  );
+}
+
+export function constantTimeHexEqual(a: string, b: string): boolean {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) {
+    diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  }
+  return diff === 0;
+}
+
+export function sha256BytesHex(bytes: Uint8Array): string {
+  return toHex(sha256(bytes));
+}
+
+/** 将逐片加密的 PigeonFile v1 分片打包为紧凑二进制 PGB1 容器 */
+export function packEncryptedBlobContainer(chunks: PackedBlobChunk[]): Uint8Array {
+  let totalSize = 8; // 4B magic + 4B u32 chunkCount
+  for (let i = 0; i < chunks.length; i++) {
+    const ch = chunks[i];
+    if (ch.idx !== i) {
+      throw new Error(`加密大对象分片序号不连续（期望 ${i}，实际 ${ch.idx}）`);
+    }
+    if (ch.nonce.byteLength !== NONCE_LEN) {
+      throw new Error(`加密大对象分片 nonce 长度非法（${ch.nonce.byteLength}）`);
+    }
+    if (ch.ciphertext.byteLength < 16) {
+      throw new Error("加密大对象分片密文缺少认证标签");
+    }
+    totalSize += 4 + NONCE_LEN + 4 + ch.ciphertext.byteLength;
+    if (totalSize > MAX_BLOB_BYPASS_BYTES) {
+      throw new Error("加密大对象容器超出协议体积上限");
+    }
+  }
+
+  const out = new Uint8Array(totalSize);
+  const view = new DataView(out.buffer, out.byteOffset, out.byteLength);
+  out[0] = PGB1_MAGIC[0];
+  out[1] = PGB1_MAGIC[1];
+  out[2] = PGB1_MAGIC[2];
+  out[3] = PGB1_MAGIC[3];
+  view.setUint32(4, chunks.length, false);
+
+  let offset = 8;
+  for (const ch of chunks) {
+    view.setUint32(offset, ch.idx, false);
+    offset += 4;
+    out.set(ch.nonce, offset);
+    offset += NONCE_LEN;
+    view.setUint32(offset, ch.ciphertext.byteLength, false);
+    offset += 4;
+    out.set(ch.ciphertext, offset);
+    offset += ch.ciphertext.byteLength;
+  }
+  return out;
+}
+
+/** 严格解析 PGB1 容器：拒绝魔数不符、截断、越界、重复片号与尾随垃圾字节 */
+export function unpackEncryptedBlobContainer(
+  bytes: Uint8Array,
+  expectedTotalChunks: number,
+): PackedBlobChunk[] {
+  if (bytes.byteLength < 8 || bytes.byteLength > MAX_BLOB_BYPASS_BYTES) {
+    throw new Error("加密大对象容器体积异常");
+  }
+  if (
+    bytes[0] !== PGB1_MAGIC[0] ||
+    bytes[1] !== PGB1_MAGIC[1] ||
+    bytes[2] !== PGB1_MAGIC[2] ||
+    bytes[3] !== PGB1_MAGIC[3]
+  ) {
+    throw new Error("加密大对象容器魔数无效（非 PGB1）");
+  }
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const chunkCount = view.getUint32(4, false);
+  if (chunkCount !== expectedTotalChunks) {
+    throw new Error(`加密大对象分片数与签名清单不一致（容器 ${chunkCount}，清单 ${expectedTotalChunks}）`);
+  }
+
+  const out: PackedBlobChunk[] = [];
+  let offset = 8;
+  for (let i = 0; i < chunkCount; i++) {
+    if (offset + 4 + NONCE_LEN + 4 > bytes.byteLength) {
+      throw new Error("加密大对象分片头被截断");
+    }
+    const idx = view.getUint32(offset, false);
+    offset += 4;
+    if (idx !== i) {
+      throw new Error(`加密大对象分片序号异常（期望 ${i}，实际 ${idx}）`);
+    }
+    const nonce = bytes.slice(offset, offset + NONCE_LEN);
+    offset += NONCE_LEN;
+    const ctLen = view.getUint32(offset, false);
+    offset += 4;
+    if (ctLen < 16 || offset + ctLen > bytes.byteLength) {
+      throw new Error("加密大对象分片密文长度异常或被截断");
+    }
+    const ciphertext = bytes.slice(offset, offset + ctLen);
+    offset += ctLen;
+    out.push({ idx, nonce, ciphertext });
+  }
+  if (offset !== bytes.byteLength) {
+    throw new Error("加密大对象容器包含未预期尾随字节");
+  }
+  return out;
+}
+
+export function relayHttpOriginFromWsUrl(wsUrl: string): string {
+  const parsed = new URL(wsUrl);
+  if (parsed.protocol === "wss:") parsed.protocol = "https:";
+  else if (parsed.protocol === "ws:") parsed.protocol = "http:";
+  else if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+    throw new Error("不支持的中继协议");
+  }
+  return parsed.origin;
+}
+
+export async function uploadEncryptedRelayBlob(
+  relayWsUrl: string,
+  bearerToken: string,
+  containerBytes: Uint8Array,
+  fetchImpl: typeof fetch = fetch,
+  signal?: AbortSignal,
+): Promise<UploadedBlobReceipt> {
+  if (!bearerToken.trim()) throw new Error("缺少中继会话令牌");
+  if (containerBytes.byteLength === 0 || containerBytes.byteLength > MAX_BLOB_BYPASS_BYTES) {
+    throw new Error("加密大对象体积超出允许范围");
+  }
+  const localSha = sha256BytesHex(containerBytes);
+  const origin = relayHttpOriginFromWsUrl(relayWsUrl);
+  const bodyBuf = new ArrayBuffer(containerBytes.byteLength);
+  new Uint8Array(bodyBuf).set(containerBytes);
+  const { signal: reqSignal, cleanup } = createTimeoutAbort(signal);
+  let res: Response;
+  try {
+    res = await fetchImpl(`${origin}/blobs`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${bearerToken}`,
+        "Content-Type": "application/octet-stream",
+      },
+      body: bodyBuf,
+      credentials: "omit",
+      referrerPolicy: "no-referrer",
+      redirect: "error",
+      signal: reqSignal,
+    });
+  } finally {
+    cleanup();
+  }
+  if (!res.ok) {
+    let errMsg = `中继大对象上传失败（HTTP ${res.status}）`;
+    try {
+      const errJson = (await res.json()) as { error?: { message?: string } };
+      if (errJson?.error?.message) errMsg = errJson.error.message;
+    } catch {
+      // 忽略非 JSON 错误体
+    }
+    throw new Error(errMsg);
+  }
+  const json = (await res.json()) as Record<string, unknown>;
+  const blobId = typeof json.blob_id === "string" ? json.blob_id : "";
+  const size = typeof json.size === "number" ? json.size : -1;
+  const sha = typeof json.sha256 === "string" ? json.sha256 : "";
+  const expiresAt = typeof json.expires_at === "number" ? json.expires_at : 0;
+  if (!BLOB_ID_RE.test(blobId) || size !== containerBytes.byteLength || !constantTimeHexEqual(sha, localSha)) {
+    throw new Error("中继返回的加密大对象回执与本地摘要不一致");
+  }
+  return { blobId, size, sha256: localSha, expiresAt };
+}
+
+export async function downloadEncryptedRelayBlob(
+  relayWsUrl: string,
+  bearerToken: string,
+  pointer: BlobBypassPointer,
+  fetchImpl: typeof fetch = fetch,
+  signal?: AbortSignal,
+): Promise<Uint8Array> {
+  if (!bearerToken.trim()) throw new Error("缺少中继会话令牌");
+  if (!isValidBlobBypassPointer(pointer)) {
+    throw new Error("加密大对象指针无效");
+  }
+  const origin = relayHttpOriginFromWsUrl(relayWsUrl);
+  const { signal: reqSignal, cleanup } = createTimeoutAbort(signal);
+  let buf: Uint8Array;
+  try {
+    const res = await fetchImpl(`${origin}/blobs/${pointer.blobId}`, {
+      method: "GET",
+      headers: {
+        Authorization: `Bearer ${bearerToken}`,
+      },
+      credentials: "omit",
+      referrerPolicy: "no-referrer",
+      redirect: "error",
+      signal: reqSignal,
+    });
+    if (!res.ok) {
+      throw new Error(`下载加密大对象失败（HTTP ${res.status}）`);
+    }
+    const clRaw = res.headers.get("Content-Length");
+    if (clRaw !== null) {
+      const cl = Number(clRaw);
+      if (Number.isFinite(cl) && cl !== pointer.blobSize) {
+        throw new Error("加密大对象响应长度与签名清单不符");
+      }
+    }
+    buf = new Uint8Array(await res.arrayBuffer());
+  } finally {
+    cleanup();
+  }
+  if (buf.byteLength !== pointer.blobSize) {
+    throw new Error(`加密大对象字节数不符（实际 ${buf.byteLength}，预期 ${pointer.blobSize}）`);
+  }
+  const actualSha = sha256BytesHex(buf);
+  if (!constantTimeHexEqual(actualSha, pointer.blobSha256)) {
+    throw new Error("加密大对象 SHA-256 校验失败（可能已被中继篡改）");
+  }
+  return buf;
+}

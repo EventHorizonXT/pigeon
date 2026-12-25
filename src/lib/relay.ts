@@ -5,7 +5,7 @@ import { isValidDeviceId } from "./deviceSync";
 import { normalizeServerTimestampMs } from "./messageOrdering";
 import { signDetachedB64 } from "./pgp";
 import { normalizeRoomHttpUrl } from "./roomInvite";
-import type { PushWebhookKind, RelayDeviceInfo } from "./types";
+import type { PushWebhookKind, RelayBlobBypassInfo, RelayDeviceInfo, RelayQueueStats } from "./types";
 
 export type RelayStatus = "disconnected" | "connecting" | "online";
 
@@ -98,10 +98,14 @@ export interface RelayHealthInfo {
   directoryEnabled?: boolean;
   deviceSyncEnabled?: boolean;
   pushWakeupEnabled?: boolean;
+  blobBypassEnabled?: boolean;
+  blobMaxBytes?: number;
   limits?: {
     maxBlocks: number;
     maxBlockBytes: number;
     maxGroupMembers: number;
+    queueMax?: number;
+    maxQueueBytesPerRecipient?: number;
   };
 }
 
@@ -192,6 +196,8 @@ export interface RelayHandlers {
   onDeviceSyncState?: (info: { enabled: boolean; deviceId: string | null; deviceCount: number }) => void;
   onDevicesChanged?: (deviceCount: number) => void;
   onPushWakeupState?: (info: { supported: boolean; enabled: boolean; kind?: PushWebhookKind }) => void;
+  onBlobBypassState?: (info: RelayBlobBypassInfo) => void;
+  onQueueStats?: (stats: RelayQueueStats) => void;
   onSyncMessage?: (fromDeviceId: string, msgId: string, blocks: string[], queueId?: number) => void;
   onSyncAck?: (msgId: string, delivered: number, queued: number) => void;
 }
@@ -326,6 +332,8 @@ export async function probeRelayEndpoint(
       ...(typeof data.directory_enabled === "boolean" ? { directoryEnabled: data.directory_enabled } : {}),
       ...(typeof data.device_sync_enabled === "boolean" ? { deviceSyncEnabled: data.device_sync_enabled } : {}),
       ...(typeof data.push_wakeup_enabled === "boolean" ? { pushWakeupEnabled: data.push_wakeup_enabled } : {}),
+      ...(typeof data.blob_bypass_enabled === "boolean" ? { blobBypassEnabled: data.blob_bypass_enabled } : {}),
+      ...(typeof data.blob_max_bytes === "number" && Number.isFinite(data.blob_max_bytes) ? { blobMaxBytes: data.blob_max_bytes } : {}),
       ...(limits ? { limits } : {}),
     };
   } finally {
@@ -532,12 +540,22 @@ export class RelayClient {
       timer: ReturnType<typeof setTimeout>;
     }
   >();
+  private queueStatsWaiters = new Map<
+    string,
+    {
+      connGen: number;
+      resolve: (res: RelayQueueStats | null) => void;
+      timer: ReturnType<typeof setTimeout>;
+    }
+  >();
 
   url = "";
   status: RelayStatus = "disconnected";
   serverName = "";
   deviceSyncEnabled = false;
   pushWakeupEnabled = false;
+  blobBypassEnabled = false;
+  blobMaxBytes = 0;
   private nonce = "";
   private connGen = 0;
   private closedByUser = false;
@@ -701,6 +719,12 @@ export class RelayClient {
       clearTimeout(w.timer);
       w.resolve({ ok: false, error: reason });
     }
+    const pendingQs = [...this.queueStatsWaiters.values()];
+    this.queueStatsWaiters.clear();
+    for (const w of pendingQs) {
+      clearTimeout(w.timer);
+      w.resolve(null);
+    }
     const pendingKeys = [...this.keyWaiters.values()];
     this.keyWaiters.clear();
     for (const resolveKey of pendingKeys) {
@@ -708,6 +732,8 @@ export class RelayClient {
     }
     this.deviceSyncEnabled = false;
     this.pushWakeupEnabled = false;
+    this.blobBypassEnabled = false;
+    this.blobMaxBytes = 0;
   }
 
   private disconnectInternal() {
@@ -793,6 +819,7 @@ export class RelayClient {
           enabled: pushEnabled,
           ...(pushKind ? { kind: pushKind } : {}),
         });
+        this.applyBlobAndQueueState(frame);
         this.setStatus("online", this.serverName);
         this.publishBundleIfNeeded();
         break;
@@ -856,6 +883,7 @@ export class RelayClient {
           enabled: regPushEnabled,
           ...(regPushKind ? { kind: regPushKind } : {}),
         });
+        this.applyBlobAndQueueState(frame);
         this.setStatus("online", this.serverName);
         break;
       }
@@ -940,6 +968,34 @@ export class RelayClient {
           ...(kind ? { kind } : {}),
         });
         waiter.resolve({ ok: true, enabled, ...(kind ? { kind } : {}) });
+        break;
+      }
+      case "queue_stats_ok": {
+        const stats: RelayQueueStats = {
+          count: typeof frame["count"] === "number" && Number.isFinite(frame["count"]) ? Math.max(0, Math.floor(frame["count"])) : 0,
+          maxCount: typeof frame["max_count"] === "number" && Number.isFinite(frame["max_count"]) ? Math.max(1, Math.floor(frame["max_count"])) : 2000,
+          bytes: typeof frame["bytes"] === "number" && Number.isFinite(frame["bytes"]) ? Math.max(0, Math.floor(frame["bytes"])) : 0,
+          maxBytes: typeof frame["max_bytes"] === "number" && Number.isFinite(frame["max_bytes"]) ? Math.max(1, Math.floor(frame["max_bytes"])) : 64 * 1024 * 1024,
+        };
+        if (typeof frame["blob_bypass_enabled"] === "boolean") {
+          const maxB =
+            typeof frame["blob_max_bytes"] === "number" && Number.isFinite(frame["blob_max_bytes"])
+              ? Math.max(0, Math.floor(frame["blob_max_bytes"]))
+              : 0;
+          this.blobBypassEnabled = frame["blob_bypass_enabled"];
+          this.blobMaxBytes = this.blobBypassEnabled ? maxB : 0;
+          this.handlers.onBlobBypassState?.({ enabled: this.blobBypassEnabled, maxBytes: this.blobMaxBytes });
+        }
+        this.handlers.onQueueStats?.(stats);
+        const reqId = typeof frame["req_id"] === "string" ? frame["req_id"] : "";
+        if (reqId) {
+          const waiter = this.queueStatsWaiters.get(reqId);
+          if (waiter && waiter.connGen === this.connGen) {
+            this.queueStatsWaiters.delete(reqId);
+            clearTimeout(waiter.timer);
+            waiter.resolve(stats);
+          }
+        }
         break;
       }
       case "sync_message": {
@@ -1248,6 +1304,18 @@ export class RelayClient {
           };
           if (ctx.reqId) resolveOne(ctx.reqId);
           else for (const id of [...this.pushWebhookWaiters.keys()]) resolveOne(id);
+          return;
+        }
+        if (rejectedType === "queue_stats") {
+          const resolveOne = (id: string) => {
+            const w = this.queueStatsWaiters.get(id);
+            if (!w || w.connGen !== this.connGen) return;
+            this.queueStatsWaiters.delete(id);
+            clearTimeout(w.timer);
+            w.resolve(null);
+          };
+          if (ctx.reqId) resolveOne(ctx.reqId);
+          else for (const id of [...this.queueStatsWaiters.keys()]) resolveOne(id);
           return;
         }
         if (ctx.op === "update_bundle" || code === "bad_bundle") {
@@ -1593,6 +1661,54 @@ export class RelayClient {
         clearTimeout(timer);
         this.deviceOpWaiters.delete(reqId);
         resolve({ ok: false, op: "device_revoke", deviceId, error: "发送请求失败，中继未在线" });
+      }
+    });
+  }
+
+  private applyBlobAndQueueState(frame: Record<string, unknown>) {
+    const blobEnabled = frame["blob_bypass_enabled"] === true;
+    const blobMax =
+      typeof frame["blob_max_bytes"] === "number" && Number.isFinite(frame["blob_max_bytes"])
+        ? Math.max(0, Math.floor(frame["blob_max_bytes"]))
+        : 0;
+    this.blobBypassEnabled = blobEnabled;
+    this.blobMaxBytes = blobEnabled ? blobMax : 0;
+    this.handlers.onBlobBypassState?.({ enabled: this.blobBypassEnabled, maxBytes: this.blobMaxBytes });
+
+    const qs = frame["queue_stats"];
+    if (qs && typeof qs === "object" && !Array.isArray(qs)) {
+      const r = qs as Record<string, unknown>;
+      const stats: RelayQueueStats = {
+        count: typeof r.count === "number" && Number.isFinite(r.count) ? Math.max(0, Math.floor(r.count)) : 0,
+        maxCount: typeof r.max_count === "number" && Number.isFinite(r.max_count) ? Math.max(1, Math.floor(r.max_count)) : 2000,
+        bytes: typeof r.bytes === "number" && Number.isFinite(r.bytes) ? Math.max(0, Math.floor(r.bytes)) : 0,
+        maxBytes: typeof r.max_bytes === "number" && Number.isFinite(r.max_bytes) ? Math.max(1, Math.floor(r.max_bytes)) : 64 * 1024 * 1024,
+      };
+      this.handlers.onQueueStats?.(stats);
+    }
+  }
+
+  getActiveToken(): string | null {
+    return this.getToken();
+  }
+
+  requestQueueStats(opts?: { timeoutMs?: number }): Promise<RelayQueueStats | null> {
+    if (!this.ws || this.status !== "online") {
+      return Promise.resolve(null);
+    }
+    const gen = this.connGen;
+    const reqId = `qs_${Date.now().toString(36)}_${++this.devReqSeq}`;
+    const timeoutMs = opts?.timeoutMs ?? 6000;
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        this.queueStatsWaiters.delete(reqId);
+        resolve(null);
+      }, timeoutMs);
+      this.queueStatsWaiters.set(reqId, { connGen: gen, resolve, timer });
+      if (!this.sendRaw({ type: "queue_stats", req_id: reqId })) {
+        clearTimeout(timer);
+        this.queueStatsWaiters.delete(reqId);
+        resolve(null);
       }
     });
   }
