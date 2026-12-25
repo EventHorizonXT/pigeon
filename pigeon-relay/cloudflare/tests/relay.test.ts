@@ -2837,6 +2837,15 @@ describe("Cloudflare Workers Relay (PigeonRelayDO)", () => {
         expect(res[0], url).toMatchObject({ type: "error", code: "bad_push_url", op: "set_push_webhook", req_id: "bad_url" });
       }
 
+      // Valid UnifiedPush registration & acceptance
+      const setUp = await h.send(sBob.ws, {
+        type: "set_push_webhook",
+        req_id: "ok_up",
+        url: "https://up.example.org/UP?token=abc",
+        kind: "unifiedpush",
+      });
+      expect(setUp[0]).toMatchObject({ type: "push_webhook_ok", req_id: "ok_up", enabled: true, kind: "unifiedpush" });
+
       // Valid Bark webhook registration
       const setOk = await h.send(sBob.ws, {
         type: "set_push_webhook",

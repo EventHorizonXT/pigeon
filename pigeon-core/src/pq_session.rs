@@ -1212,6 +1212,34 @@ impl PqSessionStore {
         ctx: Option<&SealContext>,
         now_ms: i64,
     ) -> Result<SealV2, CoreError> {
+        self.seal_v2_with_active_padded(
+            renderer_id,
+            lock_gen,
+            pq_session_rev,
+            text,
+            sender_fpr,
+            recipients,
+            bundle,
+            ctx,
+            now_ms,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn seal_v2_with_active_padded(
+        &self,
+        renderer_id: &str,
+        lock_gen: u64,
+        pq_session_rev: u64,
+        text: &str,
+        sender_fpr: &str,
+        recipients: &[SealRecipientWireInput],
+        bundle: Option<&BundleV2>,
+        ctx: Option<&SealContext>,
+        now_ms: i64,
+        pad_bucket: bool,
+    ) -> Result<SealV2, CoreError> {
         if text.len() > MAX_SEAL_PLAINTEXT_BYTES {
             return Err(CoreError::InvalidInput("PigeonSeal 明文超过长度上限".into()));
         }
@@ -1235,7 +1263,11 @@ impl PqSessionStore {
                 sender_fpr,
                 kr,
                 &rec_refs,
-                &SealV2Options { bundle, ctx },
+                &SealV2Options {
+                    bundle,
+                    ctx,
+                    pad_bucket,
+                },
                 now_ms,
             )
         })?;

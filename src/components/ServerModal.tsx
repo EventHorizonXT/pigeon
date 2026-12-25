@@ -1,7 +1,8 @@
 // 私人中继中心：Tab 1 连接私人中继（Workers / Rust），Tab 2 1 分钟部署 Cloudflare Workers 中继（推荐默认）
-import React, { useEffect, useId, useRef, useState } from "react";
+import React, { useEffect, useId, useMemo, useRef, useState } from "react";
 import { formatFileSize } from "../lib/fileTransfer";
 import { openExternalUrl } from "../lib/platform";
+import { encodeQrMatrix, qrMatrixToSvgPath } from "../lib/qrcode";
 import { useStore } from "../lib/store";
 import { normalizeRelayUrl, type RelayHealthInfo } from "../lib/relay";
 import {
@@ -31,6 +32,7 @@ function canonicalRelayScope(raw: string): string {
 export default function ServerModal({ onClose }: { onClose: () => void }) {
   const {
     identity,
+    myBundleHash = null,
     relayUrl,
     relaySecret,
     relayError,
@@ -63,6 +65,9 @@ export default function ServerModal({ onClose }: { onClose: () => void }) {
   const [secret, setSecret] = useState(() => (relayUrl ? relaySecret : ""));
   const prevRelayUrlRef = useRef(relayUrl);
   const [inviteName, setInviteName] = useState("");
+  const [invitePeerInfo, setInvitePeerInfo] = useState<{ fpr: string; bundleHash?: string } | null>(null);
+  const [showQrInvite, setShowQrInvite] = useState(false);
+  const [includeMyIdentityInQr, setIncludeMyIdentityInQr] = useState(true);
   const [showSecret, setShowSecret] = useState(false);
   const [hiddenDraft, setHiddenDraft] = useState<{ scope: string; value: boolean; opGen: number } | null>(null);
   // P1-04: 追踪用户是否主动点击过当前中继的隐藏复选框；未交互时手动连接绝不发送 discoverable:true 覆盖已有隐藏账号
@@ -157,12 +162,14 @@ export default function ServerModal({ onClose }: { onClose: () => void }) {
         setSecret(invite.secret);
         setSecretScopeUrl(inviteScope);
         setInviteName(invite.name);
+        setInvitePeerInfo(invite.inviterFpr ? { fpr: invite.inviterFpr, bundleHash: invite.bundleHash } : null);
         return;
       } catch (e) {
         setLocalError(String(e).replace(/^Error:\s*/, ""));
       }
     } else {
       setInviteName("");
+      setInvitePeerInfo(null);
     }
     const nextScope = canonicalRelayScope(value);
     if (nextScope !== secretScopeUrl) {
@@ -284,11 +291,26 @@ export default function ServerModal({ onClose }: { onClose: () => void }) {
         url: relayUrl,
         secret: relaySecret,
         name: relayServerName,
+        ...(includeMyIdentityInQr && identity?.fingerprint
+          ? {
+              inviterFpr: identity.fingerprint,
+              ...(myBundleHash ? { bundleHash: myBundleHash } : {}),
+            }
+          : {}),
       });
     } catch {
       relayInvite = "";
     }
   }
+
+  const qrSvg = useMemo(() => {
+    if (!showQrInvite || !relayInvite) return null;
+    try {
+      return qrMatrixToSvgPath(encodeQrMatrix(relayInvite));
+    } catch {
+      return null;
+    }
+  }, [showQrInvite, relayInvite]);
 
   const currentScopeUrl = canonicalRelayScope(url);
   const effectivePreConnectHidden =
@@ -400,9 +422,59 @@ export default function ServerModal({ onClose }: { onClose: () => void }) {
                   : "未连接私人中继"}
             </span>
             {online && relayInvite && (
-              <CopyButton text={relayInvite} label="复制中继邀请链接" title="复制 pigeon://relay 邀请链接发给好友" />
+              <div className="flex items-center gap-1.5 shrink-0">
+                <button
+                  type="button"
+                  className={secondaryBtnCls + " px-2.5 py-1 text-xs"}
+                  aria-expanded={showQrInvite}
+                  onClick={() => setShowQrInvite((v) => !v)}
+                >
+                  {showQrInvite ? "收起二维码" : "邀请二维码"}
+                </button>
+                <CopyButton text={relayInvite} label="复制中继邀请链接" title="复制 pigeon://relay 邀请链接发给好友" />
+              </div>
             )}
           </div>
+
+          {online && showQrInvite && !qrSvg && (
+            <p className="hint rounded-xl border border-line bg-linen/60 px-3.5 py-2.5 text-clay">
+              当前邀请链接超出二维码容量上限，请直接点击「复制中继邀请链接」或取消附带指纹与密钥束摘要。
+            </p>
+          )}
+
+          {online && showQrInvite && qrSvg && (
+            <div
+              className="flex flex-col sm:flex-row items-center gap-4 rounded-xl border border-line bg-paper p-3.5"
+              data-testid="relay-qr-card"
+            >
+              <svg
+                role="img"
+                aria-label="私人中继配网二维码"
+                viewBox={`0 0 ${qrSvg.viewBoxSize} ${qrSvg.viewBoxSize}`}
+                width={156}
+                height={156}
+                className="shrink-0 rounded-lg bg-white p-1.5 border border-line"
+                shapeRendering="crispEdges"
+              >
+                <rect width="100%" height="100%" fill="#ffffff" />
+                <path d={qrSvg.pathD} fill="#141413" />
+              </svg>
+              <div className="min-w-0 flex-1 space-y-2 text-xs text-body">
+                <div className="font-semibold text-ink">本机离线生成 · 配网邀请二维码</div>
+                <p className="leading-5 text-muted">
+                  扫码或在「私人中继 / 加入房间」粘贴邀请链接，即可自动配置中继地址与口令，绝不经由任何第三方二维码服务。
+                </p>
+                <label className="flex items-center gap-2 text-ink cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={includeMyIdentityInQr}
+                    onChange={(e) => setIncludeMyIdentityInQr(e.target.checked)}
+                  />
+                  <span>附带我的指纹与密钥束防篡改摘要</span>
+                </label>
+              </div>
+            </div>
+          )}
 
           {online && (
             <div className="rounded-xl border border-line bg-linen/60 px-3.5 py-2.5 text-xs space-y-2" data-testid="relay-capacity-card">
@@ -499,9 +571,15 @@ export default function ServerModal({ onClose }: { onClose: () => void }) {
             />
           </Field>
 
-          {inviteName && (
+          {(inviteName || invitePeerInfo) && (
             <p className="-mt-2 text-xs text-safe">
-              已识别中继邀请：<strong>{inviteName}</strong>
+              {inviteName && <>已识别中继邀请：<strong>{inviteName}</strong></>}
+              {invitePeerInfo && (
+                <span className="ml-2 font-mono">
+                  邀请人指纹 {invitePeerInfo.fpr.slice(0, 12)}…
+                  {invitePeerInfo.bundleHash ? "（含密钥束防篡改摘要）" : ""}
+                </span>
+              )}
             </p>
           )}
 

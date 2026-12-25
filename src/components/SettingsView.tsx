@@ -124,7 +124,7 @@ function Section({ title, danger = false, children }: { title: string; danger?: 
 export default function SettingsView({ initialTab }: { initialTab?: SettingsTab } = {}) {
   const {
     identity, settings, setSetting, changePass, wipeData, toast, lock, unlocked,
-    pqFpr, pqAnchor, myOrg, rotateKeys, selfRevoke, revokeContact, createOrg, issueCertTo, contacts, exportFullBackup,
+    pqFpr, pqAnchor, prekeyGen = 1, prekeyLastRotatedAt = 0, myOrg, rotateKeys, selfRevoke, revokeContact, createOrg, issueCertTo, contacts, exportFullBackup,
     wipeProtection, setWipePassphrase, clearWipePassphrase, setFailedWipeLimit,
     deviceId, deviceName, relayStatus, relayDeviceSyncEnabled, relayDeviceCount, relayDevices,
     relayStaleBundleInfo,
@@ -1168,7 +1168,7 @@ export default function SettingsView({ initialTab }: { initialTab?: SettingsTab 
                   <div className="protection-card space-y-3">
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <div>
-                        <div className="text-[0.875rem] font-semibold text-ink">离线唤醒推送（Bark / ntfy / Webhook）</div>
+                        <div className="text-[0.875rem] font-semibold text-ink">离线唤醒推送（Bark / ntfy / UnifiedPush / Webhook）</div>
                         <p className="mt-1 text-[0.75rem] leading-5 text-muted">
                           仅在真实私聊/群聊消息离线入队时向你的 HTTPS 端点发送固定无明文唤醒提示（15 秒冷却去抖）。地址仅加密保存于当前身份档案。
                         </p>
@@ -1233,6 +1233,7 @@ export default function SettingsView({ initialTab }: { initialTab?: SettingsTab 
                           >
                             <option value="bark">Bark</option>
                             <option value="ntfy">ntfy</option>
+                            <option value="unifiedpush">UnifiedPush</option>
                             <option value="webhook">通用 Webhook</option>
                           </select>
                         </Field>
@@ -1513,11 +1514,88 @@ export default function SettingsView({ initialTab }: { initialTab?: SettingsTab 
                     </div>
                   </div>
                   <p className="mt-1.5 text-[0.75rem] leading-5 text-muted">
-                    封装预钥可随时滚动（旧钥保留 14 天解密宽限期）并自动推送到在线房间；长期身份锚保持不变，已核验安全码不会失效。
-                    {(relayStatus !== "online" || relayDeviceCount <= 0) &&
-                      " 如本身份同时登录在多台设备上，滚动封装钥后需在本机重新导出完整加密身份备份并导入其他设备，否则其他设备在宽限期后将无法解密使用新封装钥加密的消息。"}
+                    当前封装预钥代次：<strong>#{prekeyGen}</strong>
+                    {prekeyLastRotatedAt > 0 && (
+                      <> · 最近轮换：{new Date(prekeyLastRotatedAt).toLocaleDateString("zh-CN")}</>
+                    )}
+                    。长期身份锚保持不变，滚动不会使已核验安全码失效。
                   </p>
                 </div>
+
+                {/* 窗口级前向保密（自动周期轮换 + 到期擦除）与流量长度填充 */}
+                <div className="protection-card space-y-3 mb-3">
+                  <div className="text-[0.875rem] font-semibold text-ink">窗口级前向保密与流量填充</div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <label className="flex flex-col gap-1 text-xs text-body">
+                      <span className="font-medium text-ink">自动轮换封装预钥周期</span>
+                      <select
+                        aria-label="自动轮换封装预钥周期"
+                        className={inputCls + " py-1.5 text-xs"}
+                        value={String(settings.autoRotatePrekeyDays ?? 7)}
+                        disabled={!unlocked}
+                        onChange={async (e) => {
+                          const days = Number(e.target.value);
+                          try {
+                            await setSetting("autoRotatePrekeyDays", days);
+                            toast(days > 0 ? `已开启每 ${days} 天自动轮换预钥` : "已关闭自动轮换预钥", "success");
+                          } catch {
+                            toast("未能保存预钥轮换周期", "error");
+                          }
+                        }}
+                      >
+                        <option value="0">关闭（仅手动滚动）</option>
+                        <option value="7">每 7 天自动轮换（推荐）</option>
+                        <option value="14">每 14 天自动轮换</option>
+                        <option value="30">每 30 天自动轮换</option>
+                      </select>
+                    </label>
+                    <label className="flex flex-col gap-1 text-xs text-body">
+                      <span className="font-medium text-ink">过期旧预钥宽限期</span>
+                      <select
+                        aria-label="过期旧预钥宽限期"
+                        className={inputCls + " py-1.5 text-xs"}
+                        value={String(settings.prekeyGraceDays ?? 14)}
+                        disabled={!unlocked}
+                        onChange={async (e) => {
+                          const days = Number(e.target.value);
+                          try {
+                            await setSetting("prekeyGraceDays", days);
+                            toast(`旧预钥解密宽限期已设为 ${days} 天（到期自动擦除）`, "success");
+                          } catch {
+                            toast("未能保存预钥宽限期", "error");
+                          }
+                        }}
+                      >
+                        <option value="1">1 天</option>
+                        <option value="3">3 天</option>
+                        <option value="7">7 天</option>
+                        <option value="14">14 天（默认）</option>
+                        <option value="30">30 天</option>
+                      </select>
+                    </label>
+                  </div>
+                  {relayDeviceCount > 1 && (
+                    <p className="text-[0.75rem] leading-5 text-clay">
+                      检测到多设备同步（{relayDeviceCount} 台设备），为避免其他设备无法解密新消息，自动周期轮换已暂停；请手动滚动后导出加密备份同步至其他设备。
+                    </p>
+                  )}
+                  <div className="border-t border-line pt-3">
+                    <Switch
+                      label="PigeonSeal v2 分档随机填充（512 B / 2 KiB / 8 KiB）"
+                      description="在密文内层按固定档位填充随机字节，掩蔽短消息与已读回执的真实长度（100% 向后兼容旧版客户端）。"
+                      checked={settings.padSealedMessages !== false}
+                      onChange={async (next) => {
+                        try {
+                          await setSetting("padSealedMessages", next);
+                          toast(next ? "已开启密文分档随机填充" : "已关闭密文分档填充", "success");
+                        } catch {
+                          toast("未能保存密文填充设置", "error");
+                        }
+                      }}
+                    />
+                  </div>
+                </div>
+
                 <button
                   type="button"
                   className={secondaryBtnCls}
@@ -1536,7 +1614,7 @@ export default function SettingsView({ initialTab }: { initialTab?: SettingsTab 
                 {confirmRotateMultiDevice && (
                   <ConfirmDialog
                     title="确认在多设备环境下滚动封装钥？"
-                    description={`当前账号在私人中继上已登记 ${relayDeviceCount} 台设备。滚动封装钥会发布新的公开封装钥，但其他设备不会自动获得新的封装私钥。一旦联系人开始使用新密钥加密，其他设备将无法解密新消息，直到你在本机导出更新后的完整加密身份备份并在这些设备上重新导入（本机旧封装钥会保留 14 天宽限期用于解密过渡消息）。`}
+                    description={`当前账号在私人中继上已登记 ${relayDeviceCount} 台设备。滚动封装钥会发布新的公开封装钥，但其他设备不会自动获得新的封装私钥。一旦联系人开始使用新密钥加密，其他设备将无法解密新消息，直到你在本机导出更新后的完整加密身份备份并在这些设备上重新导入（本机旧封装钥会保留 ${settings.prekeyGraceDays ?? 14} 天宽限期用于解密过渡消息）。`}
                     action="继续滚动"
                     onConfirm={async () => {
                       await rotateKeys().catch((e) => toast(String(e).replace(/^Error:\s*/, ""), "error"));

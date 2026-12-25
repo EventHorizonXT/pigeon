@@ -2,7 +2,7 @@
 // 严格 SSRF 防御（仅限 https://、无 userinfo、拒绝全部回环/私网/链路本地/CGNAT/ULA/组播/元数据地址、redirect: "error"）
 // 以及严格固定无明文载荷（绝不包含发送者指纹、昵称、消息内容或群组元数据）。
 
-export type PushKind = "bark" | "ntfy" | "webhook";
+export type PushKind = "bark" | "ntfy" | "unifiedpush" | "webhook";
 
 export const PUSH_COOLDOWN_MS = 15_000;
 export const PUSH_TIMEOUT_MS = 4_000;
@@ -12,7 +12,7 @@ export const PUSH_WAKEUP_BODY = "你有一条新的加密消息";
 
 export function normalizePushKind(raw: unknown): PushKind | null {
   if (raw === undefined || raw === null || raw === "") return "webhook";
-  if (raw === "bark" || raw === "ntfy" || raw === "webhook") return raw;
+  if (raw === "bark" || raw === "ntfy" || raw === "unifiedpush" || raw === "webhook") return raw;
   return null;
 }
 
@@ -209,6 +209,16 @@ export function buildWakeupRequest(kind: PushKind): {
         Tags: "lock",
       },
       body: PUSH_WAKEUP_BODY,
+    };
+  }
+  if (kind === "unifiedpush") {
+    return {
+      headers: {
+        "Content-Type": "application/octet-stream",
+        TTL: "60",
+        Urgency: "high",
+      },
+      body: "pigeon_wakeup",
     };
   }
   return {

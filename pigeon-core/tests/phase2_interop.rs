@@ -543,6 +543,7 @@ fn build_rust_phase2_fixture() -> Phase2Fixture {
         &SealV2Options {
             bundle: Some(&root.bundle),
             ctx: Some(&multi_ctx),
+            ..Default::default()
         },
         multi_ts,
     )
@@ -575,6 +576,7 @@ fn build_rust_phase2_fixture() -> Phase2Fixture {
         &SealV2Options {
             bundle: Some(&admin_b2),
             ctx: None,
+            ..Default::default()
         },
         ret_ts,
     )

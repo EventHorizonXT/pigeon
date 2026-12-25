@@ -171,6 +171,7 @@ import {
   verifyBundleIntegrity,
   verifyChain,
   type BundleV2,
+  bundleCanonicalHash,
   type Cert,
   type Revocation,
 } from "./bundle";
@@ -576,8 +577,11 @@ interface StoreValue {
   /* 密钥管理 v2（抗量子） */
   pqFpr: string | null;
   pqAnchor: string | null;
+  myBundleHash?: string | null;
+  prekeyGen?: number;
+  prekeyLastRotatedAt?: number;
   myOrg: { org: string; role: string } | null;
-  rotateKeys: () => Promise<void>;
+  rotateKeys: (opts?: { graceDays?: number; silent?: boolean }) => Promise<void>;
   selfRevoke: (reason: string) => Promise<void>;
   revokeContact: (contactId: number, reason: string) => Promise<void>;
   createOrg: (name: string) => Promise<void>;
@@ -738,6 +742,10 @@ const READ_RECEIPTS_SETTING = "readReceipts";
 const DESKTOP_NOTIFICATIONS_SETTING = "desktopNotifications";
 const UPDATE_DOWNLOAD_MODE_SETTING = "updateDownloadMode";
 const COMPRESS_IMAGES_SETTING = "compressImages";
+const AUTO_ROTATE_PREKEY_DAYS_SETTING = "autoRotatePrekeyDays";
+const PREKEY_GRACE_DAYS_SETTING = "prekeyGraceDays";
+const PAD_SEALED_MESSAGES_SETTING = "padSealedMessages";
+const PREKEY_LAST_ROTATED_SETTING = "pigeon_prekey_last_rotated_at_v1";
 
 type ReceiptWatermark = { lastReadCreatedAt: number; lastReadMsgId: number };
 type ReceiptWatermarkMap = Record<string, ReceiptWatermark>;
@@ -1031,6 +1039,9 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
   const [pushWakeupEnabledOnServer, setPushWakeupEnabledOnServer] = useState(false);
   const [relayBlobBypass, setRelayBlobBypass] = useState<RelayBlobBypassInfo>({ enabled: false, maxBytes: 0 });
   const [relayQueueStats, setRelayQueueStats] = useState<RelayQueueStats | null>(null);
+  const [prekeyLastRotatedAt, setPrekeyLastRotatedAt] = useState<number>(0);
+  const prekeyLastRotatedAtRef = useRef<number>(0);
+  const autoRotateInFlightRef = useRef<boolean>(false);
   const [unverifiedImportedGroupIds, setUnverifiedImportedGroupIds] = useState<string[]>([]);
   const [incomingHistorySync, setIncomingHistorySync] = useState<IncomingHistorySyncState | null>(null);
   const [outgoingHistorySync, setOutgoingHistorySync] = useState<OutgoingHistorySyncState | null>(null);
@@ -8859,6 +8870,9 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       setPushWakeupEnabledOnServer(false);
       setRelayBlobBypass({ enabled: false, maxBytes: 0 });
       setRelayQueueStats(null);
+      prekeyLastRotatedAtRef.current = 0;
+      setPrekeyLastRotatedAt(0);
+      autoRotateInFlightRef.current = false;
       readReceiptWatermarksRef.current = {};
       sentReadReceiptMsgIdsRef.current.clear();
       pendingReadReceiptsRef.current.clear();
@@ -8887,15 +8901,18 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
 
   // ---------- 密钥轮换 / 自吊销 / 组织证书 ----------
 
-  const rotateKeys = useCallback(async () => {
+  const rotateKeys = useCallback(async (opts?: { graceDays?: number; silent?: boolean }) => {
     return withIdentityLock(async () => {
       const startEpoch = sessionEpochRef.current;
       const curId = identityRef.current;
       const curMeta = pqMetaRef.current;
       const snapWsEpoch = workspaceEpochRef.current;
       if (!curMeta || !curId || !unlockedRef.current || !pqSession.isPqUnlocked()) throw new Error("PQ 密钥未就绪");
+      const rawGrace = opts?.graceDays ?? settingsRef.current.prekeyGraceDays ?? 14;
+      const graceDays = Math.min(30, Math.max(1, Math.floor(Number(rawGrace) || 14)));
+      const now = Date.now();
       const prevSig = bundlePgpSigRef.current;
-      const stagedRot = await pqSession.stageRotateKem(sessionPassRef.current);
+      const stagedRot = await pqSession.stageRotateKem(sessionPassRef.current, graceDays, now);
       let pqCommitted = false;
       try {
         const nextSig = await ensureMyBundlePgpSig(curId, stagedRot.meta);
@@ -8980,6 +8997,11 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         }
         pqMetaRef.current = committedMeta;
         myBundleRef.current = nextBundle;
+        prekeyLastRotatedAtRef.current = now;
+        setPrekeyLastRotatedAt(now);
+        void tauri
+          .settingsSet(PREKEY_LAST_ROTATED_SETTING, String(now), committedEpoch || undefined, activeWriteTokenRef.current ?? undefined)
+          .catch(() => {});
         broadcastWorkspaceEvent("identity-changed", committedEpoch);
       } catch (err) {
         if (sessionEpochRef.current === startEpoch) {
@@ -9014,12 +9036,14 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       if (res && res.total > 0) syncParts.push(`已向 ${res.pushed}/${res.total} 个在线房间同步新密钥束`);
       const syncNote =
         syncParts.length > 0 ? `；${syncParts.join("，")}` : "；将在下次连接房间或发消息时自动同步";
-      toast(
-        `封装钥已滚动（代次 #${stagedRot.meta.gen ?? 1}），旧钥保留 14 天宽限期${syncNote}`,
-        relaySubmit.status === "sent" || relaySubmit.status === "unsupported" || relaySubmit.status === "stale"
-          ? "info"
-          : "success",
-      );
+      if (!opts?.silent) {
+        toast(
+          `封装钥已滚动（代次 #${stagedRot.meta.gen ?? 1}），旧钥保留 ${graceDays} 天宽限期${syncNote}`,
+          relaySubmit.status === "sent" || relaySubmit.status === "unsupported" || relaySubmit.status === "stale"
+            ? "info"
+            : "success",
+        );
+      }
     });
   }, [broadcastWorkspaceEvent, ensureMyBundlePgpSig, fetchGateStatus, lockInternal, persistReadWatermarksNow, refreshMyBundle, toast, withIdentityLock]);
 
@@ -12437,6 +12461,10 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         desktopNotificationsRaw,
         updateDownloadModeRaw,
         compressImagesRaw,
+        autoRotatePrekeyDaysRaw,
+        prekeyGraceDaysRaw,
+        padSealedMessagesRaw,
+        prekeyLastRotatedRaw,
         pushWebhookEncRaw,
       ] = await Promise.all([
         tauri.settingsGet("blockSize"),
@@ -12468,6 +12496,10 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         tauri.settingsGet(DESKTOP_NOTIFICATIONS_SETTING),
         tauri.settingsGet(UPDATE_DOWNLOAD_MODE_SETTING),
         tauri.settingsGet(COMPRESS_IMAGES_SETTING),
+        tauri.settingsGet(AUTO_ROTATE_PREKEY_DAYS_SETTING),
+        tauri.settingsGet(PREKEY_GRACE_DAYS_SETTING),
+        tauri.settingsGet(PAD_SEALED_MESSAGES_SETTING),
+        tauri.settingsGet(PREKEY_LAST_ROTATED_SETTING),
         tauri.settingsGet(PUSH_WEBHOOK_SETTING),
       ]);
       ensureStillActive();
@@ -12586,7 +12618,12 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
               loadedPushWebhookUrl = checkedPush.normalizedUrl;
             }
           }
-          if (parsedPush?.kind === "bark" || parsedPush?.kind === "ntfy" || parsedPush?.kind === "webhook") {
+          if (
+            parsedPush?.kind === "bark" ||
+            parsedPush?.kind === "ntfy" ||
+            parsedPush?.kind === "unifiedpush" ||
+            parsedPush?.kind === "webhook"
+          ) {
             loadedPushWebhookKind = parsedPush.kind;
           }
         } catch (err) {
@@ -12596,6 +12633,19 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         }
       }
 
+      const parsedAutoRotateDays =
+        autoRotatePrekeyDaysRaw === null
+          ? 7
+          : Math.min(30, Math.max(0, Math.floor(Number(autoRotatePrekeyDaysRaw) || 0)));
+      const parsedPrekeyGraceDays =
+        prekeyGraceDaysRaw === null
+          ? 14
+          : Math.min(30, Math.max(1, Math.floor(Number(prekeyGraceDaysRaw) || 14)));
+      const loadedPrekeyLastRotatedAt =
+        prekeyLastRotatedRaw && Number.isFinite(Number(prekeyLastRotatedRaw)) && Number(prekeyLastRotatedRaw) > 0
+          ? Math.floor(Number(prekeyLastRotatedRaw))
+          : (pqHandle?.meta.createdAt || pqMetaRef.current?.createdAt || Date.now());
+
       const nextSettings: AppSettings = {
         blockSize: blockSize ? Number(blockSize) || DEFAULT_SETTINGS.blockSize : DEFAULT_SETTINGS.blockSize,
         autoLockMins: autoLockRaw ? Math.max(0, Number(autoLockRaw) || 0) : 0,
@@ -12604,6 +12654,9 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         lockOnBlur: lockOnBlurRaw === "true" || lockOnBlurRaw === "1",
         syncSmallImages: syncSmallImagesRaw === null ? true : syncSmallImagesRaw !== "false" && syncSmallImagesRaw !== "0",
         compressImages: compressImagesRaw === null ? true : compressImagesRaw !== "false" && compressImagesRaw !== "0",
+        autoRotatePrekeyDays: parsedAutoRotateDays,
+        prekeyGraceDays: parsedPrekeyGraceDays,
+        padSealedMessages: padSealedMessagesRaw === null ? true : padSealedMessagesRaw !== "false" && padSealedMessagesRaw !== "0",
         readReceipts: readReceiptsRaw === null ? true : readReceiptsRaw !== "false" && readReceiptsRaw !== "0",
         desktopNotifications:
           desktopNotificationsRaw === null ? true : desktopNotificationsRaw !== "false" && desktopNotificationsRaw !== "0",
@@ -13728,6 +13781,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         savedRelayVisibilityMap: nextRelayVisibilityMap,
         loadedPushWebhookUrl,
         loadedPushWebhookKind,
+        loadedPrekeyLastRotatedAt,
         nextReadReceiptWatermarks,
         cs,
         gs,
@@ -13772,6 +13826,8 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         st.writeToken = writeToken;
       }
       setSettingsState(prep.nextSettings);
+      prekeyLastRotatedAtRef.current = prep.loadedPrekeyLastRotatedAt;
+      setPrekeyLastRotatedAt(prep.loadedPrekeyLastRotatedAt);
       pushWebhookUrlRef.current = prep.loadedPushWebhookUrl;
       pushWebhookKindRef.current = prep.loadedPushWebhookKind;
       setPushWebhookUrl(prep.loadedPushWebhookUrl);
@@ -14577,6 +14633,8 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
           workspaceEpochRef.current = latestGate.workspaceEpoch || nextEpoch;
           pqMetaRef.current = committedMeta;
           myBundleRef.current = preBundle;
+          prekeyLastRotatedAtRef.current = committedMeta.createdAt || Date.now();
+          setPrekeyLastRotatedAt(prekeyLastRotatedAtRef.current);
           sessionPassRef.current = opts.passphrase;
           identityRef.current = saved;
           setIdentity(saved);
@@ -17108,6 +17166,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
             bundle: myBundle,
             ctx: { roomId, msgId, recipients: [peerFpr] },
             nowMs: sentAt,
+            padBucket: settingsRef.current.padSealedMessages !== false,
           },
         );
         binary = sealToBytes(seal);
@@ -17280,6 +17339,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
           bundle: myBundle,
           ctx: { roomId, msgId, recipients: activeRecipientFprs },
           nowMs: sentAt,
+          padBucket: settingsRef.current.padSealedMessages !== false,
         });
         binary = sealToBytes(seal);
       } else if (boundEp) {
@@ -18908,7 +18968,10 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       key === "readReceipts" ||
       key === "desktopNotifications" ||
       key === "updateDownloadMode" ||
-      key === "compressImages"
+      key === "compressImages" ||
+      key === "autoRotatePrekeyDays" ||
+      key === "prekeyGraceDays" ||
+      key === "padSealedMessages"
     ) {
       if (!unlockedRef.current) return;
       await tauri.settingsSet(key, String(value), workspaceEpochRef.current, activeWriteTokenRef.current ?? undefined);
@@ -19044,6 +19107,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                 bundle: myBundle,
                 ctx: { roomId, msgId: receiptMsgId, recipients: [peerFpr] },
                 nowMs: Date.now(),
+                padBucket: settingsRef.current.padSealedMessages !== false,
               },
             );
             binary = sealToBytes(seal);
@@ -19184,6 +19248,40 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       }
     };
   }, [unlocked, settings.readReceipts, view, messages, relayStatus, roomRuntimes, sendReadReceiptBatch]);
+
+  // 窗口级前向保密（Windowed Forward Secrecy）：单设备模式下按周期自动滚动封装预钥并安全擦除到期旧子私钥
+  useEffect(() => {
+    const intervalDays = settings.autoRotatePrekeyDays ?? 7;
+    if (!unlocked || demoMode || !identity || identityRevoked(identity) || intervalDays <= 0) return;
+    const intervalMs = intervalDays * 86_400_000;
+    let cancelled = false;
+    const checkAndRotate = () => {
+      if (cancelled || autoRotateInFlightRef.current) return;
+      if (!unlockedRef.current || !pqMetaRef.current || !pqSession.isPqUnlocked()) return;
+      // C-P1-01: 若已配置私人中继，必须等中继上线获取权威 deviceCount 后才允许自动轮换，
+      // 杜绝多设备账号在重连尚未完成前误判为单设备而静默滚动预钥锁死其他设备！
+      if (relayUrlRef.current) {
+        if (relayStatusRef.current !== "online") return;
+        if (relayDeviceCountRef.current > 1) return;
+      }
+      const lastTs = prekeyLastRotatedAtRef.current || pqMetaRef.current.createdAt || 0;
+      if (lastTs <= 0 || Date.now() - lastTs < intervalMs) return;
+      autoRotateInFlightRef.current = true;
+      const graceDays = settingsRef.current.prekeyGraceDays ?? 14;
+      void rotateKeys({ graceDays, silent: true })
+        .catch(() => {})
+        .finally(() => {
+          autoRotateInFlightRef.current = false;
+        });
+    };
+    const initTimer = setTimeout(checkAndRotate, 1200);
+    const periodicTimer = setInterval(checkAndRotate, 3_600_000);
+    return () => {
+      cancelled = true;
+      clearTimeout(initTimer);
+      clearInterval(periodicTimer);
+    };
+  }, [unlocked, demoMode, identity, relayStatus, relayDeviceCount, settings.autoRotatePrekeyDays, settings.prekeyGraceDays, prekeyLastRotatedAt, rotateKeys]);
 
   const wipeData = useCallback(async () => {
     return withIdentityLock(async () => {
@@ -19342,6 +19440,16 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
 
     pqFpr: pqMetaRef.current ? pqMetaRef.current.pqFpr : null,
     pqAnchor: pqMetaRef.current ? pqMetaRef.current.pqAnchor : null,
+    myBundleHash: (() => {
+      if (!myBundleRef.current) return null;
+      try {
+        return bundleCanonicalHash(myBundleRef.current);
+      } catch {
+        return null;
+      }
+    })(),
+    prekeyGen: pqMetaRef.current?.gen ?? 1,
+    prekeyLastRotatedAt,
     myOrg: (() => {
       const o = myOrgInfo();
       return o.ok ? { org: o.org!, role: o.role! } : null;

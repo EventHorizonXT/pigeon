@@ -2639,6 +2639,8 @@ export function createMockTauriDb(): {
             {
               bundle: (args.bundle ?? undefined) as BundleV2 | undefined,
               ctx: (args.ctx ?? undefined) as SealContext | undefined,
+              nowMs: typeof args.nowMs === "number" ? args.nowMs : undefined,
+              padBucket: Boolean(args.padBucket),
             },
           );
           target.checkStillValid();

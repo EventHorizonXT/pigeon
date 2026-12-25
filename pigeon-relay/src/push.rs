@@ -17,6 +17,7 @@ pub const PUSH_WAKEUP_BODY: &str = "你有一条新的加密消息";
 pub enum PushKind {
     Bark,
     Ntfy,
+    UnifiedPush,
     Webhook,
 }
 
@@ -25,6 +26,7 @@ impl PushKind {
         match self {
             Self::Bark => "bark",
             Self::Ntfy => "ntfy",
+            Self::UnifiedPush => "unifiedpush",
             Self::Webhook => "webhook",
         }
     }
@@ -34,7 +36,8 @@ impl PushKind {
             None | Some("") | Some("webhook") => Ok(Self::Webhook),
             Some("bark") => Ok(Self::Bark),
             Some("ntfy") => Ok(Self::Ntfy),
-            Some(_) => Err("kind 仅支持 bark、ntfy 或 webhook"),
+            Some("unifiedpush") => Ok(Self::UnifiedPush),
+            Some(_) => Err("kind 仅支持 bark、ntfy、unifiedpush 或 webhook"),
         }
     }
 }
@@ -189,6 +192,11 @@ pub fn build_wakeup_body_and_headers(kind: PushKind) -> (&'static str, String, V
             "text/plain; charset=utf-8",
             PUSH_WAKEUP_BODY.to_string(),
             vec![("Title", "Pigeon"), ("Tags", "lock")],
+        ),
+        PushKind::UnifiedPush => (
+            "application/octet-stream",
+            "pigeon_wakeup".to_string(),
+            vec![("TTL", "60"), ("Urgency", "high")],
         ),
         PushKind::Webhook => (
             "application/json; charset=utf-8",

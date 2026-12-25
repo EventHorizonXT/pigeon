@@ -3173,13 +3173,15 @@ async fn core_pq_seal_v2(
     bundle: Option<pigeon_core::bundle::BundleV2>,
     ctx: Option<pigeon_core::seal::SealContext>,
     now_ms: Option<i64>,
+    pad_bucket: Option<bool>,
 ) -> Result<pigeon_core::seal::SealV2, String> {
     let store = Arc::clone(&pq_sessions.0);
     let plain = Zeroizing::new(text);
     let ts = resolve_now_ms(now_ms)?;
+    let pad = pad_bucket.unwrap_or(false);
     tauri::async_runtime::spawn_blocking(move || {
         store
-            .seal_v2_with_active(
+            .seal_v2_with_active_padded(
                 &renderer_id,
                 lock_gen,
                 pq_session_rev,
@@ -3189,6 +3191,7 @@ async fn core_pq_seal_v2(
                 bundle.as_ref(),
                 ctx.as_ref(),
                 ts,
+                pad,
             )
             .map_err(|e| e.to_string())
     })

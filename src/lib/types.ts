@@ -75,7 +75,7 @@ export interface PartialMessage {
   createdAt: number;
 }
 
-export type PushWebhookKind = "bark" | "ntfy" | "webhook";
+export type PushWebhookKind = "bark" | "ntfy" | "unifiedpush" | "webhook";
 export type UpdateDownloadMode = "gh-proxy.com" | "ghproxy.net" | "github";
 
 export function normalizeUpdateDownloadMode(raw: unknown): UpdateDownloadMode {
@@ -124,6 +124,12 @@ export interface AppSettings {
   syncSmallImages?: boolean;
   /** 发送图片时默认本地智能压缩（WebP/JPEG，可随时切原图） */
   compressImages?: boolean;
+  /** 窗口级前向保密：单设备下自动轮换抗量子封装预钥的周期天数（0=关闭，默认 7 天） */
+  autoRotatePrekeyDays?: number;
+  /** 封装预钥滚动后旧子私钥保留宽限期天数（1–30 天，默认 14 天；到期自动安全擦除） */
+  prekeyGraceDays?: number;
+  /** 启用向后兼容的 PigeonSeal v2 分档随机填充（512 B / 2 KiB / 8 KiB） */
+  padSealedMessages?: boolean;
   /** 端到端加密已读回执（遵循双向互惠规则） */
   readReceipts: boolean;
   /** 零明文系统通知 */
@@ -140,6 +146,9 @@ export const DEFAULT_SETTINGS: AppSettings = {
   lockOnBlur: false,
   syncSmallImages: true,
   compressImages: true,
+  autoRotatePrekeyDays: 7,
+  prekeyGraceDays: 14,
+  padSealedMessages: true,
   readReceipts: true,
   desktopNotifications: true,
   updateDownloadMode: "gh-proxy.com",

@@ -1228,7 +1228,7 @@ export async function sealV2WithActive(
   text: string,
   senderFpr: string,
   recipients: SealRecipientInput[],
-  opts?: { bundle?: BundleV2; ctx?: SealContext; nowMs?: number },
+  opts?: { bundle?: BundleV2; ctx?: SealContext; nowMs?: number; padBucket?: boolean },
 ): Promise<SealV2> {
   if (opts?.nowMs !== undefined && (typeof opts.nowMs !== "number" || !Number.isSafeInteger(opts.nowMs) || opts.nowMs <= 0)) {
     throw new Error("无效的时间戳参数 nowMs（必须为正安全整数）");
@@ -1245,6 +1245,7 @@ export async function sealV2WithActive(
       bundle: opts?.bundle ?? null,
       ctx: opts?.ctx ?? null,
       nowMs: opts?.nowMs ?? Date.now(),
+      padBucket: Boolean(opts?.padBucket),
     });
     if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
       throw new Error("原生 PQ 核心返回了无效的 PigeonSeal v2 封包");
@@ -1258,7 +1259,7 @@ export async function sealV2WithActive(
     text,
     { fpr: senderFpr, keyring },
     recipients,
-    { bundle: opts?.bundle, ctx: opts?.ctx, nowMs: opts?.nowMs },
+    { bundle: opts?.bundle, ctx: opts?.ctx, nowMs: opts?.nowMs, padBucket: opts?.padBucket },
   );
 }
 

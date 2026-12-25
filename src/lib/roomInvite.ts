@@ -266,15 +266,37 @@ export interface ParsedRelayInvite {
   url: string;
   secret: string;
   name: string;
+  /** 可选：邀请人 OpenPGP 指纹（40/64 位小写十六进制，用于接入后一键零信任核验加好友） */
+  inviterFpr?: string;
+  /** 可选：邀请人 BundleV2 规范 SHA-256 摘要（64 位小写十六进制，用于带外核验防中继掉包） */
+  bundleHash?: string;
 }
 
-/** 生成可复制分享的私人中继邀请链接（pigeon://relay?...） */
-export function buildRelayInvite(opts: { url: string; secret?: string; name?: string }): string {
+/** 生成可复制或生成二维码分享的私人中继邀请链接（pigeon://relay?...） */
+export function buildRelayInvite(opts: {
+  url: string;
+  secret?: string;
+  name?: string;
+  inviterFpr?: string;
+  bundleHash?: string;
+}): string {
   const base = normalizeRoomHttpUrl(opts.url);
   const params = new URLSearchParams();
   params.set("url", base);
   if (opts.secret && opts.secret.trim()) params.set("secret", opts.secret.trim());
   if (opts.name && opts.name.trim()) params.set("name", opts.name.trim());
+  if (opts.inviterFpr) {
+    const cleanFpr = opts.inviterFpr.replace(/\s+/g, "").toLowerCase();
+    if (/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(cleanFpr)) {
+      params.set("f", cleanFpr);
+    }
+  }
+  if (opts.bundleHash) {
+    const cleanBh = opts.bundleHash.trim().toLowerCase();
+    if (/^[0-9a-f]{64}$/.test(cleanBh)) {
+      params.set("bh", cleanBh);
+    }
+  }
   return `pigeon://relay?${params.toString()}`;
 }
 
@@ -288,10 +310,16 @@ export function parseRelayInvite(raw: string): ParsedRelayInvite {
     const params = new URLSearchParams(qIdx >= 0 ? text.slice(qIdx + 1) : "");
     const rawUrl = params.get("url");
     if (!rawUrl) throw new Error("中继邀请链接缺少地址（url）");
+    const rawFpr = (params.get("f") ?? "").replace(/\s+/g, "").toLowerCase();
+    const rawBh = (params.get("bh") ?? "").trim().toLowerCase();
+    const inviterFpr = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(rawFpr) ? rawFpr : undefined;
+    const bundleHash = /^[0-9a-f]{64}$/.test(rawBh) ? rawBh : undefined;
     return {
       url: normalizeRoomHttpUrl(rawUrl),
       secret: (params.get("secret") ?? "").trim(),
       name: (params.get("name") ?? "").trim(),
+      ...(inviterFpr ? { inviterFpr } : {}),
+      ...(bundleHash ? { bundleHash } : {}),
     };
   }
 

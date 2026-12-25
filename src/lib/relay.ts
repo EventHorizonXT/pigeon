@@ -810,7 +810,7 @@ export class RelayClient {
         const pushEnabled = frame["push_enabled"] === true;
         const rawPushKind = frame["push_kind"];
         const pushKind: PushWebhookKind | undefined =
-          rawPushKind === "bark" || rawPushKind === "ntfy" || rawPushKind === "webhook"
+          rawPushKind === "bark" || rawPushKind === "ntfy" || rawPushKind === "unifiedpush" || rawPushKind === "webhook"
             ? rawPushKind
             : undefined;
         this.pushWakeupEnabled = pushSupported;
@@ -874,7 +874,7 @@ export class RelayClient {
         const regPushEnabled = frame["push_enabled"] === true;
         const rawRegPushKind = frame["push_kind"];
         const regPushKind: PushWebhookKind | undefined =
-          rawRegPushKind === "bark" || rawRegPushKind === "ntfy" || rawRegPushKind === "webhook"
+          rawRegPushKind === "bark" || rawRegPushKind === "ntfy" || rawRegPushKind === "unifiedpush" || rawRegPushKind === "webhook"
             ? rawRegPushKind
             : undefined;
         this.pushWakeupEnabled = regPushSupported;
@@ -961,7 +961,7 @@ export class RelayClient {
         const enabled = frame["enabled"] === true;
         const rawKind = frame["kind"];
         const kind: PushWebhookKind | undefined =
-          rawKind === "bark" || rawKind === "ntfy" || rawKind === "webhook" ? rawKind : undefined;
+          rawKind === "bark" || rawKind === "ntfy" || rawKind === "unifiedpush" || rawKind === "webhook" ? rawKind : undefined;
         this.handlers.onPushWakeupState?.({
           supported: true,
           enabled,

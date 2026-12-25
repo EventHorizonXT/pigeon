@@ -100,12 +100,37 @@ const payloadAad = (from: string, ctx?: SealContext) =>
   );
 const wrapAad = (from: string, to: string) => new TextEncoder().encode(`pigeon/seal2/wrap/${from}/${to}`);
 
+const PAD_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+const MAX_PAD_BASE_BYTES = 65_536;
+const PAD_KEY_OVERHEAD = 9; // `,"pad":""`
+const utf8Enc = new TextEncoder();
+
+/** 计算分档随机填充后的内层 JSON 目标字节数（512 B / 2048 B / 8192 B / 4096 B 步进；超过 64 KiB 不额外填充） */
+export function sealPaddingTargetBytes(baseLen: number): number | null {
+  if (baseLen > MAX_PAD_BASE_BYTES) return null;
+  const minWithKey = baseLen + PAD_KEY_OVERHEAD;
+  if (minWithKey <= 512) return 512;
+  if (minWithKey <= 2048) return 2048;
+  if (minWithKey <= 8192) return 8192;
+  return Math.ceil(minWithKey / 4096) * 4096;
+}
+
+function buildRandomPadString(len: number): string {
+  if (len <= 0) return "";
+  const rnd = randomBytes(len);
+  let out = "";
+  for (let i = 0; i < len; i++) {
+    out += PAD_ALPHABET[rnd[i] & 63];
+  }
+  return out;
+}
+
 /** 密封：加密给多个收件人（各自独立混合 KEM），并将上下文与 sbHash 纳入双签头部 */
 export function sealV2(
   text: string,
   sender: SealSenderIdentity,
   recipients: SealRecipientInput[],
-  opts?: { bundle?: BundleV2; ctx?: SealContext; nowMs?: number },
+  opts?: { bundle?: BundleV2; ctx?: SealContext; nowMs?: number; padBucket?: boolean },
 ): SealV2 {
   if (recipients.length === 0) throw new Error("没有收件人");
   const from = normalizeFpr(sender.fpr);
@@ -121,9 +146,18 @@ export function sealV2(
   } else {
     ts = Date.now();
   }
-  const inner = canonicalJson({ text, ts });
+  const baseInner = canonicalJson({ text, ts });
+  let innerBytes = utf8Enc.encode(baseInner);
+  if (opts?.padBucket) {
+    const target = sealPaddingTargetBytes(innerBytes.byteLength);
+    if (target !== null) {
+      const padLen = Math.max(0, target - innerBytes.byteLength - PAD_KEY_OVERHEAD);
+      const paddedInner = canonicalJson({ pad: buildRandomPadString(padLen), text, ts });
+      innerBytes = utf8Enc.encode(paddedInner);
+    }
+  }
   const aad = payloadAad(from, normCtx);
-  const ct = aeadEncrypt(cek, nonce, new TextEncoder().encode(inner), aad);
+  const ct = aeadEncrypt(cek, nonce, innerBytes, aad);
   const sbHash = opts?.bundle ? bundleCanonicalHash(opts.bundle) : undefined;
 
   const base: Omit<SealV2, "sigs" | "sb"> = {

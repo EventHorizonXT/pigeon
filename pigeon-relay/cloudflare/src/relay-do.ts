@@ -1470,7 +1470,9 @@ export class PigeonRelayDO extends DurableObject<CloudflareRelayEnv> {
         );
         if (wakeup) {
           const kind: PushKind =
-            wakeup.pushKind === "bark" || wakeup.pushKind === "ntfy"
+            wakeup.pushKind === "bark" ||
+            wakeup.pushKind === "ntfy" ||
+            wakeup.pushKind === "unifiedpush"
               ? wakeup.pushKind
               : "webhook";
           this.ctx.waitUntil(dispatchZeroPlaintextWakeup(wakeup.pushUrl, kind));
@@ -1838,7 +1840,7 @@ export class PigeonRelayDO extends DurableObject<CloudflareRelayEnv> {
     }
     const kind = normalizePushKind(frame.kind);
     if (!kind) {
-      throw new RelayError("bad_frame", "kind 仅支持 bark、ntfy 或 webhook", 400, errExtra());
+      throw new RelayError("bad_frame", "kind 仅支持 bark、ntfy、unifiedpush 或 webhook", 400, errExtra());
     }
     const checked = validatePushWebhookUrl(rawUrl);
     if (!checked.ok) {

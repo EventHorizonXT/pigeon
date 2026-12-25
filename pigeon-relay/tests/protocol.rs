@@ -2929,6 +2929,12 @@ fn push_wakeup_ssrf_validation_and_zero_plaintext_payloads() {
     assert!(ntfy_headers.contains(&("Title", "Pigeon")));
     assert!(ntfy_headers.contains(&("Tags", "lock")));
 
+    let (up_ct, up_body, up_headers) = build_wakeup_body_and_headers(PushKind::UnifiedPush);
+    assert_eq!(up_ct, "application/octet-stream");
+    assert_eq!(up_body, "pigeon_wakeup");
+    assert!(up_headers.contains(&("TTL", "60")));
+    assert!(up_headers.contains(&("Urgency", "high")));
+
     let (_, wh_body, _) = build_wakeup_body_and_headers(PushKind::Webhook);
     let wh_json: serde_json::Value = serde_json::from_str(&wh_body).unwrap();
     assert_eq!(wh_json, json!({"event": "pigeon_wakeup", "title": "密鸽", "body": "你有一条新的加密消息"}));

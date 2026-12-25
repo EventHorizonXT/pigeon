@@ -122,6 +122,45 @@ pub struct SealRecipientInput<'a> {
 pub struct SealV2Options<'a> {
     pub bundle: Option<&'a BundleV2>,
     pub ctx: Option<&'a SealContext>,
+    /// When `true`, pads the inner encrypted JSON payload with a backward-compatible random
+    /// `"pad"` field to fixed bucket tiers (512 B / 2048 B / 8192 B / 4096 B steps up to 64 KiB)
+    /// to resist ciphertext-length traffic analysis.
+    pub pad_bucket: bool,
+}
+
+const PAD_ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+const MAX_PAD_BASE_BYTES: usize = 65_536;
+const PAD_KEY_OVERHEAD: usize = 9; // `,"pad":""`
+
+/// Compute the bucket-padded inner JSON byte length for a base JSON length, or `None` if > 64 KiB.
+pub fn seal_padding_target_bytes(base_len: usize) -> Option<usize> {
+    if base_len > MAX_PAD_BASE_BYTES {
+        return None;
+    }
+    let min_with_key = base_len.saturating_add(PAD_KEY_OVERHEAD);
+    if min_with_key <= 512 {
+        Some(512)
+    } else if min_with_key <= 2048 {
+        Some(2048)
+    } else if min_with_key <= 8192 {
+        Some(8192)
+    } else {
+        Some(min_with_key.div_ceil(4096).saturating_mul(4096))
+    }
+}
+
+fn build_random_pad_string(len: usize) -> Result<String, CoreError> {
+    let mut out = String::with_capacity(len);
+    let mut remaining = len;
+    while remaining > 0 {
+        let rnd = random_array::<64>()?;
+        let take = remaining.min(rnd.len());
+        for &b in &rnd[..take] {
+            out.push(PAD_ALPHABET[(b & 63) as usize] as char);
+        }
+        remaining -= take;
+    }
+    Ok(out)
 }
 
 /// Options for [`open_seal_v2`].
@@ -246,8 +285,20 @@ pub fn seal_v2(
     let cek = random_array::<AEAD_KEY_LEN>()?;
     let nonce = random_array::<AEAD_NONCE_LEN>()?;
 
-    let inner_val = serde_json::json!({ "text": text, "ts": now_ms });
-    let inner = Zeroizing::new(canonical_json_value(&inner_val)?);
+    let base_val = serde_json::json!({ "text": text, "ts": now_ms });
+    let base_inner = Zeroizing::new(canonical_json_value(&base_val)?);
+    let inner = if opts.pad_bucket {
+        if let Some(target) = seal_padding_target_bytes(base_inner.len()) {
+            let pad_len = target.saturating_sub(base_inner.len() + PAD_KEY_OVERHEAD);
+            let pad = Zeroizing::new(build_random_pad_string(pad_len)?);
+            let padded_val = serde_json::json!({ "pad": pad.as_str(), "text": text, "ts": now_ms });
+            Zeroizing::new(canonical_json_value(&padded_val)?)
+        } else {
+            base_inner
+        }
+    } else {
+        base_inner
+    };
     let aad = payload_aad(&from, norm_ctx.as_ref())?;
     let ct = aead_encrypt(cek.as_slice(), nonce.as_ref(), inner.as_bytes(), Some(&aad))?;
 
@@ -594,6 +645,7 @@ mod tests {
             &SealV2Options {
                 bundle: Some(&a_bundle),
                 ctx: Some(&ctx),
+                ..Default::default()
             },
             now + 500,
         )
@@ -704,5 +756,62 @@ mod tests {
         assert!(!opened_tampered.sb_authentic);
         assert!(!opened_tampered.bundle_updated);
         assert!(!opened_tampered.context_ok);
+    }
+
+    #[test]
+    fn seal_v2_bucket_padding_aligns_ciphertext_tiers_and_roundtrips() {
+        let now = 1_700_000_000_000i64;
+        let a_kr = create_keyring(now).unwrap();
+        let b_kr = create_keyring(now).unwrap();
+        let a_fpr = "1".repeat(40);
+        let b_fpr = "2".repeat(40);
+        let b_bundle = build_bundle(&BundleSource {
+            pgp_public: "PGP-B",
+            pgp_fpr: Some(&b_fpr),
+            pgp_sig: None,
+            gen: None,
+            keyring: &b_kr,
+            certs: Vec::new(),
+            revocations: Vec::new(),
+        })
+        .unwrap();
+
+        let rec = [SealRecipientInput {
+            fpr: &b_fpr,
+            bundle: &b_bundle,
+        }];
+        let opts = SealV2Options {
+            bundle: None,
+            ctx: None,
+            pad_bucket: true,
+        };
+
+        let s_short = seal_v2("hi", &a_fpr, &a_kr, &rec, &opts, now + 100).unwrap();
+        let s_med = seal_v2(&"x".repeat(300), &a_fpr, &a_kr, &rec, &opts, now + 100).unwrap();
+        let s_tier2 = seal_v2(&"y".repeat(600), &a_fpr, &a_kr, &rec, &opts, now + 100).unwrap();
+
+        let ct_short = decode_strict_b64(&s_short.ct, "ct").unwrap();
+        let ct_med = decode_strict_b64(&s_med.ct, "ct").unwrap();
+        let ct_tier2 = decode_strict_b64(&s_tier2.ct, "ct").unwrap();
+
+        // Both short and medium messages land in the exact same 512-byte plaintext bucket (+16B AEAD tag)
+        assert_eq!(ct_short.len(), 512 + 16);
+        assert_eq!(ct_med.len(), 512 + 16);
+        assert_eq!(ct_tier2.len(), 2048 + 16);
+
+        let open_opts = OpenSealOptions {
+            now_ms: now + 200,
+            expected_from: None,
+            expected_room_id: None,
+            expected_msg_id: None,
+            current_sender_bundle_gen: None,
+            require_recipients: false,
+        };
+        let o1 = open_seal_v2(&s_short, &b_fpr, &b_kr, &a_kr.ed_pk, &a_kr.mldsa_pk, &open_opts).unwrap();
+        assert_eq!(o1.text, "hi");
+        assert!(o1.sig_ok);
+        let o2 = open_seal_v2(&s_tier2, &b_fpr, &b_kr, &a_kr.ed_pk, &a_kr.mldsa_pk, &open_opts).unwrap();
+        assert_eq!(o2.text, "y".repeat(600));
+        assert!(o2.sig_ok);
     }
 }
