@@ -46,6 +46,7 @@ jobs:
       platforms: ${{ steps.meta.outputs.platforms }}
       require_release_signing: ${{ steps.meta.outputs.require_release_signing }}
       is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
+      is_partial: ${{ steps.meta.outputs.is_partial }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -93,17 +94,36 @@ jobs:
               fi
             fi
             PLATFORMS="${INPUT_PLATFORMS:-all}"
+            IS_PARTIAL="false"
             if [[ "$PLATFORMS" != "all" ]]; then
               IFS=',' read -r -a PLAT_ARR <<< "$PLATFORMS"
+              SEEN_PLAT=","
               for p in "${PLAT_ARR[@]}"; do
                 case "$p" in
-                  windows|linux|macos|android|ios|web-and-harmony) ;;
+                  windows|linux|macos|android|ios|web-and-harmony)
+                    SEEN_PLAT="${SEEN_PLAT}${p},"
+                    ;;
                   *)
                     echo "[release] 非法 platforms 参数项: ${p}" >&2
                     exit 1
                     ;;
                 esac
               done
+              ALL_PRESENT="true"
+              for req_p in windows linux macos android ios web-and-harmony; do
+                if [[ "$SEEN_PLAT" != *",${req_p},"* ]]; then
+                  ALL_PRESENT="false"
+                  break
+                fi
+              done
+              if [[ "$ALL_PRESENT" != "true" ]]; then
+                # I-10: 子集平台手动构建禁止转正为正式全平台 Release，强制标记预发布
+                IS_PARTIAL="true"
+                IS_PRE="true"
+                echo "[release] 检测到部分平台筛选 (${PLATFORMS})，已强制标记为预发布（禁止转正为不完整正式版）"
+              else
+                PLATFORMS="all"
+              fi
             fi
           else
             TAG="${REF_NAME}"
@@ -112,6 +132,7 @@ jobs:
               exit 1
             fi
             PLATFORMS="all"
+            IS_PARTIAL="false"
             TARGET_SHA="$(git rev-parse "refs/tags/${TAG}^{commit}")"
             # P1-24: 正式 v* 标签推送一律强制正式签名与全平台构建，绝不生成测试签包覆盖正式包名
             REQ_SIGN="true"
@@ -128,6 +149,7 @@ jobs:
           echo "platforms=${PLATFORMS}" >> "$GITHUB_OUTPUT"
           echo "require_release_signing=${REQ_SIGN}" >> "$GITHUB_OUTPUT"
           echo "is_prerelease=${IS_PRE}" >> "$GITHUB_OUTPUT"
+          echo "is_partial=${IS_PARTIAL}" >> "$GITHUB_OUTPUT"
 
       - name: 校验 6 处版本清单一致且平台构建号相对上一标签严格递增（P1-23 / P1-25）
         env:
@@ -184,12 +206,42 @@ jobs:
         env:
           TAG: ${{ steps.meta.outputs.tag }}
           REPO: ${{ github.repository }}
+          PLATFORMS: ${{ steps.meta.outputs.platforms }}
+          IS_PARTIAL: ${{ steps.meta.outputs.is_partial }}
         run: |
           set -euo pipefail
           REPO_ENC="${REPO//\//%2F}"
+          platform_enabled() {
+            [[ "$PLATFORMS" == "all" || ",${PLATFORMS}," == *",$1,"* ]]
+          }
+          PARTIAL_BANNER=""
+          TABLE_HEADING="### 6 平台客户端说明"
+          if [[ "$IS_PARTIAL" == "true" ]]; then
+            PARTIAL_BANNER=$'\n> ⚠️ **部分平台预发布构建**：本次手动工作流仅构建选定平台（`'"${PLATFORMS}"'`），不会转正为全平台正式版。\n'
+            TABLE_HEADING="### 本次构建包含的平台产物"
+          fi
+          PLATFORM_ROWS=""
+          if platform_enabled "windows"; then
+            PLATFORM_ROWS="${PLATFORM_ROWS}| **Windows** | \`Pigeon_${TAG}_windows_x64.msi\` / \`_setup.exe\` | Windows 10/11 x64 安装包 |\n"
+          fi
+          if platform_enabled "linux"; then
+            PLATFORM_ROWS="${PLATFORM_ROWS}| **Linux** | \`Pigeon_${TAG}_linux_x64.deb\` / \`.rpm\` / \`.AppImage\` | Ubuntu / Debian / Fedora / 通用 Linux |\n"
+          fi
+          if platform_enabled "macos"; then
+            PLATFORM_ROWS="${PLATFORM_ROWS}| **macOS** | \`Pigeon_${TAG}_macos_universal.dmg\` / \`_arm64.dmg\` | macOS 13.0+（当前未公证，首次运行右键「打开」） |\n"
+          fi
+          if platform_enabled "android"; then
+            PLATFORM_ROWS="${PLATFORM_ROWS}| **Android** | \`Pigeon_${TAG}_android_arm64.apk\` | Android arm64 正式签名包（仅手动预发布流水线允许生成隔离包名 \`app.pigeon.desktop.test\` 的 \`_test_signed.apk\`） |\n"
+          fi
+          if platform_enabled "ios"; then
+            PLATFORM_ROWS="${PLATFORM_ROWS}| **iOS** | \`Pigeon_${TAG}_ios_arm64_unsigned.ipa\` | iOS 16.4+ 未签名测试包（可用 AltStore / Sideloadly / Xcode 个人证书重签安装） |\n"
+          fi
+          if platform_enabled "web-and-harmony"; then
+            PLATFORM_ROWS="${PLATFORM_ROWS}| **鸿蒙 HarmonyOS & Web PWA** | \`Pigeon_${TAG}_harmony_project.zip\` & \`Pigeon_${TAG}_web_pwa.zip\` | 鸿蒙工程已内置最新 \`rawfile/dist\`，DevEco Studio 打开即可签出 \`.hap\`；Web PWA 支持首次访问后离线冷启动 |\n"
+          fi
           cat > release-notes.md <<EOF
           ## 密鸽 Pigeon ${TAG}
-
+          ${PARTIAL_BANNER}
           端到端抗量子加密聊天工具（**X25519 + ML-KEM-768 / Ed25519 + ML-DSA-65**）· 服务器不可信设计 · **私人中继（推荐默认）与独立单房间自由混用**。
 
           ### 本版重点新特性与安全加固
@@ -204,7 +256,7 @@ jobs:
           - **窗口级前向保密（WFS）、分档随机填充、离线配网二维码与 UnifiedPush**：
             - 单设备在线模式下支持按周期（默认 7 天，可关 / 7 / 14 / 30 天）自动滚动 \`X25519 + ML-KEM-768\` 封装预钥，并对超宽限期（默认 14 天，1–30 天可配）的过期旧子私钥自动清理覆零；多设备模式下自动暂停防锁死；发消息前自动向中继校验并合并联系人最新密钥束，防跨宽限期加密到过期子钥；
             - \`PigeonSeal v2\` 默认启用向后兼容的分档随机填充（\`512 B / 2048 B / 8192 B\`），掩蔽短消息精确长度；
-            - 内置零依赖离线 ISO/IEC 18004 二维码生成，支持一键配网并可选附带邀请人指纹与 \`BundleV2\` 摘要防中继掉包；
+            - 内置零依赖离线 ISO/IEC 18004 二维码生成，支持一键配网并可选附带邀请人指纹与长期身份防篡改摘要防中继掉包；
             - 双中继离线唤醒推送新增 **UnifiedPush** 支持（固定零明文 \`pigeon_wakeup\` 脉冲，RFC 8030 \`404\`/\`410\` 自动清理，严格 SSRF 防御）。
           - **传输与可靠性纵深加固**：全程绑定外发文件与清单至同一中继连接及代次，强化入站旁路下载重连恢复与活跃传输期间的密钥维护协调，补齐上传中取消入口、早到/晚到分片投递回执合并与 R2 缺绑安全保留索引。
 
@@ -214,16 +266,13 @@ jobs:
           [![Deploy Single Room to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/${REPO}/tree/main/pigeon-room/cloudflare)
           [![Deploy Single Room with Vercel](https://vercel.com/button)](https://vercel.com/new/clone?repository-url=https%3A%2F%2Fgithub.com%2F${REPO_ENC}%2Ftree%2Fmain%2Fpigeon-room%2Fvercel&project-name=pigeon-room&repository-name=pigeon-room&env=ROOM_MODE,ROOM_NAME,ROOM_SECRET,UPSTASH_REDIS_REST_URL,UPSTASH_REDIS_REST_TOKEN,REDIS_KEY_PREFIX)
 
-          ### 6 平台客户端说明
+          ${TABLE_HEADING}
 
           | 平台 | 文件 | 说明 |
           | --- | --- | --- |
-          | **Windows** | \`Pigeon_${TAG}_windows_x64.msi\` / \`_setup.exe\` | Windows 10/11 x64 安装包 |
-          | **Linux** | \`Pigeon_${TAG}_linux_x64.deb\` / \`.rpm\` / \`.AppImage\` | Ubuntu / Debian / Fedora / 通用 Linux |
-          | **macOS** | \`Pigeon_${TAG}_macos_universal.dmg\` / \`_arm64.dmg\` | macOS 13.0+（当前未公证，首次运行右键「打开」） |
-          | **Android** | \`Pigeon_${TAG}_android_arm64.apk\` | Android arm64 正式签名包（仅手动预发布流水线允许生成隔离包名 \`app.pigeon.desktop.test\` 的 \`_test_signed.apk\`） |
-          | **iOS** | \`Pigeon_${TAG}_ios_arm64_unsigned.ipa\` | iOS 16.4+ 未签名测试包（可用 AltStore / Sideloadly / Xcode 个人证书重签安装） |
-          | **鸿蒙 HarmonyOS & Web PWA** | \`Pigeon_${TAG}_harmony_project.zip\` & \`Pigeon_${TAG}_web_pwa.zip\` | 鸿蒙工程已内置最新 \`rawfile/dist\`，DevEco Studio 打开即可签出 \`.hap\`；Web PWA 支持首次访问后离线冷启动 |
+          EOF
+          printf "%b" "$PLATFORM_ROWS" >> release-notes.md
+          cat >> release-notes.md <<EOF
           | **完整性与构建溯源** | \`SHA256SUMS.txt\` + SLSA | 所有发行产物附带 SHA-256 校验和与 GitHub Artifact Attestations（可用 \`gh attestation verify <文件> --repo ${REPO} --signer-workflow ${REPO}/.github/workflows/release.yml --deny-self-hosted-runners\` 验真） |
           EOF
 
@@ -718,8 +767,14 @@ jobs:
           TAG: ${{ needs.prepare-release.outputs.tag }}
           PLATFORMS: ${{ needs.prepare-release.outputs.platforms }}
           REQUIRE_RELEASE_SIGNING: ${{ needs.prepare-release.outputs.require_release_signing }}
+          IS_PRE: ${{ needs.prepare-release.outputs.is_prerelease }}
+          IS_PARTIAL: ${{ needs.prepare-release.outputs.is_partial }}
         run: |
           set -euo pipefail
+          if [[ "$IS_PRE" != "true" && ( "$IS_PARTIAL" == "true" || "$PLATFORMS" != "all" ) ]]; then
+            echo "[release] 正式非预发布版本必须包含全部 6 个平台产物（当前 platforms=${PLATFORMS}）" >&2
+            exit 1
+          fi
           cd all-artifacts
           rm -f SHA256SUMS.txt
           shopt -s nullglob
@@ -868,10 +923,14 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.prepare-release.outputs.tag }}
           IS_PRE: ${{ needs.prepare-release.outputs.is_prerelease }}
+          IS_PARTIAL: ${{ needs.prepare-release.outputs.is_partial }}
           REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          if [[ "$IS_PRE" == "true" ]]; then
+          if [[ "$IS_PARTIAL" == "true" ]]; then
+            echo "[release] 部分平台子集构建仅允许保留草稿或预发布，已强制发布为 prerelease"
+            gh release edit "$TAG" --repo "$REPO" --draft=false --prerelease
+          elif [[ "$IS_PRE" == "true" ]]; then
             gh release edit "$TAG" --repo "$REPO" --draft=false --prerelease
           else
             gh release edit "$TAG" --repo "$REPO" --draft=false --prerelease=false

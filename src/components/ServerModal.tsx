@@ -29,7 +29,13 @@ function canonicalRelayScope(raw: string): string {
   }
 }
 
-export default function ServerModal({ onClose }: { onClose: () => void }) {
+export default function ServerModal({
+  onClose,
+  suspended = false,
+}: {
+  onClose: () => void;
+  suspended?: boolean;
+}) {
   const {
     identity,
     myBundleHash = null,
@@ -44,6 +50,7 @@ export default function ServerModal({ onClose }: { onClose: () => void }) {
     relayVisibilityBusy = false,
     relayBlobBypass,
     relayQueueStats = null,
+    relayQueueStatsUpdatedAt = null,
     refreshRelayQueueStats,
     getRelayHiddenForUrl,
     setRelayHidden,
@@ -53,6 +60,7 @@ export default function ServerModal({ onClose }: { onClose: () => void }) {
     toast,
   } = useStore();
   const id = useId();
+  const connectFormId = `${id}-connect-form`;
   const connectTabRef = useRef<HTMLButtonElement>(null);
   const deployTabRef = useRef<HTMLButtonElement>(null);
   const urlInputRef = useRef<HTMLInputElement>(null);
@@ -77,21 +85,12 @@ export default function ServerModal({ onClose }: { onClose: () => void }) {
   const [busy, setBusy] = useState<"probe" | "connect" | null>(null);
   const [refreshingStats, setRefreshingStats] = useState(false);
   const [statsRefreshError, setStatsRefreshError] = useState<string | null>(null);
-  const [statsUpdatedAt, setStatsUpdatedAt] = useState<number | null>(null);
   const [preview, setPreview] = useState<RelayHealthInfo | null>(null);
   const [localError, setLocalError] = useState("");
 
   useEffect(() => {
-    if (relayQueueStats) {
-      setStatsUpdatedAt(Date.now());
-      setStatsRefreshError(null);
-    }
-  }, [relayQueueStats]);
-
-  useEffect(() => {
     setStatsRefreshError(null);
     if (relayStatus !== "online") {
-      setStatsUpdatedAt(null);
       return;
     }
     if (refreshRelayQueueStats) {
@@ -100,11 +99,14 @@ export default function ServerModal({ onClose }: { onClose: () => void }) {
         .then((res) => {
           if (!active) return;
           if (res) {
-            setStatsUpdatedAt(Date.now());
             setStatsRefreshError(null);
+          } else {
+            setStatsRefreshError("刷新水位超时或中继暂不支持查询，以下为上次缓存数据（可能已陈旧）");
           }
         })
-        .catch(() => {});
+        .catch(() => {
+          if (active) setStatsRefreshError("刷新水位失败，以下为上次缓存数据（可能已陈旧）");
+        });
       return () => {
         active = false;
       };
@@ -398,8 +400,57 @@ export default function ServerModal({ onClose }: { onClose: () => void }) {
 
   const displayError = localError || (!online ? relayError ?? "" : "");
 
+  const modalFooter =
+    tab === "connect" ? (
+      online || connecting ? (
+        <button
+          type="button"
+          className={secondaryBtnCls + " w-full justify-center text-danger hover:bg-blush"}
+          onClick={handleDisconnectOrCancel}
+        >
+          {online ? "断开连接" : "取消连接"}
+        </button>
+      ) : (
+        <div className="button-row">
+          <button
+            type="button"
+            className={secondaryBtnCls}
+            disabled={busy !== null || !url.trim()}
+            onClick={() => void doProbe()}
+          >
+            {busy === "probe" ? <Spinner /> : <Icon name="globe" size={15} />}
+            {busy === "probe" ? "探测中…" : "探测中继"}
+          </button>
+          <button
+            type="submit"
+            form={connectFormId}
+            className={primaryBtnCls + " justify-center"}
+            disabled={busy !== null || relayVisibilityBusy || !url.trim()}
+          >
+            <Icon name="link" size={15} />
+            连接私人中继
+          </button>
+        </div>
+      )
+    ) : !invalidFpr ? (
+      <button
+        type="button"
+        className={primaryBtnCls + " w-full justify-center"}
+        onClick={() => {
+          setSecret(deploySecret);
+          setLocalError("");
+          setPreview(null);
+          setTab("connect");
+          setTimeout(() => urlInputRef.current?.focus(), 0);
+        }}
+      >
+        <Icon name="link" size={16} />
+        部署好了，去连接中继
+      </button>
+    ) : undefined;
+
   return (
-    <Modal title="私人中继（推荐）" onClose={onClose} width={580}>
+    <Modal title="私人中继（推荐）" onClose={onClose} suspended={suspended} footer={modalFooter} width={580}>
       <div className="tabs mb-4" role="tablist" aria-label="私人中继操作" onKeyDown={handleTabKey}>
         <button
           ref={connectTabRef}
@@ -434,6 +485,7 @@ export default function ServerModal({ onClose }: { onClose: () => void }) {
 
       <div role="tabpanel" id={`${id}-connect`} aria-labelledby={`${id}-connect-tab`} hidden={tab !== "connect"}>
         <form
+          id={connectFormId}
           className="flex flex-col gap-4"
           onSubmit={(event) => {
             event.preventDefault();
@@ -486,9 +538,9 @@ export default function ServerModal({ onClose }: { onClose: () => void }) {
                     viewBox={`0 0 ${qrSvg.viewBoxSize} ${qrSvg.viewBoxSize}`}
                     width={208}
                     height={208}
-                    className="shrink-0 rounded-lg bg-white p-2 border border-line"
+                    className="qr-code-svg shrink-0 rounded-lg p-2 border border-line"
                   >
-                    <rect width="100%" height="100%" fill="#ffffff" />
+                    <rect width="100%" height="100%" fill="var(--qr-quiet-zone)" />
                     <path d={qrSvg.pathD} fill="#141413" />
                   </svg>
                   <div className="min-w-0 flex-1 space-y-2 text-xs text-body">
@@ -500,17 +552,19 @@ export default function ServerModal({ onClose }: { onClose: () => void }) {
                 </div>
               ) : (
                 <p className="hint text-clay">
-                  当前邀请链接超出二维码容量上限，请直接点击「复制中继邀请链接」或取消下方附带指纹与密钥束摘要。
+                  当前邀请链接超出二维码容量上限，请直接复制中继邀请链接，或关闭下方附带指纹与密钥束摘要开关。
                 </p>
               )}
-              <label className="flex items-center gap-2 text-xs text-ink cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={includeMyIdentityInQr}
-                  onChange={(e) => setIncludeMyIdentityInQr(e.target.checked)}
-                />
-                <span>附带我的指纹与密钥束防篡改摘要</span>
-              </label>
+              <Switch
+                label="附带我的指纹与密钥束防篡改摘要"
+                description={
+                  myBundleHash
+                    ? "开启后将同时更新二维码与复制链接；对方接入后按长期身份摘要防篡改核验并自动添加你。"
+                    : "当前会话尚未生成密钥束防篡改摘要，开启后仅附带你的长期指纹，不包含摘要字段。"
+                }
+                checked={includeMyIdentityInQr}
+                onChange={setIncludeMyIdentityInQr}
+              />
             </div>
           )}
 
@@ -522,8 +576,8 @@ export default function ServerModal({ onClose }: { onClose: () => void }) {
                   <span
                     className={
                       relayBlobBypass?.enabled && relayBlobBypass.maxBytes > 0
-                        ? "rounded-full bg-sage px-2 py-0.5 text-[11px] font-medium text-safe"
-                        : "rounded-full bg-paper px-2 py-0.5 text-[11px] text-muted border border-line"
+                        ? "rounded-full bg-sage px-2 py-0.5 text-[0.75rem] font-medium text-safe"
+                        : "rounded-full bg-paper px-2 py-0.5 text-[0.75rem] text-muted border border-line"
                     }
                   >
                     {relayBlobBypass?.enabled && relayBlobBypass.maxBytes > 0
@@ -533,20 +587,18 @@ export default function ServerModal({ onClose }: { onClose: () => void }) {
                   {refreshRelayQueueStats && (
                     <button
                       type="button"
-                      className="quiet-action text-[11px] px-1.5 py-0.5"
+                      className="quiet-action text-[0.75rem] px-1.5 py-0.5"
                       disabled={refreshingStats}
                       onClick={async () => {
                         setRefreshingStats(true);
                         setStatsRefreshError(null);
                         try {
                           const fresh = await refreshRelayQueueStats();
-                          if (fresh) {
-                            setStatsUpdatedAt(Date.now());
-                          } else {
-                            setStatsRefreshError("刷新水位超时或中继暂不支持查询，以下为上次缓存数据");
+                          if (!fresh) {
+                            setStatsRefreshError("刷新水位超时或中继暂不支持查询，以下为上次缓存数据（可能已陈旧）");
                           }
                         } catch {
-                          setStatsRefreshError("刷新水位失败，以下为上次缓存数据");
+                          setStatsRefreshError("刷新水位失败，以下为上次缓存数据（可能已陈旧）");
                         } finally {
                           setRefreshingStats(false);
                         }
@@ -595,16 +647,21 @@ export default function ServerModal({ onClose }: { onClose: () => void }) {
                         }}
                       />
                     </div>
-                    {statsUpdatedAt && !statsRefreshError && (
-                      <div className="text-[11px] text-muted tabular-nums">
-                        最近采样：{new Date(statsUpdatedAt).toLocaleTimeString("zh-CN", { hour12: false })}
+                    {relayQueueStatsUpdatedAt ? (
+                      <div className="text-[0.75rem] text-muted tabular-nums">
+                        {statsRefreshError ? "上次采样（陈旧）：" : "最近采样："}
+                        {new Date(relayQueueStatsUpdatedAt).toLocaleTimeString("zh-CN", { hour12: false })}
+                      </div>
+                    ) : (
+                      <div className="text-[0.75rem] text-muted">
+                        采样时间未知（缓存快照）
                       </div>
                     )}
                   </div>
                 );
               })()}
               {statsRefreshError && (
-                <p className="text-[11px] text-clay" role="status">
+                <p className="text-[0.75rem] text-clay" role="status">
                   {statsRefreshError}
                 </p>
               )}
@@ -725,36 +782,6 @@ export default function ServerModal({ onClose }: { onClose: () => void }) {
             </div>
           )}
 
-          {online || connecting ? (
-            <button
-              type="button"
-              className={secondaryBtnCls + " justify-center text-danger hover:bg-blush"}
-              onClick={handleDisconnectOrCancel}
-            >
-              {online ? "断开连接" : "取消连接"}
-            </button>
-          ) : (
-            <div className="button-row">
-              <button
-                type="button"
-                className={secondaryBtnCls}
-                disabled={busy !== null || !url.trim()}
-                onClick={() => void doProbe()}
-              >
-                {busy === "probe" ? <Spinner /> : <Icon name="globe" size={15} />}
-                {busy === "probe" ? "探测中…" : "探测中继"}
-              </button>
-              <button
-                type="submit"
-                className={primaryBtnCls + " justify-center"}
-                disabled={busy !== null || relayVisibilityBusy || !url.trim()}
-              >
-                <Icon name="link" size={15} />
-                连接私人中继
-              </button>
-            </div>
-          )}
-
           <div className="rounded-lg bg-linen px-4 py-3 text-[12px] leading-5 text-body ring-1 ring-line">
             <p className="mb-1 font-medium text-body">为什么推荐 Cloudflare Workers 私人中继？</p>
             1 个免费 Cloudflare Worker 就能承载你的<strong>全部私聊与多个群组</strong>（应用层不限群数，受平台配额约束），零 VPS 成本，支持离线 7 天暂存与显式 ACK 防丢包。中继只转发端到端密文，永远无法读取消息内容。
@@ -829,7 +856,7 @@ export default function ServerModal({ onClose }: { onClose: () => void }) {
             ) : (
               <>
                 <p className="text-[13px] leading-6 text-body">
-                  点击下方按钮将自动克隆独立的 <code>pigeon-relay/cloudflare</code> 模板并创建 Worker。部署后在 Cloudflare 的 <strong>Settings → Variables and Secrets</strong> 填入下方变量，并将 <code>RELAY_SECRET</code> 设为加密 Secret。
+                  选择下方按钮将自动克隆独立的 <code>pigeon-relay/cloudflare</code> 模板并创建 Worker。部署后在 Cloudflare 的 <strong>Settings → Variables and Secrets</strong> 填入下方变量，并将 <code>RELAY_SECRET</code> 设为加密 Secret。
                 </p>
                 <div className="flex flex-wrap items-center gap-2">
                   <button
@@ -867,23 +894,6 @@ export default function ServerModal({ onClose }: { onClose: () => void }) {
               </>
             )}
           </section>
-
-          {!invalidFpr && (
-            <button
-              type="button"
-              className={primaryBtnCls + " justify-center"}
-              onClick={() => {
-                setSecret(deploySecret);
-                setLocalError("");
-                setPreview(null);
-                setTab("connect");
-                setTimeout(() => urlInputRef.current?.focus(), 0);
-              }}
-            >
-              <Icon name="link" size={16} />
-              部署好了，去连接中继
-            </button>
-          )}
 
           <details className="deploy-details rounded-lg bg-linen px-4 py-3 text-[12px] leading-5 text-body ring-1 ring-line">
             <summary className="cursor-pointer font-medium text-body">

@@ -9,8 +9,14 @@ import ChatView from "../components/ChatView";
 import MessageBubble from "../components/MessageBubble";
 import Sidebar from "../components/Sidebar";
 import ImageLightbox from "../components/ImageLightbox";
+import UnlockModal from "../components/UnlockModal";
+import Onboarding from "../components/Onboarding";
+import UpdatePanel from "../components/UpdatePanel";
+import ServerModal from "../components/ServerModal";
 import { Modal, Toasts } from "../components/common";
 import { copyText, openExternalUrl } from "../lib/platform";
+import * as imageCompress from "../lib/imageCompress";
+import { encodeAttachmentMessage } from "../lib/fileTransfer";
 import { PIGEON_GITHUB_REPO } from "../lib/roomInvite";
 import { useStore } from "../lib/store";
 import type { Contact, Message } from "../lib/types";
@@ -577,11 +583,14 @@ describe("Apple HIG UI/UX 升级回归测试", () => {
     expect(lastArticle.querySelector(".letter .bubble-inline-meta")).toBeTruthy();
     expect(lastArticle.querySelector(".message-footer-actions")).toBeNull();
 
-    // 2. 群聊聚类：发送者名称在 first 顶部，头像锚定在 last 底部
+    // 2. 群聊聚类（A4 / L2）：发送者名称与头像统一锚定在组首 first（顶对齐气泡），组尾 last 使用占位槽
+    expect(firstArticle.getAttribute("data-group-chat")).toBe("true");
     expect(firstArticle.querySelector(".message-sender")?.textContent).toBe("小明");
-    expect(firstArticle.querySelector(".message-avatar-slot")).toBeTruthy();
+    expect(firstArticle.querySelector(".avatar")).toBeTruthy();
+    expect(firstArticle.querySelector(".message-avatar-slot")).toBeNull();
     expect(lastArticle.querySelector(".message-sender")).toBeNull();
-    expect(lastArticle.querySelector(".message-avatar-slot")).toBeNull();
+    expect(lastArticle.querySelector(".avatar")).toBeNull();
+    expect(lastArticle.querySelector(".message-avatar-slot")).toBeTruthy();
 
     // 3. VerifiedShieldBadge 仍在内嵌元信息内且可点击展开 tooltip
     const shieldBtns = screen.getAllByRole("button", { name: "已验证签名" });
@@ -607,5 +616,426 @@ describe("Apple HIG UI/UX 升级回归测试", () => {
     });
     fireEvent.click(retryBtn);
     await waitFor(() => expect(retryMessage).toHaveBeenCalledWith(outFailed));
+  });
+
+  it("H1, H2, H3, H4, U1, U3, U5, U7, M-1, M-3 & L2: enforces HIG red-lines, single-stack history sync, primary CTA uniqueness, reduced-motion jump, settings IA, and cancelled upload UX", async () => {
+    // 1. H1: Single-profile UnlockModal hides profile pill; multi-profile Onboarding menu shows anonymous slots ONLY
+    vi.mocked(useStore).mockReturnValue(
+      makeBaseStore({
+        unlocked: false,
+        profiles: [{ id: "default", label: "真实秘密姓名", fingerprintPrefix: "deadbeef12345678", createdAt: 1, lastUsedAt: 1 }],
+        activeProfileId: "default",
+        switchProfile: vi.fn(),
+        createProfile: vi.fn(),
+      }) as unknown as ReturnType<typeof useStore>,
+    );
+    const { unmount: unmountUnlock } = render(<UnlockModal />);
+    expect(screen.queryByTestId("unlock-active-profile")).toBeNull();
+    expect(document.body.textContent).not.toContain("真实秘密姓名");
+    expect(document.body.textContent).not.toContain("DEADBEEF");
+    unmountUnlock();
+
+    vi.mocked(useStore).mockReturnValue(
+      makeBaseStore({
+        hasIdentity: false,
+        unlocked: false,
+        profiles: [
+          { id: "default", label: "秘密甲", fingerprintPrefix: "aaaaaaaa11111111", createdAt: 1, lastUsedAt: 1 },
+          { id: "p2", label: "秘密乙", fingerprintPrefix: "bbbbbbbb22222222", createdAt: 2, lastUsedAt: 2 },
+          { id: "p3", label: "新建空槽", fingerprintPrefix: null, createdAt: 3, lastUsedAt: 3 },
+        ],
+        activeProfileId: "p3",
+        switchProfile: vi.fn(),
+        createIdentity: vi.fn(),
+        importIdentityFlow: vi.fn(),
+        importFullBackup: vi.fn(),
+      }) as unknown as ReturnType<typeof useStore>,
+    );
+    const { unmount: unmountOnboarding } = render(<Onboarding />);
+    fireEvent.click(screen.getByTestId("onboarding-switch-profile-btn"));
+    expect(screen.getByTestId("onboarding-profile-option-default").textContent).toContain("身份 1");
+    expect(screen.getByTestId("onboarding-profile-option-p2").textContent).toContain("身份 2");
+    expect(document.body.textContent).not.toContain("秘密甲");
+    expect(document.body.textContent).not.toContain("秘密乙");
+    expect(document.body.textContent).not.toContain("AAAAAAAA");
+    unmountOnboarding();
+
+    // 2. H2, H4, U7 & M-3: SettingsView ConfirmDialog blocks Enter implicit submit, <=1 Primary CTA per tab, media controls in Tab 4, and 8-gen cap confirm
+    const clearWipePassphrase = vi.fn().mockResolvedValue(undefined);
+    const rotateKeys = vi.fn().mockResolvedValue(undefined);
+    vi.mocked(useStore).mockReturnValue(
+      makeBaseStore({
+        identity: {
+          name: "林岚",
+          email: "lin@example.org",
+          fingerprint: "a".repeat(40),
+          publicKey: "-----BEGIN PGP PUBLIC KEY BLOCK-----\nabc\n-----END PGP PUBLIC KEY BLOCK-----",
+          privateKey: "",
+          hasPassphrase: true,
+        },
+        wipeProtection: { hasWipePassphrase: true, failedWipeLimit: 10, failedUnlockCount: 0 },
+        clearWipePassphrase,
+        setWipePassphrase: vi.fn(),
+        setFailedWipeLimit: vi.fn(),
+        rotateKeys,
+        retiringPrekeyCount: 8,
+        relayDeviceCount: 1,
+      }) as unknown as ReturnType<typeof useStore>,
+    );
+    const { container: settingsBox, unmount: unmountSettings } = render(<SettingsView initialTab="identity" />);
+    // H4 Tab 1: expanding backup form demotes trigger -> strictly 1 primary CTA visible
+    fireEvent.click(screen.getByRole("button", { name: "导出完整加密备份" }));
+    const visiblePrimariesTab1 = Array.from(settingsBox.querySelectorAll(".button.primary")).filter(
+      (el) => !el.closest("[hidden]"),
+    );
+    expect(visiblePrimariesTab1).toHaveLength(1);
+
+    // H2 & H4 Tab 2: disabling wipe passphrase uses ConfirmDialog where Enter does NOT trigger destructive submit
+    fireEvent.click(screen.getByRole("tab", { name: "锁定与数据保护" }));
+    // U7: Image compression & PGB1 blob bypass are NO LONGER in Tab 2
+    const securityPanel = settingsBox.querySelector('[id$="-panel-security"]') as HTMLElement;
+    expect(within(securityPanel).queryByLabelText(/发图本地智能压缩/)).toBeNull();
+    expect(within(securityPanel).queryByLabelText(/使用中继加密大对象旁路/)).toBeNull();
+    // H4 Tab 2: when editing new passphrase + wipe passphrase editor simultaneously, still <= 1 primary CTA
+    expect(securityPanel.querySelectorAll(".button.primary").length).toBeLessThanOrEqual(1);
+    fireEvent.change(within(securityPanel).getByLabelText("新口令（至少 6 位）"), { target: { value: "NewPass#123" } });
+    fireEvent.click(within(securityPanel).getByRole("button", { name: "修改备用口令" }));
+    expect(securityPanel.querySelectorAll(".button.primary")).toHaveLength(1);
+
+    fireEvent.click(within(securityPanel).getByRole("button", { name: "关闭" }));
+    const wipeDialog = screen.getByRole("dialog", { name: "关闭备用抹除口令？" });
+    const passInput = within(wipeDialog).getByLabelText("当前访问口令");
+    fireEvent.change(passInput, { target: { value: "my-secret-pass" } });
+    fireEvent.keyDown(passInput, { key: "Enter" });
+    expect(clearWipePassphrase).not.toHaveBeenCalled();
+    fireEvent.click(within(wipeDialog).getByRole("button", { name: "关闭备用口令" }));
+    await waitFor(() => expect(clearWipePassphrase).toHaveBeenCalledWith("my-secret-pass"));
+
+    // U7 & M-3 Tab 4: media switches live in Tab 4, and retiringPrekeyCount >= 8 opens confirm dialog before rotating
+    fireEvent.click(screen.getByRole("tab", { name: "高级密码学与传输" }));
+    const advPanel = settingsBox.querySelector('[id$="-panel-advanced"]') as HTMLElement;
+    expect(within(advPanel).getByLabelText(/发图本地智能压缩/)).toBeTruthy();
+    expect(within(advPanel).getByLabelText(/使用中继加密大对象旁路/)).toBeTruthy();
+    expect(advPanel.textContent).toContain("8 / 8");
+    fireEvent.click(within(advPanel).getByRole("button", { name: "立即滚动封装钥" }));
+    expect(rotateKeys).not.toHaveBeenCalled();
+    const rotDialog = screen.getByRole("dialog", { name: /提前淘汰最旧历史代次/ });
+    fireEvent.click(within(rotDialog).getByRole("button", { name: "继续滚动" }));
+    await waitFor(() => expect(rotateKeys).toHaveBeenCalledTimes(1));
+    unmountSettings();
+
+    // 3. H4 UpdatePanel: strictly 1 Primary button even with alternates; radio switches selected asset; busy download disables radios
+    const downloadAsset = vi.fn();
+    const updateRelease = {
+      tag: "v27.9.1",
+      version: "27.9.1",
+      date: "2026-12-28",
+      url: "https://github.com/EventHorizonXT/pigeon/releases/tag/v27.9.1",
+      notes: "Update notes",
+      assets: [
+        { name: "Pigeon_v27.9.1_macos_arm64.dmg", size: 1024, url: "https://example.org/a.dmg", sha256: "a".repeat(64) },
+        { name: "Pigeon_v27.9.1_macos_universal.dmg", size: 2048, url: "https://example.org/b.dmg", sha256: "b".repeat(64) },
+      ],
+    };
+    vi.mocked(useStore).mockReturnValue(
+      makeBaseStore({
+        updates: {
+          platform: { os: "macos", arch: "aarch64", browser: false },
+          loading: false,
+          release: updateRelease,
+          newer: updateRelease,
+          error: null,
+          waiting: false,
+          badge: true,
+          download: { status: "idle", downloaded: 0, total: 0 },
+          check: vi.fn(),
+          downloadAsset,
+          cancelDownload: vi.fn(),
+          installDownloaded: vi.fn(),
+          apply: vi.fn(),
+        },
+      }) as unknown as ReturnType<typeof useStore>,
+    );
+    const { container: updBox, rerender: rerenderUpd, unmount: unmountUpd } = render(<UpdatePanel />);
+    expect(updBox.querySelectorAll(".button.primary")).toHaveLength(1);
+    const univRadio = screen.getByLabelText(/Pigeon_v27\.9\.1_macos_universal\.dmg/) as HTMLInputElement;
+    fireEvent.click(univRadio);
+    expect(univRadio.checked).toBe(true);
+    expect(updBox.querySelectorAll(".button.primary")).toHaveLength(1);
+    // While downloading primary, alternate radio is disabled (no silent no-op conflict)
+    vi.mocked(useStore).mockReturnValue(
+      makeBaseStore({
+        updates: {
+          platform: { os: "macos", arch: "aarch64", browser: false },
+          loading: false,
+          release: updateRelease,
+          newer: updateRelease,
+          error: null,
+          waiting: false,
+          badge: true,
+          download: { status: "downloading", assetName: "Pigeon_v27.9.1_macos_arm64.dmg", route: "github", downloaded: 512, total: 1024 },
+          check: vi.fn(),
+          downloadAsset,
+          cancelDownload: vi.fn(),
+          installDownloaded: vi.fn(),
+          apply: vi.fn(),
+        },
+      }) as unknown as ReturnType<typeof useStore>,
+    );
+    rerenderUpd(<UpdatePanel />);
+    expect((screen.getByLabelText(/Pigeon_v27\.9\.1_macos_universal\.dmg/) as HTMLInputElement).disabled).toBe(true);
+    unmountUpd();
+
+    // 4. H3 & U5: HistorySyncModal suspends open ServerModal (single-stack dialog[open] === 1) & ImageLightbox blocks ⌘N/⌘, while preserving ⇧⌘L
+    const lockFn = vi.fn();
+    const setViewFn = vi.fn();
+    vi.mocked(useStore).mockReturnValue(
+      makeBaseStore({
+        lock: lockFn,
+        setView: setViewFn,
+        incomingHistorySync: null,
+        outgoingHistorySync: null,
+      }) as unknown as ReturnType<typeof useStore>,
+    );
+    const { rerender: rerenderApp, unmount: unmountApp } = render(<App />);
+    fireEvent.click(screen.getByRole("button", { name: /私人中继/ }));
+    expect(document.querySelectorAll("dialog[open]")).toHaveLength(1);
+
+    // Incoming history sync arrives -> ServerModal suspends, strictly 1 dialog[open] remains!
+    vi.mocked(useStore).mockReturnValue(
+      makeBaseStore({
+        lock: lockFn,
+        setView: setViewFn,
+        incomingHistorySync: {
+          syncId: "sync_1",
+          requesterDeviceId: "dev_2",
+          requesterName: "新手机",
+          pairCode: "123456",
+          phase: "awaiting_approval",
+          expiresAt: Date.now() + 60_000,
+          totalContacts: 2,
+          totalGroups: 1,
+          totalMessages: 10,
+          totalBatches: 1,
+          sentBatches: 0,
+        },
+        outgoingHistorySync: null,
+      }) as unknown as ReturnType<typeof useStore>,
+    );
+    rerenderApp(<App />);
+    expect(document.querySelectorAll("dialog[open]")).toHaveLength(1);
+    expect(screen.getByRole("dialog", { name: "收到历史记录同步请求" })).toBeTruthy();
+
+    // Sync closes -> ServerModal resumes cleanly!
+    vi.mocked(useStore).mockReturnValue(
+      makeBaseStore({
+        lock: lockFn,
+        setView: setViewFn,
+        incomingHistorySync: null,
+        outgoingHistorySync: null,
+      }) as unknown as ReturnType<typeof useStore>,
+    );
+    rerenderApp(<App />);
+    expect(document.querySelectorAll("dialog[open]")).toHaveLength(1);
+    expect(screen.getByRole("dialog", { name: "私人中继（推荐）" })).toBeTruthy();
+    // Close ServerModal, then mount ImageLightbox backdrop to test U5 shortcut guard
+    fireEvent.click(screen.getByRole("button", { name: "关闭" }));
+    const { unmount: unmountLb } = render(
+      <ImageLightbox src="blob:test" name="photo.png" size={123} sha256={"a".repeat(64)} onSave={vi.fn()} onClose={vi.fn()} />,
+    );
+    fireEvent.keyDown(window, { key: ",", metaKey: true });
+    fireEvent.keyDown(window, { key: "n", metaKey: true });
+    expect(setViewFn).not.toHaveBeenCalled();
+    expect(document.querySelectorAll("dialog[open]")).toHaveLength(0);
+    // ⇧⌘L lock still takes highest priority!
+    fireEvent.keyDown(window, { key: "l", metaKey: true, shiftKey: true });
+    expect(lockFn).toHaveBeenCalledTimes(1);
+    unmountLb();
+    unmountApp();
+
+    // 5. U1, U3, I-3 & M-1: ChatView pending upload card matches MessageBubble layout, jump-to-unread obeys prefers-reduced-motion, image compression aborts on lock/switch, and cancelled attachment hides dead Retry
+    const scrollToSpy = vi.fn();
+    Object.defineProperty(window, "matchMedia", {
+      writable: true,
+      configurable: true,
+      value: vi.fn((query: string) => ({
+        matches: query.includes("prefers-reduced-motion"),
+        media: query,
+        onchange: null,
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+        addListener: vi.fn(),
+        removeListener: vi.fn(),
+        dispatchEvent: vi.fn(),
+      })),
+    });
+    const sendFileSpy = vi.fn().mockResolvedValue(undefined);
+    let releaseCompress!: (res: Awaited<ReturnType<typeof imageCompress.maybeCompressImageFile>>) => void;
+    const compressSpy = vi.spyOn(imageCompress, "maybeCompressImageFile").mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          releaseCompress = resolve;
+        }),
+    );
+    const base = makeBaseStore({
+      relayStatus: "online",
+      sendFile: sendFileSpy,
+      fileTransfers: {
+        pending_u1: {
+          fileId: "pending_u1",
+          storageId: "pending_u1",
+          name: "draft-video.mp4",
+          mime: "video/mp4",
+          size: 4096,
+          totalChunks: 2,
+          completedChunks: 1,
+          direction: "out",
+          status: "sending",
+          stage: "transferring",
+          contactId: 1,
+        },
+        ["c".repeat(32)]: {
+          fileId: "c".repeat(32),
+          storageId: "c".repeat(32),
+          name: "aborted.pdf",
+          mime: "application/pdf",
+          size: 2048,
+          totalChunks: 1,
+          completedChunks: 0,
+          direction: "out",
+          status: "cancelled",
+          error: "已取消上传",
+          contactId: 1,
+        },
+      },
+      messages: {
+        "1": [
+          {
+            id: 500,
+            contactId: 1,
+            groupId: null,
+            direction: "in",
+            body: "未读起点消息",
+            blocks: [],
+            signatureOk: true,
+            status: "sent",
+            senderFpr: "b".repeat(40),
+            createdAt: Date.now() - 10_000,
+            msgId: "m500",
+          },
+          {
+            id: 501,
+            contactId: 1,
+            groupId: null,
+            direction: "out",
+            body: encodeAttachmentMessage({
+              fileId: "c".repeat(32),
+              storageId: "c".repeat(32),
+              name: "aborted.pdf",
+              mime: "application/pdf",
+              size: 2048,
+              totalChunks: 1,
+              sha256: "d".repeat(64),
+            }),
+            blocks: [],
+            signatureOk: true,
+            status: "failed",
+            senderFpr: "a".repeat(40),
+            createdAt: Date.now(),
+            msgId: "m501",
+          },
+        ],
+      },
+    });
+    vi.mocked(useStore).mockReturnValue(base as unknown as ReturnType<typeof useStore>);
+    const { container: chatBox, rerender: rerenderChat, unmount: unmountChat } = render(
+      <ChatView
+        contact={base.contacts[0]}
+        input=""
+        setInput={vi.fn()}
+        unreadAnchor={{ convKey: "chat:1", firstUnreadMsgId: 500, unreadCount: 1 }}
+      />,
+    );
+    const pendingCard = screen.getByTestId("pending-upload-card");
+    expect(pendingCard.tagName).toBe("ARTICLE");
+    expect(pendingCard.getAttribute("data-direction")).toBe("out");
+    expect(pendingCard.querySelector(".letter.attachment-letter")).toBeTruthy();
+    // Progress bar is a sibling of .attachment-card (never squished inside flex-row .attachment-card)
+    expect(pendingCard.querySelector(".attachment-card .attachment-progress-wrap")).toBeNull();
+    expect(pendingCard.querySelector(".letter.attachment-letter > .attachment-progress-wrap")).toBeTruthy();
+    // M-1: cancelled outgoing attachment hides Retry button and tells user to re-select file
+    expect(chatBox.textContent).toContain("文件上传已取消，请重新选择文件发送");
+    expect(screen.queryByRole("button", { name: "重试" })).toBeNull();
+
+    // U3: trigger jumpToFirstUnread with prefers-reduced-motion: reduce -> scrollTo uses behavior: "auto"
+    const scrollEl = chatBox.querySelector(".message-scroll") as HTMLDivElement;
+    const unreadDivider = screen.getByTestId("unread-divider");
+    Object.defineProperty(scrollEl, "scrollTo", { value: scrollToSpy, configurable: true });
+    vi.spyOn(scrollEl, "getBoundingClientRect").mockReturnValue({ top: 100, bottom: 500, left: 0, right: 400, width: 400, height: 400, x: 0, y: 100, toJSON: () => ({}) });
+    vi.spyOn(unreadDivider, "getBoundingClientRect").mockReturnValue({ top: 20, bottom: 40, left: 0, right: 400, width: 400, height: 20, x: 0, y: 20, toJSON: () => ({}) });
+    fireEvent.scroll(scrollEl);
+    const jumpPill = await screen.findByTestId("unread-jump-pill");
+    fireEvent.click(jumpPill);
+    expect(scrollToSpy).toHaveBeenCalledWith(expect.objectContaining({ behavior: "auto" }));
+
+    // I-3: Pick an image file, lock/switch identity while compression is still pending -> resolving compression MUST NOT invoke sendFile!
+    const fileInput = chatBox.querySelector('input[type="file"]') as HTMLInputElement;
+    const imgFile = new File([new Uint8Array(200 * 1024)], "secret.png", { type: "image/png" });
+    fireEvent.change(fileInput, { target: { files: [imgFile] } });
+    await waitFor(() => expect(compressSpy).toHaveBeenCalledTimes(1));
+    vi.mocked(useStore).mockReturnValue(
+      makeBaseStore({ ...base, unlocked: false, identity: null, sendFile: sendFileSpy }) as unknown as ReturnType<typeof useStore>,
+    );
+    rerenderChat(<ChatView contact={base.contacts[0]} input="" setInput={vi.fn()} />);
+    releaseCompress({ file: imgFile, compressed: false, originalSize: imgFile.size, compressedSize: imgFile.size });
+    await new Promise((r) => setTimeout(r, 30));
+    expect(sendFileSpy).not.toHaveBeenCalled();
+    compressSpy.mockRestore();
+    unmountChat();
+
+    // 6. U7 ServerModal QR Switch + missing myBundleHash disclosure, and L2 Sidebar Esc clear search + context menu
+    vi.mocked(useStore).mockReturnValue(
+      makeBaseStore({
+        relayStatus: "online",
+        relayUrl: "wss://relay.example",
+        relaySecret: "sec",
+        relayServerName: "MyRelay",
+        myBundleHash: null,
+        relayQueueStats: null,
+        relayQueueStatsUpdatedAt: null,
+      }) as unknown as ReturnType<typeof useStore>,
+    );
+    const { unmount: unmountSrv } = render(<ServerModal onClose={vi.fn()} />);
+    fireEvent.click(screen.getByRole("button", { name: "邀请二维码" }));
+    const qrSwitch = screen.getByRole("checkbox", { name: /附带我的指纹与密钥束防篡改摘要/ });
+    expect(qrSwitch.classList.contains("switch-input")).toBe(true);
+    expect(document.body.textContent).toContain("仅附带你的长期指纹，不包含摘要字段");
+    unmountSrv();
+
+    const deleteContact = vi.fn().mockResolvedValue(undefined);
+    vi.mocked(useStore).mockReturnValue(
+      makeBaseStore({ deleteContact }) as unknown as ReturnType<typeof useStore>,
+    );
+    render(
+      <Sidebar
+        onAddContact={vi.fn()}
+        onCreateRoom={vi.fn()}
+        onServerSettings={vi.fn()}
+        onJoin={vi.fn()}
+      />,
+    );
+    const searchInput = screen.getByLabelText("搜索会话或房间") as HTMLInputElement;
+    fireEvent.change(searchInput, { target: { value: "秘密" } });
+    const convBtn = screen.getByRole("button", { name: /秘密联系人/ });
+    convBtn.focus();
+    fireEvent.keyDown(convBtn, { key: "Escape" });
+    expect(searchInput.value).toBe("");
+    fireEvent.contextMenu(convBtn);
+    expect(screen.getByRole("menuitem", { name: "查看详情" })).toBeTruthy();
+    fireEvent.click(screen.getByRole("menuitem", { name: "删除联系人" }));
+    expect(deleteContact).not.toHaveBeenCalled();
+    const delDlg = screen.getByRole("dialog", { name: "删除联系人「秘密联系人」？" });
+    fireEvent.click(within(delDlg).getByRole("button", { name: "确认删除" }));
+    await waitFor(() => expect(deleteContact).toHaveBeenCalledWith(1));
   });
 });

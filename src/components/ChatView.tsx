@@ -188,6 +188,28 @@ export default function ChatView({
   const [pasting, setPasting] = useState(false);
   const [importingFile, setImportingFile] = useState(false);
   const [dragging, setDragging] = useState(false);
+  // I-3: 绑定当前会话身份与目标对象，在锁屏、切换身份、切换会话或组件卸载时立即作废正在进行的异步发图压缩批次
+  const sendBatchSeqRef = useRef(0);
+  const liveSessionRef = useRef({
+    unlocked,
+    identityFpr: (identity?.fingerprint ?? "").replace(/[\s:-]+/g, "").toLowerCase(),
+    contactId: contact?.id ?? null,
+    contactFpr: (contact?.fingerprint ?? "").replace(/[\s:-]+/g, "").toLowerCase(),
+    groupId: group?.id ?? null,
+  });
+  liveSessionRef.current = {
+    unlocked,
+    identityFpr: (identity?.fingerprint ?? "").replace(/[\s:-]+/g, "").toLowerCase(),
+    contactId: contact?.id ?? null,
+    contactFpr: (contact?.fingerprint ?? "").replace(/[\s:-]+/g, "").toLowerCase(),
+    groupId: group?.id ?? null,
+  };
+  useEffect(() => {
+    sendBatchSeqRef.current += 1;
+    return () => {
+      sendBatchSeqRef.current += 1;
+    };
+  }, [unlocked, identity?.fingerprint, contact?.id, contact?.fingerprint, group?.id]);
   const [showDetail, setShowDetail] = useState(false);
   const [cipherMenuOpen, setCipherMenuOpen] = useState(false);
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -242,11 +264,16 @@ export default function ChatView({
     return unreadAnchor;
   }, [unreadAnchor, convKey, list]);
 
-  // ⌘I 切换详情检查器
+  // ⌘I 切换详情检查器 / 侧栏右键「查看详情」显式展开检查器
   useEffect(() => {
     const onToggle = () => setShowDetail((v) => !v);
+    const onOpen = () => setShowDetail(true);
     window.addEventListener("pigeon:toggle-inspector", onToggle);
-    return () => window.removeEventListener("pigeon:toggle-inspector", onToggle);
+    window.addEventListener("pigeon:open-inspector", onOpen);
+    return () => {
+      window.removeEventListener("pigeon:toggle-inspector", onToggle);
+      window.removeEventListener("pigeon:open-inspector", onOpen);
+    };
   }, []);
 
   // 点击外部或按 Escape 关闭写信栏密文工具菜单
@@ -359,12 +386,16 @@ export default function ChatView({
     setUnreadJumpDismissed(true);
     setIsFirstUnreadAboveViewport(false);
     if (!scrollEl || !targetEl) return;
+    const scrollBehavior: ScrollBehavior =
+      typeof window !== "undefined" && window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches
+        ? "auto"
+        : "smooth";
     const elTop = getElementTopInScrollContainer(scrollEl, targetEl);
     if (elTop !== null) {
       const targetScrollTop = Math.max(0, elTop - 12);
       if (typeof scrollEl.scrollTo === "function") {
         try {
-          scrollEl.scrollTo({ top: targetScrollTop, behavior: "smooth" });
+          scrollEl.scrollTo({ top: targetScrollTop, behavior: scrollBehavior });
         } catch {
           scrollEl.scrollTop = targetScrollTop;
         }
@@ -374,7 +405,7 @@ export default function ChatView({
       prevScrollStateRef.current.scrollTop = targetScrollTop;
       prevScrollStateRef.current.anchor = captureFirstVisibleMessageAnchor(scrollEl);
     } else if (typeof targetEl.scrollIntoView === "function") {
-      targetEl.scrollIntoView({ behavior: "smooth", block: "start" });
+      targetEl.scrollIntoView({ behavior: scrollBehavior, block: "start" });
     }
   }, [reportFollowLatest]);
 
@@ -603,28 +634,57 @@ export default function ChatView({
     }
 
     const captionDraft = input.trim();
+    const batchId = ++sendBatchSeqRef.current;
+    const expectedSenderFpr = liveSessionRef.current.identityFpr;
+    const expectedContactId = liveSessionRef.current.contactId;
+    const expectedPeerFpr = liveSessionRef.current.contactFpr;
+    const expectedGroupId = liveSessionRef.current.groupId;
+    const isBatchStillValid = () => {
+      const live = liveSessionRef.current;
+      return (
+        sendBatchSeqRef.current === batchId &&
+        live.unlocked &&
+        live.identityFpr === expectedSenderFpr &&
+        live.contactId === expectedContactId &&
+        live.contactFpr === expectedPeerFpr &&
+        live.groupId === expectedGroupId
+      );
+    };
 
     setSending(true);
     try {
       let captionUsed = false;
       for (let i = 0; i < normalFiles.length; i++) {
+        if (!isBatchStillValid()) return;
         const prepared = await maybeCompressImageFile(normalFiles[i], {
           enabled: settings?.compressImages !== false,
         });
+        if (!isBatchStillValid()) return;
         const res = await sendFile(
-          { contact, group, preferredEndpointId: endpoint?.id },
+          {
+            contact,
+            group,
+            preferredEndpointId: endpoint?.id,
+            expectedSenderFpr: expectedSenderFpr || undefined,
+            expectedPeerFpr: expectedPeerFpr || undefined,
+          },
           prepared.file,
           { caption: !captionUsed && captionDraft ? captionDraft : undefined },
         );
+        if (!isBatchStillValid()) return;
         if (res.exportedPath !== null && !captionUsed && captionDraft) {
           captionUsed = true;
           setInput((draft) => (draft === input ? "" : draft));
         }
       }
     } catch (e) {
-      toast(String(e).replace(/^Error:\s*/, ""), "error");
+      if (isBatchStillValid()) {
+        toast(String(e).replace(/^Error:\s*/, ""), "error");
+      }
     } finally {
-      setSending(false);
+      if (sendBatchSeqRef.current === batchId) {
+        setSending(false);
+      }
     }
   }
 
@@ -924,51 +984,57 @@ export default function ChatView({
                       ? "正在校验文件完整性…"
                       : "正在加密上传文件…";
                 return (
-                  <div
+                  <article
                     key={transferKey}
-                    className="message-row out single"
+                    className="message"
+                    data-direction="out"
+                    data-grouped="single"
                     data-testid="pending-upload-card"
                   >
-                    <div className="bubble out attachment-bubble">
-                      <div className="attachment-card">
-                        <div className="flex items-center gap-2.5 min-w-0">
-                          <div className="attachment-file-icon">
-                            <Icon name="paperclip" size={18} />
-                          </div>
-                          <div className="min-w-0 flex-1">
-                            <div className="truncate text-sm font-medium text-ink">{transfer.name}</div>
-                            <div className="mt-0.5 flex flex-wrap items-center gap-x-2 text-xs text-muted tabular-nums">
-                              <span>{formatFileSize(transfer.size)}</span>
-                              {total > 1 && <span>· {total} 片</span>}
+                    <div className="message-row">
+                      <div className="message-body">
+                        <div className="message-bubble-wrap">
+                          <div className="letter attachment-letter">
+                            <div className="attachment-card">
+                              <span className="attachment-icon" aria-hidden="true">
+                                <Icon name="paperclip" size={18} />
+                              </span>
+                              <div className="attachment-meta">
+                                <div className="attachment-name" title={transfer.name}>{transfer.name}</div>
+                                <div className="attachment-sub">
+                                  <span>{formatFileSize(transfer.size)}</span>
+                                  {total > 1 && <span>· {total} 片</span>}
+                                </div>
+                              </div>
+                              <button
+                                type="button"
+                                className="quiet-action shrink-0 text-clay"
+                                onClick={() => cancelFileTransfer(transferKey)}
+                              >
+                                取消
+                              </button>
                             </div>
-                          </div>
-                          <button
-                            type="button"
-                            className="quiet-action shrink-0 text-clay"
-                            onClick={() => cancelFileTransfer(transferKey)}
-                          >
-                            取消
-                          </button>
-                        </div>
-                        <div className="attachment-progress-wrap" role="status" aria-live="polite">
-                          <div
-                            className="attachment-progress"
-                            role="progressbar"
-                            aria-label={stageLabel}
-                            aria-valuemin={0}
-                            aria-valuemax={100}
-                            aria-valuenow={pct}
-                          >
-                            <div className="attachment-progress-bar" style={{ width: `${pct}%` }} />
-                          </div>
-                          <div className="mt-1 flex items-center justify-between text-[0.75rem] text-muted tabular-nums">
-                            <span>{stageLabel}</span>
-                            <span className="font-mono">{completed}/{total} · {pct}%</span>
+                            <div className="attachment-progress-wrap" role="status" aria-live="polite">
+                              <div
+                                className="attachment-progress"
+                                role="progressbar"
+                                aria-label={stageLabel}
+                                aria-valuemin={0}
+                                aria-valuemax={100}
+                                aria-valuenow={pct}
+                              >
+                                <div className="attachment-progress-bar" style={{ width: `${pct}%` }} />
+                              </div>
+                              <div className="mt-1 flex items-center justify-between text-[0.75rem] text-muted tabular-nums">
+                                <span>{stageLabel}</span>
+                                <span className="font-mono">{completed}/{total} · {pct}%</span>
+                              </div>
+                            </div>
                           </div>
                         </div>
                       </div>
                     </div>
-                  </div>
+                  </article>
                 );
               })}
             </div>

@@ -926,4 +926,243 @@ describe("Package C1, C3 & C4 — Auto prekey rotation (single vs multi-device),
     expect(ws2.sent.filter((f) => f.type === "send")).toHaveLength(0);
     expect(ws3.sent.filter((f) => f.type === "send")).toHaveLength(0);
   }, 35000);
+
+  it("I-4, I-5 & I-9: paces 32-member group key lookups with rate_limited backoff, re-seals failed retries after peer rotation, and aborts auto-rotation when policy changes mid-stage", async () => {
+    vi.stubGlobal("WebSocket", FakeRelaySocket as unknown as typeof WebSocket);
+    let store!: ReturnType<typeof useStore>;
+    function Harness() {
+      store = useStore();
+      return null;
+    }
+    render(
+      <StoreProvider allowInsecureRoomUrls>
+        <Harness />
+      </StoreProvider>,
+    );
+    await waitFor(() => expect(store.ready).toBe(true));
+
+    const pass = "i4-i5-i9-pass";
+    await act(async () => {
+      await store.createIdentity({ name: "Alice", email: "a@example.org", passphrase: pass, curve: "curve25519" });
+    });
+
+    // I-4: Test RelayClient paced key lookup queue (32 peers > 18/sec budget) + rate_limited backoff
+    const { RelayClient } = await import("../lib/relay");
+    const peers32 = Array.from({ length: 32 }, (_, i) => i.toString(16).padStart(40, "a"));
+    const lookupTimestamps: number[] = [];
+    let rateLimitedTriggered = false;
+    let clientWs!: FakeRelaySocket;
+    let tok: string | null = null;
+    const rc = new RelayClient({
+      identity: {
+        getPgpPublicKey: () => store.identity!.publicKey,
+        getBundle: () => null,
+        getFingerprint: () => store.identity!.fingerprint,
+        canSign: () => true,
+      },
+      getToken: () => tok,
+      setToken: (t) => {
+        tok = t;
+      },
+      handlers: {
+        onStatus: () => {},
+        onMessage: () => {},
+        onDelivered: () => {},
+      },
+      socketFactory: (u) => {
+        clientWs = new FakeRelaySocket(u);
+        const origSend = clientWs.send.bind(clientWs);
+        clientWs.send = (data: string) => {
+          origSend(data);
+          const frame = JSON.parse(data);
+          if (frame.type === "key_lookup") {
+            lookupTimestamps.push(Date.now());
+            // Trigger a real server rate_limited error once on lookup #4
+            if (!rateLimitedTriggered && lookupTimestamps.length === 4) {
+              rateLimitedTriggered = true;
+              clientWs.emit({ type: "error", code: "rate_limited", message: "too many requests" });
+              return;
+            }
+            clientWs.emit({
+              type: "key",
+              fingerprint: frame.fingerprint,
+              public_key: store.identity!.publicKey,
+              bundle: null,
+            });
+          }
+        };
+        return clientWs;
+      },
+    });
+    rc.connect("wss://relay-i4-pace.example");
+    await waitFor(() => expect(clientWs).toBeTruthy());
+    clientWs.emit({ type: "hello", server_name: "RelayPace", nonce: "np" });
+    await waitFor(() => expect(clientWs.sent.some((f) => f.type === "auth" || f.type === "register")).toBe(true));
+    clientWs.emit({ type: "auth_ok", token: "tok_pace", queued: 0 });
+    await waitFor(() => expect(rc.status).toBe("online"));
+
+    // Fire 32 concurrent lookups (simulating 32-member group refresh)
+    const results = await Promise.all(peers32.map((fpr) => rc.keyLookupOnceDetailed(fpr, 1000)));
+    expect(rateLimitedTriggered).toBe(true);
+    // At least one received rate_limited explicitly, and the rest succeeded without overwhelming 30/sec server cap
+    expect(results.some((r) => r.status === "rate_limited")).toBe(true);
+    expect(results.filter((r) => r.status === "found").length).toBeGreaterThanOrEqual(25);
+    // Verify no 1-second sliding window emitted > 20 key_lookup frames (leaving headroom below server's 30/sec limit)
+    for (let i = 0; i < lookupTimestamps.length; i++) {
+      const inWindow = lookupTimestamps.filter((t) => t >= lookupTimestamps[i] && t < lookupTimestamps[i] + 1000).length;
+      expect(inWindow).toBeLessThanOrEqual(20);
+    }
+    rc.disconnect();
+
+    // I-5: Failed DM text retry MUST re-seal when peer rotates from gen 1 -> gen 2 (deleting replaced failed message)
+    const gen = await openpgp.generateKey({
+      type: "ecc",
+      curve: "curve25519Legacy",
+      userIDs: [{ name: "Bob", email: "b@example.org" }],
+      format: "armored",
+    });
+    const bobPriv = await openpgp.readPrivateKey({ armoredKey: gen.privateKey });
+    const bobFpr = bobPriv.getFingerprint().toLowerCase();
+    const kr1 = createKeyring();
+    const signBinding = async (kr: typeof kr1) => {
+      const payload = bundlePgpBindingPayload({
+        v: 2,
+        pgpFpr: bobFpr,
+        edPk: kr.edPk,
+        mldsaPk: kr.mldsaPk,
+        kemPk: kr.kem.pk,
+        xPk: kr.kem.xPk,
+        gen: kr.gen ?? 1,
+      });
+      const m = await openpgp.createMessage({ binary: payload });
+      const sigBin = await openpgp.sign({ message: m, signingKeys: bobPriv, detached: true, format: "binary" });
+      let bin = "";
+      for (const byte of sigBin as Uint8Array) bin += String.fromCharCode(byte);
+      return btoa(bin);
+    };
+    const b1 = buildBundle({ pgpPublic: gen.publicKey, pgpFpr: bobFpr, pgpSig: await signBinding(kr1), keyring: kr1 });
+    const kr2 = rotateKeyring(kr1, 14);
+    const b2 = buildBundle({ pgpPublic: gen.publicKey, pgpFpr: bobFpr, pgpSig: await signBinding(kr2), keyring: kr2 });
+
+    let bobContact!: Awaited<ReturnType<typeof store.addContactFromKey>>;
+    await act(async () => {
+      bobContact = await store.addContactFromKey(JSON.stringify(b1), "Bob");
+    });
+
+    let activeBobBundle = b1;
+    let rejectNextSend = true;
+    act(() => store.connectRelay("wss://relay-i5.example"));
+    const wsI5 = FakeRelaySocket.last!;
+    const origSendI5 = wsI5.send.bind(wsI5);
+    const sentPayloads: Array<{ msg_id: string; blocks: string[] }> = [];
+    wsI5.send = (data: string) => {
+      origSendI5(data);
+      const frame = JSON.parse(data);
+      if (frame.type === "key_lookup") {
+        wsI5.emit({ type: "key", fingerprint: frame.fingerprint, public_key: gen.publicKey, bundle: JSON.stringify(activeBobBundle) });
+      } else if (frame.type === "send") {
+        sentPayloads.push({ msg_id: frame.msg_id, blocks: frame.blocks });
+        if (rejectNextSend) {
+          rejectNextSend = false;
+          setTimeout(() => {
+            wsI5.emit({ type: "error", code: "queue_full", op: "send", msg_id: frame.msg_id, message: "full" });
+          }, 10);
+        } else {
+          setTimeout(() => {
+            wsI5.emit({ type: "sent_ack", msg_id: frame.msg_id, to: frame.to, queued: false });
+          }, 10);
+        }
+      }
+    };
+    await act(async () => {
+      wsI5.emit({ type: "hello", server_name: "RelayI5", nonce: "ni5" });
+      await waitFor(() => expect(wsI5.sent.some((f) => f.type === "auth" || f.type === "register")).toBe(true));
+      wsI5.emit({ type: "auth_ok", token: "tok_i5", queued: 0 });
+    });
+    await waitFor(() => expect(store.relayStatus).toBe("online"));
+
+    await act(async () => {
+      await store.sendMessage(bobContact, "retry-after-rotation");
+    });
+    await waitFor(() => {
+      const m = (store.messages[String(bobContact.id)] ?? []).find((x) => x.body === "retry-after-rotation");
+      expect(m?.status).toBe("failed");
+    });
+    const failedMsg = (store.messages[String(bobContact.id)] ?? []).find((x) => x.body === "retry-after-rotation")!;
+    const oldMsgId = failedMsg.msgId;
+
+    // Peer rotates to gen 2 & publishes b2 (old gen 1 pruned on Bob's side)
+    activeBobBundle = b2;
+    await act(async () => {
+      wsI5.emit({ type: "key", fingerprint: bobFpr, public_key: gen.publicKey, bundle: JSON.stringify(b2) });
+    });
+    await waitFor(() => expect(JSON.parse(store.contacts.find((c) => c.id === bobContact.id)!.publicKey!).gen).toBe(2));
+
+    // Retry failed message -> MUST re-seal with gen 2 (new msgId) AND delete old failed row (no duplicate)
+    await act(async () => {
+      await store.retryMessage(failedMsg);
+    });
+    await waitFor(() => {
+      const msgs = (store.messages[String(bobContact.id)] ?? []).filter((x) => x.body === "retry-after-rotation");
+      expect(msgs).toHaveLength(1);
+      expect(msgs[0].msgId).not.toBe(oldMsgId);
+      expect(msgs[0].status).toBe("sent");
+    });
+
+    // I-9: Changing autoRotatePrekeyDays to 0 while real auto-rotation is mid-stage aborts commit (gen stays unchanged)
+    const pqSessionMod = await import("../lib/pqSession");
+    const genBeforeI9 = store.prekeyGen ?? 1;
+    // Age Alice's kem.createdAt and last-rotated setting by 10 days and re-unlock so auto-rotation becomes eligible
+    const rawId = mock.db.identity!;
+    const tenDaysAgoI9 = Date.now() - 10 * 86_400_000;
+    const krObj = await unprotectKeyringWebCrypto(rawId.pqKeys!, pass);
+    krObj.kem.createdAt = tenDaysAgoI9;
+    krObj.createdAt = tenDaysAgoI9;
+    rawId.pqKeys = await protectKeyringWebCrypto(krObj, pass);
+    mock.db.settings.set("pigeon_prekey_last_rotated_at_v1", String(tenDaysAgoI9));
+    act(() => store.lock());
+    await waitFor(() => expect(store.unlocked).toBe(false));
+    await act(async () => {
+      await store.unlock(pass);
+      await store.setSetting("autoRotatePrekeyDays", 7);
+      await store.setSetting("prekeyGraceDays", 14);
+    });
+
+    let releaseStage!: () => void;
+    let stageEntered = false;
+    const origStage = pqSessionMod.stageRotateKem;
+    const stageSpy = vi.spyOn(pqSessionMod, "stageRotateKem").mockImplementation(async (...args) => {
+      const staged = await origStage(...args);
+      stageEntered = true;
+      await new Promise<void>((resolve) => {
+        releaseStage = resolve;
+      });
+      return staged;
+    });
+
+    // Connect single-device sync-enabled relay -> triggers real auto-rotate effect!
+    act(() => store.connectRelay("wss://relay-i9-auto.example"));
+    const wsI9 = FakeRelaySocket.last!;
+    const origSendI9 = wsI9.send.bind(wsI9);
+    wsI9.send = (data: string) => {
+      origSendI9(data);
+    };
+    await act(async () => {
+      wsI9.emit({ type: "hello", server_name: "RelayI9", nonce: "ni9" });
+      await waitFor(() => expect(wsI9.sent.some((f) => f.type === "auth" || f.type === "register" || f.type === "resume")).toBe(true));
+      wsI9.emit({ type: "auth_ok", token: "tok_i9", queued: 0, device_sync_enabled: true, device_count: 1 });
+    });
+
+    await waitFor(() => expect(stageEntered).toBe(true), { timeout: 6000 });
+    // User disables auto-rotation (and changes graceDays) mid-stage!
+    await act(async () => {
+      await store.setSetting("autoRotatePrekeyDays", 0);
+      await store.setSetting("prekeyGraceDays", 3);
+    });
+    releaseStage();
+    await new Promise((r) => setTimeout(r, 150));
+    stageSpy.mockRestore();
+    // Staged rotation MUST have been aborted without incrementing prekeyGen!
+    expect(store.prekeyGen ?? 1).toBe(genBeforeI9);
+  }, 45000);
 });

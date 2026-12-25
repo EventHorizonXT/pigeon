@@ -153,7 +153,9 @@ export function AppInner() {
     ready, initState, initError, retryInit, pendingWipeUnbound, dismissStalePendingWipe,
     hasIdentity, unlocked, view, setView, toast, lock,
     contacts, groups, roomEndpoints, messages,
+    incomingHistorySync, outgoingHistorySync,
   } = store;
+  const historySyncOpen = Boolean(incomingHistorySync || outgoingHistorySync);
   const hasStoreWatermarks =
     typeof store.markConversationRead === "function" && store.readWatermarks !== undefined;
   const storeReadWatermarks = store.readWatermarks;
@@ -486,8 +488,8 @@ export function AppInner() {
         lock();
         return;
       }
-      // 有模态框或灯箱处于活动状态时，避免后台快捷键穿透或叠加第二个弹窗
-      if (panel || serverSubOpen || document.querySelector("dialog[open], .lightbox-overlay")) {
+      // 有模态框、历史同步或图片灯箱处于活动状态时，避免后台快捷键穿透或叠加第二个弹窗
+      if (panel || serverSubOpen || historySyncOpen || document.querySelector("dialog[open], .lightbox-backdrop")) {
         return;
       }
       // ⌘, 打开/切换设置
@@ -531,7 +533,7 @@ export function AppInner() {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [ready, hasIdentity, unlocked, view, setView, lock, panel, serverSubOpen]);
+  }, [ready, hasIdentity, unlocked, view, setView, lock, panel, serverSubOpen, historySyncOpen]);
 
   let content: React.ReactNode;
   if (!ready || initState === "loading") {
@@ -594,7 +596,7 @@ export function AppInner() {
         </main>
         {panel === "add" && (
           <AddContactModal
-            suspended={serverSubOpen}
+            suspended={serverSubOpen || historySyncOpen}
             onClose={close}
             onOpenServerSettings={openServerFromChild}
             onAdded={(contact) => { close(); setView({ type: "chat", contactId: contact.id }); }}
@@ -602,16 +604,18 @@ export function AppInner() {
         )}
         {panel === "create" && (
           <CreateRoomModal
-            suspended={serverSubOpen}
+            suspended={serverSubOpen || historySyncOpen}
             onClose={close}
             onOpenServerSettings={openServerFromChild}
             onJoin={(invite) => { setServerSubOpen(false); setPanel({ join: invite }); }}
           />
         )}
         {(panel === "server" || serverSubOpen) && (
-          <ServerModal onClose={serverSubOpen ? closeServerFromChild : close} />
+          <ServerModal suspended={historySyncOpen} onClose={serverSubOpen ? closeServerFromChild : close} />
         )}
-        {panel && typeof panel === "object" && <JoinRoomModal initial={panel.join} onClose={close} />}
+        {panel && typeof panel === "object" && (
+          <JoinRoomModal suspended={historySyncOpen} initial={panel.join} onClose={close} />
+        )}
         <HistorySyncModal />
       </div>
     );

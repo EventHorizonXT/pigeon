@@ -521,21 +521,35 @@ export function Modal({
   );
 }
 
-export function ConfirmDialog({ title, description, action, onConfirm, onClose }: {
+export function ConfirmDialog({
+  title,
+  description,
+  action,
+  onConfirm,
+  onClose,
+  passphraseLabel,
+  passphrasePlaceholder,
+}: {
   title: string;
   description: string;
   action: string;
-  onConfirm: () => Promise<void>;
+  onConfirm: (passphrase?: string) => Promise<void>;
   onClose: () => void;
+  passphraseLabel?: string;
+  passphrasePlaceholder?: string;
 }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const [passphrase, setPassphrase] = useState("");
+  const requiresPassphrase = Boolean(passphraseLabel);
+
   async function confirm() {
-    if (busy) return;
+    if (busy || (requiresPassphrase && !passphrase)) return;
     setBusy(true);
     setError("");
     try {
-      await onConfirm();
+      await onConfirm(requiresPassphrase ? passphrase : undefined);
+      setPassphrase("");
       onClose();
     } catch (err) {
       setError(String(err).replace(/^Error:\s*/, ""));
@@ -545,10 +559,39 @@ export function ConfirmDialog({ title, description, action, onConfirm, onClose }
   return (
     <Modal title={title} onClose={onClose} dismissible={!busy} width={412}>
       <p className="text-[0.875rem] leading-6 text-body">{description}</p>
+      {passphraseLabel && (
+        <div className="mt-3">
+          <Field label={passphraseLabel}>
+            <input
+              type="password"
+              autoComplete="current-password"
+              className={inputCls}
+              placeholder={passphrasePlaceholder}
+              readOnly={busy}
+              value={passphrase}
+              onChange={(event) => {
+                setPassphrase(event.target.value);
+                if (error) setError("");
+              }}
+              onKeyDown={(event) => {
+                // H2：破坏性确认框严禁在口令输入中按 Enter 隐式提交
+                if (event.key === "Enter") {
+                  event.preventDefault();
+                }
+              }}
+            />
+          </Field>
+        </div>
+      )}
       {error && <p className="error mt-3" role="alert">{error}</p>}
       <div className="button-row mt-5">
         <button type="button" className="button secondary" onClick={onClose} disabled={busy}>取消</button>
-        <button type="button" className="button destructive" onClick={confirm} disabled={busy}>
+        <button
+          type="button"
+          className="button destructive"
+          onClick={confirm}
+          disabled={busy || (requiresPassphrase && !passphrase)}
+        >
           {busy && <Spinner />}
           {busy ? "处理中…" : action}
         </button>

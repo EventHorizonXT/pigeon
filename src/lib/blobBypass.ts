@@ -11,6 +11,51 @@ export const MAX_BLOB_BYPASS_BYTES = 100 * 1024 * 1024; // 100 MiB protocol uppe
 const BLOB_ID_RE = /^[0-9a-f]{32}$/;
 const SHA256_RE = /^[0-9a-f]{64}$/;
 const BLOB_HTTP_IDLE_TIMEOUT_MS = 60_000;
+const BLOB_UPLOAD_FLOOR_BYTES_PER_SEC = 128 * 1024; // 按 ~1 Mbps 慢速上行保守估算
+const BLOB_UPLOAD_MAX_TIMEOUT_MS = 15 * 60_000;
+
+export class BlobHttpError extends Error {
+  readonly status: number;
+  readonly retryAfterMs?: number;
+
+  constructor(message: string, status: number, retryAfterMs?: number) {
+    super(message);
+    this.name = "BlobHttpError";
+    this.status = status;
+    this.retryAfterMs = retryAfterMs;
+  }
+}
+
+function parseRetryAfterMs(headerVal: string | null): number | undefined {
+  if (!headerVal) return undefined;
+  const trimmed = headerVal.trim();
+  if (/^\d+$/.test(trimmed)) {
+    const secs = Number(trimmed);
+    if (Number.isFinite(secs) && secs >= 0) {
+      return Math.min(120_000, Math.max(500, secs * 1000));
+    }
+  }
+  const dateMs = Date.parse(trimmed);
+  if (Number.isFinite(dateMs)) {
+    const delta = dateMs - Date.now();
+    if (delta > 0) return Math.min(120_000, Math.max(500, delta));
+  }
+  return undefined;
+}
+
+/**
+ * 计算 POST /blobs 上传总时限（I-8）：
+ * 浏览器 fetch 无法在保持 `redirect: "error"` 凭据安全防线的前提下监听上行字节进度（改用 XHR 会失去禁用 3xx 重定向防线并可能泄露 Bearer 令牌），
+ * 因此按容器尺寸以 ~1 Mbps 慢上行保守放宽上传总时限（最低 60s，最高 15min），避免大文件在慢速上行正常传输时被固定 60s 误杀。
+ */
+export function computeBlobUploadTimeoutMs(byteLength: number): number {
+  const safeBytes = Number.isFinite(byteLength) && byteLength > 0 ? byteLength : 0;
+  const transferAllowanceMs = Math.ceil((safeBytes / BLOB_UPLOAD_FLOOR_BYTES_PER_SEC) * 1000);
+  return Math.min(
+    BLOB_UPLOAD_MAX_TIMEOUT_MS,
+    Math.max(BLOB_HTTP_IDLE_TIMEOUT_MS, BLOB_HTTP_IDLE_TIMEOUT_MS + transferAllowanceMs),
+  );
+}
 
 function createTimeoutAbort(external?: AbortSignal, timeoutMs = BLOB_HTTP_IDLE_TIMEOUT_MS): {
   signal: AbortSignal;
@@ -199,6 +244,7 @@ export async function uploadEncryptedRelayBlob(
   containerBytes: Uint8Array,
   fetchImpl: typeof fetch = fetch,
   signal?: AbortSignal,
+  opts?: { timeoutMs?: number },
 ): Promise<UploadedBlobReceipt> {
   if (!bearerToken.trim()) throw new Error("缺少中继会话令牌");
   if (containerBytes.byteLength === 0 || containerBytes.byteLength > MAX_BLOB_BYPASS_BYTES) {
@@ -217,7 +263,11 @@ export async function uploadEncryptedRelayBlob(
     bodyBuf = new ArrayBuffer(containerBytes.byteLength);
     new Uint8Array(bodyBuf).set(containerBytes);
   }
-  const { signal: reqSignal, cleanup } = createTimeoutAbort(signal);
+  const uploadTimeoutMs =
+    typeof opts?.timeoutMs === "number" && Number.isFinite(opts.timeoutMs) && opts.timeoutMs > 0
+      ? opts.timeoutMs
+      : computeBlobUploadTimeoutMs(containerBytes.byteLength);
+  const { signal: reqSignal, cleanup } = createTimeoutAbort(signal, uploadTimeoutMs);
   let json: Record<string, unknown>;
   try {
     const res = await fetchImpl(`${origin}/blobs`, {
@@ -233,6 +283,7 @@ export async function uploadEncryptedRelayBlob(
       signal: reqSignal,
     });
     if (!res.ok) {
+      const retryAfterMs = parseRetryAfterMs(res.headers?.get?.("Retry-After") ?? null);
       let errMsg = `中继大对象上传失败（HTTP ${res.status}）`;
       try {
         const errJson = (await res.json()) as { error?: { message?: string } };
@@ -240,7 +291,7 @@ export async function uploadEncryptedRelayBlob(
       } catch {
         // 忽略非 JSON 错误体
       }
-      throw new Error(errMsg);
+      throw new BlobHttpError(errMsg, res.status, retryAfterMs);
     }
     json = (await res.json()) as Record<string, unknown>;
   } finally {
@@ -282,7 +333,8 @@ export async function downloadEncryptedRelayBlob(
       signal: reqSignal,
     });
     if (!res.ok) {
-      throw new Error(`下载加密大对象失败（HTTP ${res.status}）`);
+      const retryAfterMs = parseRetryAfterMs(res.headers?.get?.("Retry-After") ?? null);
+      throw new BlobHttpError(`下载加密大对象失败（HTTP ${res.status}）`, res.status, retryAfterMs);
     }
     resetTimeout();
     const clRaw = res.headers.get("Content-Length");

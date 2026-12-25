@@ -3,6 +3,7 @@ import React from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import {
+  computeBlobUploadTimeoutMs,
   downloadEncryptedRelayBlob,
   packEncryptedBlobContainer,
   relayHttpOriginFromWsUrl,
@@ -820,7 +821,7 @@ describe("Package B1 & B3 — StoreProvider E2E blob bypass, fallback & ServerMo
     let releaseGet2: (() => void) | null = null;
     let getCallsForBlob1 = 0;
     const getHostsForBlob2: string[] = [];
-    let failBlob2Once = true;
+    let allowBlob2OnA = false;
 
     const fetchStub = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
@@ -844,9 +845,8 @@ describe("Package B1 & B3 — StoreProvider E2E blob bypass, fallback & ServerMo
       }
       if (u.pathname === `/blobs/${rxBlobId2}`) {
         getHostsForBlob2.push(u.host);
-        if (failBlob2Once) {
-          failBlob2Once = false;
-          return new Response("unavailable", { status: 503 });
+        if (!allowBlob2OnA) {
+          return new Response("server error", { status: 500 });
         }
         return new Response(rxPgb1, { status: 200 });
       }
@@ -966,9 +966,8 @@ describe("Package B1 & B3 — StoreProvider E2E blob bypass, fallback & ServerMo
       const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
       if (new URL(url).pathname === `/blobs/${rxBlobId2}`) {
         getHostsForBlob2.push(new URL(url).host);
-        if (failBlob2Once) {
-          failBlob2Once = false;
-          return new Response("unavailable", { status: 503 });
+        if (!allowBlob2OnA) {
+          return new Response("server error", { status: 500 });
         }
         return new Response(rx2Pgb1, { status: 200 });
       }
@@ -1011,6 +1010,7 @@ describe("Package B1 & B3 — StoreProvider E2E blob bypass, fallback & ServerMo
     expect(getHostsForBlob2).toEqual(["relay-a.example"]);
 
     // Switch back to Relay A -> auto-resume downloads from Relay A & completes!
+    allowBlob2OnA = true;
     await connectRelayUrl("wss://relay-a.example", "tok_a3");
     await waitFor(() => {
       expect(store.fileTransfers[sid2]?.status).toBe("ready");
@@ -1141,4 +1141,222 @@ describe("Package B1 & B3 — StoreProvider E2E blob bypass, fallback & ServerMo
     await waitFor(() => expect(findParent2()?.status).toBe("sent"));
     expect(mock.db.messages.find((m) => m.id === findParent2()!.id)?.status).toBe("sent");
   }, 25000);
+
+  it("I-6, I-7, I-8 & M-2: persists multi-packet attachment receipts across lock/unlock, paces PGB1 reconnect resume + 429 retry, scales upload timeout, and never stamps stale ServerModal stats", async () => {
+    // I-8: upload timeout scales with payload size (60s floor, 40 MiB > 5m for slow 5 Mbps uplink, capped at 15m)
+    expect(computeBlobUploadTimeoutMs(0)).toBe(60_000);
+    expect(computeBlobUploadTimeoutMs(512 * 1024)).toBeGreaterThanOrEqual(60_000);
+    expect(computeBlobUploadTimeoutMs(40 * 1024 * 1024)).toBeGreaterThan(300_000);
+    expect(computeBlobUploadTimeoutMs(500 * 1024 * 1024)).toBeLessThanOrEqual(15 * 60_000);
+
+    vi.stubGlobal("WebSocket", FakeRelaySocket as unknown as typeof WebSocket);
+    let store!: ReturnType<typeof useStore>;
+    function Harness() {
+      store = useStore();
+      return null;
+    }
+    const { rerender } = render(
+      <StoreProvider allowInsecureRoomUrls>
+        <Harness />
+      </StoreProvider>,
+    );
+    await waitFor(() => expect(store.ready).toBe(true));
+
+    const pass = "i6-i7-m2-pass";
+    await act(async () => {
+      await store.createIdentity({ name: "Alice", email: "a@example.org", passphrase: pass, curve: "curve25519" });
+      await store.setSetting("useRelayBlobBypass", false);
+    });
+    const bobKey = await pgp.generateIdentity({ name: "Bob", email: "b@example.org", passphrase: pass });
+    let bobContact!: Awaited<ReturnType<typeof store.addContactFromKey>>;
+    await act(async () => {
+      bobContact = await store.addContactFromKey(bobKey.publicKey, "Bob");
+    });
+
+    const connectRelaySession = async (wsUrl: string, token: string, onSend?: (ws: FakeRelaySocket, frame: Record<string, unknown>) => void) => {
+      act(() => store.connectRelay(wsUrl));
+      const ws = FakeRelaySocket.last!;
+      const origSend = ws.send.bind(ws);
+      ws.send = (data: string) => {
+        origSend(data);
+        const frame = JSON.parse(data);
+        if (frame.type === "key_lookup") {
+          ws.emit({ type: "key", fingerprint: frame.fingerprint, public_key: bobKey.publicKey, bundle: null });
+        } else if (frame.type === "send") {
+          onSend?.(ws, frame);
+        }
+      };
+      await act(async () => {
+        ws.emit({
+          type: "hello",
+          server_name: "RelayI6I7",
+          nonce: `n_${token}`,
+          blob_bypass: { enabled: true, max_bytes: 50 * 1024 * 1024, max_total_bytes: 8 * 1024 * 1024 * 1024, ttl_secs: 604800 },
+        });
+        await waitFor(() => expect(ws.sent.some((f) => f.type === "auth" || f.type === "register" || f.type === "resume")).toBe(true));
+        ws.emit({ type: "auth_ok", token, queued: 0 });
+      });
+      await waitFor(() => expect(store.relayStatus).toBe("online"));
+      return ws;
+    };
+
+    const queuedIds: string[] = [];
+    await connectRelaySession("wss://relay-i6i7.example", "tok_i6_1", (ws, frame) => {
+      queuedIds.push(String(frame.msg_id));
+      ws.emit({ type: "sent_ack", msg_id: frame.msg_id, to: frame.to, queued: true });
+    });
+
+    // I-6: Send 450 KiB multi-chunk attachment (1 manifest + 3 chunks) -> lock -> unlock -> reconnect same relay
+    const payload = new Uint8Array(450 * 1024);
+    payload.fill(0x5a);
+    await act(async () => {
+      await store.sendFile({ contact: bobContact }, { name: "persist-receipts.bin", type: "application/octet-stream", data: payload });
+    });
+    expect(queuedIds).toHaveLength(4);
+    expect(mock.db.settings.has("pendingAttachmentDeliveriesEnc")).toBe(true);
+
+    // Lock & unlock -> persisted pending attachment tracker MUST restore before relay connects
+    act(() => store.lock());
+    await waitFor(() => expect(store.unlocked).toBe(false));
+    await act(async () => {
+      await store.unlock(pass);
+    });
+    await waitFor(() => expect(store.unlocked).toBe(true));
+    const ws2 = await connectRelaySession("wss://relay-i6i7.example", "tok_i6_2");
+
+    const findPersistParent = () =>
+      (store.messages[String(bobContact.id)] ?? []).find((m) => m.body.includes("persist-receipts.bin"));
+    expect(findPersistParent()?.status).toBe("queued");
+
+    // Emit manifest delivered ONLY -> MUST NOT prematurely upgrade parent to "sent"
+    const bobFpr = bobKey.fingerprint.toLowerCase();
+    await act(async () => {
+      ws2.emit({ type: "delivered", msg_id: queuedIds[0], to: bobFpr });
+    });
+    expect(findPersistParent()?.status).toBe("queued");
+
+    // Emit chunks 1..3 delivered -> upgrades parent monotonically to "sent"
+    for (let i = 1; i < 4; i++) {
+      await act(async () => {
+        ws2.emit({ type: "delivered", msg_id: queuedIds[i], to: bobFpr });
+      });
+    }
+    await waitFor(() => expect(findPersistParent()?.status).toBe("sent"));
+
+    // I-7: Bounded concurrent PGB1 download scheduler (max 2 concurrent) + HTTP 429 automatic Retry-After reschedule
+    const aliceFpr = store.identity!.fingerprint.toLowerCase();
+    const alicePub = store.identity!.publicKey;
+    const dmRoomId = `relay-dm:${[aliceFpr, bobFpr].sort().join(":")}`;
+
+    let activeGets = 0;
+    let maxConcurrentGets = 0;
+    const blobPayloads = new Map<string, Uint8Array>();
+    const blob429Left = new Map<string, number>();
+
+    const fetchStub = vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const blobId = new URL(url).pathname.replace(/^\/blobs\//, "");
+      activeGets += 1;
+      maxConcurrentGets = Math.max(maxConcurrentGets, activeGets);
+      try {
+        await new Promise<void>((resolve) => setTimeout(resolve, 60));
+        const left429 = blob429Left.get(blobId) ?? 0;
+        if (left429 > 0) {
+          blob429Left.set(blobId, left429 - 1);
+          return new Response("rate limited", { status: 429, headers: { "Retry-After": "0" } });
+        }
+        const bytes = blobPayloads.get(blobId);
+        return bytes ? new Response(bytes, { status: 200 }) : new Response("not found", { status: 404 });
+      } finally {
+        activeGets -= 1;
+      }
+    });
+    vi.stubGlobal("fetch", fetchStub);
+
+    const fileIds: string[] = [];
+    for (let k = 0; k < 4; k++) {
+      const fid = generateFileId();
+      fileIds.push(fid);
+      const plain = new Uint8Array(FILE_CHUNK_SIZE + 1024);
+      plain.fill(0x20 + k);
+      const sha = sha256BytesHex(plain);
+      const fkey = new Uint8Array(32);
+      fkey.fill(0x70 + k);
+      const c0 = encryptFileChunkRaw({ fileKey: fkey, fileId: fid, idx: 0, totalChunks: 2, fileSha256: sha, plaintext: plain.slice(0, FILE_CHUNK_SIZE) });
+      const c1 = encryptFileChunkRaw({ fileKey: fkey, fileId: fid, idx: 1, totalChunks: 2, fileSha256: sha, plaintext: plain.slice(FILE_CHUNK_SIZE) });
+      const pgb1 = packEncryptedBlobContainer([
+        { idx: 0, nonce: c0.nonce, ciphertext: c0.ciphertext },
+        { idx: 1, nonce: c1.nonce, ciphertext: c1.ciphertext },
+      ]);
+      const blobId = `${k}`.repeat(32);
+      blobPayloads.set(blobId, pgb1);
+      if (k === 0) blob429Left.set(blobId, 1);
+
+      const mJson = JSON.stringify({
+        kind: "pigeon-file-manifest",
+        v: 1,
+        fileId: fid,
+        name: `batch-${k}.bin`,
+        mime: "application/octet-stream",
+        size: plain.byteLength,
+        chunkSize: FILE_CHUNK_SIZE,
+        totalChunks: 2,
+        sha256: sha,
+        fileKeyB64: b64(fkey),
+        blobBypass: { blobId, blobSha256: sha256BytesHex(pgb1), blobSize: pgb1.byteLength },
+      });
+      const enc = pgp.encodePgpContext({ text: mJson, from: bobFpr, roomId: dmRoomId, msgId: `I7_MAN_${k}`, recipients: [aliceFpr], ts: Date.now() + k });
+      const ct = await pgp.encryptAndSignWithKey(enc, alicePub, bobKey.privateKey, pass);
+      const blocks = splitMessage(ct, { chunkSize: 1200, msgId: `I7_MAN_${k}` }).map((b) => b.text);
+      await act(async () => {
+        ws2.emit({ type: "message", from: bobFpr, msg_id: `I7_MAN_${k}`, blocks, queue_id: 200 + k, queued_at: Date.now() });
+      });
+    }
+
+    await waitFor(
+      () => {
+        for (const fid of fileIds) {
+          const t = Object.values(store.fileTransfers).find((x) => x.fileId === fid);
+          expect(t?.status).toBe("ready");
+        }
+      },
+      { timeout: 10_000 },
+    );
+    expect(maxConcurrentGets).toBeLessThanOrEqual(2);
+    expect(blob429Left.get("0".repeat(32))).toBe(0);
+
+    // M-2: ServerModal never stamps Date.now() on mount when queue stats refresh fails; displays stale notice & original sample time
+    const oldStatsTs = new Date("2026-01-01T08:15:30").getTime();
+    const origDateNow = Date.now;
+    Date.now = () => oldStatsTs;
+    await act(async () => {
+      ws2.emit({ type: "queue_stats_ok", count: 12, max_count: 2000, bytes: 2048, max_bytes: 67108864 });
+    });
+    Date.now = origDateNow;
+    expect(store.relayQueueStatsUpdatedAt).toBe(oldStatsTs);
+
+    const prevWs2Send = ws2.send.bind(ws2);
+    ws2.send = (data: string) => {
+      prevWs2Send(data);
+      const frame = JSON.parse(data);
+      if (frame.type === "queue_stats") {
+        ws2.emit({ type: "error", code: "unknown_type", op: "queue_stats", req_id: frame.req_id, message: "unknown message type: queue_stats" });
+      }
+    };
+
+    rerender(
+      <StoreProvider allowInsecureRoomUrls>
+        <Harness />
+        <ServerModal onClose={() => {}} />
+      </StoreProvider>,
+    );
+    await waitFor(
+      () => {
+        const cap = screen.getByTestId("relay-capacity-card").textContent ?? "";
+        expect(cap).toContain("上次采样（陈旧）");
+        expect(cap).toContain("08:15:30");
+      },
+      { timeout: 5000 },
+    );
+  }, 45000);
 });

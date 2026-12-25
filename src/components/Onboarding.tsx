@@ -1,5 +1,5 @@
 // 首次启动引导：创建身份（强制访问口令 + 可选数据保护）或导入已有私钥/完整备份（支持选文件）
-import React, { useRef, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { useStore } from "../lib/store";
 import { Field, Icon, PigeonIcon, Spinner, inputCls, primaryBtnCls, secondaryBtnCls } from "./common";
 import { DEFAULT_FAILED_WIPE_LIMIT } from "../lib/wipeProtection";
@@ -22,7 +22,55 @@ export default function Onboarding() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [switchMenuOpen, setSwitchMenuOpen] = useState(false);
+  const switchMenuWrapRef = useRef<HTMLDivElement>(null);
+  const switchMenuRef = useRef<HTMLDivElement>(null);
+  const switchTriggerRef = useRef<HTMLButtonElement>(null);
   const otherProfiles = profiles.filter((p) => p.id !== activeProfileId);
+
+  useEffect(() => {
+    if (!switchMenuOpen) return;
+    requestAnimationFrame(() => {
+      switchMenuRef.current?.querySelector<HTMLButtonElement>('[role="menuitem"]:not(:disabled)')?.focus();
+    });
+    const onPointerDown = (e: PointerEvent) => {
+      if (switchMenuWrapRef.current && !switchMenuWrapRef.current.contains(e.target as Node)) {
+        setSwitchMenuOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setSwitchMenuOpen(false);
+        switchTriggerRef.current?.focus();
+      }
+    };
+    window.addEventListener("pointerdown", onPointerDown);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("pointerdown", onPointerDown);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [switchMenuOpen]);
+
+  function handleSwitchMenuKeyDown(event: React.KeyboardEvent<HTMLDivElement>) {
+    const items = Array.from(
+      switchMenuRef.current?.querySelectorAll<HTMLButtonElement>('[role="menuitem"]:not(:disabled)') ?? [],
+    );
+    if (!items.length) return;
+    const idx = items.indexOf(document.activeElement as HTMLButtonElement);
+    if (event.key === "ArrowDown") {
+      event.preventDefault();
+      items[(idx + 1 + items.length) % items.length]?.focus();
+    } else if (event.key === "ArrowUp") {
+      event.preventDefault();
+      items[(idx - 1 + items.length) % items.length]?.focus();
+    } else if (event.key === "Home") {
+      event.preventDefault();
+      items[0]?.focus();
+    } else if (event.key === "End") {
+      event.preventDefault();
+      items[items.length - 1]?.focus();
+    }
+  }
   useBackHandler(mode === "import" || busy, () => {
     if (!busy && mode === "import") {
       setMode("create");
@@ -155,11 +203,14 @@ export default function Onboarding() {
     <main className="onboarding">
       {otherProfiles.length > 0 && typeof switchProfile === "function" && (
         <div className="onboarding-topbar">
-          <div className="relative">
+          <div className="relative" ref={switchMenuWrapRef}>
             <button
+              ref={switchTriggerRef}
               type="button"
               className="button secondary text-[0.8125rem]"
               data-testid="onboarding-switch-profile-btn"
+              aria-haspopup={otherProfiles.length > 1 ? "menu" : undefined}
+              aria-expanded={otherProfiles.length > 1 ? switchMenuOpen : undefined}
               disabled={busy}
               onClick={() => void handleBackToExistingProfile()}
             >
@@ -168,27 +219,34 @@ export default function Onboarding() {
               {otherProfiles.length > 1 && <Icon name={switchMenuOpen ? "chevronUp" : "chevronDown"} size={14} />}
             </button>
             {switchMenuOpen && otherProfiles.length > 1 && (
-              <div className="profile-switcher-card onboarding-switch-popover" role="menu" aria-label="已有身份列表">
+              <div
+                ref={switchMenuRef}
+                className="profile-switcher-card onboarding-switch-popover"
+                role="menu"
+                aria-label="已有身份槽位列表"
+                onKeyDown={handleSwitchMenuKeyDown}
+              >
                 <div className="profile-switcher-items">
-                  {otherProfiles.map((p) => (
-                    <button
-                      key={p.id}
-                      type="button"
-                      role="menuitem"
-                      className="profile-switcher-item"
-                      disabled={busy}
-                      onClick={() => void handleBackToExistingProfile(p.id)}
-                    >
-                      <span className="min-w-0 flex-1 truncate text-left text-[0.875rem] font-medium text-ink">
-                        {p.label}
-                      </span>
-                      {p.fingerprintPrefix && (
-                        <span className="font-mono text-[0.72rem] text-muted">
-                          {p.fingerprintPrefix.slice(0, 8).toUpperCase()}
+                  {otherProfiles.map((p, idx) => {
+                    const slotIndex = profiles.findIndex((item) => item.id === p.id);
+                    const slotNum = slotIndex >= 0 ? slotIndex + 1 : idx + 1;
+                    return (
+                      <button
+                        key={p.id}
+                        type="button"
+                        role="menuitem"
+                        className="profile-switcher-item"
+                        data-testid={`onboarding-profile-option-${p.id}`}
+                        disabled={busy}
+                        onClick={() => void handleBackToExistingProfile(p.id)}
+                      >
+                        <Icon name="user" size={15} className="shrink-0 text-muted" />
+                        <span className="min-w-0 flex-1 truncate text-left text-[0.875rem] font-medium text-ink">
+                          身份 {slotNum}
                         </span>
-                      )}
-                    </button>
-                  ))}
+                      </button>
+                    );
+                  })}
                 </div>
               </div>
             )}

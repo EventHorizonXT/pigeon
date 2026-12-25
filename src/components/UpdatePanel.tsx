@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import { formatFileSize } from "../lib/fileTransfer";
 import { openExternalUrl } from "../lib/platform";
 import { useStore } from "../lib/store";
@@ -32,13 +32,22 @@ function installTip(name: string) {
   return "下载完成后打开安装程序，按提示安装。";
 }
 
-function Installer({ asset, platform }: { asset: ReleaseAsset; platform?: Platform }) {
+function Installer({
+  asset,
+  platform,
+  anyDownloadBusy,
+}: {
+  asset: ReleaseAsset;
+  platform?: Platform;
+  anyDownloadBusy: boolean;
+}) {
   const { updates, toast } = useStore();
   const [installing, setInstalling] = useState(false);
   const canInApp = isInAppInstallSupported(platform);
   const dl = updates?.download;
   const isThisAsset = dl?.assetName === asset.name;
   const busy = isThisAsset && (dl?.status === "downloading" || dl?.status === "verifying");
+  const otherBusy = anyDownloadBusy && !isThisAsset;
   const verifiedReady = isThisAsset && dl?.status === "verified" && dl?.result?.verified;
   const unverifiedDone = isThisAsset && dl?.status === "verified" && dl?.result && !dl.result.verified;
   const pct =
@@ -146,6 +155,7 @@ function Installer({ asset, platform }: { asset: ReleaseAsset; platform?: Platfo
               <button
                 type="button"
                 className={primaryBtnCls}
+                disabled={otherBusy}
                 onClick={() => void updates?.downloadAsset?.(asset)}
               >
                 <Icon name="download" size={15} />
@@ -176,9 +186,24 @@ function Installer({ asset, platform }: { asset: ReleaseAsset; platform?: Platfo
 
 export default function UpdatePanel() {
   const { updates, settings, setSetting, unlocked, toast } = useStore();
+  const newer = updates?.newer;
+  const platform = updates?.platform;
+  const allAssets = newer && platform ? selectPlatformAssets(newer, platform) : [];
+  const [primary, ...alternates] = allAssets;
+  const [selectedAssetName, setSelectedAssetName] = useState<string>("");
+
+  useEffect(() => {
+    setSelectedAssetName(primary?.name ?? "");
+  }, [newer?.tag, primary?.name]);
+
   if (!unlocked || !updates) return null;
-  const { platform, loading, release, error, newer, waiting, badge } = updates;
-  const [primary, ...alternates] = newer && platform ? selectPlatformAssets(newer, platform) : [];
+  const { loading, release, error, waiting, badge } = updates;
+  const dl = updates.download;
+  const anyDownloadBusy = dl?.status === "downloading" || dl?.status === "verifying";
+  const activeAsset =
+    (anyDownloadBusy && dl?.assetName ? allAssets.find((a) => a.name === dl.assetName) : undefined) ??
+    allAssets.find((a) => a.name === selectedAssetName) ??
+    primary;
   const onSaveError = () => toast("更新设置保存失败，请重试", "error");
   const canInApp = isInAppInstallSupported(platform);
   const downloadMode: UpdateDownloadMode = normalizeUpdateDownloadMode(settings.updateDownloadMode);
@@ -259,11 +284,52 @@ export default function UpdatePanel() {
             {newer.notes.slice(0, 240)}
             {newer.notes.length > 240 && <details><summary>展开其余更新说明</summary>{newer.notes.slice(240)}</details>}
           </div>}
-          {primary ? <Installer asset={primary} platform={platform} /> : <p className="hint">未找到匹配的安装包，请在发布页选择。</p>}
-          {alternates.length > 0 && <details>
-            <summary>其他安装包（{alternates.length}）</summary>
-            {alternates.map((asset) => <Installer key={asset.name} asset={asset} platform={platform} />)}
-          </details>}
+          {activeAsset ? (
+            <Installer asset={activeAsset} platform={platform} anyDownloadBusy={anyDownloadBusy} />
+          ) : (
+            <p className="hint">未找到匹配的安装包，请在发布页选择。</p>
+          )}
+          {alternates.length > 0 && primary && (
+            <details>
+              <summary>其他安装包（{alternates.length}）</summary>
+              <div className="mt-2 space-y-1.5" role="radiogroup" aria-label="选择安装包">
+                {allAssets.map((asset, idx) => {
+                  const selected = activeAsset?.name === asset.name;
+                  return (
+                    <label
+                      key={asset.name}
+                      className={
+                        "flex items-center justify-between gap-2 rounded-lg border px-3 py-2 text-xs transition-colors " +
+                        (selected
+                          ? "border-clay bg-peach/50 text-ink"
+                          : "border-line bg-surface text-body hover:bg-linen") +
+                        (anyDownloadBusy ? " opacity-60 cursor-not-allowed" : " cursor-pointer")
+                      }
+                    >
+                      <span className="flex min-w-0 items-center gap-2">
+                        <input
+                          type="radio"
+                          name={`update-asset-${newer.tag}`}
+                          checked={selected}
+                          disabled={anyDownloadBusy}
+                          onChange={() => setSelectedAssetName(asset.name)}
+                        />
+                        <span className="truncate font-medium text-ink">{asset.name}</span>
+                        {idx === 0 && (
+                          <span className="shrink-0 rounded-full bg-sage px-1.5 py-0.5 text-[0.6875rem] font-medium text-safe">
+                            推荐
+                          </span>
+                        )}
+                      </span>
+                      <span className="shrink-0 whitespace-nowrap text-muted tabular-nums">
+                        {formatFileSize(asset.size)}
+                      </span>
+                    </label>
+                  );
+                })}
+              </div>
+            </details>
+          )}
           <div className="update-row">
             <button className={secondaryBtnCls} onClick={() =>
               void openExternalUrl(newer.url).catch(() => toast("无法打开发布页", "error"))}>打开发布页</button>

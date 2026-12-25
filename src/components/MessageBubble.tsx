@@ -247,7 +247,11 @@ function AttachmentCard({
       {failed && (
         <div className="mt-2 flex flex-wrap items-center justify-between gap-2">
           <p className="text-xs text-danger">
-            {transfer?.error || (transfer?.status === "cancelled" ? "文件传输已取消" : "文件传输失败")}
+            {transfer?.status === "cancelled"
+              ? isOutgoing
+                ? "文件上传已取消，请重新选择文件发送"
+                : "文件传输已取消"
+              : transfer?.error || "文件传输失败"}
           </p>
           {!isOutgoing && onRetryDownload && transfer?.status === "error" && transfer?.canRetryDownload && (
             <button
@@ -403,15 +407,17 @@ export default function MessageBubble({
               icon: "lock",
             }
     : (delivery[effectiveStatusKey] ?? delivery.local);
+  const isCancelledOutgoingAtt = Boolean(outgoing && att && transfer?.status === "cancelled");
   const canRetry =
     outgoing &&
+    !isCancelledOutgoingAtt &&
     (message.status === "failed" || message.status === "partial") &&
     (Boolean(att) || message.blocks.length > 0);
 
   const isClusterHead = groupPosition === "single" || groupPosition === "first";
-  const isClusterTail = groupPosition === "single" || groupPosition === "last";
   const showAvatarColumn = !isDirectChat;
-  const showAvatar = showAvatarColumn && isClusterTail;
+  // L2 (A4): 群聊中头像与发信人昵称统一落在消息组首（first/single），顶对齐气泡
+  const showAvatar = showAvatarColumn && isClusterHead;
   const showSenderName = !isDirectChat && isClusterHead;
 
   const inlineMeta = (
@@ -535,6 +541,7 @@ export default function MessageBubble({
       data-msg-id={message.id}
       data-direction={message.direction}
       data-grouped={groupPosition}
+      data-group-chat={showAvatarColumn ? "true" : undefined}
       onContextMenu={onContextMenu}
       onTouchStart={onTouchStart}
       onTouchMove={cancelLongPress}

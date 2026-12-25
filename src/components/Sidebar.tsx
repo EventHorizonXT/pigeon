@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from "react";
 import { useStore, type View } from "../lib/store";
-import { Avatar, ContextMenu, Icon, PigeonIcon, roomStatusLabel, type ContextMenuItem } from "./common";
+import { Avatar, ConfirmDialog, ContextMenu, Icon, PigeonIcon, roomStatusLabel, type ContextMenuItem } from "./common";
 import { shortTime, type RoomEndpoint } from "../lib/types";
 import { latestChronologicalMessage } from "../lib/messageOrdering";
 import { isImageMime, parseAttachmentMessage } from "../lib/fileTransfer";
@@ -70,15 +70,19 @@ export default function Sidebar({
   const {
     updates, unlocked, demoMode, identity, contacts, groups, messages, view, setView, lock, partials, relayStatus, relayServerName,
     roomEndpoints, roomRuntimes, endpointForContact, endpointsForContact, endpointForGroup, onlineFprs, reconnectRoomEndpoint, toast,
+    deleteContact, leaveGroup, removeRoomEndpoint,
     profiles = [], activeProfileId = "default", switchProfile, createProfile,
   } = useStore();
   const [query, setQuery] = useState("");
   const [width, setWidth] = useState(loadSidebarWidth);
   const [resizing, setResizing] = useState(false);
   const [ctxMenu, setCtxMenu] = useState<{ x: number; y: number; conv: Conversation } | null>(null);
+  const [confirmRemoveConv, setConfirmRemoveConv] = useState<Conversation | null>(null);
   const [profileMenuOpen, setProfileMenuOpen] = useState(false);
   const [profileBusy, setProfileBusy] = useState(false);
   const profilePopoverRef = useRef<HTMLDivElement>(null);
+  const profileMenuRef = useRef<HTMLDivElement>(null);
+  const profileTriggerRef = useRef<HTMLButtonElement>(null);
   const internalSearchRef = useRef<HTMLInputElement>(null);
   const searchRef = searchInputRef ?? internalSearchRef;
   const listRef = useRef<HTMLElement>(null);
@@ -90,13 +94,19 @@ export default function Sidebar({
 
   useEffect(() => {
     if (!profileMenuOpen) return;
+    requestAnimationFrame(() => {
+      profileMenuRef.current?.querySelector<HTMLButtonElement>('[role="menuitem"]:not(:disabled)')?.focus();
+    });
     const onPointerDown = (e: PointerEvent) => {
       if (profilePopoverRef.current && !profilePopoverRef.current.contains(e.target as Node)) {
         setProfileMenuOpen(false);
       }
     };
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setProfileMenuOpen(false);
+      if (e.key === "Escape") {
+        setProfileMenuOpen(false);
+        profileTriggerRef.current?.focus();
+      }
     };
     window.addEventListener("pointerdown", onPointerDown);
     window.addEventListener("keydown", onKeyDown);
@@ -105,6 +115,27 @@ export default function Sidebar({
       window.removeEventListener("keydown", onKeyDown);
     };
   }, [profileMenuOpen]);
+
+  function handleProfileMenuKeyDown(event: React.KeyboardEvent<HTMLDivElement>) {
+    const items = Array.from(
+      profileMenuRef.current?.querySelectorAll<HTMLButtonElement>('[role="menuitem"]:not(:disabled)') ?? [],
+    );
+    if (!items.length) return;
+    const idx = items.indexOf(document.activeElement as HTMLButtonElement);
+    if (event.key === "ArrowDown") {
+      event.preventDefault();
+      items[(idx + 1 + items.length) % items.length]?.focus();
+    } else if (event.key === "ArrowUp") {
+      event.preventDefault();
+      items[(idx - 1 + items.length) % items.length]?.focus();
+    } else if (event.key === "Home") {
+      event.preventDefault();
+      items[0]?.focus();
+    } else if (event.key === "End") {
+      event.preventDefault();
+      items[items.length - 1]?.focus();
+    }
+  }
 
   const canSwitchProfiles = typeof switchProfile === "function" && typeof createProfile === "function";
 
@@ -246,6 +277,12 @@ export default function Sidebar({
   }
 
   function handleListKeyDown(event: React.KeyboardEvent<HTMLElement>) {
+    if (event.key === "Escape" && query) {
+      event.preventDefault();
+      setQuery("");
+      searchRef.current?.focus();
+      return;
+    }
     if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
     const buttons = Array.from(listRef.current?.querySelectorAll<HTMLButtonElement>("button.conversation") ?? []);
     if (!buttons.length) return;
@@ -267,6 +304,19 @@ export default function Sidebar({
         onSelect: () => setView(conv.target),
       },
     ];
+    if (conv.target.type === "chat" || conv.target.type === "group") {
+      items.push({
+        id: "inspect",
+        label: "查看详情",
+        icon: "info",
+        onSelect: () => {
+          setView(conv.target);
+          requestAnimationFrame(() => {
+            window.dispatchEvent(new CustomEvent("pigeon:open-inspector"));
+          });
+        },
+      });
+    }
     if (conv.unread > 0 && onMarkRead) {
       items.push({
         id: "mark-read",
@@ -306,6 +356,25 @@ export default function Sidebar({
         },
       );
     }
+    if (
+      (conv.target.type === "chat" && typeof deleteContact === "function") ||
+      (conv.target.type === "group" && typeof leaveGroup === "function") ||
+      (conv.target.type === "room" && conv.endpoint && typeof removeRoomEndpoint === "function")
+    ) {
+      items.push({
+        id: "remove-conv",
+        label:
+          conv.target.type === "group"
+            ? "退出群聊"
+            : conv.target.type === "room"
+              ? "移除房间"
+              : "删除联系人",
+        icon: "trash",
+        destructive: true,
+        separatorBefore: true,
+        onSelect: () => setConfirmRemoveConv(conv),
+      });
+    }
     return items;
   }
 
@@ -317,6 +386,7 @@ export default function Sidebar({
         <header className="identity-row relative" ref={profilePopoverRef}>
           {canSwitchProfiles ? (
             <button
+              ref={profileTriggerRef}
               type="button"
               className="identity-switch-trigger"
               data-testid="sidebar-profile-switcher-btn"
@@ -351,7 +421,14 @@ export default function Sidebar({
             </>
           )}
           {profileMenuOpen && canSwitchProfiles && (
-            <div className="sidebar-profile-popover" role="menu" aria-label="切换本地身份" data-testid="sidebar-profile-menu">
+            <div
+              ref={profileMenuRef}
+              className="sidebar-profile-popover"
+              role="menu"
+              aria-label="切换本地身份"
+              data-testid="sidebar-profile-menu"
+              onKeyDown={handleProfileMenuKeyDown}
+            >
               <div className="sidebar-profile-popover-title">本机身份（单活隔离）</div>
               <div className="profile-switcher-items">
                 {profiles.map((p) => {
@@ -371,7 +448,7 @@ export default function Sidebar({
                       <span className="min-w-0 flex-1 text-left">
                         <span className="block truncate text-[0.8125rem] font-medium text-ink">{p.label}</span>
                         {p.fingerprintPrefix && (
-                          <span className="block font-mono text-[0.7rem] text-muted">
+                          <span className="block font-mono text-[0.75rem] text-muted">
                             {p.fingerprintPrefix.slice(0, 8).toUpperCase()}
                           </span>
                         )}
@@ -496,7 +573,7 @@ export default function Sidebar({
                 <>
                   <PigeonIcon />
                   <p>还没有会话</p>
-                  <p>连接「私人中继」（推荐 Workers）即可无限私聊建群，也支持独立单房间或离线密文。</p>
+                  <p>连接「私人中继」（推荐 Workers）即可开展私聊与多个群组，也支持独立单房间或离线密文。</p>
                 </>
               )}
             </div>
@@ -614,6 +691,42 @@ export default function Sidebar({
           items={buildContextMenuItems(ctxMenu.conv)}
           label="会话操作"
           onClose={() => setCtxMenu(null)}
+        />
+      )}
+      {confirmRemoveConv && (
+        <ConfirmDialog
+          title={
+            confirmRemoveConv.target.type === "group"
+              ? `退出群聊「${confirmRemoveConv.title}」？`
+              : confirmRemoveConv.target.type === "room"
+                ? `移除房间「${confirmRemoveConv.title}」？`
+                : `删除联系人「${confirmRemoveConv.title}」？`
+          }
+          description={
+            confirmRemoveConv.target.type === "group"
+              ? "退出后将从本机移除该群组及聊天记录，且不再接收该群新消息。"
+              : confirmRemoveConv.target.type === "room"
+                ? "移除后将断开该独立房间连接并删除本机节点配置。"
+                : "删除后将移除该联系人及本机对应聊天记录，此操作不可撤销。"
+          }
+          action={
+            confirmRemoveConv.target.type === "group"
+              ? "确认退出"
+              : confirmRemoveConv.target.type === "room"
+                ? "确认移除"
+                : "确认删除"
+          }
+          onConfirm={async () => {
+            const t = confirmRemoveConv.target;
+            if (t.type === "chat" && deleteContact) {
+              await deleteContact(t.contactId);
+            } else if (t.type === "group" && leaveGroup) {
+              await leaveGroup(t.groupId);
+            } else if (t.type === "room" && confirmRemoveConv.endpoint && removeRoomEndpoint) {
+              await removeRoomEndpoint(confirmRemoveConv.endpoint.id);
+            }
+          }}
+          onClose={() => setConfirmRemoveConv(null)}
         />
       )}
     </div>

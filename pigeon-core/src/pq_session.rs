@@ -27,8 +27,8 @@ use crate::bundle::{
     build_bundle, create_keyring, derive_local_dek_from_keyring, earliest_retiring_expiry_ms,
     has_expired_retiring_epochs, is_keyring_encrypted, issue_cert, issue_revocation,
     keyring_fingerprint, keyring_identity_anchor, keyring_sign_keys, protect_keyring,
-    prune_expired_retiring_epochs, rotate_keyring, unprotect_keyring, BundleSource, BundleV2, Cert,
-    CertRole, IssueCertOptions, PqKeyring, Revocation, SignContext,
+    prune_expired_retiring_epochs, rotate_keyring, stored_retiring_epoch_count, unprotect_keyring,
+    BundleSource, BundleV2, Cert, CertRole, IssueCertOptions, PqKeyring, Revocation, SignContext,
 };
 use crate::local_crypto::{
     decrypt_local_attachment_chunk_detailed, decrypt_local_string, encrypt_local_attachment_chunk,
@@ -112,6 +112,7 @@ pub struct PqPublicMeta {
     pub created_at: i64,
     pub kem_created_at: i64,
     pub earliest_retiring_expiry_ms: i64,
+    pub retiring_count: u32,
 }
 
 impl PqPublicMeta {
@@ -128,6 +129,7 @@ impl PqPublicMeta {
             created_at: kr.created_at,
             kem_created_at: kr.kem.created_at,
             earliest_retiring_expiry_ms: earliest_retiring_expiry_ms(kr),
+            retiring_count: stored_retiring_epoch_count(kr),
         }
     }
 }

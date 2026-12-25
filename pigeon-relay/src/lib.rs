@@ -2691,7 +2691,17 @@ fn ensure_blob_dir(data_dir: &std::path::Path) -> Result<PathBuf, String> {
     Ok(dir)
 }
 
-/// RUST-1 & RUST-2: 上传预占与活跃集 RAII 守卫；若请求 Future 被取消/drop（含 rename 瞬间），自动移除活跃标记、释放 SQLite 预占行并清理残余 `.part`/`.bin` 文件
+fn remove_file_confirmed(path: &std::path::Path) -> bool {
+    match std::fs::remove_file(path) {
+        Ok(()) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+        Err(_) => false,
+    }
+}
+
+/// RUST-1 & RUST-2: 上传预占与活跃集 RAII 守卫；若请求 Future 被取消/drop（含 rename 瞬间），
+/// 先尝试清理残余 `.part`/`.bin` 文件，仅确认磁盘文件已移除后才删除 SQLite 预占行，
+/// 否则将索引过期置 0 交由后台 `purge_expired_blobs_on_disk` 重试，杜绝孤立 `.bin` 泄露
 struct BlobUploadGuard {
     state: AppState,
     blob_id: String,
@@ -2732,24 +2742,34 @@ impl BlobUploadGuard {
             return;
         }
         self.disarmed = true;
-        self.state.0.active_blob_uploads.lock().unwrap().remove(&self.blob_id);
-        {
-            let db = self.state.0.db.lock().unwrap();
-            let _ = db.blob_delete(&self.blob_id);
-        }
         let temp = self.temp_path.take();
         let final_p = self.final_path.take();
-        if temp.is_some() || final_p.is_some() {
-            let _ = tokio::task::spawn_blocking(move || {
+        let disk_clean = if temp.is_some() || final_p.is_some() {
+            tokio::task::spawn_blocking(move || {
+                let mut ok = true;
                 if let Some(p) = temp {
-                    let _ = std::fs::remove_file(p);
+                    ok &= remove_file_confirmed(&p);
                 }
                 if let Some(p) = final_p {
-                    let _ = std::fs::remove_file(p);
+                    ok &= remove_file_confirmed(&p);
                 }
+                ok
             })
-            .await;
+            .await
+            .unwrap_or(false)
+        } else {
+            true
+        };
+        {
+            let db = self.state.0.db.lock().unwrap();
+            if disk_clean {
+                let _ = db.blob_delete(&self.blob_id);
+            } else {
+                // 磁盘删除暂时失败：保留已过期预占索引供后台定期重试清理，防止孤立 .bin 永留磁盘
+                let _ = db.blob_touch_reservation(&self.blob_id, 0);
+            }
         }
+        self.state.0.active_blob_uploads.lock().unwrap().remove(&self.blob_id);
     }
 }
 
@@ -2758,31 +2778,32 @@ impl Drop for BlobUploadGuard {
         if self.disarmed {
             return;
         }
-        self.state.0.active_blob_uploads.lock().unwrap().remove(&self.blob_id);
-        {
-            let db = self.state.0.db.lock().unwrap();
-            let _ = db.blob_delete(&self.blob_id);
-        }
+        let state = self.state.clone();
+        let blob_id = self.blob_id.clone();
         let temp = self.temp_path.take();
         let final_p = self.final_path.take();
-        if temp.is_some() || final_p.is_some() {
-            if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                handle.spawn_blocking(move || {
-                    if let Some(p) = temp {
-                        let _ = std::fs::remove_file(p);
-                    }
-                    if let Some(p) = final_p {
-                        let _ = std::fs::remove_file(p);
-                    }
-                });
-            } else {
-                if let Some(p) = temp {
-                    let _ = std::fs::remove_file(p);
-                }
-                if let Some(p) = final_p {
-                    let _ = std::fs::remove_file(p);
+        let finish_cleanup = move || {
+            let mut disk_clean = true;
+            if let Some(p) = temp {
+                disk_clean &= remove_file_confirmed(&p);
+            }
+            if let Some(p) = final_p {
+                disk_clean &= remove_file_confirmed(&p);
+            }
+            {
+                let db = state.0.db.lock().unwrap();
+                if disk_clean {
+                    let _ = db.blob_delete(&blob_id);
+                } else {
+                    let _ = db.blob_touch_reservation(&blob_id, 0);
                 }
             }
+            state.0.active_blob_uploads.lock().unwrap().remove(&blob_id);
+        };
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn_blocking(finish_cleanup);
+        } else {
+            finish_cleanup();
         }
     }
 }
@@ -2845,9 +2866,10 @@ async fn purge_expired_blobs_on_disk(state: &AppState) {
     }
 }
 
-async fn sweep_stale_part_files(state: &AppState) {
+/// 扫描清理过久残余 `.part` 文件以及数据库已无索引记录的孤立 `.bin` 文件（按年龄阈值与活跃上传集双重避让）
+async fn sweep_orphan_blob_files(state: &AppState, min_age: std::time::Duration) {
     let data_dir = state.0.config.data_dir.clone();
-    let active_snapshot: HashSet<String> = state.0.active_blob_uploads.lock().unwrap().clone();
+    let state_clone = state.clone();
     let _ = tokio::task::spawn_blocking(move || {
         let dir = data_dir.join("blobs");
         let Ok(entries) = std::fs::read_dir(&dir) else {
@@ -2856,17 +2878,20 @@ async fn sweep_stale_part_files(state: &AppState) {
         let now = std::time::SystemTime::now();
         for entry in entries.flatten() {
             let path = entry.path();
-            let is_part = path
-                .extension()
-                .and_then(|e| e.to_str())
-                .is_some_and(|e| e == "part");
-            if !is_part {
+            let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+                continue;
+            };
+            if ext != "part" && ext != "bin" {
                 continue;
             }
-            if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
-                if active_snapshot.contains(stem) {
-                    continue;
-                }
+            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if ext == "bin" && !is_valid_blob_id(stem) {
+                continue;
+            }
+            if state_clone.0.active_blob_uploads.lock().unwrap().contains(stem) {
+                continue;
             }
             if let Ok(meta) = std::fs::symlink_metadata(&path) {
                 if !meta.file_type().is_file() {
@@ -2876,14 +2901,33 @@ async fn sweep_stale_part_files(state: &AppState) {
                     .modified()
                     .ok()
                     .and_then(|m| now.duration_since(m).ok())
-                    .is_some_and(|age| age > std::time::Duration::from_secs(600));
-                if stale {
+                    .is_some_and(|age| age >= min_age);
+                if !stale {
+                    continue;
+                }
+                if ext == "part" {
+                    if !state_clone.0.active_blob_uploads.lock().unwrap().contains(stem) {
+                        let _ = std::fs::remove_file(&path);
+                    }
+                    continue;
+                }
+                // `.bin` 对账：仅当 SQLite 明确返回 Ok(None) 且仍不在活跃上传集中时才安全回收孤立文件
+                let is_orphan = {
+                    let db = state_clone.0.db.lock().unwrap();
+                    matches!(db.blob_get(stem), Ok(None))
+                };
+                if is_orphan && !state_clone.0.active_blob_uploads.lock().unwrap().contains(stem) {
                     let _ = std::fs::remove_file(&path);
                 }
             }
         }
     })
     .await;
+}
+
+#[cfg(any(test, feature = "testing"))]
+pub async fn reconcile_orphan_blobs_for_test(state: &AppState) {
+    sweep_orphan_blob_files(state, std::time::Duration::ZERO).await;
 }
 
 fn check_blob_rate_limit(state: &AppState, fpr: &str) -> bool {
@@ -3294,16 +3338,14 @@ pub async fn serve(state: AppState, port: u16) -> Result<ServerHandle, String> {
                 upload_guard.disarm();
             }
             Ok(false) => {
-                let p = final_path.clone();
-                let _ = tokio::task::spawn_blocking(move || std::fs::remove_file(p)).await;
+                upload_guard.cleanup_now().await;
                 return json_cors_response(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     json!({ "error": { "code": "internal", "message": "大对象预占元数据已丢失，请重试上传" } }),
                 );
             }
             Err(e) => {
-                let p = final_path.clone();
-                let _ = tokio::task::spawn_blocking(move || std::fs::remove_file(p)).await;
+                upload_guard.cleanup_now().await;
                 return json_cors_response(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     json!({ "error": { "code": "internal", "message": format!("保存大对象元数据失败: {e}") } }),
@@ -3377,45 +3419,72 @@ pub async fn serve(state: AppState, port: u16) -> Result<ServerHandle, String> {
                 json!({ "error": { "code": "not_found", "message": "加密大对象已过期" } }),
             );
         }
-        // 流式打开并按 64 KiB 块泵送，绝不将 64 MiB 整文件读入内存；校验文件尺寸与元数据一致
+        // 流式打开并按 64 KiB 块泵送，绝不将 64 MiB 整文件读入内存；严格区分 NotFound 与瞬态 I/O / 线程错误
+        enum BlobOpenError {
+            NotFound,
+            InvalidType,
+            SizeMismatch,
+            Io(String),
+        }
+        let map_io = |e: std::io::Error| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                BlobOpenError::NotFound
+            } else {
+                BlobOpenError::Io(e.to_string())
+            }
+        };
         let file_path_open = file_path.clone();
         let expected_size = meta.size;
-        let open_res = tokio::task::spawn_blocking(move || -> Result<(std::fs::File, u64), &'static str> {
-            let fs_meta = std::fs::symlink_metadata(&file_path_open).map_err(|_| "missing")?;
+        let open_res = tokio::task::spawn_blocking(move || -> Result<(std::fs::File, u64), BlobOpenError> {
+            let fs_meta = std::fs::symlink_metadata(&file_path_open).map_err(map_io)?;
             if fs_meta.file_type().is_symlink() || !fs_meta.file_type().is_file() {
-                return Err("invalid_type");
+                return Err(BlobOpenError::InvalidType);
             }
-            let f = std::fs::File::open(&file_path_open).map_err(|_| "missing")?;
-            let f_meta = f.metadata().map_err(|_| "missing")?;
+            let f = std::fs::File::open(&file_path_open).map_err(map_io)?;
+            let f_meta = f.metadata().map_err(map_io)?;
             if !f_meta.is_file() {
-                return Err("invalid_type");
+                return Err(BlobOpenError::InvalidType);
             }
             if f_meta.len() != expected_size {
-                return Err("size_mismatch");
+                return Err(BlobOpenError::SizeMismatch);
             }
             Ok((f, f_meta.len()))
         })
         .await;
         let (mut file, actual_len) = match open_res {
             Ok(Ok(pair)) => pair,
-            Ok(Err("invalid_type")) => {
-                return json_cors_response(
-                    StatusCode::NOT_FOUND,
-                    json!({ "error": { "code": "not_found", "message": "加密大对象文件类型非法" } }),
-                );
-            }
-            Ok(Err("size_mismatch")) => {
-                return json_cors_response(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    json!({ "error": { "code": "internal", "message": "加密大对象文件尺寸与元数据不一致" } }),
-                );
-            }
-            _ => {
+            Ok(Err(BlobOpenError::NotFound)) => {
                 let db = state.0.db.lock().unwrap();
                 let _ = db.blob_delete(&blob_id);
                 return json_cors_response(
                     StatusCode::NOT_FOUND,
                     json!({ "error": { "code": "not_found", "message": "加密大对象文件已缺失" } }),
+                );
+            }
+            Ok(Err(BlobOpenError::InvalidType)) => {
+                return json_cors_response(
+                    StatusCode::NOT_FOUND,
+                    json!({ "error": { "code": "not_found", "message": "加密大对象文件类型非法" } }),
+                );
+            }
+            Ok(Err(BlobOpenError::SizeMismatch)) => {
+                return json_cors_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    json!({ "error": { "code": "internal", "message": "加密大对象文件尺寸与元数据不一致" } }),
+                );
+            }
+            Ok(Err(BlobOpenError::Io(err))) => {
+                tracing::warn!("读取加密大对象 {blob_id} 遇到 I/O 错误（保留索引供重试）: {err}");
+                return json_cors_response(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    json!({ "error": { "code": "io_error", "message": "加密大对象暂时不可读，请稍后重试" } }),
+                );
+            }
+            Err(join_err) => {
+                tracing::warn!("读取加密大对象 {blob_id} 后台任务异常（保留索引供重试）: {join_err}");
+                return json_cors_response(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    json!({ "error": { "code": "io_error", "message": "加密大对象读取任务暂时繁忙，请稍后重试" } }),
                 );
             }
         };
@@ -3504,7 +3573,8 @@ pub async fn serve(state: AppState, port: u16) -> Result<ServerHandle, String> {
         let state_bg = state.clone();
         let mut bg_shutdown = shutdown_rx.clone();
         tokio::spawn(async move {
-            sweep_stale_part_files(&state_bg).await;
+            let stale_age = std::time::Duration::from_secs(600);
+            sweep_orphan_blob_files(&state_bg, stale_age).await;
             purge_expired_blobs_on_disk(&state_bg).await;
             let mut ticker = tokio::time::interval(std::time::Duration::from_secs(300));
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -3513,7 +3583,7 @@ pub async fn serve(state: AppState, port: u16) -> Result<ServerHandle, String> {
                 tokio::select! {
                     _ = ticker.tick() => {
                         purge_expired_blobs_on_disk(&state_bg).await;
-                        sweep_stale_part_files(&state_bg).await;
+                        sweep_orphan_blob_files(&state_bg, stale_age).await;
                     }
                     _ = bg_shutdown.changed() => {
                         break;

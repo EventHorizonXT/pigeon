@@ -503,6 +503,21 @@ pub fn active_retiring_epochs(keyring: &PqKeyring, now_ms: i64) -> Vec<KemEpoch>
     out
 }
 
+/// Count unique stored retiring KEM epochs in `keyring`.
+pub fn stored_retiring_epoch_count(keyring: &PqKeyring) -> u32 {
+    let mut seen = HashSet::new();
+    let iter = keyring
+        .kem_retiring_list
+        .as_deref()
+        .unwrap_or(&[])
+        .iter()
+        .chain(keyring.kem_retiring.iter());
+    for epoch in iter {
+        seen.insert(epoch.pk.as_str());
+    }
+    seen.len() as u32
+}
+
 /// Return the earliest positive `until` expiry timestamp (in ms) across all stored retiring KEM
 /// epochs, or `0` when no retiring epochs with a positive expiry exist.
 pub fn earliest_retiring_expiry_ms(keyring: &PqKeyring) -> i64 {

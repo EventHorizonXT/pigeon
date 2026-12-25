@@ -363,7 +363,13 @@ describe("密鸽交互", () => {
     fireEvent.change(picker, { target: { files: [f] } });
     await waitFor(() =>
       expect(sendFile).toHaveBeenCalledWith(
-        { contact, group: undefined, preferredEndpointId: undefined },
+        expect.objectContaining({
+          contact,
+          group: undefined,
+          preferredEndpointId: undefined,
+          expectedSenderFpr: "b".repeat(40),
+          expectedPeerFpr: contact.fingerprint.toLowerCase(),
+        }),
         f,
         { caption: "附带说明" },
       ),

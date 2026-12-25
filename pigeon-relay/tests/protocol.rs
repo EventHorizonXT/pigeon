@@ -3226,3 +3226,100 @@ async fn blob_bypass_http_auth_quota_and_ws_queue_stats() {
 
     let _ = handle.shutdown.send(true);
 }
+
+#[cfg(feature = "testing")]
+#[tokio::test]
+async fn blob_transient_io_preserves_index_and_orphan_bin_reconciled() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = Config {
+        server_name: "blob-io-test".into(),
+        data_dir: dir.path().to_path_buf(),
+        blob_enabled: true,
+        blob_max_bytes: 4096,
+        blob_max_total_bytes: 16384,
+        ..Config::default()
+    };
+    let state = AppState::new(cfg, Verifier::AcceptAll).unwrap();
+    let handle = serve(state.clone(), 0).await.unwrap();
+    let port = handle.port;
+    let base = format!("http://127.0.0.1:{port}");
+    let http = reqwest::Client::new();
+
+    let alice_fpr = "1111222233334444555566667777888899990001";
+    let mut alice = TestClient::connect(port).await;
+    alice
+        .send_json(json!({
+            "type": "register",
+            "fingerprint": alice_fpr,
+            "public_key": "PKA",
+            "sig_b64": "dGVzdA==",
+            "device_id": "rust_blob_io_01"
+        }))
+        .await;
+    let reg = alice.expect_type("register_ok").await;
+    let tok = reg["token"].as_str().unwrap().to_string();
+
+    let payload = b"PGB1-transient-io-and-reconcile-payload";
+    let up = http
+        .post(format!("{base}/blobs"))
+        .header("Authorization", format!("Bearer {tok}"))
+        .body(payload.to_vec())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(up.status().as_u16(), 201);
+    let up_text = up.text().await.unwrap();
+    let up_json: serde_json::Value = serde_json::from_str(&up_text).unwrap();
+    let blob_id = up_json["blob_id"].as_str().unwrap().to_string();
+    let blobs_dir = dir.path().join("blobs");
+    let live_bin = blobs_dir.join(format!("{blob_id}.bin"));
+    assert!(live_bin.exists());
+
+    // 1. 构造非 NotFound 的瞬态 I/O 读错（Unix 000 权限，非 root 下 File::open 返回 PermissionDenied）：
+    //    必须返回 503 且保留 SQLite 索引；恢复权限后可重新成功下载
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&live_bin, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let probe_err = std::fs::File::open(&live_bin);
+        if probe_err.is_err() {
+            let transient = http
+                .get(format!("{base}/blobs/{blob_id}"))
+                .header("Authorization", format!("Bearer {tok}"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(transient.status().as_u16(), 503, "transient I/O error must return 503, not 404");
+        }
+        std::fs::set_permissions(&live_bin, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let recovered = http
+            .get(format!("{base}/blobs/{blob_id}"))
+            .header("Authorization", format!("Bearer {tok}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(recovered.status().as_u16(), 200, "blob index must survive transient I/O error");
+        assert_eq!(recovered.bytes().await.unwrap().as_ref(), payload);
+    }
+
+    // 2. 孤立 .bin 对账清理：无 SQLite 索引的孤立 .bin 会被回收，已索引的 live .bin 必须保留
+    let orphan_id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let orphan_bin = blobs_dir.join(format!("{orphan_id}.bin"));
+    std::fs::write(&orphan_bin, b"orphan-disk-bytes").unwrap();
+    assert!(orphan_bin.exists());
+    pigeon_relay::reconcile_orphan_blobs_for_test(&state).await;
+    assert!(!orphan_bin.exists(), "orphan .bin file must be reconciled and removed");
+    assert!(live_bin.exists(), "indexed .bin file must remain untouched");
+
+    // 3. 真实 NotFound（磁盘实体被删除）时才删 SQLite 索引并返回 404
+    std::fs::remove_file(&live_bin).unwrap();
+    let missing = http
+        .get(format!("{base}/blobs/{blob_id}"))
+        .header("Authorization", format!("Bearer {tok}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing.status().as_u16(), 404);
+
+    let _ = handle.shutdown.send(true);
+}

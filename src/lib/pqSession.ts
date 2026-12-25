@@ -86,6 +86,7 @@ export interface PqPublicMeta {
   createdAt: number;
   kemCreatedAt: number;
   earliestRetiringExpiryMs: number;
+  retiringCount: number;
   pqAnchor: string;
   pqFpr: string;
 }
@@ -211,6 +212,7 @@ function validatePqPublicMeta(raw: unknown, label: string): PqPublicMeta {
       "createdAt",
       "kemCreatedAt",
       "earliestRetiringExpiryMs",
+      "retiringCount",
       "pqAnchor",
       "pqFpr",
     ],
@@ -241,6 +243,14 @@ function validatePqPublicMeta(raw: unknown, label: string): PqPublicMeta {
   ) {
     throw new Error(`原生 PQ 核心返回的 ${label}.earliestRetiringExpiryMs 非法`);
   }
+  if (
+    typeof obj.retiringCount !== "number" ||
+    !Number.isSafeInteger(obj.retiringCount) ||
+    obj.retiringCount < 0 ||
+    obj.retiringCount > 64
+  ) {
+    throw new Error(`原生 PQ 核心返回的 ${label}.retiringCount 非法`);
+  }
   if (typeof obj.pqAnchor !== "string" || !HEX64_RE.test(obj.pqAnchor)) {
     throw new Error(`原生 PQ 核心返回的 ${label}.pqAnchor 非法`);
   }
@@ -256,6 +266,7 @@ function validatePqPublicMeta(raw: unknown, label: string): PqPublicMeta {
     createdAt: obj.createdAt,
     kemCreatedAt: obj.kemCreatedAt,
     earliestRetiringExpiryMs: obj.earliestRetiringExpiryMs,
+    retiringCount: obj.retiringCount,
     pqAnchor: obj.pqAnchor,
     pqFpr: obj.pqFpr,
   };
@@ -509,6 +520,15 @@ function validateEncryptedKeyringJson(raw: unknown, label: string): string {
 }
 
 export function pqPublicMetaFromKeyring(kr: PqKeyring): PqPublicMeta {
+  const seenRetiring = new Set<string>();
+  if (kr.kemRetiringList?.length) {
+    for (const epoch of kr.kemRetiringList) {
+      if (epoch?.pk) seenRetiring.add(epoch.pk);
+    }
+  }
+  if (kr.kemRetiring?.pk) {
+    seenRetiring.add(kr.kemRetiring.pk);
+  }
   return {
     edPk: kr.edPk,
     mldsaPk: kr.mldsaPk,
@@ -518,6 +538,7 @@ export function pqPublicMetaFromKeyring(kr: PqKeyring): PqPublicMeta {
     createdAt: kr.createdAt ?? 0,
     kemCreatedAt: kr.kem.createdAt ?? kr.createdAt ?? 0,
     earliestRetiringExpiryMs: earliestRetiringExpiryMs(kr),
+    retiringCount: seenRetiring.size,
     pqAnchor: keyringIdentityAnchor(kr),
     pqFpr: keyringFingerprint(kr),
   };

@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useId, useState } from "react";
 import { useStore } from "../lib/store";
 import { normalizeRelayUrl, type RelayHealthInfo } from "../lib/relay";
 import { parseRelayInvite, parseRoomInvite, type ParsedRoomInvite } from "../lib/roomInvite";
@@ -7,11 +7,13 @@ import { Field, Icon, Modal, Spinner, transportLabel } from "./common";
 
 interface JoinRoomProps {
   initial?: Partial<ParsedRoomInvite> & { note?: string };
+  suspended?: boolean;
   onClose: () => void;
 }
 
-export default function JoinRoomModal({ initial = {}, onClose }: JoinRoomProps) {
+export default function JoinRoomModal({ initial = {}, suspended = false, onClose }: JoinRoomProps) {
   const { probeRelay, probeRoom, joinRoomEndpoint, connectRelay } = useStore();
+  const formId = useId();
   const [address, setAddress] = useState(initial.url ?? "");
   const [secret, setSecret] = useState(initial.secret ?? "");
   const [alias, setAlias] = useState(initial.name ?? "");
@@ -156,9 +158,47 @@ export default function JoinRoomModal({ initial = {}, onClose }: JoinRoomProps) 
     (secret.trim() && secret.trim() !== (initial.secret ?? "").trim()) ||
     (note.trim() && note.trim() !== (initial.note ?? "").trim()),
   );
+  const modalFooter = (
+    <div className="button-row">
+      <button type="button" className="button secondary" onClick={() => connect("probe")} disabled={!address.trim() || !!busy}>
+        {busy === "probe" ? <Spinner /> : <Icon name="globe" size={16} />}
+        {busy === "probe" ? "探测中…" : isRelayInvite ? "探测中继" : "探测房间"}
+      </button>
+      <button
+        type="submit"
+        form={formId}
+        className="button primary"
+        disabled={
+          !address.trim() ||
+          !!busy ||
+          (isRelayInvite ? Boolean(relayPreview?.requiresSecret && !secret.trim()) : Boolean(preview?.requiresSecret && !secret.trim()))
+        }
+      >
+        {busy === "join" ? <Spinner /> : <Icon name={isRelayInvite ? "link" : "key"} size={16} />}
+        {busy === "join"
+          ? isRelayInvite
+            ? "正在连接…"
+            : "正在验证…"
+          : isRelayInvite
+            ? "连接私人中继"
+            : preview?.joinApproval
+              ? "提交入群申请"
+              : "验证并加入"}
+      </button>
+    </div>
+  );
+
   return (
-    <Modal title={isRelayInvite ? "连接私人中继" : "加入加密房间"} onClose={onClose} dismissible={busy !== "join"} dirty={isDirty} width={500}>
-      <form className="flex flex-col gap-4" onSubmit={(event) => { event.preventDefault(); void connect("join"); }}>
+    <Modal
+      title={isRelayInvite ? "连接私人中继" : "加入加密房间"}
+      onClose={onClose}
+      suspended={suspended}
+      dismissible={busy !== "join"}
+      dirty={isDirty}
+      footer={modalFooter}
+      width={500}
+    >
+      <form id={formId} className="flex flex-col gap-4" onSubmit={(event) => { event.preventDefault(); void connect("join"); }}>
         <Field
           label={isRelayInvite ? "邀请链接或中继地址" : "邀请链接或房间地址"}
           hint="支持 pigeon://relay?…（私人中继，推荐）或 pigeon://room?…（独立单房间），粘贴后自动填充。"
@@ -186,6 +226,12 @@ export default function JoinRoomModal({ initial = {}, onClose }: JoinRoomProps) 
               已识别为私人中继链接{secret.trim() ? "（已自动填入注册口令）" : "（未附带口令）"}
               {relayPreview ? ` · 单群上限 ${relayPreview.limits?.maxGroupMembers ?? 128} 人` : ""}
             </p>
+            {relayInviterFpr && (
+              <p className="mt-1 font-mono text-xs text-safe">
+                邀请人指纹：{relayInviterFpr.slice(0, 12)}…
+                {relayExpectedBundleHash ? `（含防篡改摘要 ${relayExpectedBundleHash.slice(0, 8)}…）` : "（未附带防篡改摘要）"}
+              </p>
+            )}
           </div>
         )}
         <Field
@@ -238,35 +284,10 @@ export default function JoinRoomModal({ initial = {}, onClose }: JoinRoomProps) 
         )}
         <p className="hint">
           {isRelayInvite
-            ? "连接时，密鸽会用本机私钥签名认证身份，1 个私人中继支持全部私聊与无限群聊。"
+            ? "连接时，密鸽会用本机私钥签名认证身份，1 个私人中继支持全部私聊与多个群组（应用层不限群数，受平台配额约束）。"
             : "加入时，密鸽会用本机私钥签名验证身份，并与房间成员交换公钥。"}
         </p>
         {error && <p className="error" role="alert">{error}</p>}
-        <div className="button-row">
-          <button type="button" className="button secondary" onClick={() => connect("probe")} disabled={!address.trim() || !!busy}>
-            {busy === "probe" ? <Spinner /> : <Icon name="globe" size={16} />}
-            {busy === "probe" ? "探测中…" : isRelayInvite ? "探测中继" : "探测房间"}
-          </button>
-          <button
-            className="button primary"
-            disabled={
-              !address.trim() ||
-              !!busy ||
-              (isRelayInvite ? Boolean(relayPreview?.requiresSecret && !secret.trim()) : Boolean(preview?.requiresSecret && !secret.trim()))
-            }
-          >
-            {busy === "join" ? <Spinner /> : <Icon name={isRelayInvite ? "link" : "key"} size={16} />}
-            {busy === "join"
-              ? isRelayInvite
-                ? "正在连接…"
-                : "正在验证…"
-              : isRelayInvite
-                ? "连接私人中继"
-                : preview?.joinApproval
-                  ? "提交入群申请"
-                  : "验证并加入"}
-          </button>
-        </div>
       </form>
     </Modal>
   );

@@ -64,7 +64,7 @@ flowchart LR
 - **抗量子混合加密、窗口级前向保密与分档填充**：`X25519 + ML-KEM-768`（FIPS 203）混合封装、`Ed25519 + ML-DSA-65`（FIPS 204）双签 AND 组合、向后兼容的 `PigeonSeal v2` 分档随机填充（`512 B / 2 KiB / 8 KiB`）、单设备自动周期预钥轮换 + 过期旧子私钥自动擦除、60 位安全码 v2、组织证书链（`root → admin → member`）与双签吊销。
 - **纯 Rust 内核 + 硬件/OS 密钥库 + 多身份沙箱**：原生端核心密码学驻留 `#![forbid(unsafe_code)]` 纯 Rust `pigeon-core`（XOR 随机掩码 `RamSealedSecret` 与释放清零），客户端进程启用禁用核心转储防线；数据库封装密钥托管于 Apple Keychain / Android StrongBox·TEE / Windows DPAPI / Linux Secret Service；支持 Argon2id 口令保护与同设备多身份物理隔离。
 - **零信任自托管拓扑与大文件旁路**：1 个 Cloudflare Worker 承载全部私聊、多群聊、多设备实时同步、6 位验证码历史迁移、离线队列水位监控与可选 R2 / 本地磁盘加密大对象旁路（`PGB1` 密文容器直传，>192 KiB 自动旁路，支持兼容分片一键回退与断线自动重试下载）；按需混用独立单房间审批群或零服务器离线密文块 / `.pigeon-file`。
-- **现代日常加密通讯体验**：发图本机智能压缩（WebP / 1920px，自动保护动图与透明图）、Signal 风格端到端加密已读回执（双向互惠开关）、桌面/Web 零明文系统通知、双中继可选 Bark / ntfy / UnifiedPush / Webhook 零明文离线唤醒（严格 SSRF 防御 + 404/410 失效订阅清理）、移动端输入法防遮挡，以及应用内零信任防篡改更新（`gh-proxy.com` / `ghproxy.net` / GitHub 三线路自由切换 + 本机双次常量时间 SHA-256 校验）。
+- **现代日常加密通讯体验**：发图本机智能压缩（WebP / 1920px，自动保护动图与透明图）、Signal 风格端到端加密已读回执（默认开启、支持双向互惠开关）、桌面/Web 零明文系统通知、双中继可选 Bark / ntfy / UnifiedPush / Webhook 零明文离线唤醒（严格 SSRF 防御 + HTTP 410 及 UnifiedPush 404 失效订阅自动清理）、移动端输入法防遮挡，以及应用内零信任防篡改更新（`gh-proxy.com` / `ghproxy.net` / GitHub 三线路自由切换 + 本机双次常量时间 SHA-256 校验）。
 
 ---
 

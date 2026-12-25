@@ -1,16 +1,8 @@
-// 安全锁屏门禁页：默认仅展示上次使用的身份档案与口令输入框；点击「切换身份」展开本机身份列表与新建入口
+// 安全锁屏门禁页：解锁前零敏感元数据泄露（单身份不显示身份胶囊，多身份仅展示匿名槽位编号，不展示真实昵称、头像或指纹片段）
 import React, { useRef, useState } from "react";
 import { useStore } from "../lib/store";
-import { Avatar, Icon, PigeonIcon, Spinner } from "./common";
+import { Icon, PigeonIcon, Spinner } from "./common";
 import { BACK_PRIORITY, useBackHandler } from "../lib/backNavigation";
-
-function shortFpTail(fp: string | null | undefined): string {
-  if (!fp) return "";
-  const clean = fp.replace(/\s+/g, "").toUpperCase();
-  if (clean.length <= 8) return clean;
-  const tail = clean.slice(-8);
-  return `${tail.slice(0, 4)} ${tail.slice(4, 8)}`;
-}
 
 export default function UnlockModal() {
   const {
@@ -35,7 +27,9 @@ export default function UnlockModal() {
   });
 
   const needsPassphrase = gateHasPassphrase !== false;
-  const activeProfile = profiles.find((p) => p.id === activeProfileId) ?? profiles[0] ?? null;
+  const activeProfileIndex = profiles.findIndex((p) => p.id === activeProfileId);
+  const activeSlotNumber = activeProfileIndex >= 0 ? activeProfileIndex + 1 : 1;
+  const hasMultipleProfiles = profiles.length > 1;
   const canSwitchProfiles = typeof switchProfile === "function" && typeof createProfile === "function";
 
   async function submit() {
@@ -93,13 +87,10 @@ export default function UnlockModal() {
       <form className="unlock-content" onSubmit={(event) => { event.preventDefault(); void submit(); }}>
         <PigeonIcon />
         <h1 className="mt-2 text-2xl font-semibold text-ink">密鸽已锁定</h1>
-        {activeProfile && canSwitchProfiles && (
+        {hasMultipleProfiles && canSwitchProfiles && (
           <div className="unlock-profile-pill" data-testid="unlock-active-profile">
-            <Avatar name={activeProfile.label} size={26} />
-            <span className="truncate font-medium text-ink">{activeProfile.label}</span>
-            {activeProfile.fingerprintPrefix && (
-              <span className="font-mono text-[0.75rem] text-muted">{shortFpTail(activeProfile.fingerprintPrefix)}</span>
-            )}
+            <Icon name="user" size={14} className="shrink-0 text-muted" />
+            <span className="truncate font-medium text-ink">身份 {activeSlotNumber}</span>
           </div>
         )}
         <p className="prose-copy mb-6 mt-2">
@@ -112,7 +103,7 @@ export default function UnlockModal() {
             <input
               ref={inputRef}
               type={showPass ? "text" : "password"}
-              className="input pr-10"
+              className="input pr-12"
               placeholder="输入访问口令"
               aria-label="访问口令"
               autoFocus
@@ -162,9 +153,9 @@ export default function UnlockModal() {
             </button>
 
             {switcherOpen && (
-              <div className="profile-switcher-card" role="region" aria-label="本机身份列表" data-testid="unlock-profile-list">
+              <div className="profile-switcher-card" role="region" aria-label="本机身份槽位列表" data-testid="unlock-profile-list">
                 <div className="profile-switcher-items">
-                  {profiles.map((p) => {
+                  {profiles.map((p, idx) => {
                     const isActive = p.id === activeProfileId;
                     const isBusyRow = switchingId === p.id;
                     return (
@@ -177,14 +168,9 @@ export default function UnlockModal() {
                         disabled={busy || switchingId !== null}
                         onClick={() => void handleSelectProfile(p.id)}
                       >
-                        <Avatar name={p.label} size={28} />
+                        <Icon name="user" size={16} className="shrink-0 text-muted" />
                         <span className="min-w-0 flex-1 text-left">
-                          <span className="block truncate text-[0.875rem] font-medium text-ink">{p.label}</span>
-                          {p.fingerprintPrefix && (
-                            <span className="block font-mono text-[0.72rem] text-muted">
-                              {shortFpTail(p.fingerprintPrefix)}
-                            </span>
-                          )}
+                          <span className="block truncate text-[0.875rem] font-medium text-ink">身份 {idx + 1}</span>
                         </span>
                         {isBusyRow ? (
                           <Spinner />

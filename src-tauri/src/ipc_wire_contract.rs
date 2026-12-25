@@ -33,7 +33,7 @@ fn ipc_wire_contract() {
         pq_anchor: bundle::pq_identity_anchor(&ed, &mldsa),
         pq_fpr: bundle::pq_fingerprint(&ed, &mldsa, &kem, &x),
         gen: 1, ed_pk: ed, mldsa_pk: mldsa, kem_pk: kem, x_pk: x, created_at: 1,
-        kem_created_at: 1, earliest_retiring_expiry_ms: 0,
+        kem_created_at: 1, earliest_retiring_expiry_ms: 0, retiring_count: 0,
     };
     let create = PqCreateResult {
         pending_pq_handle: format!("{PENDING_PQ_HANDLE_PREFIX}sample"), meta: meta.clone(),

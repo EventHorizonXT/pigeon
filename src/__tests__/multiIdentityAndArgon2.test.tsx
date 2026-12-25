@@ -373,19 +373,26 @@ describe("Pillar 3: Multi-identity isolation, strict single-active switching & A
     await waitFor(() => expect(storeRef.activeProfileId).toBe("default"));
     await waitFor(() => expect(screen.getByTestId("unlock-active-profile")).toBeTruthy());
 
-    // UnlockModal shows ONLY active Profile A by default (profile list collapsed!) and displays tail 8 hex chars of prefix
-    const activePillText = screen.getByTestId("unlock-active-profile").textContent ?? "";
-    expect(activePillText).toContain("林岚");
+    // H1 / A1 锁屏零泄露：多身份解锁前仅显示匿名槽位编号（「身份 1」），绝不暴露真实昵称、头像或指纹片段；列表默认折叠
+    const activePill = screen.getByTestId("unlock-active-profile");
+    const activePillText = activePill.textContent ?? "";
+    expect(activePillText).toContain("身份 1");
+    expect(activePillText).not.toContain("林岚");
     const prefix16 = fprA.replace(/\s+/g, "").slice(0, 16).toUpperCase();
-    const expectedTail = `${prefix16.slice(-8, -4)} ${prefix16.slice(-4)}`;
-    expect(activePillText).toContain(expectedTail);
+    const forbiddenTail = `${prefix16.slice(-8, -4)} ${prefix16.slice(-4)}`;
+    expect(activePillText).not.toContain(forbiddenTail);
+    expect(activePillText).not.toContain(prefix16.slice(0, 8));
+    expect(activePill.querySelector(".avatar")).toBeNull();
     expect(screen.queryByTestId("unlock-profile-list")).toBeNull();
 
-    // Click "切换身份" -> expands profile list showing Profile A, Profile B, and "+ 添加新身份"
+    // Click "切换身份" -> expands profile list showing anonymous slots ONLY ("身份 1", "身份 2") and "+ 添加新身份"
     fireEvent.click(screen.getByTestId("unlock-switch-profile-btn"));
-    expect(screen.getByTestId("unlock-profile-list")).toBeTruthy();
-    expect(screen.getByTestId("unlock-profile-option-default")).toBeTruthy();
-    expect(screen.getByTestId(`unlock-profile-option-${profileBId}`)).toBeTruthy();
+    const profileListEl = screen.getByTestId("unlock-profile-list");
+    expect(profileListEl).toBeTruthy();
+    expect(profileListEl.textContent).not.toContain("林岚");
+    expect(profileListEl.textContent).not.toContain(forbiddenTail);
+    expect(screen.getByTestId("unlock-profile-option-default").textContent).toContain("身份 1");
+    expect(screen.getByTestId(`unlock-profile-option-${profileBId}`).textContent).toContain("身份 2");
     expect(screen.getByTestId("unlock-add-profile-btn")).toBeTruthy();
 
     // 4. Switch to Profile B from UnlockModal -> create Profile B identity & contact

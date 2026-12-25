@@ -172,6 +172,7 @@ export type RelayKeyLookupResult =
   | { status: "found"; publicKey: string | null; bundle: string | null; material: string }
   | { status: "not_found" }
   | { status: "timeout" }
+  | { status: "rate_limited" }
   | { status: "offline" };
 
 export type RelayBundlePublishResult =
@@ -745,6 +746,16 @@ export class RelayClient {
         entry.finish({ status: "offline" });
       }
     }
+    if (this.keyLookupQueueTimer) {
+      clearTimeout(this.keyLookupQueueTimer);
+      this.keyLookupQueueTimer = null;
+    }
+    const queuedLookups = this.keyLookupQueue.splice(0);
+    for (const q of queuedLookups) {
+      q.resolve({ status: "offline" });
+    }
+    this.keyLookupDispatchTimes.length = 0;
+    this.keyLookupBlockedUntil = 0;
     this.deviceSyncEnabled = false;
     this.pushWakeupEnabled = false;
     this.blobBypassEnabled = false;
@@ -990,7 +1001,7 @@ export class RelayClient {
           count: typeof frame["count"] === "number" && Number.isFinite(frame["count"]) ? Math.max(0, Math.floor(frame["count"])) : 0,
           maxCount: typeof frame["max_count"] === "number" && Number.isFinite(frame["max_count"]) ? Math.max(1, Math.floor(frame["max_count"])) : 2000,
           bytes: typeof frame["bytes"] === "number" && Number.isFinite(frame["bytes"]) ? Math.max(0, Math.floor(frame["bytes"])) : 0,
-          // 0 表示服务端不限制离线队列字节上限（Rust 默认配置）
+          // 0 表示服务端不限制离线队列字节上限；Workers 与 Rust 私人中继默认均为 64 MiB
           maxBytes:
             typeof frame["max_bytes"] === "number" && Number.isFinite(frame["max_bytes"])
               ? Math.max(0, Math.floor(frame["max_bytes"]))
@@ -1217,6 +1228,19 @@ export class RelayClient {
         const hasCtx = Object.keys(ctx).length > 0;
         if (typeof frame["nonce"] === "string" && frame["nonce"]) {
           this.nonce = frame["nonce"];
+        }
+        if (code === "rate_limited") {
+          // I-4: 命中中继 30 帧/秒限流时立即冷却 key_lookup 调度器并通知在途查钥退避，避免阻塞至超时
+          this.keyLookupBlockedUntil = Math.max(this.keyLookupBlockedUntil, Date.now() + 1100);
+          if ((!ctx.op || ctx.op === "key_lookup") && this.keyWaiters.size > 0) {
+            const activeSets = [...this.keyWaiters.values()];
+            this.keyWaiters.clear();
+            for (const waiters of activeSets) {
+              for (const entry of [...waiters]) {
+                entry.finish({ status: "rate_limited" });
+              }
+            }
+          }
         }
         if (TARGET_RELAY_ERROR_CODES.has(code)) {
           this.handlers.onError?.(code, message, false, hasCtx ? ctx : undefined);
@@ -1891,7 +1915,7 @@ export class RelayClient {
     });
   }
 
-  /** 一次性查询公钥（返回明确的状态区分 found / not_found / timeout / offline；支持同指纹并发独立等待者） */
+  /** 一次性查询公钥（返回明确的状态区分 found / not_found / timeout / rate_limited / offline；按连接限速排程以留足发包额度，支持同指纹并发复用） */
   keyLookupOnceDetailed(fingerprint: string, timeoutMs = 5000): Promise<RelayKeyLookupResult> {
     return new Promise((resolve) => {
       const norm = fingerprint.trim().toLowerCase();
@@ -1899,37 +1923,115 @@ export class RelayClient {
         resolve({ status: "not_found" });
         return;
       }
-      let done = false;
-      let timer: ReturnType<typeof setTimeout> | null = null;
-      const entry = {
-        connGen: this.connGen,
-        finish: (res: RelayKeyLookupResult) => {
-          if (done) return;
-          done = true;
-          if (timer) {
-            clearTimeout(timer);
-            timer = null;
-          }
-          const set = this.keyWaiters.get(norm);
-          if (set) {
-            set.delete(entry);
-            if (set.size === 0) this.keyWaiters.delete(norm);
-          }
-          resolve(res);
-        },
-      };
-      let set = this.keyWaiters.get(norm);
-      if (!set) {
-        set = new Set();
-        this.keyWaiters.set(norm, set);
-      }
-      set.add(entry);
-      if (!this.keyLookup(norm)) {
-        entry.finish({ status: "offline" });
+      if (!this.ws || this.status !== "online") {
+        resolve({ status: "offline" });
         return;
       }
-      timer = setTimeout(() => entry.finish({ status: "timeout" }), timeoutMs);
+      // 若同指纹已有在途查钥，直接挂载等待结果，不额外消耗限流配额
+      const existingSet = this.keyWaiters.get(norm);
+      if (existingSet && existingSet.size > 0) {
+        this.attachKeyWaiter(norm, timeoutMs, resolve);
+        return;
+      }
+      this.keyLookupQueue.push({
+        norm,
+        connGen: this.connGen,
+        timeoutMs,
+        resolve,
+      });
+      this.pumpKeyLookupQueue();
     });
+  }
+
+  private attachKeyWaiter(
+    norm: string,
+    timeoutMs: number,
+    resolve: (res: RelayKeyLookupResult) => void,
+  ): { connGen: number; finish: (res: RelayKeyLookupResult) => void } {
+    let done = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const entry = {
+      connGen: this.connGen,
+      finish: (res: RelayKeyLookupResult) => {
+        if (done) return;
+        done = true;
+        if (timer) {
+          clearTimeout(timer);
+          timer = null;
+        }
+        const set = this.keyWaiters.get(norm);
+        if (set) {
+          set.delete(entry);
+          if (set.size === 0) this.keyWaiters.delete(norm);
+        }
+        resolve(res);
+        // 释放并发位后尝试继续推进队列中的后续群成员查钥
+        if (this.keyLookupQueue.length > 0) {
+          this.pumpKeyLookupQueue();
+        }
+      },
+    };
+    let set = this.keyWaiters.get(norm);
+    if (!set) {
+      set = new Set();
+      this.keyWaiters.set(norm, set);
+    }
+    set.add(entry);
+    timer = setTimeout(() => entry.finish({ status: "timeout" }), timeoutMs);
+    return entry;
+  }
+
+  private pumpKeyLookupQueue() {
+    if (this.keyLookupQueueTimer) {
+      clearTimeout(this.keyLookupQueueTimer);
+      this.keyLookupQueueTimer = null;
+    }
+    const KEY_LOOKUP_WINDOW_MS = 1000;
+    // 双中继均限制 30 非 ACK 帧/秒；key_lookup 限速 18/秒并限制 6 路在途并发，预留 12 帧/秒给正常发包与同步
+    const KEY_LOOKUP_MAX_PER_WINDOW = 18;
+    const KEY_LOOKUP_MAX_CONCURRENT = 6;
+
+    while (this.keyLookupQueue.length > 0) {
+      const next = this.keyLookupQueue[0];
+      if (next.connGen !== this.connGen || !this.ws || this.status !== "online") {
+        this.keyLookupQueue.shift();
+        next.resolve({ status: "offline" });
+        continue;
+      }
+      // 同指纹若已在途，直接并入等待者，不占新配额
+      const existing = this.keyWaiters.get(next.norm);
+      if (existing && existing.size > 0) {
+        this.keyLookupQueue.shift();
+        this.attachKeyWaiter(next.norm, next.timeoutMs, next.resolve);
+        continue;
+      }
+      const now = Date.now();
+      if (now < this.keyLookupBlockedUntil) {
+        const waitMs = Math.max(20, this.keyLookupBlockedUntil - now);
+        this.keyLookupQueueTimer = setTimeout(() => this.pumpKeyLookupQueue(), waitMs);
+        return;
+      }
+      while (
+        this.keyLookupDispatchTimes.length > 0 &&
+        now - this.keyLookupDispatchTimes[0] >= KEY_LOOKUP_WINDOW_MS
+      ) {
+        this.keyLookupDispatchTimes.shift();
+      }
+      if (this.keyWaiters.size >= KEY_LOOKUP_MAX_CONCURRENT) {
+        return;
+      }
+      if (this.keyLookupDispatchTimes.length >= KEY_LOOKUP_MAX_PER_WINDOW) {
+        const waitMs = Math.max(20, KEY_LOOKUP_WINDOW_MS - (now - this.keyLookupDispatchTimes[0]) + 15);
+        this.keyLookupQueueTimer = setTimeout(() => this.pumpKeyLookupQueue(), waitMs);
+        return;
+      }
+      this.keyLookupQueue.shift();
+      const entry = this.attachKeyWaiter(next.norm, next.timeoutMs, next.resolve);
+      this.keyLookupDispatchTimes.push(now);
+      if (!this.keyLookup(next.norm)) {
+        entry.finish({ status: "offline" });
+      }
+    }
   }
 
   /** 一次性查询公钥（Promise 化，支持同指纹并发独立等待者，超时仅注销自身，绝不覆盖/误删兄弟等待者） */
@@ -1939,4 +2041,13 @@ export class RelayClient {
   }
 
   private keyWaiters = new Map<string, Set<{ connGen: number; finish: (res: RelayKeyLookupResult) => void }>>();
+  private keyLookupQueue: Array<{
+    norm: string;
+    connGen: number;
+    timeoutMs: number;
+    resolve: (res: RelayKeyLookupResult) => void;
+  }> = [];
+  private keyLookupDispatchTimes: number[] = [];
+  private keyLookupQueueTimer: ReturnType<typeof setTimeout> | null = null;
+  private keyLookupBlockedUntil = 0;
 }

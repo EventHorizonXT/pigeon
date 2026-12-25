@@ -9,7 +9,6 @@ import {
   CopyButton,
   Field,
   Icon,
-  Modal,
   Spinner,
   Switch,
   inputCls,
@@ -124,7 +123,7 @@ function Section({ title, danger = false, children }: { title: string; danger?: 
 export default function SettingsView({ initialTab }: { initialTab?: SettingsTab } = {}) {
   const {
     identity, settings, setSetting, changePass, wipeData, toast, lock, unlocked,
-    pqFpr, pqAnchor, prekeyGen = 1, prekeyLastRotatedAt = 0, myOrg, rotateKeys, selfRevoke, revokeContact, createOrg, issueCertTo, contacts, exportFullBackup,
+    pqFpr, pqAnchor, prekeyGen = 1, prekeyLastRotatedAt = 0, retiringPrekeyCount = 0, myOrg, rotateKeys, selfRevoke, revokeContact, createOrg, issueCertTo, contacts, exportFullBackup,
     wipeProtection, setWipePassphrase, clearWipePassphrase, setFailedWipeLimit,
     deviceId, deviceName, relayStatus, relayDeviceSyncEnabled, relayDeviceCount, relayDevices,
     relayStaleBundleInfo,
@@ -156,16 +155,13 @@ export default function SettingsView({ initialTab }: { initialTab?: SettingsTab 
   const [wipePassError, setWipePassError] = useState("");
   const [savingWipePass, setSavingWipePass] = useState(false);
   const [confirmClearWipePass, setConfirmClearWipePass] = useState(false);
-  const [clearWipeMainPass, setClearWipeMainPass] = useState("");
-  const [clearWipeError, setClearWipeError] = useState("");
-  const [clearingWipePass, setClearingWipePass] = useState(false);
   const [failLimitDraft, setFailLimitDraft] = useState(String(protection.failedWipeLimit));
   const [failLimitMainPass, setFailLimitMainPass] = useState("");
   const [failLimitError, setFailLimitError] = useState("");
   const [savingFailLimit, setSavingFailLimit] = useState(false);
   const [blockSizeDraft, setBlockSizeDraft] = useState(String(settings.blockSize));
   const [savingBlockSize, setSavingBlockSize] = useState(false);
-  const [confirmRotateMultiDevice, setConfirmRotateMultiDevice] = useState(false);
+  const [confirmRotatePrekey, setConfirmRotatePrekey] = useState(false);
   const [deviceNameDraft, setDeviceNameDraft] = useState(safeDeviceName);
   const [savingDeviceName, setSavingDeviceName] = useState(false);
   const [loadingDevices, setLoadingDevices] = useState(false);
@@ -363,21 +359,6 @@ export default function SettingsView({ initialTab }: { initialTab?: SettingsTab 
     }
   }
 
-  async function submitClearWipePassphrase() {
-    setClearWipeError("");
-    if (!clearWipeMainPass) return setClearWipeError("请输入当前访问口令");
-    setClearingWipePass(true);
-    try {
-      await clearWipePassphrase(clearWipeMainPass);
-      setConfirmClearWipePass(false);
-      setClearWipeMainPass("");
-    } catch (e) {
-      setClearWipeError(String(e).replace(/^Error:\s*/, ""));
-    } finally {
-      setClearingWipePass(false);
-    }
-  }
-
   async function submitFailedWipeLimit() {
     setFailLimitError("");
     const nextLimit = Number(failLimitDraft);
@@ -393,7 +374,7 @@ export default function SettingsView({ initialTab }: { initialTab?: SettingsTab 
     }
   }
 
-  const securityBusy = changingPass || savingWipePass || clearingWipePass || savingFailLimit;
+  const securityBusy = changingPass || savingWipePass || savingFailLimit;
   const removePass = identity.hasPassphrase && !newPass && !newPass2;
   const canChangePass = !securityBusy && (identity.hasPassphrase ? !!oldPass : !!newPass);
   const blockSize = Number(blockSizeDraft);
@@ -497,7 +478,7 @@ export default function SettingsView({ initialTab }: { initialTab?: SettingsTab 
                   </button>
                   <button
                     type="button"
-                    className={primaryBtnCls}
+                    className={backingUp ? secondaryBtnCls : primaryBtnCls}
                     aria-expanded={backingUp}
                     onClick={() => { setBackingUp(!backingUp); setBackupPass(""); setBackupError(""); }}
                     disabled={!unlocked}
@@ -607,16 +588,16 @@ export default function SettingsView({ initialTab }: { initialTab?: SettingsTab 
                                 >
                                   <input
                                     type="text"
-                                    className={inputCls + " h-8 w-44 text-[0.8125rem]"}
+                                    className={inputCls + " min-h-8 w-44 py-1 text-[0.8125rem]"}
                                     aria-label="新身份标签"
                                     maxLength={64}
                                     value={profileLabelDraft}
                                     onChange={(e) => setProfileLabelDraft(e.target.value)}
                                   />
-                                  <button type="submit" className={primaryBtnCls + " h-8 px-2.5 text-xs"} disabled={savingProfileLabel || !profileLabelDraft.trim()}>
+                                  <button type="submit" className={secondaryBtnCls + " min-h-8 px-2.5 text-xs"} disabled={savingProfileLabel || !profileLabelDraft.trim()}>
                                     保存
                                   </button>
-                                  <button type="button" className={secondaryBtnCls + " h-8 px-2.5 text-xs"} onClick={() => setEditingProfileId(null)}>
+                                  <button type="button" className={secondaryBtnCls + " min-h-8 px-2.5 text-xs"} onClick={() => setEditingProfileId(null)}>
                                     取消
                                   </button>
                                 </form>
@@ -625,12 +606,12 @@ export default function SettingsView({ initialTab }: { initialTab?: SettingsTab 
                                   <div className="flex items-center gap-2">
                                     <span className="truncate text-[0.875rem] font-medium text-ink">{p.label}</span>
                                     {isActive && (
-                                      <span className="rounded-full bg-peach px-2 py-0.5 text-[0.6875rem] font-medium text-clay">
+                                      <span className="rounded-full bg-peach px-2 py-0.5 text-[0.75rem] font-medium text-clay">
                                         当前
                                       </span>
                                     )}
                                   </div>
-                                  <div className="font-mono text-[0.72rem] text-muted">
+                                  <div className="font-mono text-[0.75rem] text-muted">
                                     {p.fingerprintPrefix ? p.fingerprintPrefix.slice(0, 12).toUpperCase() : "未初始化密钥"}
                                   </div>
                                 </>
@@ -641,7 +622,7 @@ export default function SettingsView({ initialTab }: { initialTab?: SettingsTab 
                                 {!isActive && typeof switchProfile === "function" && (
                                   <button
                                     type="button"
-                                    className={secondaryBtnCls + " h-8 px-2.5 text-xs"}
+                                    className={secondaryBtnCls + " min-h-8 px-2.5 text-xs"}
                                     data-testid={`settings-switch-profile-${p.id}`}
                                     onClick={async () => {
                                       try {
@@ -657,7 +638,7 @@ export default function SettingsView({ initialTab }: { initialTab?: SettingsTab 
                                 {typeof renameProfileLabel === "function" && (
                                   <button
                                     type="button"
-                                    className={secondaryBtnCls + " h-8 px-2.5 text-xs"}
+                                    className={secondaryBtnCls + " min-h-8 px-2.5 text-xs"}
                                     data-testid={`settings-rename-profile-${p.id}`}
                                     onClick={() => {
                                       setEditingProfileId(p.id);
@@ -670,7 +651,7 @@ export default function SettingsView({ initialTab }: { initialTab?: SettingsTab 
                                 {typeof deleteProfile === "function" && p.id !== "default" && (
                                   <button
                                     type="button"
-                                    className="button secondary h-8 px-2.5 text-xs text-danger"
+                                    className="button secondary min-h-8 px-2.5 text-xs text-danger"
                                     data-testid={`settings-delete-profile-${p.id}`}
                                     onClick={() => setDeleteProfileTarget({ id: p.id, label: p.label, isActive })}
                                   >
@@ -706,29 +687,29 @@ export default function SettingsView({ initialTab }: { initialTab?: SettingsTab 
                     <div className="text-[0.875rem] font-semibold text-ink">本机安全防护状态</div>
                     <div className="security-posture-grid">
                       <div className="security-posture-item">
-                        <span className="text-[0.75rem] text-muted">内存密钥驻留</span>
+                        <span className="text-[0.75rem] text-muted">内存密钥保护</span>
                         <span className="text-[0.8125rem] font-medium text-ink">
                           {securityPosture?.ramEncryptedCustody
-                            ? "密态驻留 · 按需毫秒级解封"
+                            ? "加密驻留 · 用完即清"
                             : "浏览器 JS 内存（无原生隔离）"}
                         </span>
                       </div>
                       <div className="security-posture-item">
-                        <span className="text-[0.75rem] text-muted">口令派生算法</span>
+                        <span className="text-[0.75rem] text-muted">口令防暴力破解</span>
                         <span className="text-[0.8125rem] font-medium text-ink">
                           {securityPosture?.kdfDefault === "ARGON2ID"
-                            ? "Argon2id（32 MiB · 抗 GPU）"
+                            ? "高强度防破解（Argon2id · 32 MiB）"
                             : securityPosture?.kdfDefault ?? "Argon2id（32 MiB）"}
                         </span>
                       </div>
                       <div className="security-posture-item">
-                        <span className="text-[0.75rem] text-muted">进程防转储 / 锁页</span>
+                        <span className="text-[0.75rem] text-muted">系统防内存窥探</span>
                         <span className="text-[0.8125rem] font-medium text-ink">
                           {securityPosture
                             ? [
-                                securityPosture.coreDumpDisabled ? "已禁 Core Dump" : "未禁 Core Dump",
-                                securityPosture.mlockSupported ? "支持 mlock 锁页" : "未启用锁页",
-                                securityPosture.dumpableDisabled ? "已禁 ptrace" : null,
+                                securityPosture.coreDumpDisabled ? "已禁崩溃转储" : "未禁崩溃转储",
+                                securityPosture.mlockSupported ? "已锁内存页" : "未锁内存页",
+                                securityPosture.dumpableDisabled ? "已禁外部读取" : null,
                                 securityPosture.debuggerAttachBlocked ? "已禁调试附加" : null,
                               ]
                                 .filter(Boolean)
@@ -915,11 +896,7 @@ export default function SettingsView({ initialTab }: { initialTab?: SettingsTab 
                             <button
                               type="button"
                               className={secondaryBtnCls + " text-danger hover:bg-blush"}
-                              onClick={() => {
-                                setClearWipeMainPass("");
-                                setClearWipeError("");
-                                setConfirmClearWipePass(true);
-                              }}
+                              onClick={() => setConfirmClearWipePass(true)}
                             >
                               关闭
                             </button>
@@ -986,7 +963,7 @@ export default function SettingsView({ initialTab }: { initialTab?: SettingsTab 
                         </div>
                         {wipePassError && <p role="alert" className="error">{wipePassError}</p>}
                         <div className="flex flex-wrap gap-2">
-                          <button type="submit" className={primaryBtnCls} disabled={securityBusy || !wipeMainPass || wipeNewPass.length < 6}>
+                          <button type="submit" className={secondaryBtnCls} disabled={securityBusy || !wipeMainPass || wipeNewPass.length < 6}>
                             {savingWipePass && <Spinner />}
                             {savingWipePass ? "保存中…" : "保存备用抹除口令"}
                           </button>
@@ -998,47 +975,17 @@ export default function SettingsView({ initialTab }: { initialTab?: SettingsTab 
                     )}
 
                     {confirmClearWipePass && (
-                      <Modal
+                      <ConfirmDialog
                         title="关闭备用抹除口令？"
-                        width={420}
-                        dismissible={!clearingWipePass}
+                        description="关闭后，锁屏页将不再响应原备用抹除口令。请输入当前访问口令后选择「关闭备用口令」确认。"
+                        action="关闭备用口令"
+                        passphraseLabel="当前访问口令"
+                        onConfirm={async (pass) => {
+                          if (!pass) throw new Error("请输入当前访问口令");
+                          await clearWipePassphrase(pass);
+                        }}
                         onClose={() => setConfirmClearWipePass(false)}
-                      >
-                        <form
-                          className="space-y-4"
-                          onSubmit={(event) => {
-                            event.preventDefault();
-                            if (!clearingWipePass) void submitClearWipePassphrase();
-                          }}
-                        >
-                          <p className="text-[0.875rem] leading-6 text-body">
-                            关闭后，锁屏页将不再响应原备用抹除口令。请输入当前访问口令确认。
-                          </p>
-                          <Field label="当前访问口令">
-                            <input
-                              type="password"
-                              autoComplete="current-password"
-                              className={inputCls}
-                              readOnly={clearingWipePass}
-                              value={clearWipeMainPass}
-                              onChange={(e) => {
-                                setClearWipeMainPass(e.target.value);
-                                setClearWipeError("");
-                              }}
-                            />
-                          </Field>
-                          {clearWipeError && <p role="alert" className="error">{clearWipeError}</p>}
-                          <div className="button-row">
-                            <button type="button" className={secondaryBtnCls} disabled={clearingWipePass} onClick={() => setConfirmClearWipePass(false)}>
-                              取消
-                            </button>
-                            <button type="submit" className="button destructive" disabled={clearingWipePass || !clearWipeMainPass}>
-                              {clearingWipePass && <Spinner />}
-                              {clearingWipePass ? "处理中…" : "关闭备用口令"}
-                            </button>
-                          </div>
-                        </form>
-                      </Modal>
+                      />
                     )}
                   </div>
 
@@ -1104,7 +1051,7 @@ export default function SettingsView({ initialTab }: { initialTab?: SettingsTab 
                                 placeholder="输入访问口令确认"
                               />
                             </Field>
-                            <button type="submit" className={primaryBtnCls} disabled={securityBusy || !failLimitMainPass}>
+                            <button type="submit" className={secondaryBtnCls} disabled={securityBusy || !failLimitMainPass}>
                               {savingFailLimit && <Spinner />}
                               {savingFailLimit ? "保存中…" : "保存"}
                             </button>
@@ -1144,36 +1091,6 @@ export default function SettingsView({ initialTab }: { initialTab?: SettingsTab 
                             toast(next ? "已开启加密已读回执" : "已关闭加密已读回执", "success");
                           } catch {
                             toast("未能保存已读回执设置，请重试", "error");
-                          }
-                        }}
-                      />
-                    </div>
-                    <div className="border-t border-line pt-3">
-                      <Switch
-                        label="发图本地智能压缩（WebP / 1920px）"
-                        description="开启后发大图前先在本机转为轻量 WebP 节省中继配额与流量（自动跳过动图 GIF/APNG/动态 WebP、SVG 与不支持 WebP 时的透明图）；关闭后始终发送原图。"
-                        checked={settings.compressImages !== false}
-                        onChange={async (next) => {
-                          try {
-                            await setSetting("compressImages", next);
-                            toast(next ? "已开启发图本地智能压缩" : "已切换为默认发送原图", "success");
-                          } catch {
-                            toast("未能保存图片压缩设置，请重试", "error");
-                          }
-                        }}
-                      />
-                    </div>
-                    <div className="border-t border-line pt-3">
-                      <Switch
-                        label="使用中继加密大对象旁路（> 192 KiB）"
-                        description="私人中继启用 R2/磁盘旁路时，对多片大文件走端到端加密直传以节省离线队列配额（需收发双方均已升级支持 PGB1；若与旧版客户端互通，关闭即可切回兼容分片）。"
-                        checked={settings.useRelayBlobBypass !== false}
-                        onChange={async (next) => {
-                          try {
-                            await setSetting("useRelayBlobBypass", next);
-                            toast(next ? "已开启中继加密大对象旁路" : "已切回全量兼容分片模式", "success");
-                          } catch {
-                            toast("未能保存大对象旁路设置，请重试", "error");
                           }
                         }}
                       />
@@ -1279,7 +1196,7 @@ export default function SettingsView({ initialTab }: { initialTab?: SettingsTab 
                       </div>
                       {pushWebhookError && <p role="alert" className="error">{pushWebhookError}</p>}
                       <div className="flex flex-wrap gap-2">
-                        <button type="submit" className={primaryBtnCls} disabled={savingPushWebhook || !unlocked}>
+                        <button type="submit" className={secondaryBtnCls} disabled={savingPushWebhook || !unlocked}>
                           {savingPushWebhook && <Spinner />}
                           {savingPushWebhook ? "保存中…" : "保存并同步"}
                         </button>
@@ -1413,7 +1330,7 @@ export default function SettingsView({ initialTab }: { initialTab?: SettingsTab 
                     <div className="space-y-2">
                       {safeRelayDevices.length === 0 ? (
                         <p className="rounded-xl bg-linen px-3.5 py-3 text-[0.8125rem] text-muted ring-1 ring-line">
-                          {loadingDevices ? "正在加载已连接设备…" : "暂未获取到设备列表，请点击「刷新设备列表」。"}
+                          {loadingDevices ? "正在加载已连接设备…" : "暂未获取到设备列表，请选择「刷新设备列表」。"}
                         </p>
                       ) : (
                         safeRelayDevices.map((dev) => {
@@ -1583,7 +1500,7 @@ export default function SettingsView({ initialTab }: { initialTab?: SettingsTab 
                           const days = Number(e.target.value);
                           try {
                             await setSetting("prekeyGraceDays", days);
-                            toast(`旧预钥解密宽限期已设为 ${days} 天（到期自动擦除）`, "success");
+                            toast(`旧预钥解密宽限期已设为 ${days} 天（到期自动擦除，最多保留 8 个旧代次）`, "success");
                           } catch {
                             toast("未能保存预钥宽限期", "error");
                           }
@@ -1597,6 +1514,9 @@ export default function SettingsView({ initialTab }: { initialTab?: SettingsTab 
                       </select>
                     </label>
                   </div>
+                  <p className="text-[0.75rem] leading-5 text-muted tabular-nums">
+                    旧封装预钥在宽限期内最多同时保留最近 <strong>8 个历史代次</strong>（当前已保留 {retiringPrekeyCount} / 8 个）；若在宽限期内密集手动轮换超过 8 次，最旧代次将被提前淘汰。
+                  </p>
                   {relayDeviceCount > 1 ? (
                     <p className="text-[0.75rem] leading-5 text-clay">
                       检测到多设备同步（{relayDeviceCount} 台设备），为避免其他设备无法解密新消息，自动周期轮换已暂停；请手动滚动后导出加密备份同步至其他设备（已过期旧预钥仍会到期自动擦除）。
@@ -1627,8 +1547,8 @@ export default function SettingsView({ initialTab }: { initialTab?: SettingsTab 
                   type="button"
                   className={secondaryBtnCls}
                   onClick={() => {
-                    if (relayDeviceCount > 1) {
-                      setConfirmRotateMultiDevice(true);
+                    if (relayDeviceCount > 1 || retiringPrekeyCount >= 8) {
+                      setConfirmRotatePrekey(true);
                     } else {
                       rotateKeys().catch((e) => toast(String(e).replace(/^Error:\s*/, ""), "error"));
                     }
@@ -1638,15 +1558,30 @@ export default function SettingsView({ initialTab }: { initialTab?: SettingsTab 
                   <Icon name="key" size={15} />
                   立即滚动封装钥
                 </button>
-                {confirmRotateMultiDevice && (
+                {confirmRotatePrekey && (
                   <ConfirmDialog
-                    title="确认在多设备环境下滚动封装钥？"
-                    description={`当前账号在私人中继上已登记 ${relayDeviceCount} 台设备。滚动封装钥会发布新的公开封装钥，但其他设备不会自动获得新的封装私钥。一旦联系人开始使用新密钥加密，其他设备将无法解密新消息，直到你在本机导出更新后的完整加密身份备份并在这些设备上重新导入（本机旧封装钥会保留 ${settings.prekeyGraceDays ?? 14} 天宽限期用于解密过渡消息）。`}
+                    title={
+                      relayDeviceCount > 1 && retiringPrekeyCount >= 8
+                        ? "确认在多设备且达 8 代上限时滚动封装钥？"
+                        : relayDeviceCount > 1
+                          ? "确认在多设备环境下滚动封装钥？"
+                          : "确认滚动封装钥（将提前淘汰最旧历史代次）？"
+                    }
+                    description={[
+                      relayDeviceCount > 1
+                        ? `当前账号在私人中继上已登记 ${relayDeviceCount} 台设备。滚动封装钥会发布新的公开封装钥，但其他设备不会自动获得新的封装私钥。一旦联系人开始使用新密钥加密，其他设备将无法解密新消息，直到你在本机导出更新后的完整加密身份备份并在这些设备上重新导入。`
+                        : "",
+                      retiringPrekeyCount >= 8
+                        ? `本机当前已保留 ${retiringPrekeyCount} 个旧封装代次（已达最多 8 个历史代次上限）。继续滚动将提前淘汰最旧的宽限期代次（即使尚未满 ${settings.prekeyGraceDays ?? 14} 天宽限期），使用该旧代次加密且尚未拉取的离线消息可能无法解密。`
+                        : `本机旧封装钥最多保留 ${settings.prekeyGraceDays ?? 14} 天且不超过 8 个历史代次，用于解密过渡消息。`,
+                    ]
+                      .filter(Boolean)
+                      .join(" ")}
                     action="继续滚动"
                     onConfirm={async () => {
                       await rotateKeys().catch((e) => toast(String(e).replace(/^Error:\s*/, ""), "error"));
                     }}
-                    onClose={() => setConfirmRotateMultiDevice(false)}
+                    onClose={() => setConfirmRotatePrekey(false)}
                   />
                 )}
 
@@ -1751,6 +1686,39 @@ export default function SettingsView({ initialTab }: { initialTab?: SettingsTab 
                       onClose={() => setConfirmRevokeContact(false)}
                     />
                   )}
+                </div>
+              </Section>
+
+              <Section title="媒体与文件传输">
+                <div className="protection-card space-y-3">
+                  <Switch
+                    label="发图本地智能压缩（WebP / 1920px）"
+                    description="开启后发大图前先在本机转为轻量 WebP 节省中继配额与流量（自动跳过动图 GIF/APNG/动态 WebP、SVG 与不支持 WebP 时的透明图）；关闭后始终发送原图。"
+                    checked={settings.compressImages !== false}
+                    onChange={async (next) => {
+                      try {
+                        await setSetting("compressImages", next);
+                        toast(next ? "已开启发图本地智能压缩" : "已切换为默认发送原图", "success");
+                      } catch {
+                        toast("未能保存图片压缩设置，请重试", "error");
+                      }
+                    }}
+                  />
+                  <div className="border-t border-line pt-3">
+                    <Switch
+                      label="使用中继加密大对象旁路（> 192 KiB）"
+                      description="私人中继启用 R2/磁盘旁路时，对多片大文件走端到端加密直传，仅在离线队列占 1 条轻量签名清单以节省配额（需收发双方均已升级支持 PGB1；若与旧版客户端互通，关闭即可切回兼容分片）。"
+                      checked={settings.useRelayBlobBypass !== false}
+                      onChange={async (next) => {
+                        try {
+                          await setSetting("useRelayBlobBypass", next);
+                          toast(next ? "已开启中继加密大对象旁路" : "已切回全量兼容分片模式", "success");
+                        } catch {
+                          toast("未能保存大对象旁路设置，请重试", "error");
+                        }
+                      }}
+                    />
+                  </div>
                 </div>
               </Section>
 
