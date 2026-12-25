@@ -1775,5 +1775,220 @@ describe("Package B1 & B3 — StoreProvider E2E blob bypass, fallback & ServerMo
     expect(setStatusSpy).not.toHaveBeenCalledWith(cancelRaceMsg.id, "failed", expect.anything(), expect.anything());
     updateBodySpy.mockRestore();
     setStatusSpy.mockRestore();
+
+    // 7. Round-5 Important 1, 2 & 3 regressions:
+    //    Re-unlock for streaming retry post-ACK verify failure/lock/delivered-during-assemble AND queued partial-receipt settingsSet failure + reload!
+    await act(async () => {
+      await store.unlock(pass);
+    });
+    await waitFor(() => expect(store.unlocked).toBe(true));
+
+    // 7a. Round-5 Important 3: After queued attachment persisted, partial delivered (manifest) hits settingsSet failure ->
+    //     fallback pendingReceiptIds persists on message body -> lock/unlock -> delivering chunk 0 ONLY upgrades parent cleanly to "sent"!
+    const r5PartIds: string[] = [];
+    const wsR5a = await connectRelaySession("wss://relay-r5-part.example", "tok_r5_a", (ws, frame) => {
+      r5PartIds.push(String(frame.msg_id));
+      ws.emit({ type: "sent_ack", msg_id: frame.msg_id, to: frame.to, queued: true });
+    });
+    await act(async () => {
+      await store.sendFile({ contact: bobContact }, { name: "r5-partial-fail.bin", type: "application/octet-stream", data: new Uint8Array(1024).fill(0x71) });
+    });
+    expect(r5PartIds).toHaveLength(2);
+    const r5PartMsg = (store.messages[String(bobContact.id)] ?? []).find((m) => m.body.includes("r5-partial-fail.bin"))!;
+    expect(r5PartMsg.status).toBe("queued");
+
+    // Fail pendingAttachmentDeliveriesEnc writes while manifest delivered arrives!
+    const failDeltaSpy = vi.spyOn(tauri, "settingsSet").mockImplementation(async (k, v, ep, tok) => {
+      if (k === "pendingAttachmentDeliveriesEnc") throw new Error("sqlite busy on delta");
+      return origSettingsSet(k, v, ep, tok);
+    });
+    await act(async () => {
+      wsR5a.emit({ type: "delivered", msg_id: r5PartIds[0], to: bobFpr });
+    });
+    // Wait for fallback pendingReceiptIds to persist on parent message body
+    await waitFor(() => {
+      const m = (store.messages[String(bobContact.id)] ?? []).find((x) => x.id === r5PartMsg.id);
+      const parsed = m ? parseAttachmentMessage(m.body) : null;
+      expect(parsed?.pendingReceiptIds).toEqual([r5PartIds[1]]);
+    });
+    // Lock & unlock BEFORE settingsSet recovers -> prepareUnlockedWorkspace reconciles stale snapshot with pendingReceiptIds!
+    act(() => store.lock());
+    await waitFor(() => expect(store.unlocked).toBe(false));
+    failDeltaSpy.mockRestore();
+    await act(async () => {
+      await store.unlock(pass);
+    });
+    await waitFor(() => expect(store.unlocked).toBe(true));
+    const wsR5b = await connectRelaySession("wss://relay-r5-part.example", "tok_r5_b");
+    // Deliver ONLY chunk 0 (manifest was already consumed before reload!) -> MUST immediately upgrade to "sent"!
+    await act(async () => {
+      wsR5b.emit({ type: "delivered", msg_id: r5PartIds[1], to: bobFpr });
+    });
+    await waitFor(() => {
+      const m = (store.messages[String(bobContact.id)] ?? []).find((x) => x.id === r5PartMsg.id);
+      expect(m?.status).toBe("sent");
+    });
+
+    // 7b. Round-5 Important 1 (streaming retry post-ACK attachmentAssemble failure & lock mid-verify),
+    //     Important 2 (all delivered during paused streaming attachmentAssemble), & Minor 1 (deferred messageSetStatus failure retries before dropping):
+    // First create a failed outgoing attachment WITH a verified local copy (by rejecting manifest send with non-retryable error)
+    await connectRelaySession("wss://relay-r5-stream.example", "tok_r5_s1", (ws, frame) => {
+      ws.emit({ type: "error", code: "forbidden", op: "send", msg_id: frame.msg_id, message: "blocked" });
+    });
+    await expect(
+      store.sendFile({ contact: bobContact }, { name: "r5-stream-retry.bin", type: "application/octet-stream", data: new Uint8Array(1024).fill(0x72) }),
+    ).rejects.toThrow();
+    await waitFor(() => {
+      expect(
+        (store.messages[String(bobContact.id)] ?? []).some(
+          (m) => m.body.includes("r5-stream-retry.bin") && m.status === "failed",
+        ),
+      ).toBe(true);
+    });
+    const origFailedAttMsg = (store.messages[String(bobContact.id)] ?? []).find(
+      (m) => m.body.includes("r5-stream-retry.bin") && m.status === "failed",
+    )!;
+    const origFailedSid = parseAttachmentMessage(origFailedAttMsg.body)!.storageId!;
+    expect((await tauri.attachmentInfo(origFailedSid)).exists).toBe(true);
+
+    // 7b-i: Streaming retry where attachmentAssemble rejects -> new message settles to "queued" (NOT "sending"),
+    //       AND original failed message + its ONLY verified copy origFailedSid MUST NOT be deleted!
+    const retryIds1: string[] = [];
+    await connectRelaySession("wss://relay-r5-stream.example", "tok_r5_s2", (ws, frame) => {
+      retryIds1.push(String(frame.msg_id));
+      ws.emit({ type: "sent_ack", msg_id: frame.msg_id, to: frame.to, queued: true });
+    });
+    const origAssemble = tauri.attachmentAssemble;
+    const assembleFailSpy = vi.spyOn(tauri, "attachmentAssemble").mockRejectedValueOnce(new Error("assemble io error"));
+    await act(async () => {
+      await store.retryMessage(origFailedAttMsg);
+    });
+    assembleFailSpy.mockRestore();
+    expect(retryIds1).toHaveLength(2);
+    // Original failed message and verified local copy MUST both still exist!
+    expect((store.messages[String(bobContact.id)] ?? []).some((m) => m.id === origFailedAttMsg.id)).toBe(true);
+    expect((await tauri.attachmentInfo(origFailedSid)).exists).toBe(true);
+    const newQueuedRetry1 = (store.messages[String(bobContact.id)] ?? []).find(
+      (m) => m.body.includes("r5-stream-retry.bin") && m.id !== origFailedAttMsg.id,
+    )!;
+    expect(newQueuedRetry1.status).toBe("queued");
+
+    // 7b-ii: Streaming retry where session locks MID-attachmentAssemble ->
+    //        MUST NOT call messageDelete(origFailedAttMsg.id) or attachmentDelete(origFailedSid) after lock!
+    const retryIdsLock: string[] = [];
+    await connectRelaySession("wss://relay-r5-stream.example", "tok_r5_lock", (ws, frame) => {
+      retryIdsLock.push(String(frame.msg_id));
+      ws.emit({ type: "sent_ack", msg_id: frame.msg_id, to: frame.to, queued: true });
+    });
+    let releaseLockAssemble!: () => void;
+    let lockAssemblePaused = false;
+    const lockAssembleSpy = vi.spyOn(tauri, "attachmentAssemble").mockImplementationOnce(async (...args) => {
+      lockAssemblePaused = true;
+      await new Promise<void>((resolve) => {
+        releaseLockAssemble = resolve;
+      });
+      return origAssemble(...args);
+    });
+    const msgDelSpy = vi.spyOn(tauri, "messageDelete");
+    const attDelSpy = vi.spyOn(tauri, "attachmentDelete");
+    const retryLockPromise = store.retryMessage(origFailedAttMsg);
+    await waitFor(() => expect(lockAssemblePaused).toBe(true));
+    expect(retryIdsLock).toHaveLength(2);
+    msgDelSpy.mockClear();
+    attDelSpy.mockClear();
+    // Lock BEFORE attachmentAssemble resolves!
+    act(() => store.lock());
+    await waitFor(() => expect(store.unlocked).toBe(false));
+    releaseLockAssemble();
+    await retryLockPromise;
+    expect(msgDelSpy).not.toHaveBeenCalledWith(origFailedAttMsg.id, expect.anything(), expect.anything());
+    expect(attDelSpy).not.toHaveBeenCalledWith(origFailedSid, expect.anything(), expect.anything());
+    lockAssembleSpy.mockRestore();
+    msgDelSpy.mockRestore();
+    attDelSpy.mockRestore();
+
+    // Unlock and confirm original failed message + verified copy are STILL intact!
+    await act(async () => {
+      await store.unlock(pass);
+    });
+    await waitFor(() => expect(store.unlocked).toBe(true));
+    expect((store.messages[String(bobContact.id)] ?? []).some((m) => m.id === origFailedAttMsg.id)).toBe(true);
+    expect((await tauri.attachmentInfo(origFailedSid)).exists).toBe(true);
+
+    // 7b-iii: Streaming retry where attachmentAssemble pauses while ALL delivered receipts arrive ->
+    //         releasing attachmentAssemble MUST keep new message "sent" (NEVER downgrade back to "queued") in memory, DB, and after reload!
+    const retryIds2: string[] = [];
+    const wsR5s3 = await connectRelaySession("wss://relay-r5-stream.example", "tok_r5_s3", (ws, frame) => {
+      retryIds2.push(String(frame.msg_id));
+      ws.emit({ type: "sent_ack", msg_id: frame.msg_id, to: frame.to, queued: true });
+    });
+    let releaseAssemblePause!: () => void;
+    let assemblePaused = false;
+    const assemblePauseSpy = vi.spyOn(tauri, "attachmentAssemble").mockImplementationOnce(async (...args) => {
+      assemblePaused = true;
+      await new Promise<void>((resolve) => {
+        releaseAssemblePause = resolve;
+      });
+      return origAssemble(...args);
+    });
+    const retry2Promise = store.retryMessage(origFailedAttMsg);
+    await waitFor(() => expect(assemblePaused).toBe(true));
+    expect(retryIds2).toHaveLength(2);
+    // Emit ALL delivered receipts while attachmentAssemble is paused!
+    await act(async () => {
+      wsR5s3.emit({ type: "delivered", msg_id: retryIds2[0], to: bobFpr });
+      wsR5s3.emit({ type: "delivered", msg_id: retryIds2[1], to: bobFpr });
+    });
+    releaseAssemblePause();
+    await act(async () => {
+      await retry2Promise;
+    });
+    assemblePauseSpy.mockRestore();
+    const settledRetry2 = (store.messages[String(bobContact.id)] ?? []).find(
+      (m) => m.body.includes("r5-stream-retry.bin") && m.id !== origFailedAttMsg.id && m.id !== newQueuedRetry1.id && m.status === "sent",
+    )!;
+    expect(settledRetry2).toBeTruthy();
+    expect(settledRetry2.status).toBe("sent");
+    expect(mock.db.messages.find((m) => m.id === settledRetry2.id)?.status).toBe("sent");
+    // Reload -> MUST remain "sent"!
+    act(() => store.lock());
+    await waitFor(() => expect(store.unlocked).toBe(false));
+    await act(async () => {
+      await store.unlock(pass);
+    });
+    await waitFor(() => expect(store.unlocked).toBe(true));
+    expect((store.messages[String(bobContact.id)] ?? []).find((m) => m.id === settledRetry2.id)?.status).toBe("sent");
+
+    // 7c. Round-5 Minor 1: Single messageSetStatus("queued") write failure MUST keep UI/DB consistent (not prematurely claim "queued")
+    //     and retry automatically until SQLite commits "queued"!
+    await connectRelaySession("wss://relay-r5-minor1.example", "tok_r5_m1", (ws, frame) => {
+      ws.emit({ type: "sent_ack", msg_id: frame.msg_id, to: frame.to, queued: true });
+    });
+    const origSetStatus = tauri.messageSetStatus;
+    let queuedWriteFails = 0;
+    const flakyStatusSpy = vi.spyOn(tauri, "messageSetStatus").mockImplementation(async (id, st, ep, tok) => {
+      if (st === "queued" && queuedWriteFails === 0) {
+        queuedWriteFails += 1;
+        throw new Error("transient sqlite busy on queued status");
+      }
+      return origSetStatus(id, st, ep, tok);
+    });
+    await act(async () => {
+      await store.sendFile({ contact: bobContact }, { name: "r5-minor1-retry.bin", type: "application/octet-stream", data: new Uint8Array(1024).fill(0x73) });
+    });
+    expect(queuedWriteFails).toBe(1);
+    const minor1MsgInit = (store.messages[String(bobContact.id)] ?? []).find((m) => m.body.includes("r5-minor1-retry.bin"))!;
+    // Immediately after the single DB failure, UI MUST still reflect DB ("sending", NOT fake "queued")
+    expect(minor1MsgInit.status).toBe("sending");
+    expect(mock.db.messages.find((m) => m.id === minor1MsgInit.id)?.status).toBe("sending");
+    // Background 200ms retry commits "queued" to BOTH SQLite and UI!
+    await waitFor(
+      () => {
+        expect(mock.db.messages.find((m) => m.id === minor1MsgInit.id)?.status).toBe("queued");
+        expect((store.messages[String(bobContact.id)] ?? []).find((m) => m.id === minor1MsgInit.id)?.status).toBe("queued");
+      },
+      { timeout: 3000 },
+    );
+    flakyStatusSpy.mockRestore();
   }, 60000);
 });

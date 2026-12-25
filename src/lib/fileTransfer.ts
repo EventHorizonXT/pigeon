@@ -44,6 +44,8 @@ export interface AttachmentDescriptor {
   syncedFromOtherDevice?: boolean;
   /** M-1: 外发附件在已创建气泡后被用户主动取消（持久化标记，避免锁屏重登后显示必然失败的重试按钮） */
   cancelled?: boolean;
+  /** I-6: 仅当 pendingAttachmentDeliveriesEnc 落盘失败时写入的兜底剩余未送达子包 ID（解锁时与主追踪器取单调交集对账，防旧快照复活已消费回执） */
+  pendingReceiptIds?: string[];
 }
 
 export interface FileManifestPayload {
@@ -358,6 +360,11 @@ export function parseAttachmentMessage(body: string): AttachmentDescriptor | nul
       parsed.deliveryKind === "native" || parsed.deliveryKind === "fsa" || parsed.deliveryKind === "blob-download"
         ? parsed.deliveryKind
         : undefined;
+    const pendingReceiptIds = Array.isArray(parsed.pendingReceiptIds)
+      ? parsed.pendingReceiptIds
+          .filter((x): x is string => typeof x === "string" && x.trim().length > 0)
+          .map((x) => x.trim())
+      : undefined;
     return {
       fileId: parsed.fileId,
       ...(storageId ? { storageId } : {}),
@@ -370,6 +377,7 @@ export function parseAttachmentMessage(body: string): AttachmentDescriptor | nul
       ...(deliveryKind ? { deliveryKind } : {}),
       ...(parsed.syncedFromOtherDevice === true ? { syncedFromOtherDevice: true } : {}),
       ...(parsed.cancelled === true ? { cancelled: true } : {}),
+      ...(pendingReceiptIds !== undefined ? { pendingReceiptIds } : {}),
     };
   } catch {
     return null;
