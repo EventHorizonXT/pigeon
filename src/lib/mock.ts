@@ -455,7 +455,20 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
     }
     case "message_set_status": {
       const target = s.messages.find((x) => x.id === args.id);
-      if (target) target.status = args.status as Message["status"];
+      const nextStatus = args.status as Message["status"];
+      if (target) {
+        const isDowngrade =
+          target.direction === "out" &&
+          ((target.status === "read" &&
+            (nextStatus === "sending" ||
+              nextStatus === "queued" ||
+              nextStatus === "sent" ||
+              nextStatus === "partial" ||
+              nextStatus === "failed")) ||
+            (target.status === "sent" &&
+              (nextStatus === "sending" || nextStatus === "queued" || nextStatus === "partial")));
+        if (!isDowngrade) target.status = nextStatus;
+      }
       return delay(null as unknown as T);
     }
     case "groups_list":

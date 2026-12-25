@@ -784,6 +784,11 @@ interface PendingAttachmentDeliveryRecord {
   deliveryMode: "blob" | "chunked";
   multiPacket: boolean;
   sending: boolean;
+  /** Round-6 Important A & Minor 4: 显式标记全部子包回执已收齐但尚待 SQLite 提交 sent，提交成功前始终保留于快照防止交错写入丢弃 */
+  completedAwaitingSentCommit?: boolean;
+  /** Round-6 Important B: 回执剩余集合单调版本号，与 persistedReceiptVersion 配合禁止旧快照提前落定 queued */
+  receiptVersion: number;
+  persistedReceiptVersion: number;
   trackedPacketMsgIds: Set<string>;
   remainingQueuedMsgIds: Set<string>;
   deliveredMsgIds: Set<string>;
@@ -798,6 +803,7 @@ interface SerializedPendingAttachmentDelivery {
   relayUrl: string | null;
   deliveryMode?: "blob" | "chunked";
   multiPacket: boolean;
+  completedAwaitingSentCommit?: boolean;
   remainingQueuedMsgIds: string[];
   createdAt: number;
 }
@@ -806,11 +812,14 @@ function serializePendingAttachmentDeliveries(
   map: Map<string, PendingAttachmentDeliveryRecord>,
   now = Date.now(),
 ): string {
-  const entries: SerializedPendingAttachmentDelivery[] = [];
+  const completedEntries: SerializedPendingAttachmentDelivery[] = [];
+  const pendingEntries: SerializedPendingAttachmentDelivery[] = [];
   for (const [sid, rec] of map.entries()) {
-    if (rec.sending || rec.remainingQueuedMsgIds.size === 0) continue;
-    if (now - rec.createdAt > PENDING_ATTACHMENT_DELIVERY_TTL_MS) continue;
-    entries.push({
+    if (rec.sending) continue;
+    const isCompletedPendingCommit = rec.completedAwaitingSentCommit === true;
+    if (!isCompletedPendingCommit && rec.remainingQueuedMsgIds.size === 0) continue;
+    if (!isCompletedPendingCommit && now - rec.createdAt > PENDING_ATTACHMENT_DELIVERY_TTL_MS) continue;
+    const item: SerializedPendingAttachmentDelivery = {
       sid,
       targetKey: rec.targetKey,
       msgRecordId: rec.msgRecordId,
@@ -818,15 +827,18 @@ function serializePendingAttachmentDeliveries(
       relayUrl: rec.relayUrl,
       deliveryMode: rec.deliveryMode,
       multiPacket: rec.multiPacket,
-      remainingQueuedMsgIds: [...rec.remainingQueuedMsgIds],
+      ...(isCompletedPendingCommit ? { completedAwaitingSentCommit: true } : {}),
+      remainingQueuedMsgIds: isCompletedPendingCommit ? [] : [...rec.remainingQueuedMsgIds],
       createdAt: rec.createdAt,
-    });
+    };
+    if (isCompletedPendingCommit) completedEntries.push(item);
+    else pendingEntries.push(item);
   }
-  const bounded =
-    entries.length > MAX_PERSISTED_PENDING_ATTACHMENT_DELIVERIES
-      ? entries.slice(entries.length - MAX_PERSISTED_PENDING_ATTACHMENT_DELIVERIES)
-      : entries;
-  return JSON.stringify(bounded);
+  // 优先完整保留所有待提交 sent 的记录，再保留最新待送达记录
+  const remainingCap = Math.max(0, MAX_PERSISTED_PENDING_ATTACHMENT_DELIVERIES - completedEntries.length);
+  const boundedPending =
+    pendingEntries.length > remainingCap ? pendingEntries.slice(pendingEntries.length - remainingCap) : pendingEntries;
+  return JSON.stringify([...completedEntries, ...boundedPending]);
 }
 
 function parsePendingAttachmentDeliveries(
@@ -849,6 +861,7 @@ function parsePendingAttachmentDeliveries(
       const manifestMsgId = typeof r.manifestMsgId === "string" ? r.manifestMsgId.trim() : "";
       const relayUrl = typeof r.relayUrl === "string" && r.relayUrl.trim() ? r.relayUrl.trim() : null;
       const multiPacket = r.multiPacket === true;
+      const completedAwaitingSentCommit = r.completedAwaitingSentCommit === true;
       const deliveryMode: "blob" | "chunked" =
         r.deliveryMode === "blob" || r.deliveryMode === "chunked"
           ? r.deliveryMode
@@ -862,10 +875,13 @@ function parsePendingAttachmentDeliveries(
       const remRaw = Array.isArray(r.remainingQueuedMsgIds)
         ? r.remainingQueuedMsgIds.filter((x): x is string => typeof x === "string" && x.trim().length > 0)
         : [];
-      if (!sid || !targetKey || !msgRecordId || !manifestMsgId || remRaw.length === 0) continue;
-      if (now - createdAt > PENDING_ATTACHMENT_DELIVERY_TTL_MS) continue;
-      const remainingSet = new Set(remRaw);
-      const trackedSet = new Set<string>([manifestMsgId, ...remainingSet]);
+      if (!sid || !targetKey || !msgRecordId || !manifestMsgId) continue;
+      if (!completedAwaitingSentCommit && remRaw.length === 0) continue;
+      if (!completedAwaitingSentCommit && now - createdAt > PENDING_ATTACHMENT_DELIVERY_TTL_MS) continue;
+      const remainingSet = completedAwaitingSentCommit ? new Set<string>() : new Set(remRaw);
+      const trackedSet = completedAwaitingSentCommit
+        ? new Set<string>()
+        : new Set<string>([manifestMsgId, ...remainingSet]);
       out.set(sid, {
         targetKey,
         msgRecordId,
@@ -874,6 +890,9 @@ function parsePendingAttachmentDeliveries(
         deliveryMode,
         multiPacket: deliveryMode === "chunked" || multiPacket,
         sending: false,
+        ...(completedAwaitingSentCommit ? { completedAwaitingSentCommit: true } : {}),
+        receiptVersion: 1,
+        persistedReceiptVersion: 1,
         trackedPacketMsgIds: trackedSet,
         remainingQueuedMsgIds: remainingSet,
         deliveredMsgIds: new Set(),
@@ -1488,6 +1507,12 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         while (pendingAttachmentPersistCommittedSeqRef.current < pendingAttachmentPersistSeqRef.current) {
           if (!isPersistSessionValid()) return;
           const snapshotSeq = pendingAttachmentPersistSeqRef.current;
+          const snapshotVersions = new Map<string, number>();
+          for (const [sidKey, recItem] of pendingAttachmentDeliveryRef.current.entries()) {
+            if (!recItem.sending && (recItem.completedAwaitingSentCommit || recItem.remainingQueuedMsgIds.size > 0)) {
+              snapshotVersions.set(sidKey, recItem.receiptVersion);
+            }
+          }
           const serialized = serializePendingAttachmentDeliveries(pendingAttachmentDeliveryRef.current);
           let wrote = false;
           for (let attempt = 0; attempt < 2 && !wrote; attempt += 1) {
@@ -1507,6 +1532,12 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                 tauri.settingsSet(PENDING_ATTACHMENT_DELIVERIES_SETTING, enc, ep, writeToken ?? undefined),
               );
               if (!isPersistSessionValid()) return;
+              for (const [sidKey, snapVer] of snapshotVersions.entries()) {
+                const liveItem = pendingAttachmentDeliveryRef.current.get(sidKey);
+                if (liveItem) {
+                  liveItem.persistedReceiptVersion = Math.max(liveItem.persistedReceiptVersion, snapVer);
+                }
+              }
               pendingAttachmentPersistCommittedSeqRef.current = Math.max(
                 pendingAttachmentPersistCommittedSeqRef.current,
                 snapshotSeq,
@@ -1517,6 +1548,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                 pendingAttachmentPersistRetryTimerRef.current = null;
               }
               wrote = true;
+              flushDeferredQueuedAttachmentStatusesRef.current?.();
             } catch {
               if (!isPersistSessionValid()) return;
               if (attempt === 0) {
@@ -1610,6 +1642,8 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       } else if (opts?.onlyOtherRelayUrl) {
         const keepUrl = opts.onlyOtherRelayUrl;
         for (const [sid, rec] of [...pendingAttachmentDeliveryRef.current.entries()]) {
+          // 切线清理时绝不删除已完成等待本地提交 sent 的记录（completedAwaitingSentCommit）
+          if (rec.completedAwaitingSentCommit) continue;
           if (rec.sending || (rec.relayUrl && rec.relayUrl !== keepUrl)) {
             pendingAttachmentDeferredQueuedRef.current.delete(sid);
             for (const pid of rec.trackedPacketMsgIds) {
@@ -3213,6 +3247,31 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       if (desiredStatus !== "queued" && desiredStatus !== "sent") {
         return setMessageStatusLocal(targetKey, msgRecordId, desiredStatus, guard);
       }
+      // Round-6 Important B: 提交 queued 前强制核对最新回执版本已由主快照或正文兜底持久化，杜绝父状态写失败期间新回执被旧快照覆盖
+      if (desiredStatus === "queued") {
+        const liveRecBefore = pendingAttachmentDeliveryRef.current.get(storageId);
+        if (
+          liveRecBefore &&
+          !liveRecBefore.completedAwaitingSentCommit &&
+          liveRecBefore.persistedReceiptVersion < liveRecBefore.receiptVersion
+        ) {
+          const prev = pendingAttachmentDeferredQueuedRef.current.get(storageId);
+          pendingAttachmentDeferredQueuedRef.current.set(storageId, {
+            targetKey,
+            msgRecordId,
+            startEpoch: guard.startEpoch,
+            wsEpoch: guard.wsEpoch,
+            writeToken: guard.writeToken,
+            desiredStatus: prev?.desiredStatus === "sent" ? "sent" : "queued",
+            requiresTrackerPersisted: true,
+          });
+          if (!pendingAttachmentPersistRunningRef.current) {
+            void persistPendingAttachmentDeliveries(guard);
+          }
+          scheduleDeferredAttachmentStatusRetry();
+          return false;
+        }
+      }
       try {
         await withSameSessionEpochRetry(guard.startEpoch, guard.writeToken, guard.wsEpoch, (ep) =>
           tauri.messageSetStatus(msgRecordId, desiredStatus, ep || undefined, guard.writeToken ?? undefined),
@@ -3225,7 +3284,9 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         if (curAfter.status === "sent" && desiredStatus === "queued") return true;
         const liveRecNow = pendingAttachmentDeliveryRef.current.get(storageId);
         const shouldUpgradeToSent =
-          desiredStatus === "queued" && (!liveRecNow || liveRecNow.remainingQueuedMsgIds.size === 0);
+          desiredStatus === "queued" &&
+          (liveRecNow?.completedAwaitingSentCommit === true ||
+            (liveRecNow !== undefined && !liveRecNow.sending && liveRecNow.remainingQueuedMsgIds.size === 0));
         messagesRef.current = {
           ...messagesRef.current,
           [targetKey]: (messagesRef.current[targetKey] ?? []).map((x) =>
@@ -3239,7 +3300,16 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
           ),
         }));
         if (shouldUpgradeToSent) {
-          return commitAttachmentStatusDurable(storageId, targetKey, msgRecordId, "sent", guard);
+          const upgraded = await commitAttachmentStatusDurable(storageId, targetKey, msgRecordId, "sent", guard);
+          if (upgraded) {
+            void clearPendingAttachmentDelivery(storageId, {
+              persist: true,
+              startEpoch: guard.startEpoch,
+              wsEpoch: guard.wsEpoch,
+              writeToken: guard.writeToken,
+            });
+          }
+          return upgraded;
         }
         return true;
       } catch {
@@ -3254,13 +3324,19 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
           wsEpoch: guard.wsEpoch,
           writeToken: guard.writeToken,
           desiredStatus: mergedDesired,
-          requiresTrackerPersisted: mergedDesired === "queued" ? prev?.requiresTrackerPersisted : false,
+          requiresTrackerPersisted: mergedDesired === "queued",
         });
         scheduleDeferredAttachmentStatusRetry();
         return false;
       }
     },
-    [scheduleDeferredAttachmentStatusRetry, setMessageStatusLocal, withSameSessionEpochRetry],
+    [
+      clearPendingAttachmentDelivery,
+      persistPendingAttachmentDeliveries,
+      scheduleDeferredAttachmentStatusRetry,
+      setMessageStatusLocal,
+      withSameSessionEpochRetry,
+    ],
   );
 
   flushDeferredQueuedAttachmentStatusesRef.current = () => {
@@ -3279,12 +3355,22 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       const curMsg = (messagesRef.current[deferred.targetKey] ?? []).find((x) => x.id === deferred.msgRecordId);
       if (!curMsg || curMsg.direction !== "out" || curMsg.status === "sent" || curMsg.status === "read") {
         pendingAttachmentDeferredQueuedRef.current.delete(sid);
+        if (liveRec?.completedAwaitingSentCommit) {
+          void clearPendingAttachmentDelivery(sid, {
+            persist: true,
+            startEpoch: deferred.startEpoch,
+            wsEpoch: deferred.wsEpoch,
+            writeToken: deferred.writeToken,
+          });
+        }
         continue;
       }
       const targetStatus: "queued" | "sent" | null =
-        deferred.desiredStatus === "sent" || !liveRec || liveRec.remainingQueuedMsgIds.size === 0
+        deferred.desiredStatus === "sent" ||
+        liveRec?.completedAwaitingSentCommit === true ||
+        (liveRec !== undefined && !liveRec.sending && liveRec.remainingQueuedMsgIds.size === 0)
           ? "sent"
-          : !liveRec.sending
+          : liveRec && !liveRec.sending
             ? "queued"
             : null;
       if (!targetStatus) continue;
@@ -3296,11 +3382,15 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         pendingAttachmentDeferredQueuedRef.current.delete(sid);
         continue;
       }
-      if (
-        targetStatus === "queued" &&
-        deferred.requiresTrackerPersisted &&
-        pendingAttachmentPersistCommittedSeqRef.current < pendingAttachmentPersistSeqRef.current
-      ) {
+      // Round-6 Important B: 任何 queued 重试都必须确认该附件最新回执版本已持久化（主快照或正文兜底），否则绝不越过最新回执落定 queued
+      if (targetStatus === "queued" && liveRec && liveRec.persistedReceiptVersion < liveRec.receiptVersion) {
+        if (!pendingAttachmentPersistRunningRef.current) {
+          void persistPendingAttachmentDeliveries({
+            startEpoch: deferred.startEpoch,
+            wsEpoch: deferred.wsEpoch,
+            writeToken: deferred.writeToken,
+          });
+        }
         continue;
       }
       pendingAttachmentDeferredFlushingRef.current.add(sid);
@@ -3312,7 +3402,8 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
             writeToken: deferred.writeToken,
           });
           if (ok && targetStatus === "sent") {
-            void persistPendingAttachmentDeliveries({
+            void clearPendingAttachmentDelivery(sid, {
+              persist: true,
               startEpoch: deferred.startEpoch,
               wsEpoch: deferred.wsEpoch,
               writeToken: deferred.writeToken,
@@ -7098,13 +7189,14 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                         throw new Error("会话已锁定或已切换，中止已读回执提交");
                       }
                       advanceIds.add(item.id);
+                      // Round-6 Minor 2: 每条已读落盘后即刻同步更新 messagesRef，避免批次未结束时并发 delivered 读到旧内存态
+                      messagesRef.current = {
+                        ...messagesRef.current,
+                        [targetKey]: (messagesRef.current[targetKey] ?? []).map((m) =>
+                          m.id === item.id ? { ...m, status: "read" } : m,
+                        ),
+                      };
                     }
-                    messagesRef.current = {
-                      ...messagesRef.current,
-                      [targetKey]: (messagesRef.current[targetKey] ?? []).map((m) =>
-                        advanceIds.has(m.id) ? { ...m, status: "read" } : m,
-                      ),
-                    };
                     setMessages((prev) => ({
                       ...prev,
                       [targetKey]: (prev[targetKey] ?? []).map((m) =>
@@ -11254,8 +11346,15 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                 if (parent.relayUrl && boundRelayNorm && parent.relayUrl !== boundRelayNorm) {
                   return;
                 }
+                if (parent.completedAwaitingSentCommit) {
+                  attachmentPacketToParentRef.current.delete(msgId);
+                  return;
+                }
                 parent.deliveredMsgIds.add(msgId);
                 const removedQueued = parent.remainingQueuedMsgIds.delete(msgId);
+                if (removedQueued) {
+                  parent.receiptVersion += 1;
+                }
                 const enqueueFallbackReceiptWrite = (
                   sid: string,
                   targetKey: string,
@@ -11272,17 +11371,19 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                         activeWriteTokenRef.current === guard.writeToken &&
                         unlockedRef.current;
                       if (!isAlive()) return;
-                      if (
-                        !forceEmpty &&
-                        pendingAttachmentPersistCommittedSeqRef.current >= pendingAttachmentPersistSeqRef.current
-                      ) {
+                      const liveParent = pendingAttachmentDeliveryRef.current.get(sid);
+                      const snapVer = liveParent?.receiptVersion ?? 0;
+                      if (!forceEmpty && liveParent && liveParent.persistedReceiptVersion >= snapVer) {
                         return;
                       }
                       const curParentMsg = (messagesRef.current[targetKey] ?? []).find((x) => x.id === msgRecordId);
-                      if (!curParentMsg || curParentMsg.direction !== "out" || curParentMsg.status !== "queued") {
+                      if (
+                        !curParentMsg ||
+                        curParentMsg.direction !== "out" ||
+                        (curParentMsg.status !== "queued" && curParentMsg.status !== "sending")
+                      ) {
                         return;
                       }
-                      const liveParent = pendingAttachmentDeliveryRef.current.get(sid);
                       const remainingSnapshot = forceEmpty
                         ? []
                         : liveParent
@@ -11298,13 +11399,30 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                         const encFallback = await encryptMessageBody(fallbackBody);
                         if (!isAlive()) return;
                         const curMsgAfterEnc = (messagesRef.current[targetKey] ?? []).find((x) => x.id === msgRecordId);
-                        if (!curMsgAfterEnc || curMsgAfterEnc.status !== "queued") return;
+                        if (
+                          !curMsgAfterEnc ||
+                          (curMsgAfterEnc.status !== "queued" && curMsgAfterEnc.status !== "sending")
+                        ) {
+                          return;
+                        }
                         await withSameSessionEpochRetry(guard.startEpoch, guard.writeToken, guard.wsEpoch, (ep) =>
                           tauri.messageUpdateBody(msgRecordId, encFallback, ep),
                         );
                         if (!isAlive()) return;
+                        const liveAfterWrite = pendingAttachmentDeliveryRef.current.get(sid);
+                        if (liveAfterWrite && snapVer > 0) {
+                          liveAfterWrite.persistedReceiptVersion = Math.max(
+                            liveAfterWrite.persistedReceiptVersion,
+                            snapVer,
+                          );
+                        }
                         const curMsgAfterWrite = (messagesRef.current[targetKey] ?? []).find((x) => x.id === msgRecordId);
-                        if (!curMsgAfterWrite || curMsgAfterWrite.status !== "queued") return;
+                        if (
+                          !curMsgAfterWrite ||
+                          (curMsgAfterWrite.status !== "queued" && curMsgAfterWrite.status !== "sending")
+                        ) {
+                          return;
+                        }
                         const patchBody = (list: Message[]) =>
                           list.map((m) => (m.id === msgRecordId ? { ...m, body: fallbackBody } : m));
                         messagesRef.current = {
@@ -11315,6 +11433,8 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                           ...prev,
                           [targetKey]: patchBody(prev[targetKey] ?? []),
                         }));
+                        // Round-6 Important B: 兜底落盘推进了 persistedReceiptVersion 后，立刻尝试释放等待中的 queued 状态提交
+                        flushDeferredQueuedAttachmentStatusesRef.current?.();
                       } catch {
                         // 仍保留后台指数退避重试
                       }
@@ -11332,18 +11452,26 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                   const delivWriteToken = activeWriteTokenRef.current;
                   const parentTargetKey = parent.targetKey;
                   const parentMsgRecordId = parent.msgRecordId;
-                  // 同步移除内存追踪映射（防止重入且使流式重发终验立即观测到已送达），仅在 SQLite 状态成功写为 sent 后再从主快照移除
+                  // Round-6 Important A & Minor 4: 仅解除入站回执路由并显式标记 completedAwaitingSentCommit=true，
+                  // 在 SQLite 成功写入 sent 之前保留于 pendingAttachmentDeliveryRef 与全量快照中，杜绝双附件交错写入抹掉待提交项！
+                  for (const pid of parent.trackedPacketMsgIds) {
+                    if (attachmentPacketToParentRef.current.get(pid) === mappedParentSid) {
+                      attachmentPacketToParentRef.current.delete(pid);
+                    }
+                  }
+                  parent.trackedPacketMsgIds.clear();
+                  parent.completedAwaitingSentCommit = true;
+                  parent.receiptVersion += 1;
                   pendingAttachmentDeferredQueuedRef.current.delete(mappedParentSid);
-                  void clearPendingAttachmentDelivery(mappedParentSid, { persist: false });
                   const curParentMsg = (messagesRef.current[parentTargetKey] ?? []).find(
                     (x) => x.id === parentMsgRecordId,
                   );
+                  const guard = { startEpoch: delivStartEpoch, wsEpoch: delivWsEpoch, writeToken: delivWriteToken };
                   if (
                     curParentMsg &&
                     curParentMsg.direction === "out" &&
                     (curParentMsg.status === "queued" || curParentMsg.status === "sending")
                   ) {
-                    const guard = { startEpoch: delivStartEpoch, wsEpoch: delivWsEpoch, writeToken: delivWriteToken };
                     void (async () => {
                       const sentOk = await commitAttachmentStatusDurable(
                         mappedParentSid,
@@ -11353,17 +11481,20 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                         guard,
                       );
                       if (sentOk) {
-                        void persistPendingAttachmentDeliveries(guard);
+                        void clearPendingAttachmentDelivery(mappedParentSid, {
+                          persist: true,
+                          ...guard,
+                        });
                       } else {
-                        // 若 messageSetStatus("sent") 暂时失败，同步向父消息正文写入空兜底集合，确保锁屏重载也可直接收敛为 sent
+                        // 双重兜底：保留 completedAwaitingSentCommit 主快照 + 写入父消息正文 pendingReceiptIds: []
+                        void persistPendingAttachmentDeliveries(guard);
                         enqueueFallbackReceiptWrite(mappedParentSid, parentTargetKey, parentMsgRecordId, guard, true);
                       }
                     })();
                   } else {
-                    void persistPendingAttachmentDeliveries({
-                      startEpoch: delivStartEpoch,
-                      wsEpoch: delivWsEpoch,
-                      writeToken: delivWriteToken,
+                    void clearPendingAttachmentDelivery(mappedParentSid, {
+                      persist: true,
+                      ...guard,
                     });
                   }
                 } else if (!parent.sending && removedQueued) {
@@ -11376,8 +11507,8 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                   void (async () => {
                     const persistedOk = await persistPendingAttachmentDeliveries(guard);
                     if (persistedOk) return;
-                    // I-6 Important 3: 主追踪设置落盘失败时，按 storageId 串行向父消息正文写入加密兜底剩余 ID（pendingReceiptIds），
-                    // 防止后台重试未恢复前锁屏重启时旧快照复活已消费回执；解锁时与主追踪器取单调交集对账
+                    // I-6 Important 3 & Round-6 Important B: 主追踪设置落盘失败时，按 storageId 串行向父消息正文写入加密兜底剩余 ID（pendingReceiptIds），
+                    // 同时覆盖 queued 与暂未提交状态的 sending 父消息，解锁时与主追踪器取单调交集对账
                     enqueueFallbackReceiptWrite(mappedParentSid, parentTargetKey, parentMsgRecordId, guard, false);
                   })();
                 }
@@ -15773,48 +15904,116 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         nextOooMap,
         nextOooBytes,
         nextCompletedChunkKeys,
-        nextPendingAttachmentDeliveries: await (async () => {
+        ...(await (async () => {
           const restored = new Map<string, PendingAttachmentDeliveryRecord>();
-          if (!pendingAttachmentDeliveriesRaw) return restored;
-          try {
-            const plain = await pqSession.decryptLocalStringWithSession(
-              pqHandle,
-              pendingAttachmentDeliveriesRaw,
-              "pending-att-delivery",
-              { allowLegacyPlaintext: false },
-            );
+          const pendingAttachmentSentRetries: Array<{ sid: string; targetKey: string; msgRecordId: number }> = [];
+          let needsPendingAttachmentCleanup = false;
+          const handledMsgIds = new Set<number>();
+          const tryConvergeQueuedToSent = async (
+            sid: string,
+            targetKey: string,
+            liveMsg: Message,
+            fallbackRec: PendingAttachmentDeliveryRecord,
+          ) => {
             ensureStillActive();
-            const parsed = parsePendingAttachmentDeliveries(plain);
-            for (const [sid, rec] of parsed.entries()) {
-              const liveMsg = (loadedMessages[rec.targetKey] ?? []).find((m) => m.id === rec.msgRecordId);
-              if (!liveMsg || liveMsg.direction !== "out" || liveMsg.status !== "queued") continue;
-              // I-6 Important 3: 与父消息正文中可能存在的兜底 pendingReceiptIds 取单调交集对账，排除因主快照写失败而滞留的已消费回执 ID
-              const liveAtt = parseAttachmentMessage(liveMsg.body);
-              if (liveAtt && liveAtt.pendingReceiptIds !== undefined) {
-                const fallbackSet = new Set(liveAtt.pendingReceiptIds);
-                const reconciled = new Set<string>(
-                  [...rec.remainingQueuedMsgIds].filter((id) => fallbackSet.has(id)),
-                );
+            try {
+              await tauri.messageSetStatus(
+                liveMsg.id,
+                "sent",
+                wsEpoch || undefined,
+                activeWriteTokenRef.current ?? undefined,
+              );
+              ensureStillActive();
+              liveMsg.status = "sent";
+              needsPendingAttachmentCleanup = true;
+            } catch (err) {
+              if (err instanceof UnlockCancelledError) throw err;
+              ensureStillActive();
+              // Round-6 Minor 1: 解锁收敛 sent 写盘失败时绝不谎报界面为 sent；保留 completedAwaitingSentCommit 记录并交由解锁后统一退避重试
+              fallbackRec.completedAwaitingSentCommit = true;
+              fallbackRec.remainingQueuedMsgIds = new Set();
+              fallbackRec.trackedPacketMsgIds = new Set();
+              restored.set(sid, fallbackRec);
+              pendingAttachmentSentRetries.push({ sid, targetKey, msgRecordId: liveMsg.id });
+            }
+          };
+
+          if (pendingAttachmentDeliveriesRaw) {
+            try {
+              const plain = await pqSession.decryptLocalStringWithSession(
+                pqHandle,
+                pendingAttachmentDeliveriesRaw,
+                "pending-att-delivery",
+                { allowLegacyPlaintext: false },
+              );
+              ensureStillActive();
+              const parsed = parsePendingAttachmentDeliveries(plain);
+              for (const [sid, rec] of parsed.entries()) {
+                const liveMsg = (loadedMessages[rec.targetKey] ?? []).find((m) => m.id === rec.msgRecordId);
+                if (!liveMsg || liveMsg.direction !== "out" || liveMsg.status !== "queued") {
+                  needsPendingAttachmentCleanup = true;
+                  continue;
+                }
+                handledMsgIds.add(liveMsg.id);
+                // I-6 Important 3 & Round-6 Important A: 优先识别 completedAwaitingSentCommit，并与父消息正文 pendingReceiptIds 取单调交集对账
+                const liveAtt = parseAttachmentMessage(liveMsg.body);
+                let reconciled: Set<string>;
+                if (rec.completedAwaitingSentCommit) {
+                  reconciled = new Set<string>();
+                } else if (liveAtt && liveAtt.pendingReceiptIds !== undefined) {
+                  const fallbackSet = new Set(liveAtt.pendingReceiptIds);
+                  reconciled = new Set<string>([...rec.remainingQueuedMsgIds].filter((id) => fallbackSet.has(id)));
+                } else {
+                  reconciled = rec.remainingQueuedMsgIds;
+                }
                 if (reconciled.size === 0) {
-                  // 两个持久化来源的交集为空，说明全部子包回执已消费，直接将父消息收敛为 sent 且不再挂起追踪器
-                  ensureStillActive();
-                  await tauri
-                    .messageSetStatus(liveMsg.id, "sent", wsEpoch || undefined, activeWriteTokenRef.current ?? undefined)
-                    .catch(() => {});
-                  ensureStillActive();
-                  liveMsg.status = "sent";
+                  await tryConvergeQueuedToSent(sid, rec.targetKey, liveMsg, rec);
                   continue;
                 }
                 rec.remainingQueuedMsgIds = reconciled;
                 rec.trackedPacketMsgIds = new Set<string>([rec.manifestMsgId, ...reconciled]);
+                restored.set(sid, rec);
               }
-              restored.set(sid, rec);
+            } catch (err) {
+              if (err instanceof UnlockCancelledError) throw err;
             }
-          } catch (err) {
-            if (err instanceof UnlockCancelledError) throw err;
           }
-          return restored;
-        })(),
+
+          // Round-6 Important A: 独立扫描所有未在主快照中出现的已排队出站附件；若正文带显式空兜底 pendingReceiptIds: []，同样收敛为 sent 或纳入重试
+          for (const [targetKey, msgList] of Object.entries(loadedMessages)) {
+            for (const liveMsg of msgList) {
+              if (liveMsg.direction !== "out" || liveMsg.status !== "queued" || handledMsgIds.has(liveMsg.id)) continue;
+              const liveAtt = parseAttachmentMessage(liveMsg.body);
+              if (!liveAtt || liveAtt.pendingReceiptIds === undefined || liveAtt.pendingReceiptIds.length > 0) continue;
+              const synthSid = (liveAtt.storageId ?? liveAtt.fileId).trim();
+              if (!synthSid) continue;
+              handledMsgIds.add(liveMsg.id);
+              const synthRec: PendingAttachmentDeliveryRecord = {
+                targetKey,
+                msgRecordId: liveMsg.id,
+                manifestMsgId: liveMsg.msgId,
+                relayUrl: null,
+                deliveryMode: liveAtt.totalChunks > 1 ? "chunked" : "blob",
+                multiPacket: liveAtt.totalChunks > 1,
+                sending: false,
+                completedAwaitingSentCommit: true,
+                receiptVersion: 1,
+                persistedReceiptVersion: 1,
+                trackedPacketMsgIds: new Set(),
+                remainingQueuedMsgIds: new Set(),
+                deliveredMsgIds: new Set(),
+                createdAt: liveMsg.createdAt || Date.now(),
+              };
+              await tryConvergeQueuedToSent(synthSid, targetKey, liveMsg, synthRec);
+            }
+          }
+
+          return {
+            nextPendingAttachmentDeliveries: restored,
+            pendingAttachmentSentRetries,
+            needsPendingAttachmentCleanup,
+          };
+        })()),
         restoredTransfers,
         readyToFinalize,
         migrationWarnings,
@@ -15900,14 +16099,32 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       incomingOutOfOrderRef.current = prep.nextOooMap;
       incomingOutOfOrderBytesRef.current = prep.nextOooBytes;
       completedChunkKeysRef.current = prep.nextCompletedChunkKeys;
-      // I-6: 在连接中继与订阅 delivered 回执之前恢复持久化的多子包附件待确认集合
+      // I-6 & Round-6 Important A / Minor 1: 在连接中继与订阅 delivered 回执之前恢复持久化的多子包附件待确认集合与未完成的 sent 提交重试
       pendingAttachmentDeliveryRef.current.clear();
       attachmentPacketToParentRef.current.clear();
       for (const [sid, rec] of prep.nextPendingAttachmentDeliveries.entries()) {
         pendingAttachmentDeliveryRef.current.set(sid, rec);
-        for (const pid of rec.trackedPacketMsgIds) {
-          attachmentPacketToParentRef.current.set(pid, sid);
+        if (!rec.completedAwaitingSentCommit) {
+          for (const pid of rec.trackedPacketMsgIds) {
+            attachmentPacketToParentRef.current.set(pid, sid);
+          }
         }
+      }
+      if (prep.pendingAttachmentSentRetries.length > 0) {
+        for (const item of prep.pendingAttachmentSentRetries) {
+          pendingAttachmentDeferredQueuedRef.current.set(item.sid, {
+            targetKey: item.targetKey,
+            msgRecordId: item.msgRecordId,
+            startEpoch,
+            wsEpoch,
+            writeToken,
+            desiredStatus: "sent",
+          });
+        }
+        scheduleDeferredAttachmentStatusRetry();
+      }
+      if (prep.needsPendingAttachmentCleanup) {
+        void persistPendingAttachmentDeliveries({ startEpoch, wsEpoch, writeToken });
       }
       setFileTransfers(prep.restoredTransfers);
       for (const imgKey of prep.readySyncImagesToFinalize) {
@@ -16011,7 +16228,18 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         }
       }
     },
-    [drainBufferedOooForKey, finalizeIncomingTransfer, isSyncImageOwnerAlive, persistReadWatermarksNow, toast, updateFileTransfer, verifyAssembledFileIntegrity, withFileSlotLock],
+    [
+      drainBufferedOooForKey,
+      finalizeIncomingTransfer,
+      isSyncImageOwnerAlive,
+      persistPendingAttachmentDeliveries,
+      persistReadWatermarksNow,
+      scheduleDeferredAttachmentStatusRetry,
+      toast,
+      updateFileTransfer,
+      verifyAssembledFileIntegrity,
+      withFileSlotLock,
+    ],
   );
 
   const hydrateUnlockedWorkspace = useCallback(
@@ -21096,10 +21324,16 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         };
 
         if (viaNetwork) {
-          // M-1a & I-6: 从发送 manifest 起即登记有界附件投递跟踪器（sending: true），确保 manifest 与全部 chunk 的 delivered 统一收口且绝不在分片发送期间提前置 sent
+          // M-1a & I-6 & Round-6 Minor 4: 从发送 manifest 起即登记有界附件投递跟踪器（sending: true）；满额淘汰时严格保护在途及待提交 sent 条目
           if (pendingAttachmentDeliveryRef.current.size >= MAX_PERSISTED_PENDING_ATTACHMENT_DELIVERIES) {
-            const oldestSid = pendingAttachmentDeliveryRef.current.keys().next().value;
-            if (oldestSid !== undefined) clearPendingAttachmentDelivery(oldestSid);
+            let evictSid: string | undefined;
+            for (const [candSid, candRec] of pendingAttachmentDeliveryRef.current.entries()) {
+              if (!candRec.sending && !candRec.completedAwaitingSentCommit) {
+                evictSid = candSid;
+                break;
+              }
+            }
+            if (evictSid !== undefined) clearPendingAttachmentDelivery(evictSid);
           }
           clearPendingAttachmentDelivery(storageId);
           pendingAttachmentDeliveryRef.current.set(storageId, {
@@ -21110,6 +21344,8 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
             deliveryMode: blobBypassPointer ? "blob" : "chunked",
             multiPacket: !blobBypassPointer,
             sending: true,
+            receiptVersion: 0,
+            persistedReceiptVersion: 0,
             trackedPacketMsgIds: new Set([manifestMsgId]),
             remainingQueuedMsgIds: new Set(),
             deliveredMsgIds: new Set(),
@@ -21296,6 +21532,10 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                 writeToken ?? undefined,
               ),
             );
+            // Round-6 Minor 5: 最后一个终验异步边界返回后先复核原会话存活，锁屏后绝不置 verifiedLocalReady=true 或触碰追踪表
+            if (!isFinalizeSessionAlive()) {
+              return { fileId, storageId, localCopyReady: false };
+            }
             verifiedLocalReady = true;
             if (!allPacketsAcked) {
               checkAborted();
@@ -21326,25 +21566,22 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         }
 
         if (viaNetwork) {
-          const trackerExistedBeforeFinalize = pendingAttachmentDeliveryRef.current.has(storageId);
-          const alreadyDetachedBeforeFinalize = allPacketsAcked;
+          if (!isFinalizeSessionAlive()) {
+            return { fileId, storageId, localCopyReady: false };
+          }
           // I-6: 最后一包已获服务端 ACK——确保传输层断线/换线中止绑定已解除
           markAllPacketsAckedNow();
-          if (!isFinalizeSessionAlive()) {
-            return { fileId, storageId, localCopyReady: verifiedLocalReady };
-          }
           if (!postAckLocalVerifyFailed) {
             updateFileTransfer(storageId, { completedChunks: totalChunks, stage: "ready", status: "ready", error: null });
           }
-          // M-1 & M-1a & Round-5 Important 2:
-          // 汇总发送期间收到的全部子包 delivered 回执；若流式终验期间 onDelivered 已收齐全部回执并清除 tracker（或父消息已达 sent/read），
-          // 严禁重建旧 queued 追踪器或将 sent/read 倒退回 queued！
+          // M-1 & M-1a & Round-5/6 Important 2 + Minor 4:
+          // 仅凭显式已达 sent/read 或显式 completedAwaitingSentCommit 标志判定已收齐，绝不因追踪器缺失反推已送达
           const tracker = pendingAttachmentDeliveryRef.current.get(storageId);
           const curLiveMsg = (messagesRef.current[msgKey] ?? []).find((x) => x.id === msg!.id);
           const alreadySettledDelivered =
             curLiveMsg?.status === "read" ||
             curLiveMsg?.status === "sent" ||
-            (alreadyDetachedBeforeFinalize && !trackerExistedBeforeFinalize);
+            tracker?.completedAwaitingSentCommit === true;
           let finalStatus: Message["status"] = alreadySettledDelivered
             ? curLiveMsg?.status === "read"
               ? "read"
@@ -21374,6 +21611,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
               tracker.deliveryMode = deliveryMode;
               tracker.multiPacket = isMultiPacket;
               tracker.remainingQueuedMsgIds = remainingSet;
+              tracker.receiptVersion = (tracker.receiptVersion || 0) + 1;
               // 保留 manifestMsgId 与 remainingQueued 在映射中，防止晚到重复 manifest delivered 穿透常规路径提前置 sent
               for (const pid of [...tracker.trackedPacketMsgIds]) {
                 if (pid !== manifestMsgId && !remainingSet.has(pid)) {
@@ -21391,8 +21629,14 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
               }
             } else {
               if (pendingAttachmentDeliveryRef.current.size >= MAX_PERSISTED_PENDING_ATTACHMENT_DELIVERIES) {
-                const oldestSid = pendingAttachmentDeliveryRef.current.keys().next().value;
-                if (oldestSid !== undefined) void clearPendingAttachmentDelivery(oldestSid);
+                let evictSid: string | undefined;
+                for (const [candSid, candRec] of pendingAttachmentDeliveryRef.current.entries()) {
+                  if (!candRec.sending && !candRec.completedAwaitingSentCommit) {
+                    evictSid = candSid;
+                    break;
+                  }
+                }
+                if (evictSid !== undefined) void clearPendingAttachmentDelivery(evictSid);
               }
               const tracked = new Set([manifestMsgId, ...remainingSet]);
               pendingAttachmentDeliveryRef.current.set(storageId, {
@@ -21403,6 +21647,8 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                 deliveryMode,
                 multiPacket: isMultiPacket,
                 sending: false,
+                receiptVersion: 1,
+                persistedReceiptVersion: 0,
                 trackedPacketMsgIds: tracked,
                 remainingQueuedMsgIds: remainingSet,
                 deliveredMsgIds: new Set(),
@@ -21416,12 +21662,12 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
             // 若补偿提交仍失败，绝不把父消息提前写为 queued（避免重启后丢失追踪器永久滞留），而是挂入延迟队列待后台重试落盘成功后自动提交 queued
             let persisted = await persistPendingAttachmentDeliveries({ startEpoch, wsEpoch, writeToken });
             if (!isFinalizeSessionAlive()) {
-              return { fileId, storageId, localCopyReady: verifiedLocalReady };
+              return { fileId, storageId, localCopyReady: false };
             }
             if (!persisted) {
               persisted = await persistPendingAttachmentDeliveries({ startEpoch, wsEpoch, writeToken });
               if (!isFinalizeSessionAlive()) {
-                return { fileId, storageId, localCopyReady: verifiedLocalReady };
+                return { fileId, storageId, localCopyReady: false };
               }
             }
             const liveTrackerAfterPersist = pendingAttachmentDeliveryRef.current.get(storageId);
@@ -21429,11 +21675,15 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
             if (
               latestMsgAfterPersist?.status === "read" ||
               latestMsgAfterPersist?.status === "sent" ||
-              !liveTrackerAfterPersist ||
-              liveTrackerAfterPersist.remainingQueuedMsgIds.size === 0
+              liveTrackerAfterPersist?.completedAwaitingSentCommit === true ||
+              (liveTrackerAfterPersist !== undefined && liveTrackerAfterPersist.remainingQueuedMsgIds.size === 0)
             ) {
               finalStatus = latestMsgAfterPersist?.status === "read" ? "read" : "sent";
-            } else if (!persisted) {
+            } else if (
+              !persisted ||
+              (liveTrackerAfterPersist &&
+                liveTrackerAfterPersist.persistedReceiptVersion < liveTrackerAfterPersist.receiptVersion)
+            ) {
               pendingAttachmentDeferredQueuedRef.current.set(storageId, {
                 targetKey: msgKey,
                 msgRecordId: msg!.id,
@@ -21445,28 +21695,46 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
               });
               toast("附件已由中继接收排队，本地回执追踪正在后台重试保存", "info");
             }
-          } else {
-            await clearPendingAttachmentDelivery(storageId, {
-              persist: true,
-              startEpoch,
-              wsEpoch,
-              writeToken,
-            });
-            if (!isFinalizeSessionAlive()) {
-              return { fileId, storageId, localCopyReady: verifiedLocalReady };
-            }
           }
           if (!pendingAttachmentDeferredQueuedRef.current.has(storageId)) {
-            await commitAttachmentStatusDurable(storageId, msgKey, msg!.id, finalStatus, {
+            const statusCommitted = await commitAttachmentStatusDurable(storageId, msgKey, msg!.id, finalStatus, {
               startEpoch,
               wsEpoch,
               writeToken,
             });
             if (!isFinalizeSessionAlive()) {
-              return { fileId, storageId, localCopyReady: verifiedLocalReady };
+              return { fileId, storageId, localCopyReady: false };
+            }
+            if (finalStatus !== "queued") {
+              if (statusCommitted) {
+                await clearPendingAttachmentDelivery(storageId, {
+                  persist: true,
+                  startEpoch,
+                  wsEpoch,
+                  writeToken,
+                });
+              } else {
+                const liveTr = pendingAttachmentDeliveryRef.current.get(storageId);
+                if (liveTr) {
+                  for (const pid of liveTr.trackedPacketMsgIds) {
+                    if (attachmentPacketToParentRef.current.get(pid) === storageId) {
+                      attachmentPacketToParentRef.current.delete(pid);
+                    }
+                  }
+                  liveTr.trackedPacketMsgIds.clear();
+                  liveTr.sending = false;
+                  liveTr.completedAwaitingSentCommit = true;
+                  liveTr.remainingQueuedMsgIds.clear();
+                  liveTr.receiptVersion += 1;
+                  void persistPendingAttachmentDeliveries({ startEpoch, wsEpoch, writeToken });
+                }
+              }
+              if (!isFinalizeSessionAlive()) {
+                return { fileId, storageId, localCopyReady: false };
+              }
             }
           }
-          // 私人中继附件同步镜像（独立于 pigeon-room）：小图（≤ 2 MiB 且开启开关）附带加密分片；其余仅发占位元数据
+          // 私人中继附件同步镜像（独立于 pigeon-room）：小图（≤ 2 MiB 且开启开关且本机副本已验证就绪）附带加密分片；其余仅发占位元数据
           // 逐次核验与主上传相同的原始 boundRelayClient/connGen，切线时立即跳过镜像且绝不污染主消息状态
           const isSameMirrorRelayBound = () => {
             const mirrorClient = boundRelayClient as RelayClient | null;
@@ -21485,7 +21753,9 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
             isSameMirrorRelayBound() &&
             deviceIdRef.current
           ) {
+            // Round-6 Minor 3: 流式来源若新副本终验失败（verifiedLocalReady=false），严禁声明 hasInlineImageSync=true 以防兄弟设备卡死在 sync-receiving
             const canSyncInlineImg =
+              verifiedLocalReady &&
               settingsRef.current.syncSmallImages !== false &&
               isImageMime(mime, safeName) &&
               size <= MAX_INLINE_SYNC_IMAGE_BYTES &&

@@ -1577,7 +1577,19 @@ export async function webDbInvoke<T>(cmd: string, args: Record<string, unknown> 
         const store = tx.objectStore(STORE_MESSAGES);
         const existing = await reqPromise<Message | undefined>(store.get(id));
         if (existing) {
-          await reqPromise(store.put({ ...existing, status }));
+          // 单调状态守卫：事务内禁止出站 read/sent 状态发生逆向回退
+          const isDowngrade =
+            existing.direction === "out" &&
+            ((existing.status === "read" &&
+              (status === "sending" ||
+                status === "queued" ||
+                status === "sent" ||
+                status === "partial" ||
+                status === "failed")) ||
+              (existing.status === "sent" && (status === "sending" || status === "queued" || status === "partial")));
+          if (!isDowngrade) {
+            await reqPromise(store.put({ ...existing, status }));
+          }
         }
       });
       return null as unknown as T;

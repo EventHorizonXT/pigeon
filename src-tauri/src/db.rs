@@ -1916,8 +1916,17 @@ pub fn message_set_status_guarded(
         .map_err(|e| e.to_string())?;
     let res = (|| -> Result<(), String> {
         let _ = check_expected_epoch(conn, expected_epoch)?;
+        // 单调状态守卫：存储事务内禁止出站已读消息回退，亦禁止已送达(sent)回退至 sending/queued/partial
         conn.execute(
-            "UPDATE messages SET status = ?1 WHERE id = ?2",
+            "UPDATE messages
+                SET status = ?1
+              WHERE id = ?2
+                AND NOT (
+                  direction = 'out' AND (
+                    (status = 'read' AND ?1 IN ('sending', 'queued', 'sent', 'partial', 'failed'))
+                    OR (status = 'sent' AND ?1 IN ('sending', 'queued', 'partial'))
+                  )
+                )",
             params![status, id],
         )
         .map_err(|e| e.to_string())?;
@@ -4924,5 +4933,58 @@ mod tests {
         assert!(message_status_rank("read") > message_status_rank("sent"));
         assert!(message_status_rank("sent") > message_status_rank("queued"));
         assert!(message_status_rank("queued") > message_status_rank("failed"));
+    }
+
+    #[test]
+    fn message_set_status_enforces_monotonic_outgoing_progression() {
+        let conn = memory_db();
+        let c = contact_add(
+            &conn,
+            &Contact {
+                id: 0,
+                name: "Bob".into(),
+                fingerprint: Some("bbbb".into()),
+                public_key: Some("pk".into()),
+                verified: false,
+                created_at: 1,
+            },
+        )
+        .unwrap();
+        let out_msg = message_add(
+            &conn,
+            &Message {
+                id: 0,
+                contact_id: Some(c.id),
+                group_id: None,
+                direction: "out".into(),
+                body: "hello".into(),
+                msg_id: "m_mono_1".into(),
+                blocks: vec![],
+                signature_ok: true,
+                status: "sending".into(),
+                sender_fpr: Some("aaaa".into()),
+                channel: Some("relay".into()),
+                created_at: 100,
+            },
+        )
+        .unwrap();
+
+        message_set_status(&conn, out_msg.id, "queued").unwrap();
+        assert_eq!(messages_list(&conn, Some(c.id)).unwrap()[0].status, "queued");
+        message_set_status(&conn, out_msg.id, "sent").unwrap();
+        assert_eq!(messages_list(&conn, Some(c.id)).unwrap()[0].status, "sent");
+        // Outgoing sent MUST NOT downgrade to queued / sending / partial
+        message_set_status(&conn, out_msg.id, "queued").unwrap();
+        message_set_status(&conn, out_msg.id, "sending").unwrap();
+        message_set_status(&conn, out_msg.id, "partial").unwrap();
+        assert_eq!(messages_list(&conn, Some(c.id)).unwrap()[0].status, "sent");
+
+        // Advance sent -> read; outgoing read MUST NOT downgrade to sent / queued / failed
+        message_set_status(&conn, out_msg.id, "read").unwrap();
+        assert_eq!(messages_list(&conn, Some(c.id)).unwrap()[0].status, "read");
+        for stale in ["sent", "queued", "sending", "partial", "failed"] {
+            message_set_status(&conn, out_msg.id, stale).unwrap();
+        }
+        assert_eq!(messages_list(&conn, Some(c.id)).unwrap()[0].status, "read");
     }
 }

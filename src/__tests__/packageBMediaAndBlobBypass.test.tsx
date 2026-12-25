@@ -1991,4 +1991,279 @@ describe("Package B1 & B3 — StoreProvider E2E blob bypass, fallback & ServerMo
     );
     flakyStatusSpy.mockRestore();
   }, 60000);
+
+  it("Round-6 regressions (Important A/B & Minor 1/2): dual-attachment sent-fail interleave, queued-fail + partial-receipt fallback gate, unlock sent-fail retry, and monotonic storage status", async () => {
+    vi.stubGlobal("WebSocket", FakeRelaySocket as unknown as typeof WebSocket);
+    let store!: ReturnType<typeof useStore>;
+    function Harness() {
+      store = useStore();
+      return null;
+    }
+    render(
+      <StoreProvider allowInsecureRoomUrls>
+        <Harness />
+      </StoreProvider>,
+    );
+    await waitFor(() => expect(store.ready).toBe(true));
+
+    const pass = "Round6-Strong-Pass!2026";
+    await act(async () => {
+      await store.createIdentity({ name: "AliceR6", email: "ar6@example.org", passphrase: pass, curve: "curve25519" });
+      await store.setSetting("useRelayBlobBypass", false);
+    });
+    const bobKey = await pgp.generateIdentity({ name: "BobR6", email: "br6@example.org", passphrase: pass });
+    const bobFpr = bobKey.fingerprint.toLowerCase();
+    let bobContact!: Awaited<ReturnType<typeof store.addContactFromKey>>;
+    await act(async () => {
+      bobContact = await store.addContactFromKey(bobKey.publicKey, "BobR6");
+    });
+
+    const connectRelaySession = async (
+      wsUrl: string,
+      token: string,
+      onSend?: (ws: FakeRelaySocket, frame: Record<string, unknown>) => void,
+    ) => {
+      act(() => store.connectRelay(wsUrl));
+      const ws = FakeRelaySocket.last!;
+      const origSend = ws.send.bind(ws);
+      ws.send = (data: string) => {
+        origSend(data);
+        const frame = JSON.parse(data);
+        if (frame.type === "key_lookup") {
+          ws.emit({ type: "key", fingerprint: frame.fingerprint, public_key: bobKey.publicKey, bundle: null });
+        } else if (frame.type === "send") {
+          onSend?.(ws, frame);
+        }
+      };
+      await act(async () => {
+        ws.emit({
+          type: "hello",
+          server_name: "RelayR6",
+          nonce: `nr6_${token}`,
+          blob_bypass: { enabled: true, max_bytes: 64 * 1024 * 1024, max_total_bytes: 2 * 1024 * 1024 * 1024, ttl_secs: 604800 },
+        });
+        await waitFor(() => expect(ws.sent.some((f) => f.type === "auth" || f.type === "register" || f.type === "resume")).toBe(true));
+        ws.emit({
+          type: "auth_ok",
+          token,
+          queued: 0,
+          blob_bypass_enabled: true,
+          blob_max_bytes: 64 * 1024 * 1024,
+        });
+      });
+      await waitFor(() => expect(store.relayStatus).toBe("online"));
+      return ws;
+    };
+
+    const origSettingsSet = tauri.settingsSet;
+    const origSetStatus = tauri.messageSetStatus;
+    const origUpdateBody = tauri.messageUpdateBody;
+
+    // 8a. Round-6 Important A: Dual-attachment A & B queued -> A receives all delivered while messageSetStatus(A, "sent") FAILS ->
+    //     B receives partial delivered triggering full snapshot rewrite -> lock BEFORE A recovers -> unlock MUST converge A to "sent"!
+    const sentIdsA: string[] = [];
+    const sentIdsB: string[] = [];
+    let currentBucket: string[] = sentIdsA;
+    const ws8a = await connectRelaySession("wss://relay-r6-8a.example", "tok_r6_8a", (ws, frame) => {
+      currentBucket.push(String(frame.msg_id));
+      ws.emit({ type: "sent_ack", msg_id: frame.msg_id, to: frame.to, queued: true });
+    });
+    await act(async () => {
+      await store.sendFile({ contact: bobContact }, { name: "r6-interleave-A.bin", type: "application/octet-stream", data: new Uint8Array(1024).fill(0x81) });
+    });
+    currentBucket = sentIdsB;
+    await act(async () => {
+      await store.sendFile({ contact: bobContact }, { name: "r6-interleave-B.bin", type: "application/octet-stream", data: new Uint8Array(1024).fill(0x82) });
+    });
+    expect(sentIdsA).toHaveLength(2);
+    expect(sentIdsB).toHaveLength(2);
+    const msgA = (store.messages[String(bobContact.id)] ?? []).find((m) => m.body.includes("r6-interleave-A.bin"))!;
+    const msgB = (store.messages[String(bobContact.id)] ?? []).find((m) => m.body.includes("r6-interleave-B.bin"))!;
+    expect(msgA.status).toBe("queued");
+    expect(msgB.status).toBe("queued");
+
+    // Fail messageSetStatus(msgA.id, "sent") continuously while A finishes delivered
+    const failSentASpy = vi.spyOn(tauri, "messageSetStatus").mockImplementation(async (id, st, ep, tok) => {
+      if (id === msgA.id && st === "sent") throw new Error("sqlite busy on A sent");
+      return origSetStatus(id, st, ep, tok);
+    });
+    await act(async () => {
+      ws8a.emit({ type: "delivered", msg_id: sentIdsA[0], to: bobFpr });
+      ws8a.emit({ type: "delivered", msg_id: sentIdsA[1], to: bobFpr });
+    });
+    // Wait until fallback pendingReceiptIds: [] persisted on A AND B receives a partial delivered (rewriting full snapshot!)
+    await waitFor(() => {
+      const liveA = (store.messages[String(bobContact.id)] ?? []).find((m) => m.id === msgA.id);
+      expect(liveA ? parseAttachmentMessage(liveA.body)?.pendingReceiptIds : undefined).toEqual([]);
+    });
+    await act(async () => {
+      ws8a.emit({ type: "delivered", msg_id: sentIdsB[0], to: bobFpr });
+    });
+    await new Promise((r) => setTimeout(r, 40));
+    // Lock BEFORE A's sent retry recovers
+    act(() => store.lock());
+    await waitFor(() => expect(store.unlocked).toBe(false));
+    failSentASpy.mockRestore();
+
+    // 8c (combined right on unlock!): Fail messageSetStatus(msgA.id, "sent") ONCE during unlock ->
+    //     immediately after unlock A MUST remain "queued" (not fake "sent"), then auto-retry commits "sent" to BOTH DB and UI!
+    let unlockSentAFails = 0;
+    const flakyUnlockSentSpy = vi.spyOn(tauri, "messageSetStatus").mockImplementation(async (id, st, ep, tok) => {
+      if (id === msgA.id && st === "sent" && unlockSentAFails === 0) {
+        unlockSentAFails += 1;
+        throw new Error("transient sqlite busy during unlock convergence");
+      }
+      return origSetStatus(id, st, ep, tok);
+    });
+    await act(async () => {
+      await store.unlock(pass);
+    });
+    await waitFor(() => expect(store.unlocked).toBe(true));
+    expect(unlockSentAFails).toBe(1);
+    expect((store.messages[String(bobContact.id)] ?? []).find((m) => m.id === msgA.id)?.status).toBe("queued");
+    expect(mock.db.messages.find((m) => m.id === msgA.id)?.status).toBe("queued");
+    await waitFor(
+      () => {
+        expect(mock.db.messages.find((m) => m.id === msgA.id)?.status).toBe("sent");
+        expect((store.messages[String(bobContact.id)] ?? []).find((m) => m.id === msgA.id)?.status).toBe("sent");
+      },
+      { timeout: 3000 },
+    );
+    flakyUnlockSentSpy.mockRestore();
+
+    // Also verify independent Pass-2 scan: even if pendingAttachmentDeliveriesEnc is absent/wiped while a queued message has pendingReceiptIds: [], unlock STILL converges it!
+    const pass2Ids: string[] = [];
+    const wsPass2 = await connectRelaySession("wss://relay-r6-p2.example", "tok_r6_p2", (ws, frame) => {
+      pass2Ids.push(String(frame.msg_id));
+      ws.emit({ type: "sent_ack", msg_id: frame.msg_id, to: frame.to, queued: true });
+    });
+    await act(async () => {
+      await store.sendFile({ contact: bobContact }, { name: "r6-pass2-empty.bin", type: "application/octet-stream", data: new Uint8Array(1024).fill(0x83) });
+    });
+    const msgP2 = (store.messages[String(bobContact.id)] ?? []).find((m) => m.body.includes("r6-pass2-empty.bin"))!;
+    const failP2SentSpy = vi.spyOn(tauri, "messageSetStatus").mockImplementation(async (id, st, ep, tok) => {
+      if (id === msgP2.id && st === "sent") throw new Error("sqlite busy on P2 sent");
+      return origSetStatus(id, st, ep, tok);
+    });
+    await act(async () => {
+      wsPass2.emit({ type: "delivered", msg_id: pass2Ids[0], to: bobFpr });
+      wsPass2.emit({ type: "delivered", msg_id: pass2Ids[1], to: bobFpr });
+    });
+    await waitFor(() => {
+      const liveP2 = (store.messages[String(bobContact.id)] ?? []).find((m) => m.id === msgP2.id);
+      expect(liveP2 ? parseAttachmentMessage(liveP2.body)?.pendingReceiptIds : undefined).toEqual([]);
+    });
+    act(() => store.lock());
+    await waitFor(() => expect(store.unlocked).toBe(false));
+    failP2SentSpy.mockRestore();
+    // Wipe main tracker snapshot completely to prove Pass-2 independent scan converges msgP2 on its own!
+    mock.db.settings.delete("pendingAttachmentDeliveriesEnc");
+    await act(async () => {
+      await store.unlock(pass);
+    });
+    await waitFor(() => expect(store.unlocked).toBe(true));
+    expect((store.messages[String(bobContact.id)] ?? []).find((m) => m.id === msgP2.id)?.status).toBe("sent");
+    expect(mock.db.messages.find((m) => m.id === msgP2.id)?.status).toBe("sent");
+
+    // 8b. Round-6 Important B (combined 7c + 7a):
+    //     Part 1: queued status write fails ONCE -> before 200ms retry, manifest delivered arrives while settingsSet FAILS ->
+    //             fallback writes pendingReceiptIds: [chunk0] onto sending message -> queued commits -> lock/unlock -> ONLY chunk0 upgrades to "sent"!
+    const cIds: string[] = [];
+    const ws8b = await connectRelaySession("wss://relay-r6-8b.example", "tok_r6_8b", (ws, frame) => {
+      cIds.push(String(frame.msg_id));
+      ws.emit({ type: "sent_ack", msg_id: frame.msg_id, to: frame.to, queued: true });
+    });
+    let failQueuedOnceC = 0;
+    const queuedOnceSpy = vi.spyOn(tauri, "messageSetStatus").mockImplementation(async (id, st, ep, tok) => {
+      if (st === "queued" && failQueuedOnceC === 0) {
+        failQueuedOnceC += 1;
+        throw new Error("transient sqlite busy on C queued");
+      }
+      return origSetStatus(id, st, ep, tok);
+    });
+    await act(async () => {
+      await store.sendFile({ contact: bobContact }, { name: "r6-combo-C.bin", type: "application/octet-stream", data: new Uint8Array(1024).fill(0x84) });
+    });
+    queuedOnceSpy.mockRestore();
+    expect(failQueuedOnceC).toBe(1);
+    const msgC = (store.messages[String(bobContact.id)] ?? []).find((m) => m.body.includes("r6-combo-C.bin"))!;
+    expect(msgC.status).toBe("sending");
+
+    // Now block settingsSet("pendingAttachmentDeliveriesEnc") and emit manifest delivered BEFORE 200ms retry!
+    const blockSettingsC = vi.spyOn(tauri, "settingsSet").mockImplementation(async (k, v, ep, tok) => {
+      if (k === "pendingAttachmentDeliveriesEnc") throw new Error("sqlite busy on C delta");
+      return origSettingsSet(k, v, ep, tok);
+    });
+    await act(async () => {
+      ws8b.emit({ type: "delivered", msg_id: cIds[0], to: bobFpr });
+    });
+    // Fallback writes [cIds[1]] and immediately unlocks queued status commit!
+    await waitFor(
+      () => {
+        const liveC = (store.messages[String(bobContact.id)] ?? []).find((m) => m.id === msgC.id);
+        expect(liveC?.status).toBe("queued");
+        expect(liveC ? parseAttachmentMessage(liveC.body)?.pendingReceiptIds : undefined).toEqual([cIds[1]]);
+      },
+      { timeout: 3000 },
+    );
+    act(() => store.lock());
+    await waitFor(() => expect(store.unlocked).toBe(false));
+    blockSettingsC.mockRestore();
+    await act(async () => {
+      await store.unlock(pass);
+    });
+    await waitFor(() => expect(store.unlocked).toBe(true));
+    const ws8b2 = await connectRelaySession("wss://relay-r6-8b.example", "tok_r6_8b_2");
+    await act(async () => {
+      ws8b2.emit({ type: "delivered", msg_id: cIds[1], to: bobFpr });
+    });
+    await waitFor(() => {
+      expect((store.messages[String(bobContact.id)] ?? []).find((m) => m.id === msgC.id)?.status).toBe("sent");
+    });
+
+    //     Part 2: If BOTH settingsSet AND messageUpdateBody fail on manifest delivered after initial queued write failure,
+    //             deferred retry MUST NOT write stale "queued" (must remain "sending" in DB)!
+    const c2Ids: string[] = [];
+    const ws8b3 = await connectRelaySession("wss://relay-r6-8b2.example", "tok_r6_8b3", (ws, frame) => {
+      c2Ids.push(String(frame.msg_id));
+      ws.emit({ type: "sent_ack", msg_id: frame.msg_id, to: frame.to, queued: true });
+    });
+    let failQueuedOnceC2 = 0;
+    const queuedOnceSpy2 = vi.spyOn(tauri, "messageSetStatus").mockImplementation(async (id, st, ep, tok) => {
+      if (st === "queued" && failQueuedOnceC2 === 0) {
+        failQueuedOnceC2 += 1;
+        throw new Error("transient sqlite busy on C2 queued");
+      }
+      return origSetStatus(id, st, ep, tok);
+    });
+    await act(async () => {
+      await store.sendFile({ contact: bobContact }, { name: "r6-combo-C2.bin", type: "application/octet-stream", data: new Uint8Array(1024).fill(0x85) });
+    });
+    queuedOnceSpy2.mockRestore();
+    const msgC2 = (store.messages[String(bobContact.id)] ?? []).find((m) => m.body.includes("r6-combo-C2.bin"))!;
+    expect(msgC2.status).toBe("sending");
+    const blockSettingsC2 = vi.spyOn(tauri, "settingsSet").mockImplementation(async (k, v, ep, tok) => {
+      if (k === "pendingAttachmentDeliveriesEnc") throw new Error("sqlite busy on C2 delta");
+      return origSettingsSet(k, v, ep, tok);
+    });
+    const blockBodyC2 = vi.spyOn(tauri, "messageUpdateBody").mockImplementation(async (id, body, ep) => {
+      if (id === msgC2.id) throw new Error("sqlite busy on C2 body fallback");
+      return origUpdateBody(id, body, ep);
+    });
+    await act(async () => {
+      ws8b3.emit({ type: "delivered", msg_id: c2Ids[0], to: bobFpr });
+    });
+    await new Promise((r) => setTimeout(r, 350));
+    // Neither main snapshot nor fallback persisted the delta -> MUST NOT commit stale "queued"!
+    expect(mock.db.messages.find((m) => m.id === msgC2.id)?.status).toBe("sending");
+    expect((store.messages[String(bobContact.id)] ?? []).find((m) => m.id === msgC2.id)?.status).toBe("sending");
+    blockSettingsC2.mockRestore();
+    blockBodyC2.mockRestore();
+
+    // 8d. Round-6 Minor 2: Storage-layer monotonic status guard blocks downgrading outgoing "read" -> "sent"
+    await tauri.messageSetStatus(msgC.id, "read");
+    expect(mock.db.messages.find((m) => m.id === msgC.id)?.status).toBe("read");
+    await tauri.messageSetStatus(msgC.id, "sent");
+    expect(mock.db.messages.find((m) => m.id === msgC.id)?.status).toBe("read");
+  }, 60000);
 });

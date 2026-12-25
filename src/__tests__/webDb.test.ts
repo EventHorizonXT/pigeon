@@ -505,4 +505,63 @@ describe("Web/PWA IndexedDB 持久化存储（P0-1 & P1-13）", () => {
     expect(cleanContacts.length).toBe(1);
     expect((await webDbInvoke<unknown[]>("messages_list", { contactId: cleanContacts[0].id })).length).toBe(1);
   });
+
+  it("Round-6 Minor 2: Web IndexedDB message_set_status enforces monotonic outgoing status inside transaction", async () => {
+    installMockIndexedDB();
+    const created = await webDbInvoke<{ workspaceEpoch: string }>("identity_create_if_empty", {
+      identity: {
+        name: "MonoUser",
+        email: "",
+        publicKey: "PUB",
+        privateKey: "PRIV",
+        fingerprint: "f".repeat(40),
+        curve: "curve25519",
+        hasPassphrase: true,
+        pqKeys: "ENC",
+        createdAt: 100,
+      },
+    });
+    const tok = beginActiveWriteSession();
+    const c = await webDbInvoke<{ id: number }>("contact_add", {
+      contact: { name: "Peer", publicKey: "PK", fingerprint: "1".repeat(40), verified: false, createdAt: 100 },
+    });
+    const out = await webDbInvoke<{ id: number; status: string }>("message_add", {
+      message: {
+        contactId: c.id,
+        direction: "out",
+        body: "hi",
+        msgId: "M_MONO_WEB",
+        blocks: [],
+        signatureOk: true,
+        status: "sending",
+        senderFpr: "f".repeat(40),
+        createdAt: 101,
+      },
+      expectedEpoch: created.workspaceEpoch,
+      expectedSessionToken: tok,
+    });
+    const setSt = (status: string) =>
+      webDbInvoke("message_set_status", {
+        id: out.id,
+        status,
+        expectedEpoch: created.workspaceEpoch,
+        expectedSessionToken: tok,
+      });
+    const curSt = async () => (await webDbInvoke<Array<{ id: number; status: string }>>("messages_list", { contactId: c.id }))[0].status;
+
+    await setSt("queued");
+    expect(await curSt()).toBe("queued");
+    await setSt("sent");
+    expect(await curSt()).toBe("sent");
+    await setSt("queued");
+    await setSt("sending");
+    await setSt("partial");
+    expect(await curSt()).toBe("sent");
+    await setSt("read");
+    expect(await curSt()).toBe("read");
+    for (const stale of ["sent", "queued", "sending", "partial", "failed"]) {
+      await setSt(stale);
+    }
+    expect(await curSt()).toBe("read");
+  });
 });

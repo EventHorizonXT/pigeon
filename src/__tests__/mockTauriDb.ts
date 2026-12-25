@@ -1207,7 +1207,20 @@ export function createMockTauriDb(): {
         assertActiveWriteSession(typeof args.expectedSessionToken === "number" ? args.expectedSessionToken : undefined);
         ensureEpochMatches(args.expectedEpoch, false);
         const m = db.messages.find((x) => x.id === args.id);
-        if (m) m.status = args.status as Message["status"];
+        const nextStatus = args.status as Message["status"];
+        if (m) {
+          const isDowngrade =
+            m.direction === "out" &&
+            ((m.status === "read" &&
+              (nextStatus === "sending" ||
+                nextStatus === "queued" ||
+                nextStatus === "sent" ||
+                nextStatus === "partial" ||
+                nextStatus === "failed")) ||
+              (m.status === "sent" &&
+                (nextStatus === "sending" || nextStatus === "queued" || nextStatus === "partial")));
+          if (!isDowngrade) m.status = nextStatus;
+        }
         return null;
       }
       case "message_update_body": {
