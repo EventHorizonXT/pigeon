@@ -26,6 +26,7 @@ import { splitMessage } from "../lib/envelope";
 import { createMockTauriDb } from "./mockTauriDb";
 import { StoreProvider, useStore } from "../lib/store";
 import * as pgp from "../lib/pgp";
+import * as pqSession from "../lib/pqSession";
 import type { WebSocketLike } from "../lib/relay";
 import ChatView from "../components/ChatView";
 import ServerModal from "../components/ServerModal";
@@ -2361,53 +2362,273 @@ describe("Package B1 & B3 — StoreProvider E2E blob bypass, fallback & ServerMo
     await waitFor(() => expect(store.unlocked).toBe(true));
     expect(mock.db.messages.find((m) => m.id === msgF1.id)?.status).toBe("failed");
 
-    // 9c. Round-7 Minor 4 residual: If a queued attachment's tracker is evicted/removed while its partial-receipt fallback is pending,
-    //     non-forced fallback MUST abort and NEVER write pendingReceiptIds: [] (which would falsely report "sent" on reload)!
+    // 9c. Round-8 Minor 1 / Minor 4 residual: REAL 500-entry capacity eviction while E1's partial-receipt persist is paused & fails ->
+    //     E1 MUST genuinely leave pendingAttachmentDeliveriesEnc, non-forced fallback MUST abort (0 messageUpdateBody calls, NEVER pendingReceiptIds: []),
+    //     and after reload E1 MUST remain "queued" (NEVER falsely "sent")!
     const e1Ids: string[] = [];
-    const ws9c = await connectRelaySession("wss://relay-r7-9c-a.example", "tok_r7_9ca", (ws, frame) => {
+    const ws9c = await connectRelaySession("wss://relay-r8-9c.example", "tok_r8_9c", (ws, frame) => {
       e1Ids.push(String(frame.msg_id));
       ws.emit({ type: "sent_ack", msg_id: frame.msg_id, to: frame.to, queued: true });
     });
     await act(async () => {
-      await store.sendFile({ contact: bobContact }, { name: "r7-evict-partial.bin", type: "application/octet-stream", data: new Uint8Array(1024).fill(0x93) });
+      await store.sendFile({ contact: bobContact }, { name: "r8-evict-partial.bin", type: "application/octet-stream", data: new Uint8Array(1024).fill(0x93) });
     });
-    const msgE1 = (store.messages[String(bobContact.id)] ?? []).find((m) => m.body.includes("r7-evict-partial.bin"))!;
+    const msgE1 = (store.messages[String(bobContact.id)] ?? []).find((m) => m.body.includes("r8-evict-partial.bin"))!;
+    const e1Sid = parseAttachmentMessage(msgE1.body)!.storageId!;
     expect(msgE1.status).toBe("queued");
 
-    let releaseBlockedSnap!: () => void;
-    let blockedSnapEntered = false;
-    const pauseSnapFail = vi.spyOn(tauri, "settingsSet").mockImplementation(async (k, v, ep, tok) => {
-      if (k === "pendingAttachmentDeliveriesEnc") {
-        if (!blockedSnapEntered) {
-          blockedSnapEntered = true;
-          await new Promise<void>((resolve) => {
-            releaseBlockedSnap = resolve;
-          });
-        }
-        throw new Error("sqlite busy on E1 partial delta");
-      }
-      return origSettingsSet(k, v, ep, tok);
-    });
-    await act(async () => {
-      ws9c.emit({ type: "delivered", msg_id: e1Ids[0], to: bobFpr });
-    });
-    await waitFor(() => expect(blockedSnapEntered).toBe(true));
-    // Switch relay while E1's partial persist is paused -> removes E1's tracker from pendingAttachmentDeliveryRef!
-    await connectRelaySession("wss://relay-r7-9c-b.example", "tok_r7_9cb");
-    releaseBlockedSnap();
-    await new Promise((r) => setTimeout(r, 150));
-    pauseSnapFail.mockRestore();
-    // E1 MUST NOT have pendingReceiptIds: [] written onto its body!
-    const liveE1After = (store.messages[String(bobContact.id)] ?? []).find((m) => m.id === msgE1.id)!;
-    const parsedE1After = parseAttachmentMessage(liveE1After.body)!;
-    expect(parsedE1After.pendingReceiptIds).not.toEqual([]);
-    // Reload -> MUST NOT falsely become "sent"!
+    // Pre-seed 499 additional settled queued entries right after E1 so pendingAttachmentDeliveryRef hits exact 500-entry cap on unlock (E1 = oldest at index 0)
+    const rawEncNow = mock.db.settings.get("pendingAttachmentDeliveriesEnc")!;
+    const decryptedArr = JSON.parse(
+      await pqSession.decryptLocalStringWithSession(null, rawEncNow, "pending-att-delivery", { allowLegacyPlaintext: false }),
+    ) as Array<Record<string, unknown>>;
+    const e1Entry = decryptedArr.find((x) => x.sid === e1Sid)!;
+    expect(e1Entry).toBeTruthy();
+    const padded500: Array<Record<string, unknown>> = [e1Entry];
+    const encE1Body = mock.db.messages.find((m) => m.id === msgE1.id)!.body;
+    const baseMsgId = Math.max(0, ...mock.db.messages.map((m) => m.id)) + 1000;
+    const dummyPadIds: number[] = [];
+    for (let i = 0; i < 499; i += 1) {
+      const dummyId = baseMsgId + i;
+      dummyPadIds.push(dummyId);
+      mock.db.messages.push({
+        id: dummyId,
+        contactId: bobContact.id,
+        groupId: null,
+        direction: "out",
+        body: encE1Body,
+        msgId: `pad_man_${i}`,
+        blocks: [],
+        signatureOk: true,
+        status: "queued",
+        senderFpr: null,
+        channel: "relay",
+        createdAt: Date.now() - 10_000 + i,
+      });
+      padded500.push({
+        sid: `pad_sid_${i}`,
+        targetKey: String(bobContact.id),
+        msgRecordId: dummyId,
+        manifestMsgId: `pad_man_${i}`,
+        relayUrl: "wss://relay-r8-9c.example",
+        deliveryMode: "chunked",
+        multiPacket: true,
+        remainingQueuedMsgIds: [`pad_chk_${i}`],
+        createdAt: Date.now() - 10_000 + i,
+      });
+    }
+    const enc500 = await pqSession.encryptLocalStringWithSession(null, JSON.stringify(padded500), "pending-att-delivery");
+    mock.db.settings.set("pendingAttachmentDeliveriesEnc", enc500);
+
+    // Lock & unlock so all 500 records hydrate into pendingAttachmentDeliveryRef with E1 as oldest evictable entry
     act(() => store.lock());
     await waitFor(() => expect(store.unlocked).toBe(false));
     await act(async () => {
       await store.unlock(pass);
     });
     await waitFor(() => expect(store.unlocked).toBe(true));
-    expect((store.messages[String(bobContact.id)] ?? []).find((m) => m.id === msgE1.id)?.status).toBe("queued");
+    const ws9c2 = await connectRelaySession("wss://relay-r8-9c.example", "tok_r8_9c_2", (ws, frame) => {
+      ws.emit({ type: "sent_ack", msg_id: frame.msg_id, to: frame.to, queued: true });
+    });
+
+    // Pause & fail E1's partial-receipt persist, then send the 501st file to genuinely evict E1 from pendingAttachmentDeliveryRef!
+    let releaseE1SnapFail!: () => void;
+    let e1SnapPaused = false;
+    let failCount9c = 0;
+    const pauseE1SnapSpy = vi.spyOn(tauri, "settingsSet").mockImplementation(async (k, v, ep, tok) => {
+      if (k === "pendingAttachmentDeliveriesEnc" && failCount9c < 2) {
+        failCount9c += 1;
+        if (!e1SnapPaused) {
+          e1SnapPaused = true;
+          await new Promise<void>((resolve) => {
+            releaseE1SnapFail = resolve;
+          });
+        }
+        throw new Error("sqlite busy on E1 partial delta");
+      }
+      return origSettingsSet(k, v, ep, tok);
+    });
+    const updateBodySpy9c = vi.spyOn(tauri, "messageUpdateBody");
+    updateBodySpy9c.mockClear();
+
+    await act(async () => {
+      ws9c2.emit({ type: "delivered", msg_id: e1Ids[0], to: bobFpr });
+    });
+    await waitFor(() => expect(e1SnapPaused).toBe(true));
+
+    // Send 501st real attachment -> genuinely evicts E1 (oldest settled entry) from pendingAttachmentDeliveryRef!
+    const send501Promise = store.sendFile(
+      { contact: bobContact },
+      { name: "r8-evictor-501.bin", type: "application/octet-stream", data: new Uint8Array(1024).fill(0x94) },
+    );
+    // Let 501st register & evict E1, then release E1's paused failed persist so E1 enters enqueueFallbackReceiptWrite!
+    await new Promise((r) => setTimeout(r, 80));
+    releaseE1SnapFail();
+    await act(async () => {
+      await send501Promise;
+    });
+    await new Promise((r) => setTimeout(r, 120));
+    pauseE1SnapSpy.mockRestore();
+
+    // Verify E1 ACTUALLY left pendingAttachmentDeliveriesEnc (genuine 500-entry eviction)
+    const rawAfter501 = mock.db.settings.get("pendingAttachmentDeliveriesEnc")!;
+    const arrAfter501 = JSON.parse(
+      await pqSession.decryptLocalStringWithSession(null, rawAfter501, "pending-att-delivery", { allowLegacyPlaintext: false }),
+    ) as Array<{ sid: string }>;
+    expect(arrAfter501.some((x) => x.sid === e1Sid)).toBe(false);
+    // Non-forced fallback MUST have aborted: ZERO messageUpdateBody calls for msgE1 and NO pendingReceiptIds: []!
+    expect(updateBodySpy9c).not.toHaveBeenCalledWith(msgE1.id, expect.anything(), expect.anything());
+    updateBodySpy9c.mockRestore();
+    const liveE1After = (store.messages[String(bobContact.id)] ?? []).find((m) => m.id === msgE1.id)!;
+    expect(parseAttachmentMessage(liveE1After.body)!.pendingReceiptIds).toBeUndefined();
+    // Clean up synthetic pad rows before 9d
+    const padIdSet = new Set(dummyPadIds);
+    mock.db.messages = mock.db.messages.filter((m) => !padIdSet.has(m.id));
+
+    // 9d. Round-8 Important: 499 completedAwaitingSentCommit entries + concurrent A paused encrypting snapshot + B entering ->
+    //     B MUST NOT evict finalizing A, and BOTH A & B MUST persist into pendingAttachmentDeliveriesEnc before settling "queued"!
+    const comp499: Array<Record<string, unknown>> = [];
+    const compMsgIds: number[] = [];
+    const baseCompId = Math.max(0, ...mock.db.messages.map((m) => m.id)) + 2000;
+    for (let i = 0; i < 499; i += 1) {
+      const cid = baseCompId + i;
+      compMsgIds.push(cid);
+      mock.db.messages.push({
+        id: cid,
+        contactId: bobContact.id,
+        groupId: null,
+        direction: "out",
+        body: encE1Body,
+        msgId: `comp_man_${i}`,
+        blocks: [],
+        signatureOk: true,
+        status: "queued",
+        senderFpr: null,
+        channel: "relay",
+        createdAt: Date.now() - 5000 + i,
+      });
+      comp499.push({
+        sid: `comp_sid_${i}`,
+        targetKey: String(bobContact.id),
+        msgRecordId: cid,
+        manifestMsgId: `comp_man_${i}`,
+        relayUrl: "wss://relay-r8-9d.example",
+        deliveryMode: "chunked",
+        multiPacket: true,
+        completedAwaitingSentCommit: true,
+        remainingQueuedMsgIds: [],
+        createdAt: Date.now() - 5000 + i,
+      });
+    }
+    const encComp499 = await pqSession.encryptLocalStringWithSession(null, JSON.stringify(comp499), "pending-att-delivery");
+    mock.db.settings.set("pendingAttachmentDeliveriesEnc", encComp499);
+    act(() => store.lock());
+    await waitFor(() => expect(store.unlocked).toBe(false));
+    const compIdSet = new Set(compMsgIds);
+    // Keep all 499 completedAwaitingSentCommit entries pending during unlock & during concurrent A+B sends
+    const blockComp499Sent = vi.spyOn(tauri, "messageSetStatus").mockImplementation(async (id, st, ep, tok) => {
+      if (compIdSet.has(id) && st === "sent") throw new Error("hold 499 completed entries");
+      return origSetStatus(id, st, ep, tok);
+    });
+    await act(async () => {
+      await store.unlock(pass);
+    });
+    await waitFor(() => expect(store.unlocked).toBe(true));
+    await connectRelaySession("wss://relay-r8-9d.example", "tok_r8_9d", (ws, frame) => {
+      ws.emit({ type: "sent_ack", msg_id: frame.msg_id, to: frame.to, queued: true });
+    });
+
+    // Pause A's first pending-att-delivery encryption while B enters & requests a newer snapshot!
+    const origEncLocal = pqSession.encryptLocalStringWithSession;
+    let releaseEncA!: () => void;
+    let encAPaused = false;
+    const pauseEncSpy = vi.spyOn(pqSession, "encryptLocalStringWithSession").mockImplementation(async (h, plain, ctx) => {
+      if (ctx === "pending-att-delivery" && !encAPaused) {
+        encAPaused = true;
+        await new Promise<void>((resolve) => {
+          releaseEncA = resolve;
+        });
+      }
+      return origEncLocal(h, plain, ctx);
+    });
+    const sendAPromise = store.sendFile(
+      { contact: bobContact },
+      { name: "r8-cap-race-A.bin", type: "application/octet-stream", data: new Uint8Array(1024).fill(0x95) },
+    );
+    await waitFor(() => expect(encAPaused).toBe(true));
+    // While A is paused encrypting snapshot #1 (finalizing: true), start B (501st entry!)
+    const sendBPromise = store.sendFile(
+      { contact: bobContact },
+      { name: "r8-cap-race-B.bin", type: "application/octet-stream", data: new Uint8Array(1024).fill(0x96) },
+    );
+    await new Promise((r) => setTimeout(r, 60));
+    releaseEncA();
+    const [resA, resB] = await act(async () => Promise.all([sendAPromise, sendBPromise]));
+    pauseEncSpy.mockRestore();
+
+    // BOTH A and B MUST remain in pendingAttachmentDeliveriesEnc AND settle to "queued"!
+    const rawAfterAB = mock.db.settings.get("pendingAttachmentDeliveriesEnc")!;
+    const arrAfterAB = JSON.parse(
+      await pqSession.decryptLocalStringWithSession(null, rawAfterAB, "pending-att-delivery", { allowLegacyPlaintext: false }),
+    ) as Array<{ sid: string }>;
+    expect(arrAfterAB.some((x) => x.sid === resA.storageId)).toBe(true);
+    expect(arrAfterAB.some((x) => x.sid === resB.storageId)).toBe(true);
+    const msgRaceA = (store.messages[String(bobContact.id)] ?? []).find((m) => m.body.includes("r8-cap-race-A.bin"))!;
+    const msgRaceB = (store.messages[String(bobContact.id)] ?? []).find((m) => m.body.includes("r8-cap-race-B.bin"))!;
+    expect(msgRaceA.status).toBe("queued");
+    expect(msgRaceB.status).toBe("queued");
+    expect(mock.db.messages.find((m) => m.id === msgRaceA.id)?.status).toBe("queued");
+    expect(mock.db.messages.find((m) => m.id === msgRaceB.id)?.status).toBe("queued");
+    blockComp499Sent.mockRestore();
+    mock.db.messages = mock.db.messages.filter((m) => !compIdSet.has(m.id));
+    mock.db.settings.delete("pendingAttachmentDeliveriesEnc");
+
+    // 9e. Round-8 Minor 2: Unlock sending->failed write failure MUST keep UI aligned with DB ("sending", NOT fake "failed")
+    //     and automatically retry to "failed" once SQLite recovers!
+    const straySendingId = Math.max(0, ...mock.db.messages.map((m) => m.id)) + 500;
+    const encStrayBody = await pqSession.encryptLocalStringWithSession(null, "interrupted-stray-text", "msg");
+    mock.db.messages.push({
+      id: straySendingId,
+      contactId: bobContact.id,
+      groupId: null,
+      direction: "out",
+      body: encStrayBody,
+      msgId: "stray_sending_9e",
+      blocks: [],
+      signatureOk: true,
+      status: "sending",
+      senderFpr: null,
+      channel: "relay",
+      createdAt: Date.now(),
+    });
+    act(() => store.lock());
+    await waitFor(() => expect(store.unlocked).toBe(false));
+    let blockUnlockFail9e = true;
+    let failAttempts9e = 0;
+    const failUnlockSpy9e = vi.spyOn(tauri, "messageSetStatus").mockImplementation(async (id, st, ep, tok) => {
+      if (id === straySendingId && st === "failed" && blockUnlockFail9e) {
+        failAttempts9e += 1;
+        throw new Error("sqlite busy on unlock sending->failed");
+      }
+      return origSetStatus(id, st, ep, tok);
+    });
+    await act(async () => {
+      await store.unlock(pass);
+    });
+    await waitFor(() => expect(store.unlocked).toBe(true));
+    expect(failAttempts9e).toBeGreaterThanOrEqual(1);
+    // Immediately after unlock while failed write is blocked, BOTH DB and UI MUST remain "sending"!
+    expect(mock.db.messages.find((m) => m.id === straySendingId)?.status).toBe("sending");
+    expect((store.messages[String(bobContact.id)] ?? []).find((m) => m.id === straySendingId)?.status).toBe("sending");
+    // Unblock -> automatic backoff retry commits "failed" to BOTH DB and UI!
+    blockUnlockFail9e = false;
+    await waitFor(
+      () => {
+        expect(mock.db.messages.find((m) => m.id === straySendingId)?.status).toBe("failed");
+        expect((store.messages[String(bobContact.id)] ?? []).find((m) => m.id === straySendingId)?.status).toBe("failed");
+      },
+      { timeout: 3000 },
+    );
+    failUnlockSpy9e.mockRestore();
   }, 60000);
 });
