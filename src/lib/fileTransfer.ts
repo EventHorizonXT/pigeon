@@ -42,6 +42,8 @@ export interface AttachmentDescriptor {
   deliveryKind?: "native" | "fsa" | "blob-download";
   /** 由其他同身份设备同步过来的附件占位描述符（本机尚未缓存原件时展示占位卡片） */
   syncedFromOtherDevice?: boolean;
+  /** M-1: 外发附件在已创建气泡后被用户主动取消（持久化标记，避免锁屏重登后显示必然失败的重试按钮） */
+  cancelled?: boolean;
 }
 
 export interface FileManifestPayload {
@@ -367,6 +369,7 @@ export function parseAttachmentMessage(body: string): AttachmentDescriptor | nul
       ...(typeof parsed.caption === "string" && parsed.caption.trim() ? { caption: parsed.caption.trim() } : {}),
       ...(deliveryKind ? { deliveryKind } : {}),
       ...(parsed.syncedFromOtherDevice === true ? { syncedFromOtherDevice: true } : {}),
+      ...(parsed.cancelled === true ? { cancelled: true } : {}),
     };
   } catch {
     return null;

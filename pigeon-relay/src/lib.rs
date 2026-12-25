@@ -2737,51 +2737,12 @@ impl BlobUploadGuard {
         }
     }
 
-    async fn cleanup_now(&mut self) {
-        if self.disarmed {
-            return;
-        }
-        self.disarmed = true;
-        let temp = self.temp_path.take();
-        let final_p = self.final_path.take();
-        let disk_clean = if temp.is_some() || final_p.is_some() {
-            tokio::task::spawn_blocking(move || {
-                let mut ok = true;
-                if let Some(p) = temp {
-                    ok &= remove_file_confirmed(&p);
-                }
-                if let Some(p) = final_p {
-                    ok &= remove_file_confirmed(&p);
-                }
-                ok
-            })
-            .await
-            .unwrap_or(false)
-        } else {
-            true
-        };
-        {
-            let db = self.state.0.db.lock().unwrap();
-            if disk_clean {
-                let _ = db.blob_delete(&self.blob_id);
-            } else {
-                // 磁盘删除暂时失败：保留已过期预占索引供后台定期重试清理，防止孤立 .bin 永留磁盘
-                let _ = db.blob_touch_reservation(&self.blob_id, 0);
-            }
-        }
-        self.state.0.active_blob_uploads.lock().unwrap().remove(&self.blob_id);
-    }
-}
-
-impl Drop for BlobUploadGuard {
-    fn drop(&mut self) {
-        if self.disarmed {
-            return;
-        }
-        let state = self.state.clone();
-        let blob_id = self.blob_id.clone();
-        let temp = self.temp_path.take();
-        let final_p = self.final_path.take();
+    fn spawn_cleanup_task(
+        state: AppState,
+        blob_id: String,
+        temp: Option<std::path::PathBuf>,
+        final_p: Option<std::path::PathBuf>,
+    ) -> Option<tokio::task::JoinHandle<()>> {
         let finish_cleanup = move || {
             let mut disk_clean = true;
             if let Some(p) = temp {
@@ -2795,16 +2756,51 @@ impl Drop for BlobUploadGuard {
                 if disk_clean {
                     let _ = db.blob_delete(&blob_id);
                 } else {
+                    // 磁盘删除暂时失败：保留已过期预占索引供后台定期重试清理，防止孤立 .bin 永留磁盘
                     let _ = db.blob_touch_reservation(&blob_id, 0);
                 }
             }
             state.0.active_blob_uploads.lock().unwrap().remove(&blob_id);
         };
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            handle.spawn_blocking(finish_cleanup);
+            Some(handle.spawn_blocking(finish_cleanup))
         } else {
             finish_cleanup();
+            None
         }
+    }
+
+    async fn cleanup_now(&mut self) {
+        if self.disarmed {
+            return;
+        }
+        self.disarmed = true;
+        // I1: 删盘、SQLite 索引回收与 active_blob_uploads 移除作为一个整体交由独立后台任务执行，
+        // 即使当前 HTTP 请求在等待期间被取消，后台任务仍会完成索引与活跃标记收尾，绝不遗留永久锁死 ID。
+        let handle = Self::spawn_cleanup_task(
+            self.state.clone(),
+            self.blob_id.clone(),
+            self.temp_path.take(),
+            self.final_path.take(),
+        );
+        if let Some(h) = handle {
+            let _ = h.await;
+        }
+    }
+}
+
+impl Drop for BlobUploadGuard {
+    fn drop(&mut self) {
+        if self.disarmed {
+            return;
+        }
+        self.disarmed = true;
+        let _ = Self::spawn_cleanup_task(
+            self.state.clone(),
+            self.blob_id.clone(),
+            self.temp_path.take(),
+            self.final_path.take(),
+        );
     }
 }
 
@@ -2930,19 +2926,22 @@ pub async fn reconcile_orphan_blobs_for_test(state: &AppState) {
     sweep_orphan_blob_files(state, std::time::Duration::ZERO).await;
 }
 
-fn check_blob_rate_limit(state: &AppState, fpr: &str) -> bool {
+fn check_blob_rate_limit(state: &AppState, fpr: &str) -> Result<(), u64> {
     let mut map = state.0.blob_rate.lock().unwrap();
     let now = std::time::Instant::now();
     if let Some(entry) = map.get_mut(fpr) {
-        if now.duration_since(entry.0) >= BLOB_HTTP_RATE_WINDOW {
+        let elapsed = now.duration_since(entry.0);
+        if elapsed >= BLOB_HTTP_RATE_WINDOW {
             *entry = (now, 1);
-            return true;
+            return Ok(());
         }
         if entry.1 >= BLOB_HTTP_RATE_LIMIT {
-            return false;
+            let remaining = BLOB_HTTP_RATE_WINDOW.saturating_sub(elapsed);
+            let secs = remaining.as_secs() + u64::from(remaining.subsec_nanos() > 0);
+            return Err(secs.max(1));
         }
         entry.1 += 1;
-        return true;
+        return Ok(());
     }
     if map.len() >= 2048 {
         map.retain(|_, (ts, _)| now.duration_since(*ts) < BLOB_HTTP_RATE_WINDOW);
@@ -2958,7 +2957,7 @@ fn check_blob_rate_limit(state: &AppState, fpr: &str) -> bool {
         }
     }
     map.insert(fpr.to_string(), (now, 1));
-    true
+    Ok(())
 }
 
 fn parse_bearer_token(headers: &axum::http::HeaderMap) -> Option<&str> {
@@ -2979,12 +2978,13 @@ fn parse_bearer_token(headers: &axum::http::HeaderMap) -> Option<&str> {
 async fn authenticate_http_bearer(
     headers: &axum::http::HeaderMap,
     state: &AppState,
-) -> Result<(String, String), (axum::http::StatusCode, &'static str, String)> {
+) -> Result<(String, String), (axum::http::StatusCode, &'static str, String, Option<u64>)> {
     let Some(token) = parse_bearer_token(headers) else {
         return Err((
             axum::http::StatusCode::UNAUTHORIZED,
             "not_authed",
             "缺少有效的 Bearer 会话令牌".to_string(),
+            None,
         ));
     };
     let token_hash = sha256_hex(token.as_bytes());
@@ -2995,6 +2995,7 @@ async fn authenticate_http_bearer(
                 axum::http::StatusCode::UNAUTHORIZED,
                 "bad_token",
                 "会话令牌无效或已失效".to_string(),
+                None,
             ));
         };
         if !device_id.is_empty() && db.device_get(&fpr, &device_id).ok().flatten().is_none() {
@@ -3003,17 +3004,19 @@ async fn authenticate_http_bearer(
                 axum::http::StatusCode::UNAUTHORIZED,
                 "bad_token",
                 "关联设备已被移除，请重新认证".to_string(),
+                None,
             ));
         }
         let stored_key = db.account_get(&fpr).ok().flatten();
         (fpr, device_id, stored_key)
     };
-    // RUST-3: 先按账号限流再做 CPU 密集型 OpenPGP 公钥校验，杜绝超限洪水拖垮异步线程
-    if !check_blob_rate_limit(state, &fpr) {
+    // RUST-3 & I7: 先按账号限流再做 CPU 密集型 OpenPGP 公钥校验，并返回 Retry-After 覆盖剩余窗口秒数
+    if let Err(retry_after_secs) = check_blob_rate_limit(state, &fpr) {
         return Err((
             axum::http::StatusCode::TOO_MANY_REQUESTS,
             "rate_limited",
             "加密大对象请求过于频繁，请稍后再试".to_string(),
+            Some(retry_after_secs),
         ));
     }
     let Some(stored_key) = stored_key else {
@@ -3024,13 +3027,14 @@ async fn authenticate_http_bearer(
             axum::http::StatusCode::UNAUTHORIZED,
             "bad_token",
             "会话关联账号不存在，请重新认证".to_string(),
+            None,
         ));
     };
     // F-02 对齐：在 spawn_blocking 线程池复检 OpenPGP 公钥活性，绝不阻塞 Tokio 异步工作线程
     if state.0.verifier == Verifier::Pgp {
         let validation = tokio::task::spawn_blocking(move || auth::validate_public_key_active(&stored_key))
             .await
-            .map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, "internal", e.to_string()))?;
+            .map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, "internal", e.to_string(), None))?;
         match validation {
             Ok(key_fpr) if key_fpr == fpr => {}
             Ok(_) => {
@@ -3041,13 +3045,14 @@ async fn authenticate_http_bearer(
                     axum::http::StatusCode::UNAUTHORIZED,
                     "bad_token",
                     "存储公钥与会话指纹不匹配，请重新认证".to_string(),
+                    None,
                 ));
             }
             Err(reason) => {
                 let db = state.0.db.lock().unwrap();
                 let _ = db.session_delete(&token_hash);
                 let _ = db.session_delete_for_fpr(&fpr);
-                return Err((axum::http::StatusCode::UNAUTHORIZED, "bad_token", reason));
+                return Err((axum::http::StatusCode::UNAUTHORIZED, "bad_token", reason, None));
             }
         }
     }
@@ -3068,7 +3073,7 @@ fn with_cors_headers(mut resp: axum::response::Response) -> axum::response::Resp
     );
     h.insert(
         axum::http::header::ACCESS_CONTROL_EXPOSE_HEADERS,
-        HeaderValue::from_static("X-Pigeon-Blob-Sha256"),
+        HeaderValue::from_static("X-Pigeon-Blob-Sha256, Retry-After"),
     );
     resp
 }
@@ -3076,6 +3081,20 @@ fn with_cors_headers(mut resp: axum::response::Response) -> axum::response::Resp
 fn json_cors_response(status: axum::http::StatusCode, body: serde_json::Value) -> axum::response::Response {
     use axum::response::IntoResponse;
     with_cors_headers((status, axum::Json(body)).into_response())
+}
+
+fn json_cors_response_with_retry_after(
+    status: axum::http::StatusCode,
+    body: serde_json::Value,
+    retry_after_secs: Option<u64>,
+) -> axum::response::Response {
+    let mut resp = json_cors_response(status, body);
+    if let Some(secs) = retry_after_secs {
+        if let Ok(val) = axum::http::HeaderValue::from_str(&secs.max(1).to_string()) {
+            resp.headers_mut().insert(axum::http::header::RETRY_AFTER, val);
+        }
+    }
+    resp
 }
 
 /// 启动服务（供 main 与集成测试使用；port = 0 表示随机端口）
@@ -3131,8 +3150,12 @@ pub async fn serve(state: AppState, port: u16) -> Result<ServerHandle, String> {
         }
         let (fpr, _device_id) = match authenticate_http_bearer(&headers, &state).await {
             Ok(v) => v,
-            Err((code, err_code, msg)) => {
-                return json_cors_response(code, json!({ "error": { "code": err_code, "message": msg } }));
+            Err((code, err_code, msg, retry_after)) => {
+                return json_cors_response_with_retry_after(
+                    code,
+                    json!({ "error": { "code": err_code, "message": msg } }),
+                    retry_after,
+                );
             }
         };
         purge_expired_blobs_on_disk(&state).await;
@@ -3375,8 +3398,12 @@ pub async fn serve(state: AppState, port: u16) -> Result<ServerHandle, String> {
                 json!({ "error": { "code": "blob_disabled", "message": "当前中继已禁用加密大对象旁路" } }),
             );
         }
-        if let Err((code, err_code, msg)) = authenticate_http_bearer(&headers, &state).await {
-            return json_cors_response(code, json!({ "error": { "code": err_code, "message": msg } }));
+        if let Err((code, err_code, msg, retry_after)) = authenticate_http_bearer(&headers, &state).await {
+            return json_cors_response_with_retry_after(
+                code,
+                json!({ "error": { "code": err_code, "message": msg } }),
+                retry_after,
+            );
         }
         if !is_valid_blob_id(&blob_id) {
             return json_cors_response(
@@ -3384,15 +3411,25 @@ pub async fn serve(state: AppState, port: u16) -> Result<ServerHandle, String> {
                 json!({ "error": { "code": "bad_blob_id", "message": "无效的大对象 ID" } }),
             );
         }
-        let meta = {
+        let meta_res = {
             let db = state.0.db.lock().unwrap();
-            db.blob_get(&blob_id).ok().flatten()
+            db.blob_get(&blob_id)
         };
-        let Some(meta) = meta else {
-            return json_cors_response(
-                StatusCode::NOT_FOUND,
-                json!({ "error": { "code": "not_found", "message": "加密大对象不存在或已过期" } }),
-            );
+        let meta = match meta_res {
+            Ok(Some(m)) => m,
+            Ok(None) => {
+                return json_cors_response(
+                    StatusCode::NOT_FOUND,
+                    json!({ "error": { "code": "not_found", "message": "加密大对象不存在或已过期" } }),
+                );
+            }
+            Err(e) => {
+                tracing::warn!("查询加密大对象索引 {blob_id} 失败: {e}");
+                return json_cors_response(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    json!({ "error": { "code": "storage_error", "message": "大对象索引暂时不可用，请稍后重试" } }),
+                );
+            }
         };
         if meta.sha256.is_empty() {
             return json_cors_response(

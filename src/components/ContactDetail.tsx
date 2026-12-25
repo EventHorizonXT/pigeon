@@ -8,7 +8,15 @@ import { Avatar, ConfirmDialog, CopyButton, Icon, Modal, secondaryBtnCls, useMed
 import { RoomInfo } from "./RoomWaitingView";
 import { saveTextFile } from "../lib/platform";
 
-export default function ContactDetail({ contact, onClose }: { contact: Contact; onClose: () => void }) {
+export default function ContactDetail({
+  contact,
+  suspended = false,
+  onClose,
+}: {
+  contact: Contact;
+  suspended?: boolean;
+  onClose: () => void;
+}) {
   const {
     identity,
     setContactVerified,
@@ -222,6 +230,7 @@ export default function ContactDetail({ contact, onClose }: { contact: Contact; 
       title="删除联系人？"
       description={`将从本机删除「${contact.name}」及与该联系人的私聊记录。此操作无法撤销。`}
       action="删除联系人"
+      suspended={suspended}
       onConfirm={async () => { await deleteContact(contact.id); onClose(); }}
       onClose={() => setConfirmDelete(false)}
     />
@@ -244,7 +253,7 @@ export default function ContactDetail({ contact, onClose }: { contact: Contact; 
   }
 
   return (
-    <Modal title="联系人详情" onClose={onClose} drawer width={430}>
+    <Modal title="联系人详情" onClose={onClose} drawer suspended={suspended} width={430}>
       <div className="sheet-body">{bodyContent}</div>
       <div className="sheet-footer">{footerContent}</div>
       {confirmModal}

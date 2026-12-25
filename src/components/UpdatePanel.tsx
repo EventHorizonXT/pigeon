@@ -36,14 +36,17 @@ function Installer({
   asset,
   platform,
   anyDownloadBusy,
+  isPrimary = true,
 }: {
   asset: ReleaseAsset;
   platform?: Platform;
   anyDownloadBusy: boolean;
+  isPrimary?: boolean;
 }) {
   const { updates, toast } = useStore();
   const [installing, setInstalling] = useState(false);
   const canInApp = isInAppInstallSupported(platform);
+  const actionBtnCls = isPrimary ? primaryBtnCls : secondaryBtnCls;
   const dl = updates?.download;
   const isThisAsset = dl?.assetName === asset.name;
   const busy = isThisAsset && (dl?.status === "downloading" || dl?.status === "verifying");
@@ -135,7 +138,7 @@ function Installer({
             {verifiedReady ? (
               <button
                 type="button"
-                className={primaryBtnCls}
+                className={actionBtnCls}
                 disabled={installing}
                 onClick={() => void handleInstall()}
               >
@@ -154,7 +157,7 @@ function Installer({
             ) : (
               <button
                 type="button"
-                className={primaryBtnCls}
+                className={actionBtnCls}
                 disabled={otherBusy}
                 onClick={() => void updates?.downloadAsset?.(asset)}
               >
@@ -173,7 +176,7 @@ function Installer({
         ) : (
           <button
             type="button"
-            className={primaryBtnCls}
+            className={actionBtnCls}
             onClick={() => void openExternalUrl(asset.url).catch(() => toast("无法打开下载链接", "error"))}
           >
             下载安装包
@@ -285,7 +288,7 @@ export default function UpdatePanel() {
             {newer.notes.length > 240 && <details><summary>展开其余更新说明</summary>{newer.notes.slice(240)}</details>}
           </div>}
           {activeAsset ? (
-            <Installer asset={activeAsset} platform={platform} anyDownloadBusy={anyDownloadBusy} />
+            <Installer asset={activeAsset} platform={platform} anyDownloadBusy={anyDownloadBusy} isPrimary={!waiting} />
           ) : (
             <p className="hint">未找到匹配的安装包，请在发布页选择。</p>
           )}
@@ -299,7 +302,7 @@ export default function UpdatePanel() {
                     <label
                       key={asset.name}
                       className={
-                        "flex items-center justify-between gap-2 rounded-lg border px-3 py-2 text-xs transition-colors " +
+                        "update-asset-option flex items-center justify-between gap-2 rounded-lg border px-3 py-2 text-xs transition-colors " +
                         (selected
                           ? "border-clay bg-peach/50 text-ink"
                           : "border-line bg-surface text-body hover:bg-linen") +

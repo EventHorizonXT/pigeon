@@ -752,7 +752,9 @@ export class RelayClient {
     }
     const queuedLookups = this.keyLookupQueue.splice(0);
     for (const q of queuedLookups) {
-      q.resolve({ status: "offline" });
+      for (const w of q.waiters) {
+        w.resolve({ status: "offline" });
+      }
     }
     this.keyLookupDispatchTimes.length = 0;
     this.keyLookupBlockedUntil = 0;
@@ -1933,11 +1935,16 @@ export class RelayClient {
         this.attachKeyWaiter(norm, timeoutMs, resolve);
         return;
       }
+      // I4: 队列中若已存在同连接、同指纹的排队项，直接合并等待者（出队发帧时再各自起算超时），绝不重复发帧
+      const queuedExisting = this.keyLookupQueue.find((q) => q.norm === norm && q.connGen === this.connGen);
+      if (queuedExisting) {
+        queuedExisting.waiters.push({ timeoutMs, resolve });
+        return;
+      }
       this.keyLookupQueue.push({
         norm,
         connGen: this.connGen,
-        timeoutMs,
-        resolve,
+        waiters: [{ timeoutMs, resolve }],
       });
       this.pumpKeyLookupQueue();
     });
@@ -1995,14 +2002,18 @@ export class RelayClient {
       const next = this.keyLookupQueue[0];
       if (next.connGen !== this.connGen || !this.ws || this.status !== "online") {
         this.keyLookupQueue.shift();
-        next.resolve({ status: "offline" });
+        for (const w of next.waiters) {
+          w.resolve({ status: "offline" });
+        }
         continue;
       }
       // 同指纹若已在途，直接并入等待者，不占新配额
       const existing = this.keyWaiters.get(next.norm);
       if (existing && existing.size > 0) {
         this.keyLookupQueue.shift();
-        this.attachKeyWaiter(next.norm, next.timeoutMs, next.resolve);
+        for (const w of next.waiters) {
+          this.attachKeyWaiter(next.norm, w.timeoutMs, w.resolve);
+        }
         continue;
       }
       const now = Date.now();
@@ -2026,10 +2037,12 @@ export class RelayClient {
         return;
       }
       this.keyLookupQueue.shift();
-      const entry = this.attachKeyWaiter(next.norm, next.timeoutMs, next.resolve);
+      const attached = next.waiters.map((w) => this.attachKeyWaiter(next.norm, w.timeoutMs, w.resolve));
       this.keyLookupDispatchTimes.push(now);
       if (!this.keyLookup(next.norm)) {
-        entry.finish({ status: "offline" });
+        for (const entry of attached) {
+          entry.finish({ status: "offline" });
+        }
       }
     }
   }
@@ -2044,8 +2057,7 @@ export class RelayClient {
   private keyLookupQueue: Array<{
     norm: string;
     connGen: number;
-    timeoutMs: number;
-    resolve: (res: RelayKeyLookupResult) => void;
+    waiters: Array<{ timeoutMs: number; resolve: (res: RelayKeyLookupResult) => void }>;
   }> = [];
   private keyLookupDispatchTimes: number[] = [];
   private keyLookupQueueTimer: ReturnType<typeof setTimeout> | null = null;

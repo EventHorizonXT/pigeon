@@ -188,9 +188,6 @@
       }
     }
     :focus-visible { outline-width: 2.5px !important; }
-    .drop-overlay, .lightbox-backdrop { backdrop-filter: none !important; -webkit-backdrop-filter: none !important; }
-    .drop-overlay { background: var(--paper); }
-    .lightbox-backdrop { background: rgb(14 14 13); }
   }
 
   * {
@@ -2132,11 +2129,12 @@ html[data-keyboard-open="true"] .composer {
   .password-toggle { width: 44px; height: 44px; right: 2px; }
   .button, .quiet-action, .copy-button, .switcher button, .relay-action,
   .floating-scroll-pill, .profile-switch-link, .profile-switcher-item,
-  .profile-switcher-add, .profile-switcher-manage, .identity-switch-trigger {
+  .profile-switcher-add, .profile-switcher-manage, .identity-switch-trigger,
+  .update-asset-option {
     min-height: 44px;
   }
   .search-field input { height: 44px; }
-  .input, select.input, .search-field input, textarea.input { font-size: 1rem !important; }
+  .input, select.input, .search-field input, textarea.input, .composer textarea { font-size: 1rem !important; }
   .cipher-toggle::after {
     content: "";
     position: absolute;
@@ -2191,7 +2189,8 @@ html[data-keyboard-open="true"] .composer {
   }
 }
 
-@media (prefers-reduced-transparency: reduce) {
+/* U2 (A2): 层外统一覆盖降低透明度与增强对比度模式，确保不透明语义色严格压过 @layer components 中的半透明背景 */
+@media (prefers-reduced-transparency: reduce), (prefers-contrast: more) {
   .drop-overlay, .lightbox-backdrop { backdrop-filter: none !important; -webkit-backdrop-filter: none !important; }
   .drop-overlay { background: var(--paper); }
   .lightbox-backdrop { background: rgb(14 14 13); }

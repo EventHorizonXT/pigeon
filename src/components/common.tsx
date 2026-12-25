@@ -529,6 +529,10 @@ export function ConfirmDialog({
   onClose,
   passphraseLabel,
   passphrasePlaceholder,
+  checkboxLabel,
+  checkboxChecked = false,
+  onCheckboxChange,
+  suspended = false,
 }: {
   title: string;
   description: string;
@@ -537,6 +541,10 @@ export function ConfirmDialog({
   onClose: () => void;
   passphraseLabel?: string;
   passphrasePlaceholder?: string;
+  checkboxLabel?: string;
+  checkboxChecked?: boolean;
+  onCheckboxChange?: (checked: boolean) => void;
+  suspended?: boolean;
 }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -557,8 +565,19 @@ export function ConfirmDialog({
     }
   }
   return (
-    <Modal title={title} onClose={onClose} dismissible={!busy} width={412}>
+    <Modal title={title} onClose={onClose} dismissible={!busy} suspended={suspended} width={412}>
       <p className="text-[0.875rem] leading-6 text-body">{description}</p>
+      {checkboxLabel && onCheckboxChange && (
+        <label className="mt-3 flex cursor-pointer items-center gap-2.5 text-[0.8125rem] text-ink">
+          <input
+            type="checkbox"
+            checked={checkboxChecked}
+            disabled={busy}
+            onChange={(event) => onCheckboxChange(event.target.checked)}
+          />
+          <span>{checkboxLabel}</span>
+        </label>
+      )}
       {passphraseLabel && (
         <div className="mt-3">
           <Field label={passphraseLabel}>

@@ -3436,8 +3436,30 @@ describe("Cloudflare Workers Relay (PigeonRelayDO)", () => {
       await new Promise((r) => setTimeout(r, 40));
       holdDeletes = false;
       for (const rel of releaseHeldDeletes) rel();
-      const statuses = (await Promise.all([p1, p2, p3])).map((r) => r.status).sort();
+      const responses = await Promise.all([p1, p2, p3]);
+      const statuses = responses.map((r) => r.status).sort();
       expect(statuses).toEqual([201, 201, 429]);
+
+      // 5. I-7: Per-account 30 req/min rate limit emits Retry-After header and exposes it via CORS
+      clock += 600_000;
+      let rateLimitedResp: Response | null = null;
+      for (let i = 0; i < 32; i++) {
+        const res = await h.relay.fetch(
+          new Request("https://relay.example/blobs/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", {
+            method: "GET",
+            headers: { Authorization: `Bearer ${aliceToken}` },
+          }),
+        );
+        if (res.status === 429) {
+          rateLimitedResp = res;
+          break;
+        }
+      }
+      expect(rateLimitedResp).not.toBeNull();
+      const ra = Number(rateLimitedResp!.headers.get("Retry-After"));
+      expect(ra).toBeGreaterThanOrEqual(1);
+      expect(ra).toBeLessThanOrEqual(60);
+      expect(rateLimitedResp!.headers.get("Access-Control-Expose-Headers") ?? "").toContain("Retry-After");
     } finally {
       nowSpy.mockRestore();
     }

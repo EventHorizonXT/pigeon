@@ -45,6 +45,7 @@ function MainArea({
   onExpandSidebar,
   activeUnreadAnchor,
   onFollowLatestChange,
+  historySyncOpen,
 }: {
   onJoin: () => void;
   onAddContact: () => void;
@@ -52,6 +53,7 @@ function MainArea({
   onExpandSidebar: () => void;
   activeUnreadAnchor: UnreadAnchor | null;
   onFollowLatestChange: (following: boolean) => void;
+  historySyncOpen: boolean;
 }) {
   const { view, contacts, groups, roomEndpoints } = useStore();
   // 仅保存在解锁期间的组件内存中。发送完成时只清空原会话中未被继续编辑的内容。
@@ -89,6 +91,7 @@ function MainArea({
           onExpandSidebar={onExpandSidebar}
           unreadAnchor={activeUnreadAnchor?.convKey === convKey ? activeUnreadAnchor : null}
           onFollowLatestChange={onFollowLatestChange}
+          historySyncOpen={historySyncOpen}
           {...draftFor(key)}
         />
       );
@@ -107,6 +110,7 @@ function MainArea({
           onExpandSidebar={onExpandSidebar}
           unreadAnchor={activeUnreadAnchor?.convKey === convKey ? activeUnreadAnchor : null}
           onFollowLatestChange={onFollowLatestChange}
+          historySyncOpen={historySyncOpen}
           {...draftFor(key)}
         />
       );
@@ -592,6 +596,7 @@ export function AppInner() {
             onExpandSidebar={() => setSidebarCollapsed(false)}
             activeUnreadAnchor={activeUnreadAnchor}
             onFollowLatestChange={setIsActiveChatFollowingLatest}
+            historySyncOpen={historySyncOpen}
           />
         </main>
         {panel === "add" && (

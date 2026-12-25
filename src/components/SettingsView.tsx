@@ -162,6 +162,7 @@ export default function SettingsView({ initialTab }: { initialTab?: SettingsTab 
   const [blockSizeDraft, setBlockSizeDraft] = useState(String(settings.blockSize));
   const [savingBlockSize, setSavingBlockSize] = useState(false);
   const [confirmRotatePrekey, setConfirmRotatePrekey] = useState(false);
+  const [rotatingKeys, setRotatingKeys] = useState(false);
   const [deviceNameDraft, setDeviceNameDraft] = useState(safeDeviceName);
   const [savingDeviceName, setSavingDeviceName] = useState(false);
   const [loadingDevices, setLoadingDevices] = useState(false);
@@ -708,8 +709,10 @@ export default function SettingsView({ initialTab }: { initialTab?: SettingsTab 
                           {securityPosture
                             ? [
                                 securityPosture.coreDumpDisabled ? "已禁崩溃转储" : "未禁崩溃转储",
-                                securityPosture.mlockSupported ? "已锁内存页" : "未锁内存页",
-                                securityPosture.dumpableDisabled ? "已禁外部读取" : null,
+                                securityPosture.mlockSupported
+                                  ? "系统支持锁页（当前密钥尚未锁页）"
+                                  : "不支持锁页",
+                                securityPosture.dumpableDisabled ? "已禁进程转储（PR_SET_DUMPABLE=0）" : null,
                                 securityPosture.debuggerAttachBlocked ? "已禁调试附加" : null,
                               ]
                                 .filter(Boolean)
@@ -1547,16 +1550,20 @@ export default function SettingsView({ initialTab }: { initialTab?: SettingsTab 
                   type="button"
                   className={secondaryBtnCls}
                   onClick={() => {
+                    if (rotatingKeys) return;
                     if (relayDeviceCount > 1 || retiringPrekeyCount >= 8) {
                       setConfirmRotatePrekey(true);
                     } else {
-                      rotateKeys().catch((e) => toast(String(e).replace(/^Error:\s*/, ""), "error"));
+                      setRotatingKeys(true);
+                      void rotateKeys()
+                        .catch((e) => toast(String(e).replace(/^Error:\s*/, ""), "error"))
+                        .finally(() => setRotatingKeys(false));
                     }
                   }}
-                  disabled={!unlocked}
+                  disabled={!unlocked || rotatingKeys}
                 >
-                  <Icon name="key" size={15} />
-                  立即滚动封装钥
+                  {rotatingKeys ? <Spinner /> : <Icon name="key" size={15} />}
+                  {rotatingKeys ? "滚动中…" : "立即滚动封装钥"}
                 </button>
                 {confirmRotatePrekey && (
                   <ConfirmDialog
@@ -1579,7 +1586,16 @@ export default function SettingsView({ initialTab }: { initialTab?: SettingsTab 
                       .join(" ")}
                     action="继续滚动"
                     onConfirm={async () => {
-                      await rotateKeys().catch((e) => toast(String(e).replace(/^Error:\s*/, ""), "error"));
+                      if (rotatingKeys) return;
+                      const confirmedEviction = retiringPrekeyCount >= 8;
+                      setRotatingKeys(true);
+                      try {
+                        await rotateKeys({ confirmEvictRetiring: confirmedEviction });
+                      } catch (e) {
+                        toast(String(e).replace(/^Error:\s*/, ""), "error");
+                      } finally {
+                        setRotatingKeys(false);
+                      }
                     }}
                     onClose={() => setConfirmRotatePrekey(false)}
                   />

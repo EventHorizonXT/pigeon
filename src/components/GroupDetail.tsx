@@ -5,7 +5,15 @@ import { fingerprintGroups, type Group } from "../lib/types";
 import { Avatar, ConfirmDialog, Icon, Modal, secondaryBtnCls, useMediaQuery } from "./common";
 import { RoomInfo } from "./RoomWaitingView";
 
-export default function GroupDetail({ group, onClose }: { group: Group; onClose: () => void }) {
+export default function GroupDetail({
+  group,
+  suspended = false,
+  onClose,
+}: {
+  group: Group;
+  suspended?: boolean;
+  onClose: () => void;
+}) {
   const { identity, contacts, onlineFprs, addGroupMember, leaveGroup, toast, setView, endpointForGroup } = useStore();
   const [inviting, setInviting] = useState(false);
   const [confirmLeave, setConfirmLeave] = useState(false);
@@ -118,6 +126,7 @@ export default function GroupDetail({ group, onClose }: { group: Group; onClose:
       title="退出群组？"
       description={`退出「${group.name}」后，你将不再收到这个群组的消息。`}
       action="退出群组"
+      suspended={suspended}
       onConfirm={async () => {
         await leaveGroup(group.id);
         onClose();
@@ -144,7 +153,7 @@ export default function GroupDetail({ group, onClose }: { group: Group; onClose:
   }
 
   return (
-    <Modal title="群组信息" onClose={onClose} drawer width={430}>
+    <Modal title="群组信息" onClose={onClose} drawer suspended={suspended} width={430}>
       <div className="sheet-body">{bodyContent}</div>
       {footerContent && <div className="sheet-footer">{footerContent}</div>}
       {confirmModal}

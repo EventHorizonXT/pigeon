@@ -78,6 +78,7 @@ export default function Sidebar({
   const [resizing, setResizing] = useState(false);
   const [ctxMenu, setCtxMenu] = useState<{ x: number; y: number; conv: Conversation } | null>(null);
   const [confirmRemoveConv, setConfirmRemoveConv] = useState<Conversation | null>(null);
+  const [deleteGroupHistory, setDeleteGroupHistory] = useState(false);
   const [profileMenuOpen, setProfileMenuOpen] = useState(false);
   const [profileBusy, setProfileBusy] = useState(false);
   const profilePopoverRef = useRef<HTMLDivElement>(null);
@@ -358,7 +359,9 @@ export default function Sidebar({
     }
     if (
       (conv.target.type === "chat" && typeof deleteContact === "function") ||
-      (conv.target.type === "group" && typeof leaveGroup === "function") ||
+      (conv.target.type === "group" &&
+        typeof leaveGroup === "function" &&
+        (Boolean(conv.endpoint) || !conv.target.groupId.startsWith("sr_"))) ||
       (conv.target.type === "room" && conv.endpoint && typeof removeRoomEndpoint === "function")
     ) {
       items.push({
@@ -372,7 +375,10 @@ export default function Sidebar({
         icon: "trash",
         destructive: true,
         separatorBefore: true,
-        onSelect: () => setConfirmRemoveConv(conv),
+        onSelect: () => {
+          setDeleteGroupHistory(false);
+          setConfirmRemoveConv(conv);
+        },
       });
     }
     return items;
@@ -704,11 +710,20 @@ export default function Sidebar({
           }
           description={
             confirmRemoveConv.target.type === "group"
-              ? "退出后将从本机移除该群组及聊天记录，且不再接收该群新消息。"
+              ? confirmRemoveConv.endpoint
+                ? "退出后将向该独立房间节点注销席位，默认保留本机聊天记录。"
+                : "退出后将通知私人中继离群，收到确认后从本机移除该群组及聊天记录，且不再接收该群新消息。"
               : confirmRemoveConv.target.type === "room"
                 ? "移除后将断开该独立房间连接并删除本机节点配置。"
                 : "删除后将移除该联系人及本机对应聊天记录，此操作不可撤销。"
           }
+          checkboxLabel={
+            confirmRemoveConv.target.type === "group" && confirmRemoveConv.endpoint
+              ? "同时删除本机群聊天记录"
+              : undefined
+          }
+          checkboxChecked={deleteGroupHistory}
+          onCheckboxChange={setDeleteGroupHistory}
           action={
             confirmRemoveConv.target.type === "group"
               ? "确认退出"
@@ -721,12 +736,19 @@ export default function Sidebar({
             if (t.type === "chat" && deleteContact) {
               await deleteContact(t.contactId);
             } else if (t.type === "group" && leaveGroup) {
-              await leaveGroup(t.groupId);
+              if (confirmRemoveConv.endpoint) {
+                await leaveGroup(t.groupId, { leaveServer: true, deleteHistory: deleteGroupHistory });
+              } else {
+                await leaveGroup(t.groupId);
+              }
             } else if (t.type === "room" && confirmRemoveConv.endpoint && removeRoomEndpoint) {
               await removeRoomEndpoint(confirmRemoveConv.endpoint.id);
             }
           }}
-          onClose={() => setConfirmRemoveConv(null)}
+          onClose={() => {
+            setDeleteGroupHistory(false);
+            setConfirmRemoveConv(null);
+          }}
         />
       )}
     </div>

@@ -109,15 +109,16 @@ const CORS_HEADERS: Record<string, string> = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
   "Access-Control-Allow-Headers": "Authorization, Content-Type",
-  "Access-Control-Expose-Headers": "X-Pigeon-Blob-Sha256",
+  "Access-Control-Expose-Headers": "X-Pigeon-Blob-Sha256, Retry-After",
 };
 
-function jsonResponse(body: unknown, status = 200): Response {
+function jsonResponse(body: unknown, status = 200, extraHeaders?: Record<string, string>): Response {
   return new Response(JSON.stringify(body), {
     status,
     headers: {
       "Content-Type": "application/json; charset=utf-8",
       ...CORS_HEADERS,
+      ...(extraHeaders ?? {}),
     },
   });
 }
@@ -508,7 +509,8 @@ export class PigeonRelayDO extends DurableObject<CloudflareRelayEnv> {
       return;
     }
     if (cur.count >= BLOB_HTTP_RATE_LIMIT) {
-      throw new RelayError("rate_limited", "加密大对象请求过于频繁，请稍后再试", 429);
+      const retryAfterSecs = Math.max(1, Math.ceil((BLOB_HTTP_RATE_WINDOW_MS - (now - cur.windowStart)) / 1000));
+      throw new RelayError("rate_limited", "加密大对象请求过于频繁，请稍后再试", 429, { retryAfterSecs });
     }
     cur.count += 1;
   }
@@ -890,7 +892,15 @@ export class PigeonRelayDO extends DurableObject<CloudflareRelayEnv> {
       return jsonResponse({ error: { code: "not_found", message: "未找到接口" } }, 404);
     } catch (err) {
       if (err instanceof RelayError) {
-        return jsonResponse({ error: { code: err.code, message: err.message } }, err.httpStatus);
+        const retrySecs =
+          typeof err.extra?.retryAfterSecs === "number" && Number.isFinite(err.extra.retryAfterSecs)
+            ? Math.max(1, Math.ceil(err.extra.retryAfterSecs))
+            : null;
+        return jsonResponse(
+          { error: { code: err.code, message: err.message } },
+          err.httpStatus,
+          retrySecs !== null ? { "Retry-After": String(retrySecs) } : undefined,
+        );
       }
       return jsonResponse({ error: { code: "internal", message: "服务内部错误" } }, 500);
     }

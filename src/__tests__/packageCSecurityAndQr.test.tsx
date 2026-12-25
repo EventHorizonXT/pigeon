@@ -1007,11 +1007,44 @@ describe("Package C1, C3 & C4 — Auto prekey rotation (single vs multi-device),
     // At least one received rate_limited explicitly, and the rest succeeded without overwhelming 30/sec server cap
     expect(results.some((r) => r.status === "rate_limited")).toBe(true);
     expect(results.filter((r) => r.status === "found").length).toBeGreaterThanOrEqual(25);
-    // Verify no 1-second sliding window emitted > 20 key_lookup frames (leaving headroom below server's 30/sec limit)
+    // Verify no 1-second sliding window emitted > 18 key_lookup frames (strictly matching 18/sec client rate budget)
     for (let i = 0; i < lookupTimestamps.length; i++) {
       const inWindow = lookupTimestamps.filter((t) => t >= lookupTimestamps[i] && t < lookupTimestamps[i] + 1000).length;
-      expect(inWindow).toBeLessThanOrEqual(20);
+      expect(inWindow).toBeLessThanOrEqual(18);
     }
+
+    // I-4: Coalesce duplicate queued key_lookup requests for the same fingerprint even when interleaved behind other queued requests
+    const prevWsSend = clientWs.send.bind(clientWs);
+    clientWs.send = (data: string) => {
+      const frame = JSON.parse(data);
+      if (frame.type === "key_lookup") {
+        clientWs.sent.push(frame);
+        setTimeout(() => {
+          clientWs.emit({
+            type: "key",
+            fingerprint: frame.fingerprint,
+            public_key: store.identity!.publicKey,
+            bundle: null,
+          });
+        }, 15);
+        return;
+      }
+      prevWsSend(data);
+    };
+    const dupPeer = "f".repeat(40);
+    const wireCountBeforeDup = clientWs.sent.filter((f) => f.type === "key_lookup" && f.fingerprint === dupPeer).length;
+    const fillerPeers = Array.from({ length: 8 }, (_, i) => (i + 100).toString(16).padStart(40, "b"));
+    const dupWave = await Promise.all([
+      ...fillerPeers.slice(0, 6).map((fpr) => rc.keyLookupOnceDetailed(fpr, 1500)),
+      rc.keyLookupOnceDetailed(dupPeer, 1500),
+      rc.keyLookupOnceDetailed(fillerPeers[6], 1500),
+      rc.keyLookupOnceDetailed(dupPeer, 1500),
+      rc.keyLookupOnceDetailed(fillerPeers[7], 1500),
+    ]);
+    const dupWireCount = clientWs.sent.filter((f) => f.type === "key_lookup" && f.fingerprint === dupPeer).length - wireCountBeforeDup;
+    expect(dupWireCount).toBe(1);
+    expect(dupWave[6].status).toBe("found");
+    expect(dupWave[8].status).toBe("found");
     rc.disconnect();
 
     // I-5: Failed DM text retry MUST re-seal when peer rotates from gen 1 -> gen 2 (deleting replaced failed message)
@@ -1164,5 +1197,21 @@ describe("Package C1, C3 & C4 — Auto prekey rotation (single vs multi-device),
     stageSpy.mockRestore();
     // Staged rotation MUST have been aborted without incrementing prekeyGen!
     expect(store.prekeyGen ?? 1).toBe(genBeforeI9);
-  }, 45000);
+
+    // M-3: Inside identity lock, manual rotateKeys() at retiringPrekeyCount >= 8 MUST reject without confirmEvictRetiring: true
+    // (blocking rapid double-click/queued bypass from 7 -> 8 -> 9!), and succeed once confirmEvictRetiring: true is provided
+    while ((store.retiringPrekeyCount ?? 0) < 8) {
+      await act(async () => {
+        await store.rotateKeys({ silent: true });
+      });
+    }
+    expect(store.retiringPrekeyCount).toBe(8);
+    const genAt8 = store.prekeyGen ?? 1;
+    await expect(store.rotateKeys({ silent: true })).rejects.toThrow(/8 个历史封装代次/);
+    expect(store.prekeyGen ?? 1).toBe(genAt8);
+    await act(async () => {
+      await store.rotateKeys({ silent: true, confirmEvictRetiring: true });
+    });
+    await waitFor(() => expect(store.prekeyGen ?? 1).toBe(genAt8 + 1));
+  }, 60000);
 });

@@ -12,7 +12,15 @@ import {
   uploadEncryptedRelayBlob,
 } from "../lib/blobBypass";
 import { isAnimatedWebpOrApngBytes, maybeCompressImageFile } from "../lib/imageCompress";
-import { encryptFileChunkRaw, decryptFileChunkRaw, generateFileId, generateFileKey, FILE_CHUNK_SIZE } from "../lib/fileTransfer";
+import {
+  encryptFileChunkRaw,
+  decryptFileChunkRaw,
+  generateFileId,
+  generateFileKey,
+  FILE_CHUNK_SIZE,
+  parseAttachmentMessage,
+} from "../lib/fileTransfer";
+import { tauri } from "../lib/db";
 import { b64 } from "../lib/bundle";
 import { splitMessage } from "../lib/envelope";
 import { createMockTauriDb } from "./mockTauriDb";
@@ -1358,5 +1366,195 @@ describe("Package B1 & B3 — StoreProvider E2E blob bypass, fallback & ServerMo
       },
       { timeout: 5000 },
     );
+  }, 45000);
+
+  it("Round-2 regressions (I-2, I-6, I-7, M-1): post-messageAdd lock guard + text sending convergence, manual disconnect preserves queued receipts, 1-chunk manifest-only guard, oversized PGB1 rejection + retry scheduler, and persisted cancelled attachment", async () => {
+    vi.stubGlobal("WebSocket", FakeRelaySocket as unknown as typeof WebSocket);
+    let store!: ReturnType<typeof useStore>;
+    function Harness() {
+      store = useStore();
+      return null;
+    }
+    render(
+      <StoreProvider allowInsecureRoomUrls>
+        <Harness />
+      </StoreProvider>,
+    );
+    await waitFor(() => expect(store.ready).toBe(true));
+
+    const pass = "r2-store-pass";
+    await act(async () => {
+      await store.createIdentity({ name: "Alice", email: "a@example.org", passphrase: pass, curve: "curve25519" });
+      await store.setSetting("useRelayBlobBypass", false);
+    });
+    const bobKey = await pgp.generateIdentity({ name: "Bob", email: "b@example.org", passphrase: pass });
+    let bobContact!: Awaited<ReturnType<typeof store.addContactFromKey>>;
+    await act(async () => {
+      bobContact = await store.addContactFromKey(bobKey.publicKey, "Bob");
+    });
+
+    const connectRelaySession = async (
+      wsUrl: string,
+      token: string,
+      onSend?: (ws: FakeRelaySocket, frame: Record<string, unknown>) => void,
+    ) => {
+      act(() => store.connectRelay(wsUrl));
+      const ws = FakeRelaySocket.last!;
+      const origSend = ws.send.bind(ws);
+      ws.send = (data: string) => {
+        origSend(data);
+        const frame = JSON.parse(data);
+        if (frame.type === "key_lookup") {
+          ws.emit({ type: "key", fingerprint: frame.fingerprint, public_key: bobKey.publicKey, bundle: null });
+        } else if (frame.type === "send") {
+          onSend?.(ws, frame);
+        }
+      };
+      await act(async () => {
+        ws.emit({
+          type: "hello",
+          server_name: "RelayR2",
+          nonce: `nr2_${token}`,
+          blob_bypass: { enabled: true, max_bytes: 64 * 1024 * 1024, max_total_bytes: 2 * 1024 * 1024 * 1024, ttl_secs: 604800 },
+        });
+        await waitFor(() => expect(ws.sent.some((f) => f.type === "auth" || f.type === "register" || f.type === "resume")).toBe(true));
+        ws.emit({ type: "auth_ok", token, queued: 0 });
+      });
+      await waitFor(() => expect(store.relayStatus).toBe("online"));
+      return ws;
+    };
+
+    // 1. I-2: Locking while messageAdd is returning MUST NOT emit WS send frame or mutate new session memory;
+    //    and the interrupted plain-text "sending" row MUST converge to "failed" on next unlock!
+    const ws1 = await connectRelaySession("wss://relay-r2.example", "tok_r2_1");
+    let releaseMsgAdd!: () => void;
+    const origMessageAdd = tauri.messageAdd;
+    const msgAddSpy = vi.spyOn(tauri, "messageAdd").mockImplementationOnce(async (...args) => {
+      const saved = await origMessageAdd(...args);
+      await new Promise<void>((resolve) => {
+        releaseMsgAdd = resolve;
+      });
+      return saved;
+    });
+
+    const sendTextPromise = store.sendMessage(bobContact, "interrupted-in-messageAdd").catch((e) => e);
+    await waitFor(() => expect(typeof releaseMsgAdd).toBe("function"));
+    // Lock right after DB insert committed, before persistOutgoing resumes!
+    act(() => store.lock());
+    await waitFor(() => expect(store.unlocked).toBe(false));
+    releaseMsgAdd();
+    const sendTextErr = await sendTextPromise;
+    expect(sendTextErr).toBeInstanceOf(Error);
+    expect(ws1.sent.some((f) => f.type === "send")).toBe(false);
+    expect(store.messages[String(bobContact.id)]).toBeUndefined();
+    msgAddSpy.mockRestore();
+
+    // Unlock again -> interrupted plain-text "sending" row MUST have converged to "failed"
+    await act(async () => {
+      await store.unlock(pass);
+    });
+    await waitFor(() => expect(store.unlocked).toBe(true));
+    const convergedText = (store.messages[String(bobContact.id)] ?? []).find((m) => m.body === "interrupted-in-messageAdd");
+    expect(convergedText?.status).toBe("failed");
+
+    // 2. I-6: Single-chunk direct send (totalChunks === 1 => 2 packets: manifest + chunk 0) queued ->
+    //    manual disconnectRelay() -> reconnect same relay -> manifest-only delivered MUST keep queued, chunk 0 upgrades to sent!
+    const singleChunkIds: string[] = [];
+    await connectRelaySession("wss://relay-r2.example", "tok_r2_2", (ws, frame) => {
+      singleChunkIds.push(String(frame.msg_id));
+      ws.emit({ type: "sent_ack", msg_id: frame.msg_id, to: frame.to, queued: true });
+    });
+    const smallPayload = new Uint8Array(1024);
+    smallPayload.fill(0x41);
+    await act(async () => {
+      await store.sendFile({ contact: bobContact }, { name: "one-chunk.bin", type: "application/octet-stream", data: smallPayload });
+    });
+    expect(singleChunkIds).toHaveLength(2);
+    const findOneChunk = () => (store.messages[String(bobContact.id)] ?? []).find((m) => m.body.includes("one-chunk.bin"));
+    expect(findOneChunk()?.status).toBe("queued");
+
+    // Manual disconnect MUST NOT wipe persisted or in-memory queued attachment trackers!
+    act(() => store.disconnectRelay());
+    await waitFor(() => expect(store.relayStatus).toBe("disconnected"));
+    const ws3 = await connectRelaySession("wss://relay-r2.example", "tok_r2_3");
+    const bobFpr = bobKey.fingerprint.toLowerCase();
+    // Manifest delivered ONLY -> still queued (chunk 0 not delivered yet!)
+    await act(async () => {
+      ws3.emit({ type: "delivered", msg_id: singleChunkIds[0], to: bobFpr });
+    });
+    expect(findOneChunk()?.status).toBe("queued");
+    // Chunk 0 delivered -> upgrades to sent!
+    await act(async () => {
+      ws3.emit({ type: "delivered", msg_id: singleChunkIds[1], to: bobFpr });
+    });
+    await waitFor(() => expect(findOneChunk()?.status).toBe("sent"));
+
+    // 3. M-1: Cancel outgoing upload after bubble is created -> cancelled: true persists across lock/unlock & retryMessage rejects!
+    const ws4 = await connectRelaySession("wss://relay-r2.example", "tok_r2_4", () => {
+      // Hold ACK so upload stays in flight after bubble creation
+    });
+    void ws4;
+    const cancelPayload = new Uint8Array(4096);
+    cancelPayload.fill(0x7e);
+    const sendCancelPromise = store
+      .sendFile({ contact: bobContact }, { name: "cancel-persist.bin", type: "application/octet-stream", data: cancelPayload })
+      .catch((e) => e);
+    await waitFor(() => {
+      const m = (store.messages[String(bobContact.id)] ?? []).find((x) => x.body.includes("cancel-persist.bin"));
+      expect(m).toBeTruthy();
+    });
+    const cancelMsg = (store.messages[String(bobContact.id)] ?? []).find((x) => x.body.includes("cancel-persist.bin"))!;
+    const cancelAtt = parseAttachmentMessage(cancelMsg.body)!;
+    act(() => store.cancelFileTransfer(cancelAtt.storageId ?? cancelAtt.fileId));
+    await sendCancelPromise;
+    await waitFor(() => {
+      const m = (store.messages[String(bobContact.id)] ?? []).find((x) => x.id === cancelMsg.id);
+      expect(m?.status).toBe("failed");
+      expect(parseAttachmentMessage(m!.body)?.cancelled).toBe(true);
+    });
+    // Lock & unlock -> persisted cancelled flag survives so dead Retry button stays hidden and retryMessage rejects!
+    act(() => store.lock());
+    await waitFor(() => expect(store.unlocked).toBe(false));
+    await act(async () => {
+      await store.unlock(pass);
+    });
+    await waitFor(() => expect(store.unlocked).toBe(true));
+    const reloadedCancelMsg = (store.messages[String(bobContact.id)] ?? []).find((x) => x.id === cancelMsg.id)!;
+    expect(parseAttachmentMessage(reloadedCancelMsg.body)?.cancelled).toBe(true);
+    await expect(store.retryMessage(reloadedCancelMsg)).rejects.toThrow(/已取消/);
+
+    // 4. I-7: Oversized > 64 MiB PGB1 blob is explicitly rejected without fetching (enforcing strict 64 MiB memory cap)
+    const ws5 = await connectRelaySession("wss://relay-r2.example", "tok_r2_5");
+    const fetchSpyOversize = vi.fn();
+    vi.stubGlobal("fetch", fetchSpyOversize);
+    const aliceFpr = store.identity!.fingerprint.toLowerCase();
+    const dmRoomId = `relay-dm:${[aliceFpr, bobFpr].sort().join(":")}`;
+    const bigFid = generateFileId();
+    const bigManifestJson = JSON.stringify({
+      kind: "pigeon-file-manifest",
+      v: 1,
+      fileId: bigFid,
+      name: "too-big-70mb.bin",
+      mime: "application/octet-stream",
+      size: 70 * 1024 * 1024,
+      chunkSize: FILE_CHUNK_SIZE,
+      totalChunks: Math.ceil((70 * 1024 * 1024) / FILE_CHUNK_SIZE),
+      sha256: "e".repeat(64),
+      fileKeyB64: b64(new Uint8Array(32).fill(1)),
+      blobBypass: { blobId: "d".repeat(32), blobSha256: "f".repeat(64), blobSize: 70 * 1024 * 1024 },
+    });
+    const encBig = pgp.encodePgpContext({ text: bigManifestJson, from: bobFpr, roomId: dmRoomId, msgId: "I7_BIG_70M", recipients: [aliceFpr], ts: Date.now() });
+    const ctBig = await pgp.encryptAndSignWithKey(encBig, store.identity!.publicKey, bobKey.privateKey, pass);
+    const bigBlocks = splitMessage(ctBig, { chunkSize: 1200, msgId: "I7_BIG_70M" }).map((b) => b.text);
+    await act(async () => {
+      ws5.emit({ type: "message", from: bobFpr, msg_id: "I7_BIG_70M", blocks: bigBlocks, queue_id: 901, queued_at: Date.now() });
+    });
+    await waitFor(() => {
+      const t = Object.values(store.fileTransfers).find((x) => x.fileId === bigFid);
+      expect(t?.status).toBe("error");
+      expect(t?.canRetryDownload).toBe(false);
+      expect(t?.error).toContain("64 MiB");
+    });
+    expect(fetchSpyOversize).not.toHaveBeenCalled();
   }, 45000);
 });

@@ -118,6 +118,7 @@ interface ChatViewProps {
   onExpandSidebar?: () => void;
   unreadAnchor?: UnreadAnchor | null;
   onFollowLatestChange?: (following: boolean) => void;
+  historySyncOpen?: boolean;
 }
 
 export default function ChatView({
@@ -130,6 +131,7 @@ export default function ChatView({
   onExpandSidebar,
   unreadAnchor = null,
   onFollowLatestChange,
+  historySyncOpen = false,
 }: ChatViewProps) {
   const {
     messages,
@@ -188,8 +190,9 @@ export default function ChatView({
   const [pasting, setPasting] = useState(false);
   const [importingFile, setImportingFile] = useState(false);
   const [dragging, setDragging] = useState(false);
-  // I-3: 绑定当前会话身份与目标对象，在锁屏、切换身份、切换会话或组件卸载时立即作废正在进行的异步发图压缩批次
+  // I-3: 绑定当前会话身份与目标对象，在锁屏、切换身份、切换会话或组件卸载时立即永久作废正在进行的导入与发图压缩批次
   const sendBatchSeqRef = useRef(0);
+  const unmountedRef = useRef(false);
   const liveSessionRef = useRef({
     unlocked,
     identityFpr: (identity?.fingerprint ?? "").replace(/[\s:-]+/g, "").toLowerCase(),
@@ -204,6 +207,13 @@ export default function ChatView({
     contactFpr: (contact?.fingerprint ?? "").replace(/[\s:-]+/g, "").toLowerCase(),
     groupId: group?.id ?? null,
   };
+  useEffect(() => {
+    unmountedRef.current = false;
+    return () => {
+      unmountedRef.current = true;
+      sendBatchSeqRef.current += 1;
+    };
+  }, []);
   useEffect(() => {
     sendBatchSeqRef.current += 1;
     return () => {
@@ -611,35 +621,14 @@ export default function ChatView({
 
   async function sendSelectedFiles(files: File[]) {
     if (!files.length || sending) return;
-    const offlineCipherFiles = files.filter((f) => f.name.toLowerCase().endsWith(".pigeon-file"));
-    const normalFiles = files.filter((f) => !f.name.toLowerCase().endsWith(".pigeon-file"));
-
-    if (offlineCipherFiles.length > 0 && unlocked) {
-      setImportingFile(true);
-      try {
-        for (const f of offlineCipherFiles) {
-          await importOfflineEncryptedFile(f, contact?.id ?? null);
-        }
-      } catch (e) {
-        toast(e instanceof Error ? e.message : String(e), "error");
-      } finally {
-        setImportingFile(false);
-      }
-    }
-
-    if (!normalFiles.length) return;
-    if (!canEncrypt) {
-      toast("当前会话尚未就绪，暂无法加密发送文件", "error");
-      return;
-    }
-
-    const captionDraft = input.trim();
+    // I-3: 在首次 await（含混合选中的 .pigeon-file 导入）之前即捕获批次号与身份/会话快照，切换会话、锁屏或卸载后永久失效
     const batchId = ++sendBatchSeqRef.current;
     const expectedSenderFpr = liveSessionRef.current.identityFpr;
     const expectedContactId = liveSessionRef.current.contactId;
     const expectedPeerFpr = liveSessionRef.current.contactFpr;
     const expectedGroupId = liveSessionRef.current.groupId;
     const isBatchStillValid = () => {
+      if (unmountedRef.current) return false;
       const live = liveSessionRef.current;
       return (
         sendBatchSeqRef.current === batchId &&
@@ -650,6 +639,37 @@ export default function ChatView({
         live.groupId === expectedGroupId
       );
     };
+
+    const offlineCipherFiles = files.filter((f) => f.name.toLowerCase().endsWith(".pigeon-file"));
+    const normalFiles = files.filter((f) => !f.name.toLowerCase().endsWith(".pigeon-file"));
+
+    if (offlineCipherFiles.length > 0 && unlocked) {
+      setImportingFile(true);
+      try {
+        for (const f of offlineCipherFiles) {
+          if (!isBatchStillValid()) return;
+          await importOfflineEncryptedFile(f, expectedContactId);
+          if (!isBatchStillValid()) return;
+        }
+      } catch (e) {
+        if (isBatchStillValid()) {
+          toast(e instanceof Error ? e.message : String(e), "error");
+        }
+      } finally {
+        if (!unmountedRef.current) {
+          setImportingFile(false);
+        }
+      }
+    }
+
+    if (!isBatchStillValid()) return;
+    if (!normalFiles.length) return;
+    if (!canEncrypt) {
+      toast("当前会话尚未就绪，暂无法加密发送文件", "error");
+      return;
+    }
+
+    const captionDraft = input.trim();
 
     setSending(true);
     try {
@@ -682,7 +702,7 @@ export default function ChatView({
         toast(String(e).replace(/^Error:\s*/, ""), "error");
       }
     } finally {
-      if (sendBatchSeqRef.current === batchId) {
+      if (!unmountedRef.current && sendBatchSeqRef.current === batchId) {
         setSending(false);
       }
     }
@@ -1191,8 +1211,12 @@ export default function ChatView({
         </div>
       </div>
 
-      {showDetail && contact && <ContactDetail contact={contact} onClose={() => setShowDetail(false)} />}
-      {showDetail && group && <GroupDetail group={group} onClose={() => setShowDetail(false)} />}
+      {showDetail && contact && (
+        <ContactDetail contact={contact} suspended={historySyncOpen} onClose={() => setShowDetail(false)} />
+      )}
+      {showDetail && group && (
+        <GroupDetail group={group} suspended={historySyncOpen} onClose={() => setShowDetail(false)} />
+      )}
     </div>
   );
 }

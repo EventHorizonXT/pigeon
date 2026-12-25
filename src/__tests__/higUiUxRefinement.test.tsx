@@ -721,7 +721,7 @@ describe("Apple HIG UI/UX 升级回归测试", () => {
     expect(rotateKeys).not.toHaveBeenCalled();
     const rotDialog = screen.getByRole("dialog", { name: /提前淘汰最旧历史代次/ });
     fireEvent.click(within(rotDialog).getByRole("button", { name: "继续滚动" }));
-    await waitFor(() => expect(rotateKeys).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(rotateKeys).toHaveBeenCalledWith({ confirmEvictRetiring: true }));
     unmountSettings();
 
     // 3. H4 UpdatePanel: strictly 1 Primary button even with alternates; radio switches selected asset; busy download disables radios
@@ -1037,5 +1037,225 @@ describe("Apple HIG UI/UX 升级回归测试", () => {
     const delDlg = screen.getByRole("dialog", { name: "删除联系人「秘密联系人」？" });
     fireEvent.click(within(delDlg).getByRole("button", { name: "确认删除" }));
     await waitFor(() => expect(deleteContact).toHaveBeenCalledWith(1));
+  });
+
+  it("Round-2 HIG & UI regressions (N1, M-1 persisted, M-3 busy, H3 drawer suspend, H4 PWA+newer, I-3 mixed .pigeon-file unmount, L2 standalone group leave, U2/U4/L1 CSS)", async () => {
+    // 1. N1 & M-3: SettingsView reports honest mlock capability (never "已锁内存页") and disables rotateKeys while busy
+    let releaseRotate!: () => void;
+    const rotatePending = vi.fn(() => new Promise<void>((resolve) => { releaseRotate = resolve; }));
+    vi.mocked(useStore).mockReturnValue(
+      makeBaseStore({
+        securityPosture: {
+          ramEncryptedCustody: true,
+          kdfDefault: "ARGON2ID",
+          coreDumpDisabled: true,
+          mlockSupported: true,
+          dumpableDisabled: true,
+          debuggerAttachBlocked: true,
+          keystoreBackend: "keychain",
+          backupExcluded: true,
+        },
+        rotateKeys: rotatePending,
+        retiringPrekeyCount: 2,
+        relayDeviceCount: 1,
+      }) as unknown as ReturnType<typeof useStore>,
+    );
+    const { unmount: unmountN1 } = render(<SettingsView initialTab="security" />);
+    expect(document.body.textContent).toContain("系统支持锁页（当前密钥尚未锁页）");
+    expect(document.body.textContent).not.toContain("已锁内存页");
+    expect(document.body.textContent).toContain("已禁进程转储（PR_SET_DUMPABLE=0）");
+    fireEvent.click(screen.getByRole("tab", { name: "高级密码学与传输" }));
+    const rotBtn = screen.getByRole("button", { name: "立即滚动封装钥" }) as HTMLButtonElement;
+    fireEvent.click(rotBtn);
+    await waitFor(() => expect(rotatePending).toHaveBeenCalledTimes(1));
+    expect(rotBtn.disabled).toBe(true);
+    fireEvent.click(rotBtn);
+    expect(rotatePending).toHaveBeenCalledTimes(1);
+    releaseRotate();
+    await waitFor(() => expect(rotBtn.disabled).toBe(false));
+    unmountN1();
+
+    // 2. H4 & U4: UpdatePanel with BOTH PWA waiting=true AND newer release renders strictly 1 .button.primary and sets .update-asset-option
+    const releaseBoth = {
+      tag: "v27.9.2",
+      version: "27.9.2",
+      date: "2026-12-28",
+      url: "https://github.com/EventHorizonXT/pigeon/releases/tag/v27.9.2",
+      notes: "Notes",
+      assets: [
+        { name: "Pigeon_v27.9.2_macos_arm64.dmg", size: 1024, url: "https://example.org/a.dmg", sha256: "a".repeat(64) },
+        { name: "Pigeon_v27.9.2_macos_universal.dmg", size: 2048, url: "https://example.org/b.dmg", sha256: "b".repeat(64) },
+      ],
+    };
+    vi.mocked(useStore).mockReturnValue(
+      makeBaseStore({
+        updates: {
+          platform: { os: "macos", arch: "aarch64", browser: false },
+          loading: false,
+          release: releaseBoth,
+          newer: releaseBoth,
+          error: null,
+          waiting: true,
+          badge: true,
+          download: { status: "idle", downloaded: 0, total: 0 },
+          check: vi.fn(),
+          downloadAsset: vi.fn(),
+          cancelDownload: vi.fn(),
+          installDownloaded: vi.fn(),
+          apply: vi.fn(),
+        },
+      }) as unknown as ReturnType<typeof useStore>,
+    );
+    const { container: updBothBox, unmount: unmountUpdBoth } = render(<UpdatePanel />);
+    const primaryBtns = updBothBox.querySelectorAll(".button.primary");
+    expect(primaryBtns).toHaveLength(1);
+    expect(primaryBtns[0].textContent).toContain("立即刷新应用新版");
+    expect(updBothBox.querySelectorAll("label.update-asset-option")).toHaveLength(2);
+    unmountUpdBoth();
+
+    // 3. H3: Narrow-screen ContactDetail drawer suspends when HistorySyncModal opens (strictly 1 dialog[open])
+    mockMatchMedia(false);
+    const baseAppState = makeBaseStore({
+      view: { type: "chat", contactId: 1 },
+      incomingHistorySync: null,
+      outgoingHistorySync: null,
+    });
+    vi.mocked(useStore).mockReturnValue(baseAppState as unknown as ReturnType<typeof useStore>);
+    const { rerender: rerenderDrawerApp, unmount: unmountDrawerApp } = render(<App />);
+    fireEvent.click(screen.getByRole("button", { name: "联系人详情" }));
+    expect(document.querySelectorAll("dialog[open]")).toHaveLength(1);
+    expect(screen.getByRole("dialog", { name: "联系人详情" })).toBeTruthy();
+
+    vi.mocked(useStore).mockReturnValue(
+      makeBaseStore({
+        view: { type: "chat", contactId: 1 },
+        incomingHistorySync: {
+          syncId: "sync_drawer_1",
+          requesterDeviceId: "dev_9",
+          requesterName: "iPad",
+          pairCode: "654321",
+          phase: "awaiting_approval",
+          expiresAt: Date.now() + 60_000,
+          totalContacts: 1,
+          totalGroups: 0,
+          totalMessages: 5,
+          totalBatches: 1,
+          sentBatches: 0,
+        },
+        outgoingHistorySync: null,
+      }) as unknown as ReturnType<typeof useStore>,
+    );
+    rerenderDrawerApp(<App />);
+    expect(document.querySelectorAll("dialog[open]")).toHaveLength(1);
+    expect(screen.getByRole("dialog", { name: "收到历史记录同步请求" })).toBeTruthy();
+
+    vi.mocked(useStore).mockReturnValue(baseAppState as unknown as ReturnType<typeof useStore>);
+    rerenderDrawerApp(<App />);
+    expect(document.querySelectorAll("dialog[open]")).toHaveLength(1);
+    expect(screen.getByRole("dialog", { name: "联系人详情" })).toBeTruthy();
+    unmountDrawerApp();
+
+    // 4. I-3: Mixed selection (.pigeon-file + image) aborts cleanly if ChatView unmounts during .pigeon-file import
+    let releaseImport!: () => void;
+    const importOfflineEncryptedFile = vi.fn(
+      () => new Promise<void>((resolve) => { releaseImport = resolve; }),
+    );
+    const sendFileMixed = vi.fn().mockResolvedValue({});
+    const mixedBase = makeBaseStore({
+      relayStatus: "online",
+      importOfflineEncryptedFile,
+      sendFile: sendFileMixed,
+    });
+    vi.mocked(useStore).mockReturnValue(mixedBase as unknown as ReturnType<typeof useStore>);
+    const { container: mixedBox, unmount: unmountMixed } = render(
+      <ChatView contact={mixedBase.contacts[0]} input="" setInput={vi.fn()} />,
+    );
+    const mixedInput = mixedBox.querySelector('input[type="file"]') as HTMLInputElement;
+    const f1 = new File([new Uint8Array(64)], "incoming.pigeon-file", { type: "application/octet-stream" });
+    const f2 = new File([new Uint8Array(64)], "photo.png", { type: "image/png" });
+    fireEvent.change(mixedInput, { target: { files: [f1, f2] } });
+    await waitFor(() => expect(importOfflineEncryptedFile).toHaveBeenCalledTimes(1));
+    unmountMixed();
+    releaseImport();
+    await new Promise((r) => setTimeout(r, 40));
+    expect(sendFileMixed).not.toHaveBeenCalled();
+
+    // 5. M-1: Persisted cancelled: true in AttachmentDescriptor hides Retry even with empty fileTransfers (after lock/unlock!)
+    vi.mocked(useStore).mockReturnValue(makeBaseStore({ fileTransfers: {} }) as unknown as ReturnType<typeof useStore>);
+    const persistedCancelMsg: Message = {
+      id: 777,
+      contactId: 1,
+      groupId: null,
+      direction: "out",
+      body: encodeAttachmentMessage({
+        fileId: "e".repeat(32),
+        storageId: "e".repeat(32),
+        name: "reloaded-cancelled.pdf",
+        mime: "application/pdf",
+        size: 1024,
+        totalChunks: 1,
+        sha256: "f".repeat(64),
+        cancelled: true,
+      }),
+      blocks: [],
+      signatureOk: true,
+      status: "failed",
+      senderFpr: "a".repeat(40),
+      createdAt: Date.now(),
+      msgId: "m777",
+    };
+    const { unmount: unmountCancelledBubble } = render(<MessageBubble message={persistedCancelMsg} isDirectChat />);
+    expect(document.body.textContent).toContain("文件上传已取消，请重新选择文件发送");
+    expect(screen.queryByRole("button", { name: "重试" })).toBeNull();
+    unmountCancelledBubble();
+
+    // 6. L2: Sidebar standalone room group leave truthfully defaults to keeping local history with optional deleteHistory checkbox
+    const leaveGroup = vi.fn().mockResolvedValue(undefined);
+    const roomEp = {
+      id: "ep_grp_1",
+      name: "独立群房间",
+      url: "wss://room.example",
+      secret: "sec",
+      mode: "group" as const,
+      groupId: "sr_grp_1",
+      createdAt: 1000,
+    };
+    vi.mocked(useStore).mockReturnValue(
+      makeBaseStore({
+        groups: [{ id: "sr_grp_1", name: "独立群房间", creator: "a".repeat(40), members: ["a".repeat(40), "b".repeat(40)], createdAt: 1000 }],
+        roomEndpoints: [roomEp],
+        endpointForGroup: (id: string) => (id === "sr_grp_1" ? roomEp : undefined),
+        leaveGroup,
+      }) as unknown as ReturnType<typeof useStore>,
+    );
+    const { unmount: unmountSidebarL2 } = render(
+      <Sidebar onAddContact={vi.fn()} onCreateRoom={vi.fn()} onServerSettings={vi.fn()} onJoin={vi.fn()} />,
+    );
+    fireEvent.contextMenu(screen.getByRole("button", { name: /独立群房间/ }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "退出群聊" }));
+    const grpDlg = screen.getByRole("dialog", { name: "退出群聊「独立群房间」？" });
+    expect(grpDlg.textContent).toContain("默认保留本机聊天记录");
+    const delHistChk = within(grpDlg).getByLabelText("同时删除本机群聊天记录") as HTMLInputElement;
+    expect(delHistChk.checked).toBe(false);
+    fireEvent.click(within(grpDlg).getByRole("button", { name: "确认退出" }));
+    await waitFor(() => expect(leaveGroup).toHaveBeenCalledWith("sr_grp_1", { leaveServer: true, deleteHistory: false }));
+    unmountSidebarL2();
+
+    // 7. U2, U4 & L1: Verify unlayered prefers-contrast + prefers-reduced-transparency override and coarse touch rules in src/styles.css
+    const fsMod = (await import(/* @vite-ignore */ `${"node:"}fs`)) as {
+      readFileSync: (p: string, enc: string) => string;
+    };
+    const pathMod = (await import(/* @vite-ignore */ `${"node:"}path`)) as {
+      resolve: (...segments: string[]) => string;
+    };
+    const cssText = fsMod.readFileSync(pathMod.resolve("src/styles.css"), "utf8");
+    const componentsIdx = cssText.indexOf("@layer components");
+    const unlayeredOpaqueIdx = cssText.indexOf("@media (prefers-reduced-transparency: reduce), (prefers-contrast: more)");
+    expect(componentsIdx).toBeGreaterThan(-1);
+    expect(unlayeredOpaqueIdx).toBeGreaterThan(componentsIdx);
+    const baseContrastSlice = cssText.slice(cssText.indexOf("@media (prefers-contrast: more)"), componentsIdx);
+    expect(baseContrastSlice).not.toContain(".drop-overlay");
+    expect(cssText).toContain(".update-asset-option");
+    expect(cssText).toContain(".composer textarea { font-size: 1rem !important; }");
   });
 });

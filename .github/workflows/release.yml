@@ -217,7 +217,7 @@ jobs:
           PARTIAL_BANNER=""
           TABLE_HEADING="### 6 平台客户端说明"
           if [[ "$IS_PARTIAL" == "true" ]]; then
-            PARTIAL_BANNER=$'\n> ⚠️ **部分平台预发布构建**：本次手动工作流仅构建选定平台（`'"${PLATFORMS}"'`），不会转正为全平台正式版。\n'
+            printf -v PARTIAL_BANNER '\n> ⚠️ **部分平台预发布构建**：本次手动工作流仅构建选定平台（`%s`），不会转正为全平台正式版。\n' "$PLATFORMS"
             TABLE_HEADING="### 本次构建包含的平台产物"
           fi
           PLATFORM_ROWS=""

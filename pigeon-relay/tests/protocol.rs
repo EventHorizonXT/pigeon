@@ -3321,5 +3321,37 @@ async fn blob_transient_io_preserves_index_and_orphan_bin_reconciled() {
         .unwrap();
     assert_eq!(missing.status().as_u16(), 404);
 
+    // 4. I-7: 触发 30 req/min 限流时必须返回 HTTP 429、正整数 Retry-After 头且通过 CORS Expose-Headers 暴露给浏览器
+    let mut got_429 = false;
+    for _ in 0..35 {
+        let resp = http
+            .get(format!("{base}/blobs/{blob_id}"))
+            .header("Authorization", format!("Bearer {tok}"))
+            .send()
+            .await
+            .unwrap();
+        if resp.status().as_u16() == 429 {
+            let expose = resp
+                .headers()
+                .get("access-control-expose-headers")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            assert!(
+                expose.contains("Retry-After"),
+                "429 response must expose Retry-After via CORS, got: {expose}"
+            );
+            let ra = resp
+                .headers()
+                .get("retry-after")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(0);
+            assert!((1..=60).contains(&ra), "expected Retry-After in 1..=60s, got {ra}");
+            got_429 = true;
+            break;
+        }
+    }
+    assert!(got_429, "expected 429 rate-limit response with Retry-After header");
+
     let _ = handle.shutdown.send(true);
 }

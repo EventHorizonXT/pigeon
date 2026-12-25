@@ -92,9 +92,10 @@ function AttachmentCard({
   const storageId = att.storageId ?? att.fileId;
   const isImage = isImageMime(att.mime, att.name);
 
-  const inProgress = transfer?.status === "sending" || transfer?.status === "receiving";
-  const failed = transfer?.status === "error" || transfer?.status === "cancelled";
-  const ready = transfer?.status === "ready" || (!transfer && diskReady);
+  const isCancelledAtt = Boolean(att.cancelled || transfer?.status === "cancelled");
+  const inProgress = !isCancelledAtt && (transfer?.status === "sending" || transfer?.status === "receiving");
+  const failed = isCancelledAtt || transfer?.status === "error";
+  const ready = !isCancelledAtt && (transfer?.status === "ready" || (!transfer && diskReady));
 
   useEffect(() => {
     if (!isImage || inView || typeof IntersectionObserver === "undefined") return;
@@ -247,7 +248,7 @@ function AttachmentCard({
       {failed && (
         <div className="mt-2 flex flex-wrap items-center justify-between gap-2">
           <p className="text-xs text-danger">
-            {transfer?.status === "cancelled"
+            {isCancelledAtt
               ? isOutgoing
                 ? "文件上传已取消，请重新选择文件发送"
                 : "文件传输已取消"
@@ -407,7 +408,7 @@ export default function MessageBubble({
               icon: "lock",
             }
     : (delivery[effectiveStatusKey] ?? delivery.local);
-  const isCancelledOutgoingAtt = Boolean(outgoing && att && transfer?.status === "cancelled");
+  const isCancelledOutgoingAtt = Boolean(outgoing && att && (att.cancelled || transfer?.status === "cancelled"));
   const canRetry =
     outgoing &&
     !isCancelledOutgoingAtt &&
