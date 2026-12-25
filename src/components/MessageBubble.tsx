@@ -372,6 +372,7 @@ export default function MessageBubble({
   const [retrying, setRetrying] = useState(false);
   const [copiedBody, setCopiedBody] = useState(false);
   const [menuPos, setMenuPos] = useState<{ x: number; y: number } | null>(null);
+  const [attCopyMissing, setAttCopyMissing] = useState(false);
   const longPressTimer = useRef<number>();
   const copyResetTimer = useRef<number>();
 
@@ -384,6 +385,34 @@ export default function MessageBubble({
   const displaySender = (sender?.trim() || (outgoing ? identity?.name?.trim() || "我" : "对方"));
   const att = parseAttachmentMessage(message.body);
   const transfer = att ? (att.storageId ? fileTransfers?.[att.storageId] : fileTransfers?.[att.fileId]) : undefined;
+  const attStorageId = att ? (att.storageId ?? att.fileId) : null;
+  const shouldCheckMissingCopy = Boolean(
+    outgoing &&
+      att &&
+      !att.cancelled &&
+      transfer?.status !== "cancelled" &&
+      transfer?.status !== "sending" &&
+      transfer?.status !== "ready" &&
+      (message.status === "failed" || message.status === "partial"),
+  );
+  useEffect(() => {
+    if (!shouldCheckMissingCopy || !attStorageId) {
+      setAttCopyMissing(false);
+      return;
+    }
+    let alive = true;
+    tauri
+      .attachmentInfo(attStorageId)
+      .then((info) => {
+        if (alive) setAttCopyMissing(!info.exists || info.verified === false);
+      })
+      .catch(() => {
+        // 读取失败时不误判缺失，保留兜底重试提示
+      });
+    return () => {
+      alive = false;
+    };
+  }, [shouldCheckMissingCopy, attStorageId]);
   const readReceiptsEnabled = settings?.readReceipts !== false;
   const effectiveStatusKey: Message["status"] =
     message.status === "read" && !readReceiptsEnabled ? "sent" : message.status;
@@ -412,6 +441,7 @@ export default function MessageBubble({
   const canRetry =
     outgoing &&
     !isCancelledOutgoingAtt &&
+    !(Boolean(att) && attCopyMissing) &&
     (message.status === "failed" || message.status === "partial") &&
     (Boolean(att) || message.blocks.length > 0);
 

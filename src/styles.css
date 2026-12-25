@@ -2130,7 +2130,7 @@ html[data-keyboard-open="true"] .composer {
   .button, .quiet-action, .copy-button, .switcher button, .relay-action,
   .floating-scroll-pill, .profile-switch-link, .profile-switcher-item,
   .profile-switcher-add, .profile-switcher-manage, .identity-switch-trigger,
-  .update-asset-option {
+  .update-asset-option, .confirm-checkbox-row {
     min-height: 44px;
   }
   .search-field input { height: 44px; }

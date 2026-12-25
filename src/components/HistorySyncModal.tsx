@@ -96,6 +96,7 @@ export default function HistorySyncModal() {
         title={title}
         width={460}
         dismissible={isTerminal}
+        ignoreGlobalSuspend
         onClose={() => {
           if (isTerminal) dismissHistorySyncModal("responder");
         }}
@@ -248,6 +249,7 @@ export default function HistorySyncModal() {
         title={title}
         width={460}
         dismissible={isTerminal}
+        ignoreGlobalSuspend
         onClose={() => {
           if (isTerminal) dismissHistorySyncModal("requester");
         }}

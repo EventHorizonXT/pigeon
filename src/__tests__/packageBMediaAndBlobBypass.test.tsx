@@ -1556,5 +1556,103 @@ describe("Package B1 & B3 — StoreProvider E2E blob bypass, fallback & ServerMo
       expect(t?.error).toContain("64 MiB");
     });
     expect(fetchSpyOversize).not.toHaveBeenCalled();
-  }, 45000);
+
+    // 5. Round-3 I-6 (post-ACK disconnect during pendingAttachmentDeliveries persist + Snapshot A superseded by Snapshot B):
+    //    Hold settingsSet("pendingAttachmentDeliveriesEnc") after all packets ACKed -> emit partial delivered (Snapshot B) + manual disconnect ->
+    //    sendFile MUST wait until Snapshot B commits, MUST NOT downgrade to "partial", and reconnecting + delivering final packet upgrades to "sent"!
+    const postAckIds: string[] = [];
+    const ws6 = await connectRelaySession("wss://relay-r3-i6.example", "tok_r3_6", (ws, frame) => {
+      postAckIds.push(String(frame.msg_id));
+      ws.emit({ type: "sent_ack", msg_id: frame.msg_id, to: frame.to, queued: true });
+    });
+    let pendingDeliveriesWrites = 0;
+    let releaseFirstPersist!: () => void;
+    let firstPersistEntered = false;
+    const origSettingsSet = tauri.settingsSet;
+    const settingsSetSpy = vi.spyOn(tauri, "settingsSet").mockImplementation(async (k, v, ep, tok) => {
+      if (k === "pendingAttachmentDeliveriesEnc") {
+        pendingDeliveriesWrites += 1;
+        if (pendingDeliveriesWrites === 1) {
+          firstPersistEntered = true;
+          await new Promise<void>((resolve) => {
+            releaseFirstPersist = resolve;
+          });
+        }
+      }
+      return origSettingsSet(k, v, ep, tok);
+    });
+
+    let sendR3Resolved = false;
+    const sendR3Promise = store
+      .sendFile({ contact: bobContact }, { name: "post-ack-disconnect.bin", type: "application/octet-stream", data: new Uint8Array(1024).fill(0x55) })
+      .then(() => {
+        sendR3Resolved = true;
+      });
+    await waitFor(() => expect(firstPersistEntered).toBe(true));
+    expect(postAckIds).toHaveLength(2);
+    // While Snapshot A is held in settingsSet:
+    // (a) emit manifest delivered (triggers Snapshot B while A is still pending!)
+    // (b) manually disconnectRelay() before settingsSet finishes!
+    await act(async () => {
+      ws6.emit({ type: "delivered", msg_id: postAckIds[0], to: bobFpr });
+      store.disconnectRelay();
+    });
+    expect(sendR3Resolved).toBe(false);
+    // Release Snapshot A -> loop MUST proceed to persist Snapshot B before sendR3Promise resolves!
+    releaseFirstPersist();
+    await act(async () => {
+      await sendR3Promise;
+    });
+    settingsSetSpy.mockRestore();
+    expect(sendR3Resolved).toBe(true);
+    expect(pendingDeliveriesWrites).toBeGreaterThanOrEqual(2);
+    const postAckMsg = (store.messages[String(bobContact.id)] ?? []).find((m) => m.body.includes("post-ack-disconnect.bin"))!;
+    expect(postAckMsg.status).toBe("queued");
+    // Reconnect same relay and deliver final chunk -> upgrades cleanly to "sent"!
+    const ws7 = await connectRelaySession("wss://relay-r3-i6.example", "tok_r3_7");
+    await act(async () => {
+      ws7.emit({ type: "delivered", msg_id: postAckIds[1], to: bobFpr });
+    });
+    await waitFor(() => {
+      const m = (store.messages[String(bobContact.id)] ?? []).find((x) => x.id === postAckMsg.id);
+      expect(m?.status).toBe("sent");
+    });
+
+    // 6. Round-3 M-1: Session lock while cancel catch is awaiting messageUpdateBody MUST NOT mutate status after unlock!
+    const ws8 = await connectRelaySession("wss://relay-r3-m1.example", "tok_r3_8", () => {
+      // hold ACK
+    });
+    void ws8;
+    let releaseCancelBodyWrite!: () => void;
+    let cancelBodyWriteEntered = false;
+    const origUpdateBody = tauri.messageUpdateBody;
+    const updateBodySpy = vi.spyOn(tauri, "messageUpdateBody").mockImplementationOnce(async (id, body, ep) => {
+      cancelBodyWriteEntered = true;
+      await new Promise<void>((resolve) => {
+        releaseCancelBodyWrite = resolve;
+      });
+      return origUpdateBody(id, body, ep);
+    });
+    const setStatusSpy = vi.spyOn(tauri, "messageSetStatus");
+    const cancelRacePromise = store
+      .sendFile({ contact: bobContact }, { name: "cancel-race-lock.bin", type: "application/octet-stream", data: new Uint8Array(2048).fill(0x66) })
+      .catch((e) => e);
+    await waitFor(() => {
+      expect((store.messages[String(bobContact.id)] ?? []).some((x) => x.body.includes("cancel-race-lock.bin"))).toBe(true);
+    });
+    const cancelRaceMsg = (store.messages[String(bobContact.id)] ?? []).find((x) => x.body.includes("cancel-race-lock.bin"))!;
+    const cancelRaceAtt = parseAttachmentMessage(cancelRaceMsg.body)!;
+    act(() => store.cancelFileTransfer(cancelRaceAtt.storageId ?? cancelRaceAtt.fileId));
+    await waitFor(() => expect(cancelBodyWriteEntered).toBe(true));
+    setStatusSpy.mockClear();
+    // Lock session BEFORE messageUpdateBody resolves!
+    act(() => store.lock());
+    await waitFor(() => expect(store.unlocked).toBe(false));
+    releaseCancelBodyWrite();
+    await cancelRacePromise;
+    // Stale catch handler MUST NOT call messageSetStatus after session lock!
+    expect(setStatusSpy).not.toHaveBeenCalledWith(cancelRaceMsg.id, "failed", expect.anything(), expect.anything());
+    updateBodySpy.mockRestore();
+    setStatusSpy.mockRestore();
+  }, 60000);
 });

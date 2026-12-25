@@ -3439,6 +3439,10 @@ describe("Cloudflare Workers Relay (PigeonRelayDO)", () => {
       const responses = await Promise.all([p1, p2, p3]);
       const statuses = responses.map((r) => r.status).sort();
       expect(statuses).toEqual([201, 201, 429]);
+      const concurrency429 = responses.find((r) => r.status === 429)!;
+      const concurrencyRa = Number(concurrency429.headers.get("Retry-After"));
+      expect(concurrencyRa).toBeGreaterThanOrEqual(1);
+      expect(concurrency429.headers.get("Access-Control-Expose-Headers") ?? "").toContain("Retry-After");
 
       // 5. I-7: Per-account 30 req/min rate limit emits Retry-After header and exposes it via CORS
       clock += 600_000;

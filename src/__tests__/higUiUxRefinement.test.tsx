@@ -1256,6 +1256,109 @@ describe("Apple HIG UI/UX 升级回归测试", () => {
     const baseContrastSlice = cssText.slice(cssText.indexOf("@media (prefers-contrast: more)"), componentsIdx);
     expect(baseContrastSlice).not.toContain(".drop-overlay");
     expect(cssText).toContain(".update-asset-option");
+    expect(cssText).toContain(".confirm-checkbox-row");
     expect(cssText).toContain(".composer textarea { font-size: 1rem !important; }");
+
+    // 8. Round-3 H3 & Touch Target Minor: Global ModalSuspendProvider suspends non-detail ConfirmDialog (Sidebar delete confirm) when HistorySyncModal opens, strictly 1 dialog[open], and restores it after sync closes; ConfirmDialog checkbox carries .confirm-checkbox-row
+    const appStateConfirm = makeBaseStore({
+      deleteContact: vi.fn().mockResolvedValue(undefined),
+      incomingHistorySync: null,
+      outgoingHistorySync: null,
+    });
+    vi.mocked(useStore).mockReturnValue(appStateConfirm as unknown as ReturnType<typeof useStore>);
+    const { rerender: rerenderConfirmApp, unmount: unmountConfirmApp } = render(<App />);
+    fireEvent.contextMenu(screen.getByRole("button", { name: /秘密联系人/ }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "删除联系人" }));
+    expect(document.querySelectorAll("dialog[open]")).toHaveLength(1);
+    expect(screen.getByRole("dialog", { name: "删除联系人「秘密联系人」？" })).toBeTruthy();
+
+    // HistorySyncModal arrives while Sidebar ConfirmDialog is open -> ConfirmDialog auto-suspends via ModalSuspendProvider!
+    vi.mocked(useStore).mockReturnValue(
+      makeBaseStore({
+        deleteContact: vi.fn().mockResolvedValue(undefined),
+        incomingHistorySync: {
+          syncId: "sync_sidebar_confirm",
+          requesterDeviceId: "dev_11",
+          requesterName: "MacMini",
+          pairCode: "987654",
+          phase: "awaiting_approval",
+          expiresAt: Date.now() + 60_000,
+          totalContacts: 2,
+          totalGroups: 0,
+          totalMessages: 4,
+          totalBatches: 1,
+          sentBatches: 0,
+        },
+        outgoingHistorySync: null,
+      }) as unknown as ReturnType<typeof useStore>,
+    );
+    rerenderConfirmApp(<App />);
+    expect(document.querySelectorAll("dialog[open]")).toHaveLength(1);
+    expect(screen.getByRole("dialog", { name: "收到历史记录同步请求" })).toBeTruthy();
+
+    // HistorySyncModal closes -> Sidebar ConfirmDialog resumes cleanly!
+    vi.mocked(useStore).mockReturnValue(appStateConfirm as unknown as ReturnType<typeof useStore>);
+    rerenderConfirmApp(<App />);
+    expect(document.querySelectorAll("dialog[open]")).toHaveLength(1);
+    expect(screen.getByRole("dialog", { name: "删除联系人「秘密联系人」？" })).toBeTruthy();
+    unmountConfirmApp();
+
+    // Verify ConfirmDialog checkbox renders .confirm-checkbox-row
+    const leaveGroupChk = vi.fn().mockResolvedValue(undefined);
+    const roomEpChk = {
+      id: "ep_grp_chk",
+      name: "触控群房间",
+      url: "wss://room.example",
+      secret: "sec",
+      mode: "group" as const,
+      groupId: "sr_grp_chk",
+      createdAt: 1000,
+    };
+    vi.mocked(useStore).mockReturnValue(
+      makeBaseStore({
+        groups: [{ id: "sr_grp_chk", name: "触控群房间", creator: "a".repeat(40), members: ["a".repeat(40), "b".repeat(40)], createdAt: 1000 }],
+        roomEndpoints: [roomEpChk],
+        endpointForGroup: (id: string) => (id === "sr_grp_chk" ? roomEpChk : undefined),
+        leaveGroup: leaveGroupChk,
+      }) as unknown as ReturnType<typeof useStore>,
+    );
+    const { unmount: unmountChk } = render(
+      <Sidebar onAddContact={vi.fn()} onCreateRoom={vi.fn()} onServerSettings={vi.fn()} onJoin={vi.fn()} />,
+    );
+    fireEvent.contextMenu(screen.getByRole("button", { name: /触控群房间/ }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "退出群聊" }));
+    const chkLabel = document.querySelector("label.confirm-checkbox-row");
+    expect(chkLabel).toBeTruthy();
+    unmountChk();
+
+    // Verify M-1 defense-in-depth: MessageBubble hides dead Retry when local attachment copy is confirmed missing on disk
+    const { tauri } = await import("../lib/db");
+    const attInfoSpy = vi.spyOn(tauri, "attachmentInfo").mockResolvedValue({ exists: false, size: 0, verified: false });
+    vi.mocked(useStore).mockReturnValue(makeBaseStore({ fileTransfers: {} }) as unknown as ReturnType<typeof useStore>);
+    const missingCopyMsg: Message = {
+      id: 778,
+      contactId: 1,
+      groupId: null,
+      direction: "out",
+      body: encodeAttachmentMessage({
+        fileId: "1".repeat(32),
+        storageId: "1".repeat(32),
+        name: "missing-copy.pdf",
+        mime: "application/pdf",
+        size: 1024,
+        totalChunks: 1,
+        sha256: "2".repeat(64),
+      }),
+      blocks: [],
+      signatureOk: true,
+      status: "failed",
+      senderFpr: "a".repeat(40),
+      createdAt: Date.now(),
+      msgId: "m778",
+    };
+    const { unmount: unmountMissing } = render(<MessageBubble message={missingCopyMsg} isDirectChat />);
+    await waitFor(() => expect(screen.queryByRole("button", { name: "重试" })).toBeNull());
+    attInfoSpy.mockRestore();
+    unmountMissing();
   });
 });

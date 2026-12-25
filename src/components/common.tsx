@@ -337,6 +337,19 @@ export function CopyButton({
   );
 }
 
+// H3: 统一全局模态挂起上下文，确保历史同步弹窗打开时自动挂起全应用内任意 Modal/Drawer/ConfirmDialog，全场严格单开并恢复焦点
+const ModalSuspendContext = React.createContext<boolean>(false);
+
+export function ModalSuspendProvider({
+  suspended,
+  children,
+}: {
+  suspended: boolean;
+  children: React.ReactNode;
+}) {
+  return <ModalSuspendContext.Provider value={suspended}>{children}</ModalSuspendContext.Provider>;
+}
+
 interface ModalProps {
   title: string;
   onClose: () => void;
@@ -347,6 +360,8 @@ interface ModalProps {
   dismissible?: boolean;
   dirty?: boolean;
   suspended?: boolean;
+  /** 仅 HistorySyncModal 自身使用，豁免全局历史同步挂起 */
+  ignoreGlobalSuspend?: boolean;
   backPriority?: BackPriority;
 }
 
@@ -360,17 +375,33 @@ export function Modal({
   dismissible = true,
   dirty = false,
   suspended = false,
+  ignoreGlobalSuspend = false,
   backPriority,
 }: ModalProps) {
+  const globallySuspended = React.useContext(ModalSuspendContext);
+  const effectiveSuspended = suspended || (!ignoreGlobalSuspend && globallySuspended);
   const ref = useRef<HTMLDialogElement>(null);
   const sheetRef = useRef<HTMLDivElement>(null);
   const backdropPress = useRef(false);
   const swipeStartY = useRef<number | null>(null);
+  const mountTriggerRef = useRef<HTMLElement | null>(null);
+  const suspendedFocusRef = useRef<HTMLElement | null>(null);
+  const wasSuspendedRef = useRef(false);
   const [dragOffset, setDragOffset] = useState(0);
   const [confirmDiscard, setConfirmDiscard] = useState(false);
   const titleId = useId();
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
+
+  useLayoutEffect(() => {
+    mountTriggerRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    return () => {
+      const target = mountTriggerRef.current;
+      if (target && target.isConnected) {
+        target.focus({ preventScroll: true });
+      }
+    };
+  }, []);
 
   function requestClose() {
     if (!dismissible) return;
@@ -381,7 +412,7 @@ export function Modal({
     onCloseRef.current();
   }
 
-  useBackHandler(!suspended, () => {
+  useBackHandler(!effectiveSuspended, () => {
     if (confirmDiscard) setConfirmDiscard(false);
     else requestClose();
   }, {
@@ -389,12 +420,16 @@ export function Modal({
     dismissible,
   });
 
-  // 根据 suspended 切换单栈打开/挂起态，保留组件草稿同时确保顶层仅存在一个打开的模态对话框。
+  // 根据 effectiveSuspended 切换单栈打开/挂起态，保留组件草稿与焦点并在恢复时精准归位，确保顶层仅存在一个打开的模态对话框。
   useLayoutEffect(() => {
     const dialog = ref.current;
     if (!dialog) return;
     const hasNativeModal = typeof dialog.showModal === "function";
-    if (suspended) {
+    if (effectiveSuspended) {
+      if (document.activeElement instanceof HTMLElement && dialog.contains(document.activeElement)) {
+        suspendedFocusRef.current = document.activeElement;
+      }
+      wasSuspendedRef.current = true;
       if (hasNativeModal && typeof dialog.close === "function" && dialog.open) {
         dialog.close();
       } else {
@@ -402,28 +437,36 @@ export function Modal({
       }
       return;
     }
-    const trigger = document.activeElement;
     if (hasNativeModal) {
       if (!dialog.open) dialog.showModal();
     } else {
       dialog.setAttribute("open", "");
     }
-    const first = dialog.querySelector<HTMLElement>("input:not(:disabled):not([type=checkbox]),textarea:not(:disabled)");
-    if (first && !window.matchMedia?.("(pointer: coarse)").matches
-        && first.getBoundingClientRect().bottom <= dialog.getBoundingClientRect().bottom) {
-      first.focus({ preventScroll: true });
-    } else if (!hasNativeModal) {
-      dialog.querySelector("button")?.focus();
+    const resumeTarget = wasSuspendedRef.current ? suspendedFocusRef.current : null;
+    wasSuspendedRef.current = false;
+    suspendedFocusRef.current = null;
+    if (resumeTarget && resumeTarget.isConnected && dialog.contains(resumeTarget)) {
+      resumeTarget.focus({ preventScroll: true });
+    } else {
+      const first = dialog.querySelector<HTMLElement>("input:not(:disabled):not([type=checkbox]),textarea:not(:disabled)");
+      if (first && !window.matchMedia?.("(pointer: coarse)").matches
+          && first.getBoundingClientRect().bottom <= dialog.getBoundingClientRect().bottom) {
+        first.focus({ preventScroll: true });
+      } else if (!hasNativeModal) {
+        dialog.querySelector("button")?.focus();
+      }
     }
     return () => {
+      if (document.activeElement instanceof HTMLElement && dialog.contains(document.activeElement)) {
+        suspendedFocusRef.current = document.activeElement;
+      }
       if (hasNativeModal && typeof dialog.close === "function" && dialog.open) {
         dialog.close();
       } else {
         dialog.removeAttribute("open");
-        if (trigger instanceof HTMLElement && !suspended) trigger.focus({ preventScroll: true });
       }
     };
-  }, [suspended]);
+  }, [effectiveSuspended]);
 
   function onHeaderTouchStart(event: React.TouchEvent) {
     if (drawer || !dismissible || event.touches.length !== 1) return;
@@ -568,7 +611,7 @@ export function ConfirmDialog({
     <Modal title={title} onClose={onClose} dismissible={!busy} suspended={suspended} width={412}>
       <p className="text-[0.875rem] leading-6 text-body">{description}</p>
       {checkboxLabel && onCheckboxChange && (
-        <label className="mt-3 flex cursor-pointer items-center gap-2.5 text-[0.8125rem] text-ink">
+        <label className="confirm-checkbox-row mt-3 flex cursor-pointer items-center gap-2.5 text-[0.8125rem] text-ink">
           <input
             type="checkbox"
             checked={checkboxChecked}

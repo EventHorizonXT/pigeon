@@ -756,9 +756,13 @@ export class PigeonRelayDO extends DurableObject<CloudflareRelayEnv> {
           }
           parsedCl = n;
         }
-        // CF-2: 在任何 await（如 purgeExpiredBlobs）之前同步占位并发槽，消除 TOCTOU 绕过上限
+        // CF-2 & I-7: 在任何 await（如 purgeExpiredBlobs）之前同步占位并发槽，消除 TOCTOU 绕过上限，并发满 429 同样返回正整数 Retry-After
         if (this.inFlightBlobUploads >= MAX_CONCURRENT_BLOB_UPLOADS) {
-          return jsonResponse({ error: { code: "rate_limited", message: "当前中继并发大对象上传数已满，请稍后再试" } }, 429);
+          return jsonResponse(
+            { error: { code: "rate_limited", message: "当前中继并发大对象上传数已满，请稍后再试" } },
+            429,
+            { "Retry-After": "5" },
+          );
         }
         this.inFlightBlobUploads += 1;
         let reservedBlobId: string | null = null;

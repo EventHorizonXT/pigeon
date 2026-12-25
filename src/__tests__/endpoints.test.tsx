@@ -11,6 +11,7 @@ import { sealV2 } from "../lib/seal";
 import { sealToBytes } from "../lib/km";
 import { randomMsgId, splitMessage } from "../lib/envelope";
 import * as pgp from "../lib/pgp";
+import { tauri } from "../lib/db";
 
 let activeMock = createMockTauriDb();
 vi.mock("@tauri-apps/api/core", () => ({
@@ -222,6 +223,11 @@ describe("StoreProvider multi-endpoint serverless rooms", () => {
       store: new MemoryRoomStore(),
       transports: ["http"],
     });
+    const dmRotatedEngine = new RoomEngine({
+      config: parseRoomConfig({ ROOM_MODE: "dm", ROOM_NAME: "首包测试改址", ROOM_SECRET: "rotated-sec" }),
+      store: new MemoryRoomStore(),
+      transports: ["http"],
+    });
     const grpEngine = new RoomEngine({
       config: parseRoomConfig({ ROOM_MODE: "group", ROOM_NAME: "混合群测试", ROOM_SECRET: "mix-sec" }),
       store: new MemoryRoomStore(),
@@ -233,6 +239,7 @@ describe("StoreProvider multi-endpoint serverless rooms", () => {
 
     const fakeFetch = createFetchForEngines({
       "https://dm-first.vercel.app": dmEngine,
+      "https://dm-first-rotated.vercel.app": dmRotatedEngine,
       "https://grp-mix.vercel.app": grpEngine,
     });
 
@@ -369,6 +376,33 @@ describe("StoreProvider multi-endpoint serverless rooms", () => {
       },
       { timeout: 6000 },
     );
+
+    // Round-3 I-5: Online standalone room DM endpoint URL changes mid-messageAdd (after sealing with old roomContextId) ->
+    // MUST abort sending over the new endpoint URL and mark failed rather than sending mismatched roomContextId or stamping new version!
+    const dmEpLive = ctx.roomEndpoints.find((e) => e.url === "https://dm-first.vercel.app")!;
+    await waitFor(() => expect(ctx.roomRuntimes[dmEpLive.id]?.status).toBe("online"));
+    const sendSpyEngine = vi.spyOn(dmEngine, "send");
+    const sendSpyRotated = vi.spyOn(dmRotatedEngine, "send");
+    const origMsgAddI5 = tauri.messageAdd;
+    const msgAddHook = vi.spyOn(tauri, "messageAdd").mockImplementationOnce(async (...args) => {
+      const saved = await origMsgAddI5(...args);
+      // Mutate endpoint URL & revision while messageAdd is returning (after sealing with dm-first.vercel.app)
+      await ctx.updateRoomEndpoint(dmEpLive.id, { url: "https://dm-first-rotated.vercel.app", secret: "rotated-sec" });
+      return saved;
+    });
+    await act(async () => {
+      await ctx.sendMessage(bobC, "mid-seal-url-change-abort", dmEpLive.id);
+    });
+    msgAddHook.mockRestore();
+    // Stale ciphertext sealed for dm-first MUST NOT have been sent over either old or mutated endpoint, and status MUST be "failed"
+    expect(sendSpyEngine).not.toHaveBeenCalled();
+    expect(sendSpyRotated).not.toHaveBeenCalled();
+    await waitFor(() => {
+      const m = (ctx.messages[String(bobC.id)] ?? []).find((x) => x.body === "mid-seal-url-change-abort");
+      expect(m?.status).toBe("failed");
+    });
+    sendSpyEngine.mockRestore();
+    sendSpyRotated.mockRestore();
 
     unmount();
   }, 60000);

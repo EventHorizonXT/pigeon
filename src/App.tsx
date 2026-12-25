@@ -25,7 +25,7 @@ import CreateRoomModal from "./components/CreateRoomModal";
 import JoinRoomModal from "./components/JoinRoomModal";
 import RoomWaitingView from "./components/RoomWaitingView";
 import HistorySyncModal from "./components/HistorySyncModal";
-import { BackButton, Icon, PigeonIcon, Spinner, Toasts } from "./components/common";
+import { BackButton, Icon, ModalSuspendProvider, PigeonIcon, Spinner, Toasts } from "./components/common";
 import type { ParsedRoomInvite } from "./lib/roomInvite";
 import { BACK_PRIORITY, useBackHandler, useBackNavigationBridge } from "./lib/backNavigation";
 
@@ -576,53 +576,55 @@ export function AppInner() {
     content = <UnlockModal />;
   } else {
     content = (
-      <div className="workspace" data-selected={!!view}>
-        <Sidebar
-          onAddContact={add}
-          onCreateRoom={() => { setServerSubOpen(false); setPanel("create"); }}
-          onServerSettings={server}
-          onJoin={join}
-          searchInputRef={searchInputRef}
-          collapsed={sidebarCollapsed}
-          onToggleCollapse={() => setSidebarCollapsed((v) => !v)}
-          unreadCounts={unreadCounts}
-          onMarkRead={markRead}
-        />
-        <main className="main-pane">
-          <MainArea
-            onJoin={join}
+      <ModalSuspendProvider suspended={historySyncOpen}>
+        <div className="workspace" data-selected={!!view}>
+          <Sidebar
             onAddContact={add}
-            sidebarCollapsed={sidebarCollapsed}
-            onExpandSidebar={() => setSidebarCollapsed(false)}
-            activeUnreadAnchor={activeUnreadAnchor}
-            onFollowLatestChange={setIsActiveChatFollowingLatest}
-            historySyncOpen={historySyncOpen}
+            onCreateRoom={() => { setServerSubOpen(false); setPanel("create"); }}
+            onServerSettings={server}
+            onJoin={join}
+            searchInputRef={searchInputRef}
+            collapsed={sidebarCollapsed}
+            onToggleCollapse={() => setSidebarCollapsed((v) => !v)}
+            unreadCounts={unreadCounts}
+            onMarkRead={markRead}
           />
-        </main>
-        {panel === "add" && (
-          <AddContactModal
-            suspended={serverSubOpen || historySyncOpen}
-            onClose={close}
-            onOpenServerSettings={openServerFromChild}
-            onAdded={(contact) => { close(); setView({ type: "chat", contactId: contact.id }); }}
-          />
-        )}
-        {panel === "create" && (
-          <CreateRoomModal
-            suspended={serverSubOpen || historySyncOpen}
-            onClose={close}
-            onOpenServerSettings={openServerFromChild}
-            onJoin={(invite) => { setServerSubOpen(false); setPanel({ join: invite }); }}
-          />
-        )}
-        {(panel === "server" || serverSubOpen) && (
-          <ServerModal suspended={historySyncOpen} onClose={serverSubOpen ? closeServerFromChild : close} />
-        )}
-        {panel && typeof panel === "object" && (
-          <JoinRoomModal suspended={historySyncOpen} initial={panel.join} onClose={close} />
-        )}
-        <HistorySyncModal />
-      </div>
+          <main className="main-pane">
+            <MainArea
+              onJoin={join}
+              onAddContact={add}
+              sidebarCollapsed={sidebarCollapsed}
+              onExpandSidebar={() => setSidebarCollapsed(false)}
+              activeUnreadAnchor={activeUnreadAnchor}
+              onFollowLatestChange={setIsActiveChatFollowingLatest}
+              historySyncOpen={historySyncOpen}
+            />
+          </main>
+          {panel === "add" && (
+            <AddContactModal
+              suspended={serverSubOpen || historySyncOpen}
+              onClose={close}
+              onOpenServerSettings={openServerFromChild}
+              onAdded={(contact) => { close(); setView({ type: "chat", contactId: contact.id }); }}
+            />
+          )}
+          {panel === "create" && (
+            <CreateRoomModal
+              suspended={serverSubOpen || historySyncOpen}
+              onClose={close}
+              onOpenServerSettings={openServerFromChild}
+              onJoin={(invite) => { setServerSubOpen(false); setPanel({ join: invite }); }}
+            />
+          )}
+          {(panel === "server" || serverSubOpen) && (
+            <ServerModal suspended={historySyncOpen} onClose={serverSubOpen ? closeServerFromChild : close} />
+          )}
+          {panel && typeof panel === "object" && (
+            <JoinRoomModal suspended={historySyncOpen} initial={panel.join} onClose={close} />
+          )}
+          <HistorySyncModal />
+        </div>
+      </ModalSuspendProvider>
     );
   }
 
