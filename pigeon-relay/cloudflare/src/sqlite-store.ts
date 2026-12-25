@@ -886,6 +886,25 @@ export class RelaySqliteStore {
     return true;
   }
 
+  /** 仅当设备当前登记的 push_url 与 push_kind 均与失效配置一致时清理（防覆盖新注册地址或协议切换） */
+  deviceClearPushIfUrlMatches(fpr: string, deviceId: string, pushUrl: string, pushKind?: string): boolean {
+    if (!deviceId || !pushUrl) return false;
+    return this.runTransactionSync(() => {
+      const dev = this.deviceGet(fpr, deviceId);
+      if (!dev || dev.pushUrl !== pushUrl) return false;
+      if (pushKind && dev.pushKind !== pushKind) return false;
+      this.sql.exec(
+        "UPDATE devices SET push_url = '', push_kind = '', last_push_at = 0 WHERE fingerprint = ? AND device_id = ? AND push_url = ? AND (? = '' OR push_kind = ?)",
+        fpr,
+        deviceId,
+        pushUrl,
+        pushKind ?? "",
+        pushKind ?? "",
+      );
+      return true;
+    });
+  }
+
   /** 原子占位离线唤醒推送冷却窗口（最小 cooldownMs 毫秒），仅在允许触发时返回目标配置 */
   deviceClaimPushWakeup(
     fpr: string,
@@ -1552,6 +1571,79 @@ export class RelaySqliteStore {
     );
   }
 
+  /**
+   * 原子预占加密大对象配额（含单账号与全局总量上限），杜绝并发 POST /blobs 绕过配额（TOCTOU）。
+   * 返回允许写入的最大字节预算；配额不足返回 null。
+   */
+  blobReserveQuota(opts: {
+    blobId: string;
+    uploaderFpr: string;
+    requestedSize: number | null;
+    maxSingleBytes: number;
+    maxBlobsPerUploader: number;
+    maxBytesPerUploader: number;
+    maxTotalBytes: number;
+    now: number;
+    reservationTtlMs: number;
+  }): { allowedMaxBytes: number } | null {
+    return this.runTransactionSync(() => {
+      const up = this.blobUsageByUploader(opts.uploaderFpr, opts.now);
+      if (up.count >= opts.maxBlobsPerUploader || up.bytes >= opts.maxBytesPerUploader) {
+        return null;
+      }
+      const totalBytes = this.blobTotalBytes(opts.now);
+      if (totalBytes >= opts.maxTotalBytes) {
+        return null;
+      }
+      const remUp = opts.maxBytesPerUploader - up.bytes;
+      const remTotal = opts.maxTotalBytes - totalBytes;
+      const allowedMaxBytes = Math.min(opts.maxSingleBytes, remUp, remTotal);
+      if (allowedMaxBytes <= 0) {
+        return null;
+      }
+      const reserveBytes = opts.requestedSize !== null ? opts.requestedSize : allowedMaxBytes;
+      if (reserveBytes <= 0 || reserveBytes > allowedMaxBytes) {
+        return null;
+      }
+      this.sql.exec(
+        "INSERT INTO blobs (blob_id, uploader_fpr, size, sha256, created_at, expires_at) VALUES (?, ?, ?, '', ?, ?)",
+        opts.blobId,
+        opts.uploaderFpr,
+        reserveBytes,
+        opts.now,
+        opts.now + opts.reservationTtlMs,
+      );
+      return { allowedMaxBytes: opts.requestedSize !== null ? opts.requestedSize : allowedMaxBytes };
+    });
+  }
+
+  blobTouchReservation(blobId: string, expiresAt: number): void {
+    this.sql.exec(
+      "UPDATE blobs SET expires_at = ? WHERE blob_id = ? AND sha256 = ''",
+      expiresAt,
+      blobId,
+    );
+  }
+
+  blobExpireNow(blobId: string): void {
+    this.sql.exec("UPDATE blobs SET expires_at = 0 WHERE blob_id = ?", blobId);
+  }
+
+  blobFinalize(blobId: string, size: number, sha256: string, expiresAt: number): boolean {
+    return this.runTransactionSync(() => {
+      const existing = this.blobGet(blobId);
+      if (!existing) return false;
+      this.sql.exec(
+        "UPDATE blobs SET size = ?, sha256 = ?, expires_at = ? WHERE blob_id = ?",
+        size,
+        sha256,
+        expiresAt,
+        blobId,
+      );
+      return true;
+    });
+  }
+
   blobGet(blobId: string): BlobMetaRow | null {
     const rows = this.sql
       .exec<{
@@ -1585,7 +1677,7 @@ export class RelaySqliteStore {
   blobUsageByUploader(uploaderFpr: string, now: number): { count: number; bytes: number } {
     const row = this.sql
       .exec<{ cnt: number; total_bytes: number }>(
-        "SELECT COUNT(*) AS cnt, COALESCE(SUM(size), 0) AS total_bytes FROM blobs WHERE uploader_fpr = ? AND expires_at >= ?",
+        "SELECT COUNT(*) AS cnt, COALESCE(SUM(size), 0) AS total_bytes FROM blobs WHERE uploader_fpr = ? AND expires_at > ?",
         uploaderFpr,
         now,
       )
@@ -1596,10 +1688,20 @@ export class RelaySqliteStore {
     };
   }
 
-  blobListExpired(now: number, limit = 64): string[] {
+  blobTotalBytes(now: number): number {
+    const row = this.sql
+      .exec<{ total_bytes: number }>(
+        "SELECT COALESCE(SUM(size), 0) AS total_bytes FROM blobs WHERE expires_at > ?",
+        now,
+      )
+      .one();
+    return Number(row?.total_bytes ?? 0);
+  }
+
+  blobListExpired(now: number, limit = 100): string[] {
     return this.sql
       .exec<{ blob_id: string }>(
-        "SELECT blob_id FROM blobs WHERE expires_at < ? ORDER BY expires_at ASC LIMIT ?",
+        "SELECT blob_id FROM blobs WHERE expires_at <= ? ORDER BY expires_at ASC LIMIT ?",
         now,
         limit,
       )

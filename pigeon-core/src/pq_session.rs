@@ -24,10 +24,11 @@ use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::bundle::{
-    build_bundle, create_keyring, derive_local_dek_from_keyring, is_keyring_encrypted, issue_cert,
-    issue_revocation, keyring_fingerprint, keyring_identity_anchor, keyring_sign_keys,
-    protect_keyring, rotate_keyring, unprotect_keyring, BundleSource, BundleV2, Cert, CertRole,
-    IssueCertOptions, PqKeyring, Revocation, SignContext,
+    build_bundle, create_keyring, derive_local_dek_from_keyring, earliest_retiring_expiry_ms,
+    has_expired_retiring_epochs, is_keyring_encrypted, issue_cert, issue_revocation,
+    keyring_fingerprint, keyring_identity_anchor, keyring_sign_keys, protect_keyring,
+    prune_expired_retiring_epochs, rotate_keyring, unprotect_keyring, BundleSource, BundleV2, Cert,
+    CertRole, IssueCertOptions, PqKeyring, Revocation, SignContext,
 };
 use crate::local_crypto::{
     decrypt_local_attachment_chunk_detailed, decrypt_local_string, encrypt_local_attachment_chunk,
@@ -109,6 +110,8 @@ pub struct PqPublicMeta {
     pub kem_pk: String,
     pub x_pk: String,
     pub created_at: i64,
+    pub kem_created_at: i64,
+    pub earliest_retiring_expiry_ms: i64,
 }
 
 impl PqPublicMeta {
@@ -123,6 +126,8 @@ impl PqPublicMeta {
             kem_pk: kr.kem.pk.clone(),
             x_pk: kr.kem.x_pk.clone(),
             created_at: kr.created_at,
+            kem_created_at: kr.kem.created_at,
+            earliest_retiring_expiry_ms: earliest_retiring_expiry_ms(kr),
         }
     }
 }
@@ -1368,14 +1373,95 @@ impl PqSessionStore {
         })
     }
 
+    /// Atomically stage pruning of expired retiring KEM epochs (`until < now_ms`) without
+    /// incrementing `gen`. Returns `Ok(None)` when no retiring epochs are expired.
+    #[allow(clippy::too_many_arguments)]
+    pub fn stage_prune_retiring_kem_with_active(
+        self: &Arc<Self>,
+        renderer_id: &str,
+        lock_gen: u64,
+        pq_session_rev: u64,
+        request_id: &str,
+        passphrase: &str,
+        now_ms: i64,
+    ) -> Result<Option<PqRotateStageResult>, CoreError> {
+        let target = SessionTarget::Active(pq_session_rev);
+        let sealed = self.snapshot_sealed(renderer_id, lock_gen, &target)?;
+
+        // Fast-check before reserving stage/pending slots or executing slow Argon2id.
+        let needs_prune =
+            open_pq_material(&sealed, |kr, _dek| Ok(has_expired_retiring_epochs(kr, now_ms)))?;
+        if !needs_prune {
+            drop(sealed);
+            self.verify_target_still_valid(renderer_id, lock_gen, &target)?;
+            return Ok(None);
+        }
+
+        // Reserve slots BEFORE slow Argon2id so cancel_stage_request and slot limits work cleanly.
+        let pending_resv = self.begin_pending_issuance(renderer_id, lock_gen)?;
+        let stage_resv = self.begin_stage_unprotect(renderer_id, lock_gen, request_id)?;
+
+        let maybe_pruned = open_pq_material(&sealed, |kr, dek| {
+            let Some(pruned_kr) = prune_expired_retiring_epochs(kr, now_ms) else {
+                return Ok(None);
+            };
+            let pruned = OwnedPqKeyring::new(pruned_kr);
+            let protected = Zeroizing::new(protect_keyring(pruned.as_keyring(), passphrase)?);
+            Ok(Some((pruned, Zeroizing::new(*dek), protected)))
+        })?;
+        drop(sealed);
+
+        let Some((pruned, local_dek, protected)) = maybe_pruned else {
+            self.verify_target_still_valid(renderer_id, lock_gen, &target)?;
+            return Ok(None);
+        };
+
+        self.verify_target_still_valid(renderer_id, lock_gen, &target)?;
+        let pending_pq_handle = pending_resv.commit(protected)?;
+        let staged = match stage_resv.finish_ok(pruned, local_dek, false) {
+            Ok(s) => s,
+            Err(err) => {
+                let _ = self.discard_pending_pq(renderer_id, &pending_pq_handle);
+                return Err(err);
+            }
+        };
+        Ok(Some(PqRotateStageResult {
+            pending_pq_handle,
+            handle_id: staged.handle_id,
+            meta: staged.meta,
+            lock_gen: staged.lock_gen,
+            stage_seq: staged.stage_seq,
+        }))
+    }
+
     /// Export ONLY a verified encrypted PQ keyring (v2 Argon2id + XChaCha20-Poly1305) from the active session.
     /// Rejects locked sessions and backup passphrases shorter than 6 Unicode scalar values.
+    /// Automatically scrubs expired retiring KEM epochs (`now_ms`) before encrypting for export.
     pub fn export_protected_keyring_with_active(
         &self,
         renderer_id: &str,
         lock_gen: u64,
         pq_session_rev: u64,
         backup_passphrase: &str,
+    ) -> Result<String, CoreError> {
+        self.export_protected_keyring_with_active_at(
+            renderer_id,
+            lock_gen,
+            pq_session_rev,
+            backup_passphrase,
+            None,
+        )
+    }
+
+    /// Variant of [`Self::export_protected_keyring_with_active`] that scrubs expired retiring KEM
+    /// epochs at `now_ms` before encrypting the backup.
+    pub fn export_protected_keyring_with_active_at(
+        &self,
+        renderer_id: &str,
+        lock_gen: u64,
+        pq_session_rev: u64,
+        backup_passphrase: &str,
+        now_ms: Option<i64>,
     ) -> Result<String, CoreError> {
         if backup_passphrase.chars().count() < MIN_BACKUP_PASSPHRASE_CHARS {
             return Err(CoreError::InvalidInput(
@@ -1385,6 +1471,12 @@ impl PqSessionStore {
         let target = SessionTarget::Active(pq_session_rev);
         let sealed = self.snapshot_sealed(renderer_id, lock_gen, &target)?;
         let protected = open_pq_material(&sealed, |kr, _dek| {
+            if let Some(ts) = now_ms {
+                if let Some(pruned) = prune_expired_retiring_epochs(kr, ts) {
+                    let owned = OwnedPqKeyring::new(pruned);
+                    return protect_keyring(owned.as_keyring(), backup_passphrase);
+                }
+            }
             protect_keyring(kr, backup_passphrase)
         })?;
         drop(sealed);

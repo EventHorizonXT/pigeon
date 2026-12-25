@@ -98,6 +98,7 @@ export default function ServerModal({ onClose }: { onClose: () => void }) {
         setHiddenDraft(null);
         setHiddenTouchedScope(null);
         setInviteName("");
+        setInvitePeerInfo(null);
         setPreview(null);
       }
     }
@@ -194,6 +195,7 @@ export default function ServerModal({ onClose }: { onClose: () => void }) {
     setHiddenDraft(null);
     setHiddenTouchedScope(null);
     setInviteName("");
+    setInvitePeerInfo(null);
     setPreview(null);
     setLocalError("");
   }
@@ -262,8 +264,15 @@ export default function ServerModal({ onClose }: { onClose: () => void }) {
       setSecretScopeUrl(nextScope);
       // P1-04: 仅当用户主动修改过本中继的隐藏复选框时才传递显式 { hidden } 覆盖服务端偏好；
       // 未交互时省略 opts（store.tsx 会对本地已保存 hidden:true 的地址继续自动发 discoverable:false 保零暴露，否则省略 discoverable）。
-      if (userTouchedThisScope) {
-        connectRelay(normalized, effectiveSecret, { hidden: effectiveHidden });
+      const effectiveInviterFpr = parsed?.inviterFpr ?? invitePeerInfo?.fpr;
+      const effectiveBundleHash = parsed?.bundleHash ?? invitePeerInfo?.bundleHash;
+      const connectOpts: { hidden?: boolean; inviterFpr?: string; expectedBundleHash?: string } = {
+        ...(userTouchedThisScope ? { hidden: effectiveHidden } : {}),
+        ...(effectiveInviterFpr ? { inviterFpr: effectiveInviterFpr } : {}),
+        ...(effectiveBundleHash ? { expectedBundleHash: effectiveBundleHash } : {}),
+      };
+      if (Object.keys(connectOpts).length > 0) {
+        connectRelay(normalized, effectiveSecret, connectOpts);
       } else {
         connectRelay(normalized, effectiveSecret);
       }
@@ -284,6 +293,8 @@ export default function ServerModal({ onClose }: { onClose: () => void }) {
     }
   }
 
+  // 仅在展开二维码卡片且勾选「附带我的指纹与密钥束防篡改摘要」时才附加 f/bh，避免未展开时复制纯中继链接意外泄露个人指纹
+  const attachIdentityInInvite = showQrInvite && includeMyIdentityInQr && Boolean(identity?.fingerprint);
   let relayInvite = "";
   if (online && relayUrl) {
     try {
@@ -291,7 +302,7 @@ export default function ServerModal({ onClose }: { onClose: () => void }) {
         url: relayUrl,
         secret: relaySecret,
         name: relayServerName,
-        ...(includeMyIdentityInQr && identity?.fingerprint
+        ...(attachIdentityInInvite && identity?.fingerprint
           ? {
               inviterFpr: identity.fingerprint,
               ...(myBundleHash ? { bundleHash: myBundleHash } : {}),
@@ -451,10 +462,9 @@ export default function ServerModal({ onClose }: { onClose: () => void }) {
                 role="img"
                 aria-label="私人中继配网二维码"
                 viewBox={`0 0 ${qrSvg.viewBoxSize} ${qrSvg.viewBoxSize}`}
-                width={156}
-                height={156}
-                className="shrink-0 rounded-lg bg-white p-1.5 border border-line"
-                shapeRendering="crispEdges"
+                width={208}
+                height={208}
+                className="shrink-0 rounded-lg bg-white p-2 border border-line"
               >
                 <rect width="100%" height="100%" fill="#ffffff" />
                 <path d={qrSvg.pathD} fill="#141413" />
@@ -483,12 +493,12 @@ export default function ServerModal({ onClose }: { onClose: () => void }) {
                 <div className="flex items-center gap-2">
                   <span
                     className={
-                      relayBlobBypass?.enabled
+                      relayBlobBypass?.enabled && relayBlobBypass.maxBytes > 0
                         ? "rounded-full bg-sage px-2 py-0.5 text-[11px] font-medium text-safe"
                         : "rounded-full bg-paper px-2 py-0.5 text-[11px] text-muted border border-line"
                     }
                   >
-                    {relayBlobBypass?.enabled
+                    {relayBlobBypass?.enabled && relayBlobBypass.maxBytes > 0
                       ? `大对象旁路已启用（上限 ${formatFileSize(relayBlobBypass.maxBytes)}）`
                       : "未启用 R2/磁盘旁路（自动走 192 KiB 分片）"}
                   </span>
@@ -513,13 +523,19 @@ export default function ServerModal({ onClose }: { onClose: () => void }) {
               </div>
               {relayQueueStats && (() => {
                 const countPct = Math.min(100, Math.round((relayQueueStats.count / Math.max(1, relayQueueStats.maxCount)) * 100));
-                const bytePct = Math.min(100, Math.round((relayQueueStats.bytes / Math.max(1, relayQueueStats.maxBytes)) * 100));
+                const unlimitedBytes = relayQueueStats.maxBytes <= 0;
+                const bytePct = unlimitedBytes
+                  ? 0
+                  : Math.min(100, Math.round((relayQueueStats.bytes / relayQueueStats.maxBytes) * 100));
                 const maxPct = Math.max(countPct, bytePct);
                 return (
                   <div className="space-y-1">
                     <div className="flex flex-wrap items-center justify-between gap-2 text-muted tabular-nums">
                       <span>离线队列：{relayQueueStats.count} / {relayQueueStats.maxCount} 条</span>
-                      <span>体积：{formatFileSize(relayQueueStats.bytes)} / {formatFileSize(relayQueueStats.maxBytes)}（{maxPct}%）</span>
+                      <span>
+                        体积：{formatFileSize(relayQueueStats.bytes)} /{" "}
+                        {unlimitedBytes ? "无上限" : formatFileSize(relayQueueStats.maxBytes)}（{maxPct}%）
+                      </span>
                     </div>
                     <div
                       className="attachment-progress"

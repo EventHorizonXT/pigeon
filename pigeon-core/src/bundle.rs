@@ -359,6 +359,13 @@ pub struct PqKeyring {
     pub kem_retiring: Option<KemEpoch>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kem_retiring_list: Option<Vec<KemEpoch>>,
+    /// Public-only previous encapsulation keys retained after expiring retiring private keys
+    /// under the same `gen`, so `BundleV2` `materialHash` stays stable on already-deployed relays
+    /// until the next `gen + 1` rotation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kem_prev_pk: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub x_prev_pk: Option<String>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -387,6 +394,14 @@ impl Zeroize for PqKeyring {
             list.clear();
         }
         self.kem_retiring_list = None;
+        if let Some(ref mut pk) = self.kem_prev_pk {
+            pk.zeroize();
+        }
+        self.kem_prev_pk = None;
+        if let Some(ref mut xpk) = self.x_prev_pk {
+            xpk.zeroize();
+        }
+        self.x_prev_pk = None;
         self.gen = None;
         self.created_at = 0;
     }
@@ -402,6 +417,8 @@ impl fmt::Debug for PqKeyring {
             .field("kem", &self.kem)
             .field("kem_retiring", &self.kem_retiring)
             .field("kem_retiring_list", &self.kem_retiring_list)
+            .field("kem_prev_pk_len", &self.kem_prev_pk.as_ref().map(String::len))
+            .field("x_prev_pk_len", &self.x_prev_pk.as_ref().map(String::len))
             .field("gen", &self.gen)
             .field("created_at", &self.created_at)
             .finish()
@@ -429,6 +446,8 @@ pub fn create_keyring(now_ms: i64) -> Result<PqKeyring, CoreError> {
         },
         kem_retiring: None,
         kem_retiring_list: Some(Vec::new()),
+        kem_prev_pk: None,
+        x_prev_pk: None,
         gen: Some(1),
         created_at: now_ms,
     })
@@ -484,6 +503,81 @@ pub fn active_retiring_epochs(keyring: &PqKeyring, now_ms: i64) -> Vec<KemEpoch>
     out
 }
 
+/// Return the earliest positive `until` expiry timestamp (in ms) across all stored retiring KEM
+/// epochs, or `0` when no retiring epochs with a positive expiry exist.
+pub fn earliest_retiring_expiry_ms(keyring: &PqKeyring) -> i64 {
+    let mut earliest: Option<i64> = None;
+    let iter = keyring
+        .kem_retiring_list
+        .as_deref()
+        .unwrap_or(&[])
+        .iter()
+        .chain(keyring.kem_retiring.iter());
+    for epoch in iter {
+        if let Some(until) = epoch.until {
+            if until > 0 {
+                earliest = Some(match earliest {
+                    Some(cur) => cur.min(until),
+                    None => until,
+                });
+            }
+        }
+    }
+    earliest.unwrap_or(0)
+}
+
+/// Fast-check whether `keyring` contains at least one expired retiring KEM epoch at `now_ms`.
+pub fn has_expired_retiring_epochs(keyring: &PqKeyring, now_ms: i64) -> bool {
+    let list = keyring.kem_retiring_list.as_deref().unwrap_or(&[]);
+    let has_expired_single = keyring
+        .kem_retiring
+        .as_ref()
+        .is_some_and(|e| e.until.is_some_and(|until| now_ms > until));
+    let has_expired_in_list = list
+        .iter()
+        .any(|e| e.until.is_some_and(|until| now_ms > until));
+    has_expired_single || has_expired_in_list
+}
+
+/// Prune all expired retiring KEM epochs (`until < now_ms`) from `keyring` without incrementing
+/// `gen` or changing the active encapsulation epoch.
+///
+/// Erases 100% of expired secret decapsulation keys (`sk` / `xSk`) while preserving the
+/// already-public `(kemPrevPk, xPrevPk)` pointer for the current `gen` so `BundleV2`'s
+/// `materialHash` remains identical on all relays until the next `gen + 1` rotation.
+pub fn prune_expired_retiring_epochs(keyring: &PqKeyring, now_ms: i64) -> Option<PqKeyring> {
+    if !has_expired_retiring_epochs(keyring, now_ms) {
+        return None;
+    }
+    let published_prev_pk = keyring
+        .kem_prev_pk
+        .clone()
+        .or_else(|| keyring.kem_retiring.as_ref().map(|e| e.pk.clone()));
+    let published_x_prev_pk = keyring
+        .x_prev_pk
+        .clone()
+        .or_else(|| keyring.kem_retiring.as_ref().map(|e| e.x_pk.clone()));
+    let next_list = active_retiring_epochs(keyring, now_ms);
+    let next_single = next_list.first().cloned();
+    let keep_pub_pointer = next_single
+        .as_ref()
+        .map(|e| Some(&e.pk) != published_prev_pk.as_ref() || Some(&e.x_pk) != published_x_prev_pk.as_ref())
+        .unwrap_or(published_prev_pk.is_some() && published_x_prev_pk.is_some());
+    Some(PqKeyring {
+        ed_pk: keyring.ed_pk.clone(),
+        ed_sk: keyring.ed_sk.clone(),
+        mldsa_pk: keyring.mldsa_pk.clone(),
+        mldsa_sk: keyring.mldsa_sk.clone(),
+        gen: keyring.gen,
+        kem: keyring.kem.clone(),
+        kem_retiring: next_single,
+        kem_retiring_list: Some(next_list),
+        kem_prev_pk: if keep_pub_pointer { published_prev_pk } else { None },
+        x_prev_pk: if keep_pub_pointer { published_x_prev_pk } else { None },
+        created_at: keyring.created_at,
+    })
+}
+
 /// Rotate the X25519 + ML-KEM-768 encapsulation epoch, preserving up to [`MAX_RETIRING_EPOCHS`]
 /// non-expired prior epochs and incrementing `gen` monotonically.
 pub fn rotate_keyring(
@@ -529,6 +623,8 @@ pub fn rotate_keyring(
         gen: Some(next_gen),
         kem_retiring: Some(retired_current),
         kem_retiring_list: Some(next_list),
+        kem_prev_pk: None,
+        x_prev_pk: None,
         kem: KemEpoch {
             pk: STANDARD.encode(&kem_kp.public_key),
             sk: STANDARD.encode(kem_kp.secret_key.as_slice()),
@@ -845,8 +941,18 @@ pub fn build_bundle(src: &BundleSource<'_>) -> Result<BundleV2, CoreError> {
         .filter(|s| !s.is_empty())
         .map(normalize_fpr);
     let pgp_sig = src.pgp_sig.filter(|s| !s.is_empty()).map(str::to_string);
-    let kem_prev_pk = Some(src.keyring.kem_retiring.as_ref().map(|e| e.pk.clone()));
-    let x_prev_pk = Some(src.keyring.kem_retiring.as_ref().map(|e| e.x_pk.clone()));
+    let kem_prev_pk = Some(
+        src.keyring
+            .kem_prev_pk
+            .clone()
+            .or_else(|| src.keyring.kem_retiring.as_ref().map(|e| e.pk.clone())),
+    );
+    let x_prev_pk = Some(
+        src.keyring
+            .x_prev_pk
+            .clone()
+            .or_else(|| src.keyring.kem_retiring.as_ref().map(|e| e.x_pk.clone())),
+    );
     let pq_fpr = keyring_fingerprint(src.keyring);
     let pq_anchor = Some(keyring_identity_anchor(src.keyring));
 
@@ -1722,6 +1828,34 @@ pub fn validate_pq_keyring_structure_value(
         Some(v) => Some(validate_kem_epoch_value(v, "kemRetiring")?),
     };
 
+    let kem_prev_pk = match obj.get("kemPrevPk") {
+        None => None,
+        Some(v) if v.is_null() => None,
+        Some(v) => {
+            let s = v.as_str().ok_or_else(|| {
+                CoreError::KeyringCorrupted("PQ 密钥环前代封装公钥字段无效：kemPrevPk".into())
+            })?;
+            let _ = decode_fixed_secret_b64(s, MLKEM768_PK_LEN, "kemPrevPk")?;
+            Some(s.to_string())
+        }
+    };
+    let x_prev_pk = match obj.get("xPrevPk") {
+        None => None,
+        Some(v) if v.is_null() => None,
+        Some(v) => {
+            let s = v.as_str().ok_or_else(|| {
+                CoreError::KeyringCorrupted("PQ 密钥环前代封装公钥字段无效：xPrevPk".into())
+            })?;
+            let _ = decode_fixed_secret_b64(s, X25519_KEY_LEN, "xPrevPk")?;
+            Some(s.to_string())
+        }
+    };
+    if kem_prev_pk.is_some() != x_prev_pk.is_some() {
+        return Err(CoreError::KeyringCorrupted(
+            "PQ 密钥环前代公开封装公钥不成对".into(),
+        ));
+    }
+
     let created_at = match obj.get("createdAt") {
         None => 0,
         Some(v) => json_exact_i64(v)
@@ -1736,6 +1870,8 @@ pub fn validate_pq_keyring_structure_value(
         kem,
         kem_retiring,
         kem_retiring_list,
+        kem_prev_pk,
+        x_prev_pk,
         gen,
         created_at,
     })
@@ -2213,6 +2349,55 @@ mod tests {
         assert_ne!(keyring_fingerprint(&kr2), keyring_fingerprint(&kr1));
         assert_eq!(active_retiring_epochs(&kr2, now + 2000).len(), 1);
         assert!(active_retiring_epochs(&kr2, now + 15 * MS_PER_DAY).is_empty());
+
+        // True WFS expiry pruning scrubs expired retiring secret keys without bumping gen,
+        // while preserving public (kem_prev_pk, x_prev_pk) so same-gen BundleV2 materialHash
+        // stays identical on all relays until the next gen+1 rotation (C-1).
+        assert_eq!(earliest_retiring_expiry_ms(&kr1), 0);
+        assert_eq!(earliest_retiring_expiry_ms(&kr2), now + 1000 + 14 * MS_PER_DAY);
+        assert!(prune_expired_retiring_epochs(&kr2, now + 2000).is_none());
+        let b2_before_prune = build_bundle(&BundleSource {
+            pgp_public: "-----BEGIN PGP PUBLIC KEY BLOCK-----\nfake\n-----END PGP PUBLIC KEY BLOCK-----",
+            pgp_fpr: Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+            pgp_sig: None,
+            gen: None,
+            keyring: &kr2,
+            certs: Vec::new(),
+            revocations: Vec::new(),
+        })
+        .unwrap();
+        let pruned = prune_expired_retiring_epochs(&kr2, now + 15 * MS_PER_DAY)
+            .expect("expired retiring epoch must be pruned");
+        assert_eq!(pruned.gen, Some(2));
+        assert!(pruned.kem_retiring.is_none());
+        assert!(pruned.kem_retiring_list.as_deref().unwrap_or(&[]).is_empty());
+        assert_eq!(pruned.kem_prev_pk.as_deref(), Some(kr1.kem.pk.as_str()));
+        assert_eq!(pruned.x_prev_pk.as_deref(), Some(kr1.kem.x_pk.as_str()));
+        validate_pq_keyring_structure(&pruned).expect("pruned keyring stays structurally valid");
+        let b2_after_prune = build_bundle(&BundleSource {
+            pgp_public: "-----BEGIN PGP PUBLIC KEY BLOCK-----\nfake\n-----END PGP PUBLIC KEY BLOCK-----",
+            pgp_fpr: Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+            pgp_sig: None,
+            gen: None,
+            keyring: &pruned,
+            certs: Vec::new(),
+            revocations: Vec::new(),
+        })
+        .unwrap();
+        assert_eq!(b2_after_prune.gen, Some(2));
+        assert_eq!(b2_after_prune.kem_prev_pk, b2_before_prune.kem_prev_pk);
+        assert_eq!(b2_after_prune.x_prev_pk, b2_before_prune.x_prev_pk);
+        assert_eq!(earliest_retiring_expiry_ms(&pruned), 0);
+        assert!(prune_expired_retiring_epochs(&pruned, now + 16 * MS_PER_DAY).is_none());
+        // Next rotation clears the public-only pointer cleanly
+        let kr3 = rotate_keyring(&pruned, 14, now + 16 * MS_PER_DAY).unwrap();
+        assert_eq!(kr3.gen, Some(3));
+        assert!(kr3.kem_prev_pk.is_none() && kr3.x_prev_pk.is_none());
+        // Non-positive `until` must be ignored by earliest_retiring_expiry_ms (Rust/TS parity)
+        let mut neg_kr = kr2.clone();
+        neg_kr.kem_retiring.as_mut().unwrap().until = Some(-5);
+        neg_kr.kem_retiring_list.as_mut().unwrap()[0].until = Some(0);
+        assert_eq!(earliest_retiring_expiry_ms(&neg_kr), 0);
 
         // Safety number symmetry and format
         let sn1 = safety_number_v2("AA BB", &b1.pq_fpr, "CC DD", &keyring_fingerprint(&kr2));

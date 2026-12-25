@@ -231,13 +231,20 @@ export function buildWakeupRequest(kind: PushKind): {
   };
 }
 
-export async function dispatchZeroPlaintextWakeup(
+export interface PushDispatchResult {
+  ok: boolean;
+  /** True when the push endpoint is permanently gone (HTTP 410, or HTTP 404 for UnifiedPush per RFC 8030 §5.2) */
+  gone: boolean;
+  status?: number;
+}
+
+export async function dispatchZeroPlaintextWakeupDetailed(
   url: string,
   kind: PushKind,
   fetchImpl: typeof fetch = fetch,
-): Promise<boolean> {
+): Promise<PushDispatchResult> {
   const checked = validatePushWebhookUrl(url);
-  if (!checked.ok) return false;
+  if (!checked.ok) return { ok: false, gone: false };
   const reqSpec = buildWakeupRequest(kind);
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), PUSH_TIMEOUT_MS);
@@ -249,10 +256,22 @@ export async function dispatchZeroPlaintextWakeup(
       redirect: "error",
       signal: controller.signal,
     });
-    return res.ok;
+    const status = res.status;
+    await res.body?.cancel().catch(() => {});
+    const gone = status === 410 || (kind === "unifiedpush" && status === 404);
+    return { ok: res.ok, gone, status };
   } catch {
-    return false;
+    return { ok: false, gone: false };
   } finally {
     clearTimeout(timer);
   }
+}
+
+export async function dispatchZeroPlaintextWakeup(
+  url: string,
+  kind: PushKind,
+  fetchImpl: typeof fetch = fetch,
+): Promise<boolean> {
+  const res = await dispatchZeroPlaintextWakeupDetailed(url, kind, fetchImpl);
+  return res.ok;
 }

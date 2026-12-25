@@ -56,7 +56,9 @@ function CiphertextPanel({ blocks, quickCopy }: { blocks: string[]; quickCopy: b
 function AttachmentCard({
   att,
   transfer,
+  isOutgoing,
   onCancel,
+  onRetryDownload,
   onSaveFile,
   onLoadPreview,
   toast,
@@ -64,7 +66,9 @@ function AttachmentCard({
 }: {
   att: AttachmentDescriptor;
   transfer?: FileTransferState;
+  isOutgoing?: boolean;
   onCancel?: (transferKey: string) => void;
+  onRetryDownload?: (storageId: string) => Promise<void>;
   onSaveFile: (
     storageId: string,
     name: string,
@@ -241,9 +245,20 @@ function AttachmentCard({
       )}
 
       {failed && (
-        <p className="mt-2 text-xs text-danger">
-          {transfer?.error || (transfer?.status === "cancelled" ? "文件发送已取消" : "文件传输失败")}
-        </p>
+        <div className="mt-2 flex flex-wrap items-center justify-between gap-2">
+          <p className="text-xs text-danger">
+            {transfer?.error || (transfer?.status === "cancelled" ? "文件传输已取消" : "文件传输失败")}
+          </p>
+          {!isOutgoing && onRetryDownload && transfer?.status === "error" && transfer?.canRetryDownload && (
+            <button
+              type="button"
+              className="quiet-action shrink-0 text-xs text-ink bg-paper ring-1 ring-line px-2 py-0.5"
+              onClick={() => void onRetryDownload(storageId)}
+            >
+              重试下载
+            </button>
+          )}
+        </div>
       )}
 
       {!inProgress && !failed && !ready && (
@@ -338,7 +353,17 @@ export default function MessageBubble({
   groupPosition?: MessageGroupPosition;
   isDirectChat?: boolean;
 }) {
-  const { retryMessage, toast, fileTransfers, cancelFileTransfer, saveAttachmentFile, loadAttachmentPreviewUrl, identity, settings } = useStore();
+  const {
+    retryMessage,
+    retryIncomingFileDownload,
+    toast,
+    fileTransfers,
+    cancelFileTransfer,
+    saveAttachmentFile,
+    loadAttachmentPreviewUrl,
+    identity,
+    settings,
+  } = useStore();
   const [retrying, setRetrying] = useState(false);
   const [copiedBody, setCopiedBody] = useState(false);
   const [menuPos, setMenuPos] = useState<{ x: number; y: number } | null>(null);
@@ -529,7 +554,9 @@ export default function MessageBubble({
               <AttachmentCard
                 att={att}
                 transfer={transfer}
+                isOutgoing={outgoing}
                 onCancel={cancelFileTransfer}
+                onRetryDownload={retryIncomingFileDownload}
                 onSaveFile={saveAttachmentFile}
                 onLoadPreview={loadAttachmentPreviewUrl}
                 toast={toast}

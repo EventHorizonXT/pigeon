@@ -245,7 +245,7 @@ describe("Phase 3 Pillar 2 — Zero-plaintext notifications & push webhook", () 
     await waitFor(() => expect(setSetting).toHaveBeenCalledWith("readReceipts", false));
 
     fireEvent.change(screen.getByLabelText("离线唤醒推送协议"), { target: { value: "ntfy" } });
-    fireEvent.change(screen.getByPlaceholderText("https://api.day.app/your-key"), {
+    fireEvent.change(screen.getByPlaceholderText("https://ntfy.sh/your-secret-topic"), {
       target: { value: "https://ntfy.example/mytopic" },
     });
     fireEvent.click(screen.getByRole("button", { name: "保存并同步" }));

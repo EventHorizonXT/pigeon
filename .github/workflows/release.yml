@@ -29,11 +29,17 @@ on:
         default: true
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: pigeon-release
+  cancel-in-progress: false
 
 jobs:
   prepare-release:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     outputs:
       tag: ${{ steps.meta.outputs.tag }}
       target_sha: ${{ steps.meta.outputs.target_sha }}
@@ -45,18 +51,29 @@ jobs:
         with:
           fetch-depth: 0
       - id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_REQ_SIGN: ${{ inputs.require_release_signing }}
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+          INPUT_PLATFORMS: ${{ github.event.inputs.platforms }}
+          REF_NAME: ${{ github.ref_name }}
+          WORKFLOW_SHA: ${{ github.sha }}
         run: |
-          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
-            if [[ "${{ inputs.require_release_signing }}" == "false" ]]; then
+          set -euo pipefail
+          if [[ "${EVENT_NAME}" == "workflow_dispatch" ]]; then
+            if [[ "${INPUT_REQ_SIGN}" == "false" ]]; then
               REQ_SIGN="false"
               IS_PRE="true"
             else
               REQ_SIGN="true"
               IS_PRE="false"
             fi
-            INPUT_TAG="${{ github.event.inputs.tag }}"
-            if [[ -n "$INPUT_TAG" ]]; then
-              TAG="$INPUT_TAG"
+            if [[ -n "${INPUT_TAG}" ]]; then
+              TAG="${INPUT_TAG}"
+              if [[ ! "$TAG" =~ ^v[0-9A-Za-z._-]+$ ]]; then
+                echo "[release] 非法发布标签格式: ${TAG}" >&2
+                exit 1
+              fi
               # P1-23: 手动指定标签若不存在必须 fail-closed 报错，严禁静默回退构建触发分支 HEAD
               if ! git rev-parse --verify "refs/tags/${TAG}^{commit}" >/dev/null 2>&1; then
                 echo "[release] 指定的发布标签 ${TAG} 不存在，拒绝回退到触发分支 HEAD" >&2
@@ -69,21 +86,41 @@ jobs:
               if git rev-parse --verify "refs/tags/${TAG}^{commit}" >/dev/null 2>&1; then
                 TARGET_SHA="$(git rev-parse "refs/tags/${TAG}^{commit}")"
               elif [[ "$REQ_SIGN" == "false" ]]; then
-                TARGET_SHA="${{ github.sha }}"
+                TARGET_SHA="${WORKFLOW_SHA}"
               else
                 echo "[release] 推断的正式发布标签 ${TAG} 不存在，拒绝在正式签名模式下回退到触发分支 HEAD" >&2
                 exit 1
               fi
             fi
-            PLATFORMS="${{ github.event.inputs.platforms }}"
-            [[ -z "$PLATFORMS" ]] && PLATFORMS="all"
+            PLATFORMS="${INPUT_PLATFORMS:-all}"
+            if [[ "$PLATFORMS" != "all" ]]; then
+              IFS=',' read -r -a PLAT_ARR <<< "$PLATFORMS"
+              for p in "${PLAT_ARR[@]}"; do
+                case "$p" in
+                  windows|linux|macos|android|ios|web-and-harmony) ;;
+                  *)
+                    echo "[release] 非法 platforms 参数项: ${p}" >&2
+                    exit 1
+                    ;;
+                esac
+              done
+            fi
           else
-            TAG="${{ github.ref_name }}"
+            TAG="${REF_NAME}"
+            if [[ ! "$TAG" =~ ^v[0-9A-Za-z._-]+$ ]]; then
+              echo "[release] 非法推送标签格式: ${TAG}" >&2
+              exit 1
+            fi
             PLATFORMS="all"
-            TARGET_SHA="$(git rev-parse "${TAG}^{commit}")"
+            TARGET_SHA="$(git rev-parse "refs/tags/${TAG}^{commit}")"
             # P1-24: 正式 v* 标签推送一律强制正式签名与全平台构建，绝不生成测试签包覆盖正式包名
             REQ_SIGN="true"
             IS_PRE="false"
+          fi
+          # 提前拦截 OIDC 提交错绑，避免 6 平台构建 30 分钟后才在 attest-release 失败并污染草稿
+          if [[ "$TARGET_SHA" != "$WORKFLOW_SHA" ]]; then
+            echo "[release] 目标标签提交 (${TARGET_SHA}) 与本次工作流触发提交 (${WORKFLOW_SHA}) 不一致；请直接在目标 tag ref 上触发工作流以确保 SLSA 溯源证明准确绑定。" >&2
+            exit 1
           fi
           git checkout --detach "$TARGET_SHA"
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
@@ -93,8 +130,10 @@ jobs:
           echo "is_prerelease=${IS_PRE}" >> "$GITHUB_OUTPUT"
 
       - name: 校验 6 处版本清单一致且平台构建号相对上一标签严格递增（P1-23 / P1-25）
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
         run: |
-          TAG="${{ steps.meta.outputs.tag }}"
+          set -euo pipefail
           EXPECTED_VER="${TAG#v}"
           PREV_TAG="$(git tag -l 'v*' --sort=-v:refname | grep -Fxv "$TAG" | head -n 1 || true)"
           PREV_TAURI_JSON=""
@@ -142,9 +181,11 @@ jobs:
           ' "$EXPECTED_VER"
 
       - name: 生成发布说明
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+          REPO: ${{ github.repository }}
         run: |
-          TAG="${{ steps.meta.outputs.tag }}"
-          REPO="${{ github.repository }}"
+          set -euo pipefail
           REPO_ENC="${REPO//\//%2F}"
           cat > release-notes.md <<EOF
           ## 密鸽 Pigeon ${TAG}
@@ -153,7 +194,7 @@ jobs:
 
           ### 本版重点安全加固与体验升级
           - **硬件/系统密钥库托管（全平台）**：原生端将封装密钥原子迁移至系统安全硬件/密钥库（macOS / iOS Keychain \`WhenUnlockedThisDeviceOnly\` + iOS \`NSFileProtectionComplete\`、Android StrongBox / TEE + 禁用云备份与数据提取、Windows DPAPI、Linux Secret Service），回读校验一致后覆写清理旧磁盘密钥，并在设置页诚实展示当前安全态势。
-          - **多身份物理沙箱、RAM 密封托管与 Argon2id**：支持同设备多身份物理目录隔离与单活切换；纯 Rust 内存会话增加随机掩码密封、\`mlock\` 锁页与禁用核心转储；新口令验证与完整备份升级至 Argon2id（完全向后兼容既有 v1 备份与数据）。
+          - **多身份物理沙箱、RAM 密封托管与 Argon2id**：支持同设备多身份物理目录隔离与单活切换；纯 Rust 内核采用随机掩码 RAM 密封与释放清零，客户端进程启用禁用核心转储（\`RLIMIT_CORE=0\` / Linux·Android \`PR_SET_DUMPABLE=0\` / Apple 正式版 \`PT_DENY_ATTACH\`）；新口令验证与完整备份升级至 Argon2id（完全向后兼容既有 v1 备份与数据）。
           - **应用内零信任防篡改更新（macOS / Windows / Linux / Android）**：支持 \`gh-proxy.com\` → \`ghproxy.net\` → GitHub 直连自动回退（也可切换仅 GitHub 直连）；仅信任 GitHub 官方发布 API 提供的预期 SHA-256，逐跳校验重定向与 DNS 固定防内网探测，下载与安装前双次常量时间 SHA-256 核验防篡改（iOS 未签名 \`.ipa\` 保持浏览器下载重签）。
           - **移动端体验、零明文通知与 Signal 风格加密已读回执**：
             - 修复 iOS WKWebView / Safari 与 Android 15 edge-to-edge 软键盘遮挡输入框问题（\`visualViewport\` + Android \`adjustResize\` / IME insets）；
@@ -178,7 +219,7 @@ jobs:
           | **Android** | \`Pigeon_${TAG}_android_arm64.apk\` | Android arm64 正式签名包（仅手动预发布流水线允许生成隔离包名 \`app.pigeon.desktop.test\` 的 \`_test_signed.apk\`） |
           | **iOS** | \`Pigeon_${TAG}_ios_arm64_unsigned.ipa\` | iOS 16.4+ 未签名测试包（可用 AltStore / Sideloadly / Xcode 个人证书重签安装） |
           | **鸿蒙 HarmonyOS & Web PWA** | \`Pigeon_${TAG}_harmony_project.zip\` & \`Pigeon_${TAG}_web_pwa.zip\` | 鸿蒙工程已内置最新 \`rawfile/dist\`，DevEco Studio 打开即可签出 \`.hap\`；Web PWA 支持首次访问后离线冷启动 |
-          | **完整性与构建溯源** | \`SHA256SUMS.txt\` + SLSA | 所有发行产物附带 SHA-256 校验和与 GitHub Artifact Attestations（可用 \`gh attestation verify <文件> --repo ${REPO}\` 验真） |
+          | **完整性与构建溯源** | \`SHA256SUMS.txt\` + SLSA | 所有发行产物附带 SHA-256 校验和与 GitHub Artifact Attestations（可用 \`gh attestation verify <文件> --repo ${REPO} --signer-workflow ${REPO}/.github/workflows/release.yml --deny-self-hosted-runners\` 验真） |
           EOF
 
       - name: 创建或更新草稿 GitHub Release（仅在全平台构建与测试通过后再公开发布，P1-23）
@@ -194,6 +235,8 @@ jobs:
   verify-gate:
     needs: prepare-release
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v4
         with:
@@ -223,6 +266,8 @@ jobs:
     needs: [prepare-release, verify-gate]
     if: ${{ needs.prepare-release.outputs.platforms == 'all' || contains(format(',{0},', needs.prepare-release.outputs.platforms), ',windows,') }}
     runs-on: windows-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
         with:
@@ -242,8 +287,10 @@ jobs:
         run: npm run tauri -- build --target x86_64-pc-windows-msvc
       - name: 整理并断言 Windows 发行产物
         shell: pwsh
+        env:
+          TAG: ${{ needs.prepare-release.outputs.tag }}
         run: |
-          $tag = "${{ needs.prepare-release.outputs.tag }}"
+          $tag = $env:TAG
           New-Item -ItemType Directory -Force -Path release-out | Out-Null
           $msi = Get-ChildItem -Path src-tauri/target/x86_64-pc-windows-msvc/release/bundle/msi -Filter *.msi -ErrorAction SilentlyContinue | Select-Object -First 1
           $exe = Get-ChildItem -Path src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis -Filter *.exe -ErrorAction SilentlyContinue | Select-Object -First 1
@@ -261,11 +308,14 @@ jobs:
         with:
           name: pigeon-windows-x64
           path: release-out/*
+          overwrite: true
 
   linux:
     needs: [prepare-release, verify-gate]
     if: ${{ needs.prepare-release.outputs.platforms == 'all' || contains(format(',{0},', needs.prepare-release.outputs.platforms), ',linux,') }}
     runs-on: ubuntu-22.04
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
         with:
@@ -294,8 +344,10 @@ jobs:
           NO_STRIP: "true"
         run: npm run tauri -- build --target x86_64-unknown-linux-gnu
       - name: 整理并断言 Linux 发行产物
+        env:
+          TAG: ${{ needs.prepare-release.outputs.tag }}
         run: |
-          TAG="${{ needs.prepare-release.outputs.tag }}"
+          set -euo pipefail
           mkdir -p release-out
           DEB=$(find src-tauri/target/x86_64-unknown-linux-gnu/release/bundle/deb -name "*.deb" | head -n 1 || true)
           RPM=$(find src-tauri/target/x86_64-unknown-linux-gnu/release/bundle/rpm -name "*.rpm" | head -n 1 || true)
@@ -316,11 +368,14 @@ jobs:
         with:
           name: pigeon-linux-x64
           path: release-out/*
+          overwrite: true
 
   macos:
     needs: [prepare-release, verify-gate]
     if: ${{ needs.prepare-release.outputs.platforms == 'all' || contains(format(',{0},', needs.prepare-release.outputs.platforms), ',macos,') }}
     runs-on: macos-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
         with:
@@ -341,8 +396,10 @@ jobs:
           npm run tauri -- build --bundles app --target universal-apple-darwin
           npm run tauri -- build --bundles app --target aarch64-apple-darwin
       - name: 使用 hdiutil 打包并校验 DMG
+        env:
+          TAG: ${{ needs.prepare-release.outputs.tag }}
         run: |
-          TAG="${{ needs.prepare-release.outputs.tag }}"
+          set -euo pipefail
           mkdir -p release-out
           make_dmg() {
             local APP_PATH="$1"
@@ -367,11 +424,14 @@ jobs:
         with:
           name: pigeon-macos-dmg
           path: release-out/*
+          overwrite: true
 
   android:
     needs: [prepare-release, verify-gate]
     if: ${{ needs.prepare-release.outputs.platforms == 'all' || contains(format(',{0},', needs.prepare-release.outputs.platforms), ',android,') }}
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
         with:
@@ -436,6 +496,7 @@ jobs:
           npm run tauri -- android build --apk --target aarch64 --ci
       - name: 对齐、签名并核验签名证书指纹（P1-24）
         env:
+          TAG: ${{ needs.prepare-release.outputs.tag }}
           ANDROID_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
           ANDROID_KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASS }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
@@ -443,7 +504,7 @@ jobs:
           ANDROID_SIGNING_CERT_SHA256: ${{ secrets.ANDROID_SIGNING_CERT_SHA256 }}
           REQUIRE_RELEASE_SIGNING: ${{ needs.prepare-release.outputs.require_release_signing }}
         run: |
-          TAG="${{ needs.prepare-release.outputs.tag }}"
+          set -euo pipefail
           mkdir -p release-out
           RAW_APK=$(find src-tauri/gen/android/app/build/outputs/apk -name "*.apk" | head -n 1)
           if [[ -z "$RAW_APK" ]]; then
@@ -505,11 +566,14 @@ jobs:
         with:
           name: pigeon-android-apk
           path: release-out/*
+          overwrite: true
 
   ios:
     needs: [prepare-release, verify-gate]
     if: ${{ needs.prepare-release.outputs.platforms == 'all' || contains(format(',{0},', needs.prepare-release.outputs.platforms), ',ios,') }}
     runs-on: macos-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
         with:
@@ -538,8 +602,10 @@ jobs:
           node scripts/sync-mobile-icons.mjs --ios
           npm run tauri -- ios build --target aarch64 --no-sign --archive-only --ci
       - name: 打包未签名 .ipa 与 .xcarchive.tar.gz
+        env:
+          TAG: ${{ needs.prepare-release.outputs.tag }}
         run: |
-          TAG="${{ needs.prepare-release.outputs.tag }}"
+          set -euo pipefail
           mkdir -p release-out
           XCARCHIVE=$(find src-tauri/gen/apple/build -maxdepth 4 -name "*.xcarchive" | head -n 1)
           if [[ -z "$XCARCHIVE" ]]; then
@@ -567,11 +633,14 @@ jobs:
         with:
           name: pigeon-ios-unsigned
           path: release-out/*
+          overwrite: true
 
   web-and-harmony:
     needs: [prepare-release, verify-gate]
     if: ${{ needs.prepare-release.outputs.platforms == 'all' || contains(format(',{0},', needs.prepare-release.outputs.platforms), ',web-and-harmony,') }}
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
         with:
@@ -582,8 +651,10 @@ jobs:
           cache: npm
       - run: npm ci && npm run build
       - name: 打包 Web PWA 与鸿蒙 HarmonyOS 工程（含最新 rawfile/dist）
+        env:
+          TAG: ${{ needs.prepare-release.outputs.tag }}
         run: |
-          TAG="${{ needs.prepare-release.outputs.tag }}"
+          set -euo pipefail
           mkdir -p release-out
           (cd dist && zip -qr "$GITHUB_WORKSPACE/release-out/Pigeon_${TAG}_web_pwa.zip" .)
 
@@ -596,13 +667,14 @@ jobs:
 
       - name: 可选：若配置了 HARMONY_CLI_URL，自动编译未签名 .hap
         env:
+          TAG: ${{ needs.prepare-release.outputs.tag }}
           HARMONY_CLI_URL: ${{ secrets.HARMONY_CLI_URL }}
         run: |
+          set -euo pipefail
           if [[ -z "${HARMONY_CLI_URL}" ]]; then
-            echo "未配置 HARMONY_CLI_URL Secret，已跳过无头 .hap 编译（工程包 Pigeon_${{ needs.prepare-release.outputs.tag }}_harmony_project.zip 已包含最新 rawfile/dist）"
+            echo "未配置 HARMONY_CLI_URL Secret，已跳过无头 .hap 编译（工程包 Pigeon_${TAG}_harmony_project.zip 已包含最新 rawfile/dist）"
             exit 0
           fi
-          TAG="${{ needs.prepare-release.outputs.tag }}"
           mkdir -p /tmp/harmony-cli
           curl -fSL "$HARMONY_CLI_URL" -o /tmp/harmony-cli/tools.zip
           unzip -q /tmp/harmony-cli/tools.zip -d /tmp/harmony-cli
@@ -623,15 +695,14 @@ jobs:
         with:
           name: pigeon-web-and-harmony
           path: release-out/*
+          overwrite: true
 
   publish-release:
     needs: [prepare-release, verify-gate, windows, linux, macos, android, ios, web-and-harmony]
-    if: ${{ !failure() && !cancelled() }}
+    if: ${{ !failure() && !cancelled() && needs.prepare-release.result == 'success' && needs.verify-gate.result == 'success' }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
-      id-token: write
-      attestations: write
     steps:
       - uses: actions/download-artifact@v4
         with:
@@ -643,7 +714,9 @@ jobs:
           PLATFORMS: ${{ needs.prepare-release.outputs.platforms }}
           REQUIRE_RELEASE_SIGNING: ${{ needs.prepare-release.outputs.require_release_signing }}
         run: |
+          set -euo pipefail
           cd all-artifacts
+          rm -f SHA256SUMS.txt
           shopt -s nullglob
           require_file() {
             local f="$1"
@@ -691,28 +764,19 @@ jobs:
             echo "未收集到任何发行产物，拒绝公开发布" >&2
             exit 1
           fi
-          LC_ALL=C sha256sum $(printf '%s\n' "${FILES[@]}" | sort) > SHA256SUMS.txt
+          printf '%s\0' "${FILES[@]}" | LC_ALL=C sort -z | xargs -0 sha256sum > SHA256SUMS.txt
           cat SHA256SUMS.txt
-      - name: 上传 SHA256SUMS.txt 到草稿 Release
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ needs.prepare-release.outputs.tag }}
-          target_commitish: ${{ needs.prepare-release.outputs.target_sha }}
-          draft: true
-          prerelease: ${{ needs.prepare-release.outputs.is_prerelease == 'true' }}
-          files: all-artifacts/SHA256SUMS.txt
-      - name: 生成 SLSA 构建溯源证明（GitHub Artifact Attestations）
-        uses: actions/attest-build-provenance@v2
-        with:
-          subject-path: "all-artifacts/*"
-      - name: 核验 Release 资产与 SHA256SUMS.txt 集合完全一致后再转正发布（P1-23）
+      - name: 上传 SHA256SUMS.txt 到草稿 Release 并 fail-closed 核验远端资产名与 SHA-256 摘要（P1-23）
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.prepare-release.outputs.tag }}
-          IS_PRE: ${{ needs.prepare-release.outputs.is_prerelease }}
+          REPO: ${{ github.repository }}
         run: |
+          set -euo pipefail
+          gh release upload "$TAG" all-artifacts/SHA256SUMS.txt --repo "$REPO" --clobber
           EXPECTED_SORTED="$( { awk '{print $2}' all-artifacts/SHA256SUMS.txt; echo "SHA256SUMS.txt"; } | sed '/^$/d' | LC_ALL=C sort -u )"
-          ACTUAL_SORTED="$( gh release view "$TAG" --repo "${{ github.repository }}" --json assets --jq '.assets[].name' | sed '/^$/d' | LC_ALL=C sort -u )"
+          ACTUAL_JSON="$( gh release view "$TAG" --repo "$REPO" --json assets )"
+          ACTUAL_SORTED="$( printf '%s' "$ACTUAL_JSON" | jq -r '.assets[].name' | sed '/^$/d' | LC_ALL=C sort -u )"
           if [[ "$EXPECTED_SORTED" != "$ACTUAL_SORTED" ]]; then
             echo "[release] GitHub Release 远端资产集合与 SHA256SUMS.txt 不完全一致（缺失或残留旧产物）！" >&2
             echo "--- 期望集合 ---" >&2
@@ -721,8 +785,89 @@ jobs:
             echo "$ACTUAL_SORTED" >&2
             exit 1
           fi
+          # 构造包含 SHA256SUMS.txt 自身在内的完整校验表，并对每个远端资产 fail-closed 核验 SHA-256
+          SUMS_SELF_SHA="$( sha256sum all-artifacts/SHA256SUMS.txt | awk '{print $1}' )"
+          VERIFY_LIST="$( cat all-artifacts/SHA256SUMS.txt; printf '%s  SHA256SUMS.txt\n' "$SUMS_SELF_SHA" )"
+          # 若草稿资产摘要尚未索引完成，短暂重试最多 3 次；仍为空则直接回拉远端资产计算本地 SHA-256（绝不 fail-open 跳过）
+          for _attempt in 1 2 3; do
+            MISSING_DIGESTS="$( printf '%s' "$ACTUAL_JSON" | jq -r '.assets[] | select((.digest // "") | startswith("sha256:") | not) | .name' )"
+            [[ -z "$MISSING_DIGESTS" ]] && break
+            sleep 3
+            ACTUAL_JSON="$( gh release view "$TAG" --repo "$REPO" --json assets )"
+          done
+          VERIFY_TMP="$(mktemp -d)"
+          trap 'rm -rf "$VERIFY_TMP"' EXIT
+          while read -r expected_sha file_name; do
+            [[ -z "$file_name" ]] && continue
+            remote_digest="$( printf '%s' "$ACTUAL_JSON" | jq -r --arg n "$file_name" '.assets[] | select(.name == $n) | .digest // ""' )"
+            if [[ "$remote_digest" == sha256:* ]]; then
+              actual_sha="${remote_digest#sha256:}"
+            else
+              echo "[release] 远端资产 ${file_name} 暂无 digest 字段，回拉实测 SHA-256..."
+              gh release download "$TAG" --repo "$REPO" --pattern "$file_name" --dir "$VERIFY_TMP" --clobber
+              actual_sha="$( sha256sum "${VERIFY_TMP}/${file_name}" | awk '{print $1}' )"
+              rm -f "${VERIFY_TMP}/${file_name}"
+            fi
+            if [[ "$actual_sha" != "$expected_sha" ]]; then
+              echo "[release] 远端 Release 资产 ${file_name} 摘要漂移: 期望 ${expected_sha}, 实际 ${actual_sha}" >&2
+              exit 1
+            fi
+          done <<< "$VERIFY_LIST"
+      - name: 上传含 SHA256SUMS.txt 的已核验产物集合供独立 SLSA 证明作业消费
+        uses: actions/upload-artifact@v4
+        with:
+          name: pigeon-verified-release-sums
+          path: all-artifacts/SHA256SUMS.txt
+          overwrite: true
+
+  attest-release:
+    needs: [prepare-release, publish-release]
+    runs-on: ubuntu-latest
+    # 严格最小权限隔离：本作业不含任何第三方 Action，仅在草稿资产名与摘要核验通过后签发 SLSA 构建溯源证明
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - name: 校验 OIDC 触发提交与目标构建提交严格一致（防止跨提交错绑 SLSA 证明）
+        env:
+          TARGET_SHA: ${{ needs.prepare-release.outputs.target_sha }}
+          WORKFLOW_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          if [[ "$TARGET_SHA" != "$WORKFLOW_SHA" ]]; then
+            echo "[release] 目标标签提交 (${TARGET_SHA}) 与本次工作流触发提交 (${WORKFLOW_SHA}) 不一致，拒绝签发错绑提交的 SLSA 证明；请直接在目标 tag ref 上触发工作流。" >&2
+            exit 1
+          fi
+      - uses: actions/download-artifact@v4
+        with:
+          path: all-artifacts
+          merge-multiple: true
+      - name: 签发 SLSA 证明前本地复验全部产物与 SHA256SUMS.txt 一致
+        run: |
+          set -euo pipefail
+          (cd all-artifacts && sha256sum -c SHA256SUMS.txt)
+      - name: 生成 SLSA 构建溯源证明（GitHub Artifact Attestations）
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: "all-artifacts/*"
+
+  finalize-release:
+    needs: [prepare-release, publish-release, attest-release]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: 将已核验并完成 SLSA 溯源证明的草稿 Release 转正发布
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare-release.outputs.tag }}
+          IS_PRE: ${{ needs.prepare-release.outputs.is_prerelease }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
           if [[ "$IS_PRE" == "true" ]]; then
-            gh release edit "$TAG" --repo "${{ github.repository }}" --draft=false --prerelease
+            gh release edit "$TAG" --repo "$REPO" --draft=false --prerelease
           else
-            gh release edit "$TAG" --repo "${{ github.repository }}" --draft=false --prerelease=false
+            gh release edit "$TAG" --repo "$REPO" --draft=false --prerelease=false
           fi

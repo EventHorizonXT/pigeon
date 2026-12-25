@@ -111,6 +111,9 @@ export interface PqKeyring {
   kemRetiring: KemEpoch | null;
   /** 全部未过期的宽限期旧封装钥列表（支持连续多次滚动不丢失前代） */
   kemRetiringList?: KemEpoch[];
+  /** 同代次擦除已过期宽限子私钥后保留的公开前代封装公钥（不含任何私钥），确保同 gen 密钥束 materialHash 与已部署中继一致 */
+  kemPrevPk?: string | null;
+  xPrevPk?: string | null;
   /** 单调递增的密钥束代次（防止旧束回滚） */
   gen?: number;
   createdAt: number;
@@ -179,6 +182,48 @@ export function activeRetiringEpochs(keyring: PqKeyring, now = Date.now()): KemE
   return out;
 }
 
+/** 返回全部已存宽限期封装钥中最早的过期时间戳（毫秒），无宽限旧钥时返回 0 */
+export function earliestRetiringExpiryMs(keyring: PqKeyring): number {
+  let earliest = 0;
+  const raw: KemEpoch[] = [];
+  if (keyring.kemRetiringList?.length) raw.push(...keyring.kemRetiringList);
+  if (keyring.kemRetiring) raw.push(keyring.kemRetiring);
+  for (const epoch of raw) {
+    if (epoch && typeof epoch.until === "number" && Number.isSafeInteger(epoch.until) && epoch.until > 0) {
+      earliest = earliest === 0 ? epoch.until : Math.min(earliest, epoch.until);
+    }
+  }
+  return earliest;
+}
+
+/** 清理已超过宽限期的旧封装子私钥（不递增 gen、不改变当前封装钥）；保留非私密的前代公钥指针以兼容中继同代次 materialHash 校验；无过期旧钥时返回 null */
+export function pruneExpiredRetiringEpochs(keyring: PqKeyring, now = Date.now()): PqKeyring | null {
+  const list = keyring.kemRetiringList ?? [];
+  const hasExpiredSingle = Boolean(keyring.kemRetiring && keyring.kemRetiring.until != null && now > keyring.kemRetiring.until);
+  const hasExpiredInList = list.some((e) => Boolean(e && e.until != null && now > e.until));
+  if (!hasExpiredSingle && !hasExpiredInList) return null;
+  const publishedPrevPk = keyring.kemPrevPk ?? keyring.kemRetiring?.pk ?? null;
+  const publishedXPrevPk = keyring.xPrevPk ?? keyring.kemRetiring?.xPk ?? null;
+  const nextList = activeRetiringEpochs(keyring, now);
+  const nextSingle = nextList[0] ?? null;
+  const keepPubPointer = nextSingle
+    ? nextSingle.pk !== publishedPrevPk || nextSingle.xPk !== publishedXPrevPk
+    : Boolean(publishedPrevPk && publishedXPrevPk);
+  const out: PqKeyring = {
+    ...keyring,
+    kemRetiring: nextSingle,
+    kemRetiringList: nextList,
+  };
+  if (keepPubPointer && publishedPrevPk && publishedXPrevPk) {
+    out.kemPrevPk = publishedPrevPk;
+    out.xPrevPk = publishedXPrevPk;
+  } else {
+    delete out.kemPrevPk;
+    delete out.xPrevPk;
+  }
+  return out;
+}
+
 /** 滚动封装钥（X25519+KEM）：当前代转入宽限列表（保留未过期前代），代次单调递增，生成新一代。 */
 export function rotateKeyring(keyring: PqKeyring, graceDays = 14, now = Date.now()): PqKeyring {
   const currentGen = keyring.gen ?? 1;
@@ -198,13 +243,16 @@ export function rotateKeyring(keyring: PqKeyring, graceDays = 14, now = Date.now
   const retiredCurrent: KemEpoch = { ...keyring.kem, until: now + graceDays * 86400_000 };
   const prevActive = activeRetiringEpochs(keyring, now).filter((e) => e.pk !== retiredCurrent.pk);
   const nextList = [retiredCurrent, ...prevActive].slice(0, MAX_RETIRING_EPOCHS);
-  return {
+  const nextKeyring: PqKeyring = {
     ...keyring,
     gen: currentGen + 1,
     kemRetiring: retiredCurrent,
     kemRetiringList: nextList,
     kem: { pk: b64(kem.publicKey), sk: b64(kem.secretKey), xPk: b64(x.publicKey), xSk: b64(x.secretKey), createdAt: now },
   };
+  delete nextKeyring.kemPrevPk;
+  delete nextKeyring.xPrevPk;
+  return nextKeyring;
 }
 
 // ---------- 双签（Ed25519 + ML-DSA-65，AND 组合） ----------
@@ -309,6 +357,40 @@ export function bundleCanonicalHash(bundle: BundleV2): string {
   return toHex(sha256(utf8(canonicalJson(bundle))));
 }
 
+/** 邀请二维码/链接防篡改身份摘要（仅绑定长期身份公钥，不受易变签名时间戳或周期预钥轮换影响） */
+export function inviteIdentityHashFromMeta(meta: {
+  pgpFpr: string;
+  edPk: string;
+  mldsaPk: string;
+  pqAnchor?: string;
+}): string {
+  const anchor = meta.pqAnchor || pqIdentityAnchor({ edPk: meta.edPk, mldsaPk: meta.mldsaPk });
+  return toHex(
+    sha256(
+      utf8(
+        canonicalJson({
+          domain: "pigeon-relay-invite-id-v1",
+          v: BUNDLE_VERSION,
+          pgpFpr: normalizeFpr(meta.pgpFpr),
+          edPk: meta.edPk,
+          mldsaPk: meta.mldsaPk,
+          pqAnchor: anchor,
+        }),
+      ),
+    ),
+  );
+}
+
+/** 从 BundleV2 计算签名无关的邀请防篡改身份摘要（与 inviteIdentityHashFromMeta 完全一致） */
+export function bundleInviteIdentityHash(bundle: BundleV2): string {
+  return inviteIdentityHashFromMeta({
+    pgpFpr: bundle.pgpFpr ?? "",
+    edPk: bundle.edPk,
+    mldsaPk: bundle.mldsaPk,
+    pqAnchor: bundle.pqAnchor,
+  });
+}
+
 export function buildBundle(src: BundleSource): BundleV2 {
   const gen = src.gen ?? src.keyring.gen ?? 1;
   const base: Omit<BundleV2, "sigs"> = {
@@ -321,8 +403,8 @@ export function buildBundle(src: BundleSource): BundleV2 {
     mldsaPk: src.keyring.mldsaPk,
     kemPk: src.keyring.kem.pk,
     xPk: src.keyring.kem.xPk,
-    kemPrevPk: src.keyring.kemRetiring?.pk ?? null,
-    xPrevPk: src.keyring.kemRetiring?.xPk ?? null,
+    kemPrevPk: src.keyring.kemPrevPk ?? src.keyring.kemRetiring?.pk ?? null,
+    xPrevPk: src.keyring.xPrevPk ?? src.keyring.kemRetiring?.xPk ?? null,
     pqFpr: keyringFingerprint(src.keyring),
     pqAnchor: keyringIdentityAnchor(src.keyring),
     certs: src.certs ?? [],
@@ -968,6 +1050,15 @@ export function validatePqKeyringStructure(kr: unknown): PqKeyring {
   }
   if (obj.kemRetiring !== undefined && obj.kemRetiring !== null) {
     validateKemEntry(obj.kemRetiring, "kemRetiring");
+  }
+  const hasPrevKem = obj.kemPrevPk !== undefined && obj.kemPrevPk !== null;
+  const hasPrevX = obj.xPrevPk !== undefined && obj.xPrevPk !== null;
+  if (hasPrevKem !== hasPrevX) {
+    throw new KeyringCorruptedError("PQ 密钥环前代公开封装公钥不成对");
+  }
+  if (hasPrevKem) {
+    decodeFixedB64(obj.kemPrevPk, 1184, "kemPrevPk");
+    decodeFixedB64(obj.xPrevPk, 32, "xPrevPk");
   }
   if (obj.createdAt !== undefined && (typeof obj.createdAt !== "number" || !Number.isSafeInteger(obj.createdAt))) {
     throw new KeyringCorruptedError("PQ 密钥环创建时间无效");

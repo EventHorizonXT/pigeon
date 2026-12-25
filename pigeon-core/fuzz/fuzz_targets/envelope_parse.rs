@@ -20,6 +20,6 @@ fuzz_target!(|data: &[u8]| {
             max_block_bytes: 8192,
             max_body_bytes: None,
         };
-        let _ = split_message_for_network(data, limits, Some(1200), None);
+        let _ = split_message_for_network(data, limits, Some(1200), Some("FUZZID01"));
     }
 });

@@ -3106,7 +3106,7 @@ async fn blob_bypass_http_auth_quota_and_ws_queue_stats() {
 
     let dl = http
         .get(format!("{base}/blobs/{blob_id}"))
-        .header("Authorization", format!("Bearer {bob_tok}"))
+        .header("Authorization", format!("bEaReR {bob_tok}"))
         .send()
         .await
         .unwrap();
@@ -3117,6 +3117,28 @@ async fn blob_bypass_http_auth_quota_and_ws_queue_stats() {
     );
     assert_eq!(dl.bytes().await.unwrap().as_ref(), payload.as_slice());
 
+    // Push HTTP status classification (RFC 8030 §5.2: 404 Gone for UnifiedPush, 410 Gone for all)
+    assert_eq!(
+        pigeon_relay::push::classify_push_http_status(pigeon_relay::push::PushKind::UnifiedPush, 404),
+        pigeon_relay::push::PushDispatchOutcome::Gone
+    );
+    assert_eq!(
+        pigeon_relay::push::classify_push_http_status(pigeon_relay::push::PushKind::UnifiedPush, 410),
+        pigeon_relay::push::PushDispatchOutcome::Gone
+    );
+    assert_eq!(
+        pigeon_relay::push::classify_push_http_status(pigeon_relay::push::PushKind::Bark, 404),
+        pigeon_relay::push::PushDispatchOutcome::Error
+    );
+    assert_eq!(
+        pigeon_relay::push::classify_push_http_status(pigeon_relay::push::PushKind::Bark, 410),
+        pigeon_relay::push::PushDispatchOutcome::Gone
+    );
+    assert_eq!(
+        pigeon_relay::push::classify_push_http_status(pigeon_relay::push::PushKind::UnifiedPush, 201),
+        pigeon_relay::push::PushDispatchOutcome::Delivered
+    );
+
     // Invalid blob ID rejected 400
     let bad_id = http
         .get(format!("{base}/blobs/invalid-id"))
@@ -3125,6 +3147,58 @@ async fn blob_bypass_http_auth_quota_and_ws_queue_stats() {
         .await
         .unwrap();
     assert_eq!(bad_id.status().as_u16(), 400);
+
+    // RUST-1/RUST-2: Non-decimal Content-Length rejected 400; chunked oversize rejected 413 cleanly with zero .part leak
+    {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut s = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let req = format!(
+            "POST /blobs HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {alice_tok}\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+        );
+        s.write_all(req.as_bytes()).await.unwrap();
+        let chunk = vec![0xABu8; 40_000];
+        let chunk_hdr = format!("{:x}\r\n", chunk.len());
+        s.write_all(chunk_hdr.as_bytes()).await.unwrap();
+        s.write_all(&chunk).await.unwrap();
+        s.write_all(b"\r\n").await.unwrap();
+        s.write_all(chunk_hdr.as_bytes()).await.unwrap();
+        s.write_all(&chunk).await.unwrap();
+        s.write_all(b"\r\n0\r\n\r\n").await.unwrap();
+        let mut resp = Vec::new();
+        let _ = s.read_to_end(&mut resp).await;
+        let resp_str = String::from_utf8_lossy(&resp);
+        assert!(resp_str.starts_with("HTTP/1.1 413"), "expected 413, got: {resp_str}");
+    }
+    // Verify no .part files leaked in blobs dir
+    let blobs_dir = dir.path().join("blobs");
+    let leaked_parts: Vec<_> = std::fs::read_dir(&blobs_dir)
+        .unwrap()
+        .flatten()
+        .filter(|e| e.path().extension().and_then(|x| x.to_str()) == Some("part"))
+        .collect();
+    assert!(leaked_parts.is_empty(), "oversize chunked upload leaked .part files");
+
+    // Verify premature client TCP disconnect mid-stream triggers Drop guard cleanup (no leaked .part)
+    {
+        use tokio::io::AsyncWriteExt;
+        let mut s = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let req = format!(
+            "POST /blobs HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {alice_tok}\r\nTransfer-Encoding: chunked\r\n\r\n400\r\n"
+        );
+        s.write_all(req.as_bytes()).await.unwrap();
+        s.write_all(&vec![0x55u8; 1024]).await.unwrap();
+        s.write_all(b"\r\n").await.unwrap();
+        s.flush().await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+        drop(s); // premature disconnect without terminal 0\r\n\r\n
+        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+        let leaked_after_drop: Vec<_> = std::fs::read_dir(&blobs_dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.path().extension().and_then(|x| x.to_str()) == Some("part"))
+            .collect();
+        assert!(leaked_after_drop.is_empty(), "aborted upload leaked .part file");
+    }
 
     // WS queue_stats reports accurate queued count & bytes
     drop(bob);

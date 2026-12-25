@@ -120,7 +120,10 @@ it.each(["Rust serde", "mockTauriDb"])("%s → real native unlock, rotation, sea
     if (cmd === "profile_create") {
       expect((actual as Record<string, unknown>).fingerprintPrefix).toBeNull();
       compareShape({ ...(actual as Record<string, unknown>), fingerprintPrefix: "" }, expected, cmd);
-    } else if (!(cmd === "core_pgp_peek_signer_key_id" && actual === null)) {
+    } else if (
+      !(cmd === "core_pgp_peek_signer_key_id" && actual === null) &&
+      !(cmd === "core_pq_stage_prune_retiring_kem" && actual === null)
+    ) {
       compareShape(actual, expected, cmd);
     }
     return actual;
@@ -193,6 +196,11 @@ it.each(["Rust serde", "mockTauriDb"])("%s → real native unlock, rotation, sea
   expect(rotation.meta.gen).toBe(2);
   await pq.discardLocalPqHandle(rotation.stagedHandle);
   await pq.discardPendingPqKey(rotation.pqKeysRef);
+  const pruned = await pq.stagePruneRetiringKem(passphrase, Date.now() + 30 * 86_400_000);
+  if (pruned) {
+    await pq.discardLocalPqHandle(pruned.stagedHandle);
+    await pq.discardPendingPqKey(pruned.pqKeysRef);
+  }
   await pq.exportProtectedKeyring(passphrase);
   await pgp.discardLocalPrivateKey(await pgp.decryptPrivateKeyLocal(stored.privateKey, passphrase));
 

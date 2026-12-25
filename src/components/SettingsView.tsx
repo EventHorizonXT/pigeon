@@ -1151,7 +1151,7 @@ export default function SettingsView({ initialTab }: { initialTab?: SettingsTab 
                     <div className="border-t border-line pt-3">
                       <Switch
                         label="发图本地智能压缩（WebP / 1920px）"
-                        description="开启后发大图前先在本机转为轻量 WebP 节省中继配额与流量（自动跳过动图 GIF 与 SVG）；关闭后始终发送原图。"
+                        description="开启后发大图前先在本机转为轻量 WebP 节省中继配额与流量（自动跳过动图 GIF/APNG/动态 WebP、SVG 与不支持 WebP 时的透明图）；关闭后始终发送原图。"
                         checked={settings.compressImages !== false}
                         onChange={async (next) => {
                           try {
@@ -1159,6 +1159,21 @@ export default function SettingsView({ initialTab }: { initialTab?: SettingsTab 
                             toast(next ? "已开启发图本地智能压缩" : "已切换为默认发送原图", "success");
                           } catch {
                             toast("未能保存图片压缩设置，请重试", "error");
+                          }
+                        }}
+                      />
+                    </div>
+                    <div className="border-t border-line pt-3">
+                      <Switch
+                        label="使用中继加密大对象旁路（> 192 KiB）"
+                        description="私人中继启用 R2/磁盘旁路时，对多片大文件走端到端加密直传以节省离线队列配额（需收发双方均已升级支持 PGB1；若与旧版客户端互通，关闭即可切回兼容分片）。"
+                        checked={settings.useRelayBlobBypass !== false}
+                        onChange={async (next) => {
+                          try {
+                            await setSetting("useRelayBlobBypass", next);
+                            toast(next ? "已开启中继加密大对象旁路" : "已切回全量兼容分片模式", "success");
+                          } catch {
+                            toast("未能保存大对象旁路设置，请重试", "error");
                           }
                         }}
                       />
@@ -1249,7 +1264,15 @@ export default function SettingsView({ initialTab }: { initialTab?: SettingsTab 
                                 setPushUrlDraft(e.target.value);
                                 setPushWebhookError("");
                               }}
-                              placeholder="https://api.day.app/your-key"
+                              placeholder={
+                                pushKindDraft === "unifiedpush"
+                                  ? "https://up.example.org/UP?token=..."
+                                  : pushKindDraft === "ntfy"
+                                    ? "https://ntfy.sh/your-secret-topic"
+                                    : pushKindDraft === "webhook"
+                                      ? "https://your-webhook.example/hook"
+                                      : "https://api.day.app/your-key"
+                              }
                             />
                           </Field>
                         </div>
@@ -1574,9 +1597,13 @@ export default function SettingsView({ initialTab }: { initialTab?: SettingsTab 
                       </select>
                     </label>
                   </div>
-                  {relayDeviceCount > 1 && (
+                  {relayDeviceCount > 1 ? (
                     <p className="text-[0.75rem] leading-5 text-clay">
-                      检测到多设备同步（{relayDeviceCount} 台设备），为避免其他设备无法解密新消息，自动周期轮换已暂停；请手动滚动后导出加密备份同步至其他设备。
+                      检测到多设备同步（{relayDeviceCount} 台设备），为避免其他设备无法解密新消息，自动周期轮换已暂停；请手动滚动后导出加密备份同步至其他设备（已过期旧预钥仍会到期自动擦除）。
+                    </p>
+                  ) : (relayStatus !== "online" || !relayDeviceSyncEnabled || relayDeviceCount !== 1) && (
+                    <p className="text-[0.75rem] leading-5 text-muted">
+                      自动周期轮换仅在连接支持多设备感知的私人中继并确认单设备在线时激活；离线/单房间或旧中继模式下已暂停自动轮换，若有多台设备，手动滚动后请重新导出完整加密备份同步至其他设备。
                     </p>
                   )}
                   <div className="border-t border-line pt-3">

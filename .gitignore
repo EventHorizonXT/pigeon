@@ -8,6 +8,8 @@ pigeon-core/target/
 pigeon-core/fuzz/target/
 pigeon-core/fuzz/artifacts/
 pigeon-core/fuzz/corpus/
+pigeon-core/fuzz/coverage/
+pigeon-core/fuzz/Cargo.lock
 src-tauri/target/
 src-tauri/gen/
 pigeon-relay/target/

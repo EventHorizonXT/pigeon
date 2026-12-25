@@ -211,12 +211,33 @@ pub fn build_wakeup_body_and_headers(kind: PushKind) -> (&'static str, String, V
     }
 }
 
-pub async fn dispatch_zero_plaintext_wakeup(url_str: String, kind: PushKind) -> bool {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PushDispatchOutcome {
+    Delivered,
+    /// Permanent subscription invalidation (HTTP 410, or HTTP 404 for UnifiedPush per RFC 8030 §5.2)
+    Gone,
+    Error,
+}
+
+pub fn classify_push_http_status(kind: PushKind, status: u16) -> PushDispatchOutcome {
+    if (200..300).contains(&status) {
+        PushDispatchOutcome::Delivered
+    } else if status == 410 || (kind == PushKind::UnifiedPush && status == 404) {
+        PushDispatchOutcome::Gone
+    } else {
+        PushDispatchOutcome::Error
+    }
+}
+
+pub async fn dispatch_zero_plaintext_wakeup_detailed(
+    url_str: String,
+    kind: PushKind,
+) -> PushDispatchOutcome {
     let Ok(url) = validate_push_webhook_url(&url_str) else {
-        return false;
+        return PushDispatchOutcome::Error;
     };
     let Some(host_raw) = url.host_str() else {
-        return false;
+        return PushDispatchOutcome::Error;
     };
     let host = host_raw.trim_start_matches('[').trim_end_matches(']').to_string();
     let port = url.port_or_known_default().unwrap_or(443);
@@ -228,10 +249,10 @@ pub async fn dispatch_zero_plaintext_wakeup(url_str: String, kind: PushKind) -> 
     .await
     {
         Ok(Ok(iter)) => iter.collect(),
-        _ => return false,
+        _ => return PushDispatchOutcome::Error,
     };
     if addrs.is_empty() || addrs.iter().any(|addr| is_disallowed_ip(addr.ip())) {
-        return false;
+        return PushDispatchOutcome::Error;
     }
 
     let client = match reqwest::Client::builder()
@@ -242,7 +263,7 @@ pub async fn dispatch_zero_plaintext_wakeup(url_str: String, kind: PushKind) -> 
         .build()
     {
         Ok(c) => c,
-        Err(_) => return false,
+        Err(_) => return PushDispatchOutcome::Error,
     };
 
     let (content_type, body, extra_headers) = build_wakeup_body_and_headers(kind);
@@ -255,7 +276,11 @@ pub async fn dispatch_zero_plaintext_wakeup(url_str: String, kind: PushKind) -> 
     }
 
     match req.send().await {
-        Ok(resp) => resp.status().is_success(),
-        Err(_) => false,
+        Ok(resp) => classify_push_http_status(kind, resp.status().as_u16()),
+        Err(_) => PushDispatchOutcome::Error,
     }
+}
+
+pub async fn dispatch_zero_plaintext_wakeup(url_str: String, kind: PushKind) -> bool {
+    dispatch_zero_plaintext_wakeup_detailed(url_str, kind).await == PushDispatchOutcome::Delivered
 }

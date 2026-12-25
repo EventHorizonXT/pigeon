@@ -8,6 +8,7 @@ import {
   issueCert,
   issueRevocation,
   protectKeyringWebCrypto,
+  pruneExpiredRetiringEpochs,
   rotateKeyring,
   unb64,
   unprotectKeyringDetailedWebCrypto,
@@ -2534,6 +2535,52 @@ export function createMockTauriDb(): {
           zeroizeBytes(target.localDek);
         }
       }
+      case "core_pq_stage_prune_retiring_kem": {
+        const { rid, lockGen } = ensureRendererAndGen(args.rendererId, args.lockGen);
+        const rev = Number(args.pqSessionRev);
+        const requestId = String(args.requestId ?? "");
+        const target = resolvePqTarget(rid, lockGen, rev, null);
+        const nowMs = typeof args.nowMs === "number" ? args.nowMs : Date.now();
+        const pruned = pruneExpiredRetiringEpochs(target.keyring, nowMs);
+        if (!pruned) {
+          zeroizeBytes(target.localDek);
+          target.checkStillValid();
+          return null;
+        }
+        const resv = beginPqPendingIssuance(rid, lockGen);
+        const reqKey = `${rid}:${requestId}`;
+        pqInFlightStageRequests.add(reqKey);
+        try {
+          const protectedJson = await protectKeyringWebCrypto(pruned, String(args.passphrase ?? ""));
+          target.checkStillValid();
+          pqInFlightStageRequests.delete(reqKey);
+          if (pqCancelledStageRequests.has(reqKey)) {
+            pqCancelledStageRequests.delete(reqKey);
+            throw new Error("PQ 清理请求已被取消");
+          }
+          const pendingPqHandle = finishPqPendingIssuance(resv, protectedJson)!;
+          const meta = pqPublicMetaFromKeyring(pruned);
+          const handleId = `pq_s_mock_${++pqHandleSeq}`;
+          const stageSeq = ++pqStageSeq;
+          pqStaged.set(handleId, {
+            keyring: pruned,
+            localDek: new Uint8Array(target.localDek),
+            meta,
+            rendererId: rid,
+            lockGen,
+            stageSeq,
+            requestId,
+          });
+          return { pendingPqHandle, handleId, meta, lockGen, stageSeq };
+        } catch (err) {
+          pqInFlightStageRequests.delete(reqKey);
+          pqCancelledStageRequests.delete(reqKey);
+          finishPqPendingIssuance(resv, null);
+          throw err;
+        } finally {
+          zeroizeBytes(target.localDek);
+        }
+      }
       case "core_pq_export_protected_keyring": {
         const { rid, lockGen } = ensureRendererAndGen(args.rendererId, args.lockGen);
         const backupPass = String(args.backupPassphrase ?? "");
@@ -2541,8 +2588,10 @@ export function createMockTauriDb(): {
           throw new Error("请为完整身份备份设置至少 6 位加密口令");
         }
         const target = resolvePqTarget(rid, lockGen, args.pqSessionRev, null);
+        const nowMs = typeof args.nowMs === "number" ? args.nowMs : Date.now();
         try {
-          const protectedJson = await protectKeyringWebCrypto(target.keyring, backupPass);
+          const scrubbed = pruneExpiredRetiringEpochs(target.keyring, nowMs) ?? target.keyring;
+          const protectedJson = await protectKeyringWebCrypto(scrubbed, backupPass);
           target.checkStillValid();
           return protectedJson;
         } finally {

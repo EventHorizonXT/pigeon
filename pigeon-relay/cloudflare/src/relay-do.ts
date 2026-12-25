@@ -2,6 +2,8 @@
 // 支持 WebSocket Hibernation、SQLite 先持久化再推送、有界在途窗口 + 显式 ACK、
 // 常量时间 RELAY_SECRET 校验、ALLOWED_FPRS 白名单与动态断开、公钥生命周期复检。
 import { DurableObject } from "cloudflare:workers";
+import { sha256 as nobleSha256 } from "@noble/hashes/sha2.js";
+import { bytesToHex } from "@noble/hashes/utils.js";
 import {
   MAX_DEVICES_PER_ACCOUNT,
   RelayError,
@@ -33,7 +35,7 @@ import {
 } from "./sqlite-store.js";
 import {
   PUSH_COOLDOWN_MS,
-  dispatchZeroPlaintextWakeup,
+  dispatchZeroPlaintextWakeupDetailed,
   normalizePushKind,
   validatePushWebhookUrl,
   type PushKind,
@@ -44,10 +46,25 @@ export interface RelayR2ObjectLike {
   arrayBuffer(): Promise<ArrayBuffer>;
 }
 
+export interface RelayR2UploadedPartLike {
+  partNumber: number;
+  etag: string;
+}
+
+export interface RelayR2MultipartUploadLike {
+  uploadPart(
+    partNumber: number,
+    value: ArrayBuffer | ArrayBufferView | ReadableStream<Uint8Array>,
+  ): Promise<RelayR2UploadedPartLike>;
+  complete(uploadedParts: RelayR2UploadedPartLike[]): Promise<unknown>;
+  abort(): Promise<void>;
+}
+
 export interface RelayR2BucketLike {
   put(key: string, value: ArrayBuffer | ArrayBufferView | ReadableStream<Uint8Array> | string): Promise<unknown>;
   get(key: string): Promise<RelayR2ObjectLike | null>;
   delete(key: string | string[]): Promise<void>;
+  createMultipartUpload?(key: string): Promise<RelayR2MultipartUploadLike>;
 }
 
 export interface CloudflareRelayEnv extends RelayEnvVars {
@@ -78,6 +95,13 @@ const MAX_MSG_ID_LEN = 128;
 const MAX_PRESENCE_FPRS = 256;
 const MAX_BLOBS_PER_UPLOADER = 100;
 const MAX_BLOB_BYTES_PER_UPLOADER = 512 * 1024 * 1024;
+const MAX_CONCURRENT_BLOB_UPLOADS = 2;
+const R2_MULTIPART_PART_BYTES = 5 * 1024 * 1024;
+const MAX_NON_MULTIPART_BUFFERED_BYTES = 16 * 1024 * 1024;
+const BLOB_HTTP_RATE_WINDOW_MS = 60_000;
+const BLOB_HTTP_RATE_LIMIT = 30;
+const BLOB_RESERVATION_TTL_MS = 120_000;
+const BLOB_PURGE_BATCH_SIZE = 100;
 const BLOB_ID_RE = /^[0-9a-f]{32}$/;
 const encoder = new TextEncoder();
 
@@ -112,6 +136,9 @@ export class PigeonRelayDO extends DurableObject<CloudflareRelayEnv> {
   private readonly config: RelayConfig | null = null;
   private readonly configError: RelayError | null = null;
   private readonly rateBuckets = new WeakMap<WebSocket, RateBucket>();
+  private readonly blobRateBuckets = new Map<string, { windowStart: number; count: number }>();
+  private readonly activeBlobUploadIds = new Set<string>();
+  private inFlightBlobUploads = 0;
   private readonly displayNameCache = new Map<string, { publicKey: string; meta: DirectoryKeyMeta }>();
 
   constructor(ctx: DurableObjectState, env: CloudflareRelayEnv) {
@@ -435,28 +462,58 @@ export class PigeonRelayDO extends DurableObject<CloudflareRelayEnv> {
     return att.fpr;
   }
 
-  private async purgeExpiredBlobs(now: number): Promise<void> {
-    const expiredIds = this.store.blobListExpired(now, 64);
-    if (expiredIds.length === 0) return;
+  private async purgeExpiredBlobs(now: number): Promise<boolean> {
+    const rawExpired = this.store.blobListExpired(now, BLOB_PURGE_BATCH_SIZE + this.activeBlobUploadIds.size);
+    const expiredIds = rawExpired
+      .filter((id) => !this.activeBlobUploadIds.has(id))
+      .slice(0, BLOB_PURGE_BATCH_SIZE);
+    if (expiredIds.length === 0) return false;
     if (this.env.BLOBS) {
-      await Promise.all(
-        expiredIds.map(async (id) => {
-          try {
-            await this.env.BLOBS?.delete(`blobs/${id}`);
-          } catch {
-            // R2 临时删除失败时仍由下次周期重试
-          }
-        }),
-      );
+      try {
+        // 单次批量删除（仅消耗 1 次子请求），绝不触发 Workers 免费计划 50 次子请求上限；
+        // 且仅在 R2 批量删除成功后再删 SQLite 记录，防止删除失败造成 R2 永久孤儿对象。
+        await this.env.BLOBS.delete(expiredIds.map((id) => `blobs/${id}`));
+      } catch {
+        return true;
+      }
     }
     for (const id of expiredIds) {
       this.store.blobDelete(id);
     }
+    return expiredIds.length >= BLOB_PURGE_BATCH_SIZE;
+  }
+
+  private enforceBlobRateLimit(fpr: string, now: number): void {
+    const cur = this.blobRateBuckets.get(fpr);
+    if (!cur || now - cur.windowStart >= BLOB_HTTP_RATE_WINDOW_MS) {
+      if (cur) {
+        this.blobRateBuckets.delete(fpr);
+      } else if (this.blobRateBuckets.size >= 2048) {
+        for (const [k, v] of this.blobRateBuckets) {
+          if (now - v.windowStart >= BLOB_HTTP_RATE_WINDOW_MS) {
+            this.blobRateBuckets.delete(k);
+          }
+        }
+        // 硬上限防 DoS：60s 窗口内若仍超 2048 活跃账号，按 Map 插入顺序 O(1) 淘汰最旧条目
+        while (this.blobRateBuckets.size >= 2048) {
+          const oldestKey = this.blobRateBuckets.keys().next().value;
+          if (oldestKey === undefined) break;
+          this.blobRateBuckets.delete(oldestKey);
+        }
+      }
+      this.blobRateBuckets.set(fpr, { windowStart: now, count: 1 });
+      return;
+    }
+    if (cur.count >= BLOB_HTTP_RATE_LIMIT) {
+      throw new RelayError("rate_limited", "加密大对象请求过于频繁，请稍后再试", 429);
+    }
+    cur.count += 1;
   }
 
   private async authenticateHttpBearer(
     request: Request,
     config: RelayConfig,
+    now: number,
   ): Promise<{ fingerprint: string; deviceId: string }> {
     const authHeader = request.headers.get("Authorization") ?? "";
     const m = /^Bearer\s+([^\s]+)$/i.exec(authHeader.trim());
@@ -473,42 +530,42 @@ export class PigeonRelayDO extends DurableObject<CloudflareRelayEnv> {
       throw new RelayError("bad_token", "关联设备已被移除，请重新认证", 401);
     }
     if (config.allowedFprs && !config.allowedFprs.has(sess.fingerprint)) {
+      this.store.sessionDelete(tokenHash);
+      this.store.sessionDeleteForFpr(sess.fingerprint);
       throw new RelayError("not_allowed", "你的指纹不在该中继白名单内", 403);
+    }
+    // CF-3: 先按账号限流再执行 CPU 密集型 OpenPGP 公钥活性校验，杜绝超限洪水打满 CPU
+    this.enforceBlobRateLimit(sess.fingerprint, now);
+    // F-02 对齐：HTTP Bearer 同样复检存储 OpenPGP 公钥活性，吊销或过期立即作废全部会话
+    const storedKey = this.store.accountGet(sess.fingerprint);
+    if (!storedKey) {
+      this.store.sessionDelete(tokenHash);
+      this.store.sessionDeleteForFpr(sess.fingerprint);
+      throw new RelayError("bad_token", "会话关联账号不存在，请重新认证", 401);
+    }
+    try {
+      const active = await parseAndValidatePublicKeyActive(storedKey, new Date(now));
+      if (active.fingerprint !== sess.fingerprint) {
+        this.store.sessionDelete(tokenHash);
+        this.store.sessionDeleteForFpr(sess.fingerprint);
+        throw new RelayError("bad_token", "存储公钥与会话指纹不匹配，请重新认证", 401);
+      }
+    } catch (err) {
+      if (err instanceof RelayError) throw err;
+      this.store.sessionDelete(tokenHash);
+      this.store.sessionDeleteForFpr(sess.fingerprint);
+      throw new RelayError(
+        "bad_token",
+        err instanceof Error ? err.message : "存储公钥已吊销或过期，请重新认证",
+        401,
+      );
     }
     return sess;
   }
 
-  private async readBoundedBody(request: Request, maxBytes: number): Promise<Uint8Array> {
-    const clRaw = request.headers.get("Content-Length");
-    if (clRaw !== null) {
-      const cl = Number(clRaw);
-      if (Number.isFinite(cl) && cl > maxBytes) {
-        throw new RelayError("blob_too_large", `加密大对象超过上限（${maxBytes} B）`, 413);
-      }
-    }
-    if (!request.body) {
-      throw new RelayError("bad_request", "请求体为空", 400);
-    }
-    const reader = request.body.getReader();
-    const chunks: Uint8Array[] = [];
-    let total = 0;
-    try {
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        if (!value || value.byteLength === 0) continue;
-        total += value.byteLength;
-        if (total > maxBytes) {
-          await reader.cancel().catch(() => {});
-          throw new RelayError("blob_too_large", `加密大对象超过上限（${maxBytes} B）`, 413);
-        }
-        chunks.push(value);
-      }
-    } finally {
-      reader.releaseLock();
-    }
-    if (total === 0) {
-      throw new RelayError("bad_request", "请求体不能为空", 400);
+  private concatChunks(chunks: Uint8Array[], total: number): Uint8Array {
+    if (chunks.length === 1 && chunks[0].byteLength === total) {
+      return chunks[0];
     }
     const out = new Uint8Array(total);
     let offset = 0;
@@ -519,11 +576,112 @@ export class PigeonRelayDO extends DurableObject<CloudflareRelayEnv> {
     return out;
   }
 
+  /**
+   * 恒定低内存流式上传至 R2 并增量计算 SHA-256：
+   * - <= 5 MiB 走单次 BLOBS.put（仅 1 次子请求）；
+   * - > 5 MiB 在支持 createMultipartUpload 的真实 R2 上按 5 MiB 分段直传，峰值堆内存 ~5–10 MiB，避免撞穿 DO 128 MB 内存上限。
+   */
+  private async streamUploadToR2(
+    key: string,
+    request: Request,
+    maxBytes: number,
+    onHeartbeat?: () => void,
+  ): Promise<{ size: number; sha256: string }> {
+    const bucket = this.env.BLOBS;
+    if (!bucket) {
+      throw new RelayError("blob_disabled", "当前中继未绑定 R2 密文大对象存储", 501);
+    }
+    if (!request.body) {
+      throw new RelayError("bad_request", "请求体为空", 400);
+    }
+    const hasMultipart = typeof bucket.createMultipartUpload === "function";
+    const effectiveMax = hasMultipart ? maxBytes : Math.min(maxBytes, MAX_NON_MULTIPART_BUFFERED_BYTES);
+    const reader = request.body.getReader();
+    const hasher = nobleSha256.create();
+    let total = 0;
+    let bufChunks: Uint8Array[] = [];
+    let bufLen = 0;
+    const mpState: { current: RelayR2MultipartUploadLike | null } = { current: null };
+    const uploadedParts: RelayR2UploadedPartLike[] = [];
+    let partNo = 1;
+
+    const flushPart = async (exactLen: number) => {
+      if (!mpState.current) {
+        mpState.current = await bucket.createMultipartUpload!(key);
+      }
+      const partBuf = new Uint8Array(exactLen);
+      let filled = 0;
+      while (filled < exactLen && bufChunks.length > 0) {
+        const head = bufChunks[0];
+        const need = exactLen - filled;
+        if (head.byteLength <= need) {
+          partBuf.set(head, filled);
+          filled += head.byteLength;
+          bufChunks.shift();
+        } else {
+          partBuf.set(head.subarray(0, need), filled);
+          bufChunks[0] = head.subarray(need);
+          filled += need;
+        }
+      }
+      bufLen -= exactLen;
+      const uploaded = await mpState.current.uploadPart(partNo++, partBuf);
+      uploadedParts.push(uploaded);
+      onHeartbeat?.();
+    };
+
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value || value.byteLength === 0) continue;
+        total += value.byteLength;
+        if (total > effectiveMax) {
+          await reader.cancel().catch(() => {});
+          throw new RelayError("blob_too_large", `加密大对象超过上限（${effectiveMax} B）`, 413);
+        }
+        hasher.update(value);
+        bufChunks.push(value);
+        bufLen += value.byteLength;
+        if (hasMultipart) {
+          // 仅严格超过 5 MiB 才开启 multipart；精确 5 MiB 走单次 BLOBS.put（仅 1 次子请求）
+          while (bufLen > R2_MULTIPART_PART_BYTES) {
+            await flushPart(R2_MULTIPART_PART_BYTES);
+          }
+        }
+      }
+      if (total === 0) {
+        throw new RelayError("bad_request", "请求体不能为空", 400);
+      }
+      if (mpState.current) {
+        if (bufLen > 0) {
+          await flushPart(bufLen);
+        }
+        await mpState.current.complete(uploadedParts);
+      } else {
+        const single = this.concatChunks(bufChunks, bufLen);
+        bufChunks = [];
+        bufLen = 0;
+        await bucket.put(key, single);
+      }
+      return { size: total, sha256: bytesToHex(hasher.digest()) };
+    } catch (err) {
+      if (mpState.current) {
+        await mpState.current.abort().catch(() => {});
+      }
+      throw err;
+    } finally {
+      reader.releaseLock();
+    }
+  }
+
   override async alarm(): Promise<void> {
     const now = Date.now();
     this.store.purgeExpired(now);
-    await this.purgeExpiredBlobs(now);
-    if (this.store.hasExpiringRecords()) {
+    const moreBlobs = await this.purgeExpiredBlobs(now);
+    if (moreBlobs) {
+      await this.ctx.storage.setAlarm(Date.now() + 60_000);
+    } else if (this.store.hasExpiringRecords()) {
       await this.ctx.storage.setAlarm(Date.now() + 3600_000);
     }
   }
@@ -556,7 +714,7 @@ export class PigeonRelayDO extends DurableObject<CloudflareRelayEnv> {
           device_sync_enabled: true,
           push_wakeup_enabled: true,
           blob_bypass_enabled: blobBypassEnabled,
-          blob_max_bytes: blobBypassEnabled ? config.blobMaxBytes : 0,
+          blob_max_bytes: blobBypassEnabled ? Math.min(config.blobMaxBytes, config.blobMaxTotalBytes) : 0,
           limits: {
             max_blocks: config.maxBlocks,
             max_block_bytes: config.maxBlockBytes,
@@ -571,64 +729,133 @@ export class PigeonRelayDO extends DurableObject<CloudflareRelayEnv> {
         if (!this.env.BLOBS) {
           return jsonResponse({ error: { code: "blob_disabled", message: "当前中继未绑定 R2 密文大对象存储" } }, 501);
         }
-        const sess = await this.authenticateHttpBearer(request, config);
         const now = Date.now();
-        await this.purgeExpiredBlobs(now);
-        const usage = this.store.blobUsageByUploader(sess.fingerprint, now);
-        if (usage.count >= MAX_BLOBS_PER_UPLOADER || usage.bytes >= MAX_BLOB_BYTES_PER_UPLOADER) {
-          return jsonResponse({ error: { code: "blob_quota_exceeded", message: "当前账号加密大对象暂存配额已满，请稍后再试" } }, 413);
+        const sess = await this.authenticateHttpBearer(request, config, now);
+        const effectiveSingleCap = Math.min(config.blobMaxBytes, config.blobMaxTotalBytes);
+        const clHeader = request.headers.get("Content-Length");
+        let parsedCl: number | null = null;
+        if (clHeader !== null && clHeader.trim() !== "") {
+          const clTrimmed = clHeader.trim();
+          if (!/^\d+$/.test(clTrimmed)) {
+            return jsonResponse({ error: { code: "bad_request", message: "Content-Length 格式无效" } }, 400);
+          }
+          const n = Number(clTrimmed);
+          if (!Number.isSafeInteger(n) || n < 0) {
+            return jsonResponse({ error: { code: "bad_request", message: "Content-Length 格式无效" } }, 400);
+          }
+          if (n === 0) {
+            return jsonResponse({ error: { code: "bad_request", message: "请求体不能为空" } }, 400);
+          }
+          if (n > effectiveSingleCap) {
+            return jsonResponse({ error: { code: "blob_too_large", message: `加密大对象超过上限（${effectiveSingleCap} B）` } }, 413);
+          }
+          parsedCl = n;
         }
-        const bytes = await this.readBoundedBody(request, config.blobMaxBytes);
-        if (usage.bytes + bytes.byteLength > MAX_BLOB_BYTES_PER_UPLOADER) {
-          return jsonResponse({ error: { code: "blob_quota_exceeded", message: "当前账号加密大对象总字节配额已满" } }, 413);
+        // CF-2: 在任何 await（如 purgeExpiredBlobs）之前同步占位并发槽，消除 TOCTOU 绕过上限
+        if (this.inFlightBlobUploads >= MAX_CONCURRENT_BLOB_UPLOADS) {
+          return jsonResponse({ error: { code: "rate_limited", message: "当前中继并发大对象上传数已满，请稍后再试" } }, 429);
         }
-        const blobId = randomHex(16);
-        const digestBuf = await crypto.subtle.digest("SHA-256", bytes);
-        const sha256 = [...new Uint8Array(digestBuf)].map((b) => b.toString(16).padStart(2, "0")).join("");
-        const expiresAt = now + config.blobTtlSecs * 1000;
-        await this.env.BLOBS.put(`blobs/${blobId}`, bytes);
+        this.inFlightBlobUploads += 1;
+        let reservedBlobId: string | null = null;
+        let uploadedToR2 = false;
         try {
-          this.store.blobPut({
+          await this.purgeExpiredBlobs(Date.now());
+          const reserveNow = Date.now();
+          const blobId = randomHex(16);
+          const reservation = this.store.blobReserveQuota({
             blobId,
             uploaderFpr: sess.fingerprint,
-            size: bytes.byteLength,
-            sha256,
-            createdAt: now,
-            expiresAt,
+            requestedSize: parsedCl,
+            maxSingleBytes: effectiveSingleCap,
+            maxBlobsPerUploader: MAX_BLOBS_PER_UPLOADER,
+            maxBytesPerUploader: MAX_BLOB_BYTES_PER_UPLOADER,
+            maxTotalBytes: config.blobMaxTotalBytes,
+            now: reserveNow,
+            reservationTtlMs: BLOB_RESERVATION_TTL_MS,
           });
+          if (!reservation) {
+            return jsonResponse(
+              { error: { code: "blob_quota_exceeded", message: "中继加密大对象暂存配额已满，请稍后再试" } },
+              413,
+            );
+          }
+          reservedBlobId = blobId;
+          this.activeBlobUploadIds.add(blobId);
+          const key = `blobs/${blobId}`;
+          const { size, sha256 } = await this.streamUploadToR2(key, request, reservation.allowedMaxBytes, () => {
+            this.store.blobTouchReservation(blobId, Date.now() + BLOB_RESERVATION_TTL_MS);
+          });
+          uploadedToR2 = true;
+          const finishedNow = Date.now();
+          const expiresAt = finishedNow + config.blobTtlSecs * 1000;
+          const finalized = this.store.blobFinalize(blobId, size, sha256, expiresAt);
+          if (!finalized) {
+            throw new RelayError("internal", "大对象预占元数据已丢失，请重试上传", 500);
+          }
           await this.ensureCleanupAlarm();
-        } catch (metaErr) {
-          await this.env.BLOBS.delete(`blobs/${blobId}`).catch(() => {});
-          throw metaErr;
+          return jsonResponse(
+            {
+              blob_id: blobId,
+              size,
+              sha256,
+              expires_at: expiresAt,
+            },
+            201,
+          );
+        } catch (uploadErr) {
+          if (reservedBlobId) {
+            const key = `blobs/${reservedBlobId}`;
+            if (uploadedToR2) {
+              // CF-2: 先删 R2 对象，仅在 R2 删除成功后再删 SQLite 记录；若 R2 删失败则标为立即可清理交由 alarm 兜底
+              let r2Deleted = true;
+              try {
+                await this.env.BLOBS.delete(key);
+              } catch {
+                r2Deleted = false;
+              }
+              if (r2Deleted) {
+                this.store.blobDelete(reservedBlobId);
+              } else {
+                this.store.blobExpireNow(reservedBlobId);
+                await this.ctx.storage.setAlarm(Date.now() + 60_000).catch(() => {});
+              }
+            } else {
+              this.store.blobDelete(reservedBlobId);
+            }
+          }
+          throw uploadErr;
+        } finally {
+          if (reservedBlobId) {
+            this.activeBlobUploadIds.delete(reservedBlobId);
+          }
+          this.inFlightBlobUploads = Math.max(0, this.inFlightBlobUploads - 1);
         }
-        return jsonResponse(
-          {
-            blob_id: blobId,
-            size: bytes.byteLength,
-            sha256,
-            expires_at: expiresAt,
-          },
-          201,
-        );
       }
 
       if (path.startsWith("/blobs/") && request.method === "GET") {
         if (!this.env.BLOBS) {
           return jsonResponse({ error: { code: "blob_disabled", message: "当前中继未绑定 R2 密文大对象存储" } }, 501);
         }
-        await this.authenticateHttpBearer(request, config);
+        const now = Date.now();
+        await this.authenticateHttpBearer(request, config, now);
         const blobId = path.slice("/blobs/".length);
         if (!BLOB_ID_RE.test(blobId)) {
           return jsonResponse({ error: { code: "bad_blob_id", message: "无效的大对象 ID" } }, 400);
         }
         const meta = this.store.blobGet(blobId);
-        const now = Date.now();
-        if (!meta) {
+        if (!meta || !meta.sha256) {
           return jsonResponse({ error: { code: "not_found", message: "加密大对象不存在或已过期" } }, 404);
         }
         if (meta.expiresAt <= now) {
-          await this.env.BLOBS.delete(`blobs/${blobId}`).catch(() => {});
-          this.store.blobDelete(blobId);
+          let r2Deleted = true;
+          try {
+            await this.env.BLOBS.delete(`blobs/${blobId}`);
+          } catch {
+            r2Deleted = false;
+          }
+          if (r2Deleted) {
+            this.store.blobDelete(blobId);
+          }
           return jsonResponse({ error: { code: "not_found", message: "加密大对象已过期" } }, 404);
         }
         const obj = await this.env.BLOBS.get(`blobs/${blobId}`);
@@ -999,7 +1226,7 @@ export class PigeonRelayDO extends DurableObject<CloudflareRelayEnv> {
       push_enabled: pushEnabled,
       ...(pushEnabled && devRow?.pushKind ? { push_kind: devRow.pushKind } : {}),
       blob_bypass_enabled: blobBypassEnabled,
-      blob_max_bytes: blobBypassEnabled ? config.blobMaxBytes : 0,
+      blob_max_bytes: blobBypassEnabled ? Math.min(config.blobMaxBytes, config.blobMaxTotalBytes) : 0,
       queue_stats: {
         count: qUsage.count,
         max_count: config.queueMax,
@@ -1131,7 +1358,7 @@ export class PigeonRelayDO extends DurableObject<CloudflareRelayEnv> {
       push_enabled: authPushEnabled,
       ...(authPushEnabled && authDevRow?.pushKind ? { push_kind: authDevRow.pushKind } : {}),
       blob_bypass_enabled: authBlobEnabled,
-      blob_max_bytes: authBlobEnabled ? config.blobMaxBytes : 0,
+      blob_max_bytes: authBlobEnabled ? Math.min(config.blobMaxBytes, config.blobMaxTotalBytes) : 0,
       queue_stats: {
         count: authQueueUsage.count,
         max_count: config.queueMax,
@@ -1286,7 +1513,7 @@ export class PigeonRelayDO extends DurableObject<CloudflareRelayEnv> {
       push_enabled: authPushEnabled,
       ...(authPushEnabled && authDevRow?.pushKind ? { push_kind: authDevRow.pushKind } : {}),
       blob_bypass_enabled: resumeBlobEnabled,
-      blob_max_bytes: resumeBlobEnabled ? config.blobMaxBytes : 0,
+      blob_max_bytes: resumeBlobEnabled ? Math.min(config.blobMaxBytes, config.blobMaxTotalBytes) : 0,
       queue_stats: {
         count: resumeQueueUsage.count,
         max_count: config.queueMax,
@@ -1475,7 +1702,24 @@ export class PigeonRelayDO extends DurableObject<CloudflareRelayEnv> {
             wakeup.pushKind === "unifiedpush"
               ? wakeup.pushKind
               : "webhook";
-          this.ctx.waitUntil(dispatchZeroPlaintextWakeup(wakeup.pushUrl, kind));
+          const targetFpr = pushed.toFpr;
+          const targetDeviceId = pushed.toDeviceId;
+          const targetPushUrl = wakeup.pushUrl;
+          const targetPushKind = wakeup.pushKind;
+          this.ctx.waitUntil(
+            dispatchZeroPlaintextWakeupDetailed(targetPushUrl, kind)
+              .then((res) => {
+                if (res.gone) {
+                  this.store.deviceClearPushIfUrlMatches(
+                    targetFpr,
+                    targetDeviceId,
+                    targetPushUrl,
+                    targetPushKind,
+                  );
+                }
+              })
+              .catch(() => {}),
+          );
         }
       }
     }
@@ -1895,7 +2139,7 @@ export class PigeonRelayDO extends DurableObject<CloudflareRelayEnv> {
       bytes: usage.bytes,
       max_bytes: config.maxQueueBytesPerRecipient,
       blob_bypass_enabled: blobEnabled,
-      blob_max_bytes: blobEnabled ? config.blobMaxBytes : 0,
+      blob_max_bytes: blobEnabled ? Math.min(config.blobMaxBytes, config.blobMaxTotalBytes) : 0,
     });
   }
 

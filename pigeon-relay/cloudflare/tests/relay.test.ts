@@ -3082,4 +3082,364 @@ describe("Cloudflare Workers Relay (PigeonRelayDO)", () => {
       nowSpy.mockRestore();
     }
   });
+
+  it("enforces global BLOB_MAX_TOTAL_BYTES, uses single batch R2 delete without orphaning on failure, and clears UnifiedPush on 404/410", async () => {
+    const bucketMap = new Map<string, Uint8Array>();
+    let deleteBatchCalls = 0;
+    let failDelete = true;
+    const mockR2 = {
+      async put(key: string, value: ArrayBuffer | ArrayBufferView | ReadableStream<Uint8Array> | string) {
+        const bytes =
+          value instanceof ArrayBuffer
+            ? new Uint8Array(value)
+            : ArrayBuffer.isView(value)
+              ? new Uint8Array(value.buffer, value.byteOffset, value.byteLength)
+              : new TextEncoder().encode(String(value));
+        bucketMap.set(key, new Uint8Array(bytes));
+      },
+      async get(key: string) {
+        const found = bucketMap.get(key);
+        if (!found) return null;
+        return { body: null, async arrayBuffer() { return found.slice().buffer; } };
+      },
+      async delete(key: string | string[]) {
+        deleteBatchCalls += 1;
+        if (failDelete) throw new Error("r2 transient error");
+        for (const k of Array.isArray(key) ? key : [key]) bucketMap.delete(k);
+      },
+    };
+
+    const h = createHarness({
+      RELAY_SECRET: "guard-sec",
+      BLOB_MAX_BYTES: "600000",
+      BLOB_MAX_TOTAL_BYTES: "1048576", // 1 MiB global cap
+      BLOB_TTL_SECS: "300",
+      BLOBS: mockR2,
+    });
+
+    const sAlice = await h.openSocket();
+    const regA = await h.send(sAlice.ws, {
+      type: "register",
+      fingerprint: alice.fpr,
+      public_key: alice.pub,
+      sig_b64: await signDetachedB64(alice.priv, authPayload("pigeon-register", alice.fpr, String(sAlice.hello.nonce))),
+      secret: "guard-sec",
+      device_id: "cf_guard_alice_01",
+    });
+    const aliceToken = String(regA[0].token);
+
+    const sBob = await h.openSocket();
+    const regB = await h.send(sBob.ws, {
+      type: "register",
+      fingerprint: bob.fpr,
+      public_key: bob.pub,
+      sig_b64: await signDetachedB64(bob.priv, authPayload("pigeon-register", bob.fpr, String(sBob.hello.nonce))),
+      secret: "guard-sec",
+      device_id: "cf_guard_bob_01",
+    });
+    const bobToken = String(regB[0].token);
+
+    // Alice uploads 600 KiB -> 201
+    const up1 = await h.relay.fetch(
+      new Request("https://relay.example/blobs", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${aliceToken}` },
+        body: new Uint8Array(600_000),
+      }),
+    );
+    expect(up1.status).toBe(201);
+    const j1 = (await up1.json()) as { blob_id: string; expires_at: number };
+
+    // Bob tries 500 KiB (total 1.1 MB > 1 MiB global cap) -> 413 quota exceeded!
+    const up2 = await h.relay.fetch(
+      new Request("https://relay.example/blobs", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${bobToken}` },
+        body: new Uint8Array(500_000),
+      }),
+    );
+    expect(up2.status).toBe(413);
+
+    // Bob uploads 300 KiB (total 900 KB <= 1 MiB) -> 201
+    const up3 = await h.relay.fetch(
+      new Request("https://relay.example/blobs", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${bobToken}` },
+        body: new Uint8Array(300_000),
+      }),
+    );
+    expect(up3.status).toBe(201);
+    const j3 = (await up3.json()) as { blob_id: string; expires_at: number };
+
+    // Alarm with failing R2 delete MUST preserve SQLite rows (no permanent R2 orphan leak!)
+    const futureNow = Math.max(j1.expires_at, j3.expires_at) + 1000;
+    const nowSpy = vi.spyOn(Date, "now").mockReturnValue(futureNow);
+    try {
+      await h.relay.alarm();
+      expect(deleteBatchCalls).toBe(1);
+      expect(bucketMap.size).toBe(2);
+      const stillInDb = h.sql.exec("SELECT blob_id FROM blobs").toArray();
+      expect(stillInDb).toHaveLength(2);
+
+      // Once R2 recovers, single batch delete removes BOTH objects in 1 call and cleans SQLite
+      failDelete = false;
+      await h.relay.alarm();
+      expect(deleteBatchCalls).toBe(2);
+      expect(bucketMap.size).toBe(0);
+      expect(h.sql.exec("SELECT blob_id FROM blobs").toArray()).toHaveLength(0);
+    } finally {
+      nowSpy.mockRestore();
+    }
+
+    // UnifiedPush 404 clears stored push_url automatically (RFC 8030 §5.2)
+    await h.send(sBob.ws, {
+      type: "set_push_webhook",
+      req_id: "up_404",
+      url: "https://up.example.org/UP?token=gone",
+      kind: "unifiedpush",
+    });
+    sBob.ws.close();
+    h.sockets.delete(sBob.ws);
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(null, { status: 404 }));
+    try {
+      await h.send(sAlice.ws, { type: "send", to: bob.fpr, msg_id: "UP_GONE_MSG", blocks: ["cipher"] });
+      await new Promise((r) => setTimeout(r, 20));
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+      const devRows = h.sql
+        .exec<{ push_url: string; push_kind: string }>(
+          "SELECT push_url, push_kind FROM devices WHERE device_id = 'cf_guard_bob_01'",
+        )
+        .toArray();
+      expect(devRows[0]).toEqual({ push_url: "", push_kind: "" });
+    } finally {
+      fetchSpy.mockRestore();
+    }
+
+    // Push kind TOCTOU guard: switching kind from unifiedpush -> webhook on the same URL prevents stale 404 clear
+    await h.send(sBob.ws, {
+      type: "set_push_webhook",
+      req_id: "up_switch_1",
+      url: "https://up.example.org/UP?token=switched",
+      kind: "webhook",
+    });
+    const clearedWrongKind = h.sql.exec("SELECT push_url, push_kind FROM devices WHERE device_id = 'cf_guard_bob_01'").toArray();
+    expect(clearedWrongKind[0]).toEqual({ push_url: "https://up.example.org/UP?token=switched", push_kind: "webhook" });
+    // Direct store-level check via relay alarm/fetch is covered; verify a 404 on webhook does NOT clear push_url
+    sBob.ws.close();
+    h.sockets.delete(sBob.ws);
+    const fetchSpy404Webhook = vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(null, { status: 404 }));
+    try {
+      await h.send(sAlice.ws, { type: "send", to: bob.fpr, msg_id: "WH_404_KEEP", blocks: ["cipher"] });
+      await new Promise((r) => setTimeout(r, 20));
+      expect(fetchSpy404Webhook).toHaveBeenCalledTimes(1);
+      const afterWh404 = h.sql
+        .exec<{ push_url: string; push_kind: string }>(
+          "SELECT push_url, push_kind FROM devices WHERE device_id = 'cf_guard_bob_01'",
+        )
+        .toArray();
+      expect(afterWh404[0]).toEqual({ push_url: "https://up.example.org/UP?token=switched", push_kind: "webhook" });
+    } finally {
+      fetchSpy404Webhook.mockRestore();
+    }
+  });
+
+  it("CF-1/CF-2: protects slow (>120s) uploads from alarm purge, uses put for exact 5 MiB and multipart for >5 MiB, and enforces concurrency cap across await", async () => {
+    const bucketMap = new Map<string, Uint8Array>();
+    let putCalls = 0;
+    let mpCreates = 0;
+    let mpParts = 0;
+    let mpCompletes = 0;
+    let releaseHeldDeletes: Array<() => void> = [];
+    let holdDeletes = false;
+    const mockR2 = {
+      async put(key: string, value: ArrayBuffer | ArrayBufferView | ReadableStream<Uint8Array> | string) {
+        putCalls += 1;
+        const bytes =
+          value instanceof ArrayBuffer
+            ? new Uint8Array(value)
+            : ArrayBuffer.isView(value)
+              ? new Uint8Array(value.buffer, value.byteOffset, value.byteLength)
+              : new TextEncoder().encode(String(value));
+        bucketMap.set(key, new Uint8Array(bytes));
+      },
+      async get(key: string) {
+        const found = bucketMap.get(key);
+        if (!found) return null;
+        return { body: null, async arrayBuffer() { return found.slice().buffer; } };
+      },
+      async delete(key: string | string[]) {
+        if (holdDeletes) {
+          await new Promise<void>((r) => { releaseHeldDeletes.push(r); });
+        }
+        for (const k of Array.isArray(key) ? key : [key]) bucketMap.delete(k);
+      },
+      async createMultipartUpload(key: string) {
+        mpCreates += 1;
+        const parts = new Map<number, Uint8Array>();
+        return {
+          async uploadPart(partNumber: number, value: ArrayBuffer | ArrayBufferView) {
+            mpParts += 1;
+            const bytes =
+              value instanceof ArrayBuffer
+                ? new Uint8Array(value)
+                : new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+            parts.set(partNumber, new Uint8Array(bytes));
+            return { partNumber, etag: `etag-${partNumber}` };
+          },
+          async complete(uploadedParts: Array<{ partNumber: number; etag: string }>) {
+            mpCompletes += 1;
+            const ordered = [...uploadedParts].sort((a, b) => a.partNumber - b.partNumber);
+            const total = ordered.reduce((acc, p) => acc + (parts.get(p.partNumber)?.byteLength ?? 0), 0);
+            const merged = new Uint8Array(total);
+            let off = 0;
+            for (const p of ordered) {
+              const chunk = parts.get(p.partNumber)!;
+              merged.set(chunk, off);
+              off += chunk.byteLength;
+            }
+            bucketMap.set(key, merged);
+          },
+          async abort() {
+            parts.clear();
+          },
+        };
+      },
+    };
+
+    const h = createHarness({
+      RELAY_SECRET: "stream-sec",
+      BLOB_MAX_BYTES: String(8 * 1024 * 1024),
+      BLOB_MAX_TOTAL_BYTES: String(32 * 1024 * 1024),
+      BLOB_TTL_SECS: "300",
+      BLOBS: mockR2,
+    });
+
+    const sAlice = await h.openSocket();
+    const regA = await h.send(sAlice.ws, {
+      type: "register",
+      fingerprint: alice.fpr,
+      public_key: alice.pub,
+      sig_b64: await signDetachedB64(alice.priv, authPayload("pigeon-register", alice.fpr, String(sAlice.hello.nonce))),
+      secret: "stream-sec",
+      device_id: "cf_stream_alice_01",
+    });
+    const aliceToken = String(regA[0].token);
+
+    // 1. Exact 5 MiB uses single BLOBS.put (1 subrequest), NOT multipart
+    const exact5m = new Uint8Array(5 * 1024 * 1024);
+    exact5m[0] = 0x50;
+    exact5m[exact5m.length - 1] = 0x31;
+    const res5m = await h.relay.fetch(
+      new Request("https://relay.example/blobs", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${aliceToken}` },
+        body: exact5m,
+      }),
+    );
+    expect(res5m.status).toBe(201);
+    expect(putCalls).toBe(1);
+    expect(mpCreates).toBe(0);
+
+    // 2. 5 MiB + 16 KiB streams via R2 multipart (2 parts) and downloads identically
+    const over5m = new Uint8Array(5 * 1024 * 1024 + 16 * 1024);
+    over5m[0] = 0xaa;
+    over5m[over5m.length - 1] = 0x55;
+    const resMp = await h.relay.fetch(
+      new Request("https://relay.example/blobs", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${aliceToken}` },
+        body: over5m,
+      }),
+    );
+    expect(resMp.status).toBe(201);
+    expect(mpCreates).toBe(1);
+    expect(mpParts).toBe(2);
+    expect(mpCompletes).toBe(1);
+    const mpJson = (await resMp.json()) as { blob_id: string; size: number };
+    const dlMp = await h.relay.fetch(
+      new Request(`https://relay.example/blobs/${mpJson.blob_id}`, {
+        method: "GET",
+        headers: { Authorization: `Bearer ${aliceToken}` },
+      }),
+    );
+    expect(dlMp.status).toBe(200);
+    const dlBytes = new Uint8Array(await dlMp.arrayBuffer());
+    expect(dlBytes.byteLength).toBe(over5m.byteLength);
+    expect(dlBytes[0]).toBe(0xaa);
+    expect(dlBytes[dlBytes.length - 1]).toBe(0x55);
+
+    // 3. CF-1: Slow upload (>120s) survives alarm() mid-stream -> 201 and GET 200 (no silent orphan / 404!)
+    let clock = 2_000_000_000_000;
+    const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => clock);
+    try {
+      let releaseSecondChunk!: () => void;
+      const slowBody = new ReadableStream<Uint8Array>({
+        async start(ctrl) {
+          ctrl.enqueue(new Uint8Array([1, 2, 3, 4]));
+          await new Promise<void>((r) => { releaseSecondChunk = r; });
+          ctrl.enqueue(new Uint8Array([5, 6, 7, 8]));
+          ctrl.close();
+        },
+      });
+      const slowPromise = h.relay.fetch(
+        new Request("https://relay.example/blobs", {
+          method: "POST",
+          headers: { Authorization: `Bearer ${aliceToken}` },
+          body: slowBody,
+          // @ts-expect-error Node fetch duplex option
+          duplex: "half",
+        }),
+      );
+      await new Promise((r) => setTimeout(r, 20));
+      // Advance clock past 120s reservation TTL and run alarm() while upload is still active
+      clock += 150_000;
+      await h.relay.alarm();
+      releaseSecondChunk();
+      const slowRes = await slowPromise;
+      expect(slowRes.status).toBe(201);
+      const slowJson = (await slowRes.json()) as { blob_id: string; size: number };
+      expect(slowJson.size).toBe(8);
+      const slowGet = await h.relay.fetch(
+        new Request(`https://relay.example/blobs/${slowJson.blob_id}`, {
+          method: "GET",
+          headers: { Authorization: `Bearer ${aliceToken}` },
+        }),
+      );
+      expect(slowGet.status).toBe(200);
+      expect(new Uint8Array(await slowGet.arrayBuffer())).toEqual(new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8]));
+
+      // 4. CF-2: Concurrency cap (2) is enforced synchronously BEFORE await purgeExpiredBlobs
+      clock += 600_000; // expire existing blobs so purgeExpiredBlobs awaits BLOBS.delete
+      holdDeletes = true;
+      releaseHeldDeletes = [];
+      const p1 = h.relay.fetch(
+        new Request("https://relay.example/blobs", {
+          method: "POST",
+          headers: { Authorization: `Bearer ${aliceToken}` },
+          body: new Uint8Array([9, 9]),
+        }),
+      );
+      const p2 = h.relay.fetch(
+        new Request("https://relay.example/blobs", {
+          method: "POST",
+          headers: { Authorization: `Bearer ${aliceToken}` },
+          body: new Uint8Array([8, 8]),
+        }),
+      );
+      const p3 = h.relay.fetch(
+        new Request("https://relay.example/blobs", {
+          method: "POST",
+          headers: { Authorization: `Bearer ${aliceToken}` },
+          body: new Uint8Array([7, 7]),
+        }),
+      );
+      await new Promise((r) => setTimeout(r, 40));
+      holdDeletes = false;
+      for (const rel of releaseHeldDeletes) rel();
+      const statuses = (await Promise.all([p1, p2, p3])).map((r) => r.status).sort();
+      expect(statuses).toEqual([201, 201, 429]);
+    } finally {
+      nowSpy.mockRestore();
+    }
+  });
 });

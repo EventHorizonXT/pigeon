@@ -17,6 +17,8 @@ export default function JoinRoomModal({ initial = {}, onClose }: JoinRoomProps) 
   const [alias, setAlias] = useState(initial.name ?? "");
   const [note, setNote] = useState(initial.note ?? "");
   const [expectedPeerFpr, setExpectedPeerFpr] = useState(initial.peer ?? "");
+  const [relayInviterFpr, setRelayInviterFpr] = useState("");
+  const [relayExpectedBundleHash, setRelayExpectedBundleHash] = useState("");
   const [inviteUrl, setInviteUrl] = useState(initial.url ?? "");
   const [isRelayInvite, setIsRelayInvite] = useState(false);
   const [preview, setPreview] = useState<RoomHealthInfo>();
@@ -33,6 +35,8 @@ export default function JoinRoomModal({ initial = {}, onClose }: JoinRoomProps) 
       setAlias("");
       setSecret("");
       setExpectedPeerFpr("");
+      setRelayInviterFpr("");
+      setRelayExpectedBundleHash("");
       setInviteUrl("");
       setIsRelayInvite(true);
       try {
@@ -41,6 +45,8 @@ export default function JoinRoomModal({ initial = {}, onClose }: JoinRoomProps) 
         setInviteUrl(invite.url);
         setAlias(invite.name);
         setSecret(invite.secret);
+        setRelayInviterFpr(invite.inviterFpr ?? "");
+        setRelayExpectedBundleHash(invite.bundleHash ?? "");
         return;
       } catch (err) {
         setError((err as Error).message);
@@ -49,6 +55,8 @@ export default function JoinRoomModal({ initial = {}, onClose }: JoinRoomProps) 
       setAlias("");
       setSecret("");
       setExpectedPeerFpr("");
+      setRelayInviterFpr("");
+      setRelayExpectedBundleHash("");
       setInviteUrl("");
       setIsRelayInvite(false);
       try {
@@ -67,6 +75,8 @@ export default function JoinRoomModal({ initial = {}, onClose }: JoinRoomProps) 
       setAlias("");
       setSecret("");
       setExpectedPeerFpr("");
+      setRelayInviterFpr("");
+      setRelayExpectedBundleHash("");
       setIsRelayInvite(false);
     }
     setAddress(value);
@@ -96,7 +106,16 @@ export default function JoinRoomModal({ initial = {}, onClose }: JoinRoomProps) 
         if (action === "probe") {
           setRelayPreview(await probeRelay(parsedRelay.url));
         } else {
-          connectRelay(normalizeRelayUrl(parsedRelay.url), secret.trim() || parsedRelay.secret);
+          const effInviterFpr = parsedRelay.inviterFpr || relayInviterFpr || undefined;
+          const effBundleHash = parsedRelay.bundleHash || relayExpectedBundleHash || undefined;
+          const relayOpts =
+            effInviterFpr || effBundleHash
+              ? {
+                  ...(effInviterFpr ? { inviterFpr: effInviterFpr } : {}),
+                  ...(effBundleHash ? { expectedBundleHash: effBundleHash } : {}),
+                }
+              : undefined;
+          connectRelay(normalizeRelayUrl(parsedRelay.url), secret.trim() || parsedRelay.secret, relayOpts);
           onClose();
         }
         return;

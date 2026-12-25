@@ -27,6 +27,7 @@ export interface RelayEnvVars {
   MAX_BLOCK_BYTES?: string;
   MAX_GROUP_MEMBERS?: string;
   BLOB_MAX_BYTES?: string;
+  BLOB_MAX_TOTAL_BYTES?: string;
   BLOB_TTL_SECS?: string;
 }
 
@@ -43,6 +44,7 @@ export interface RelayConfig {
   maxBlockBytes: number;
   maxGroupMembers: number;
   blobMaxBytes: number;
+  blobMaxTotalBytes: number;
   blobTtlSecs: number;
   nonceTtlSecs: number;
   maxFrameBytes: number;
@@ -153,6 +155,12 @@ export function parseRelayConfig(env: RelayEnvVars): RelayConfig {
     maxBlockBytes: parseBoundedInt(env.MAX_BLOCK_BYTES, 16384, 256, 65536),
     maxGroupMembers: parseBoundedInt(env.MAX_GROUP_MEMBERS, 128, 2, 256),
     blobMaxBytes: parseBoundedInt(env.BLOB_MAX_BYTES, 50 * 1024 * 1024, 65536, 100 * 1024 * 1024),
+    blobMaxTotalBytes: parseBoundedInt(
+      env.BLOB_MAX_TOTAL_BYTES,
+      8 * 1024 * 1024 * 1024,
+      1024 * 1024,
+      100 * 1024 * 1024 * 1024,
+    ),
     blobTtlSecs: parseBoundedInt(env.BLOB_TTL_SECS, 7 * 24 * 3600, 300, 30 * 24 * 3600),
     nonceTtlSecs: 120,
     maxFrameBytes: 2 * 1024 * 1024,

@@ -26,7 +26,7 @@ use crate::bundle::{
     exact_u32_serde, json_exact_i64, json_exact_u32, keyring_sign_keys, normalize_fpr,
     verify_bundle_self_sig, BundleV2, KemEpoch, PqKeyring, SigPair,
 };
-use crate::canonical_json::{canonical_json, canonical_json_value, cmp_utf16};
+use crate::canonical_json::{canonical_json, cmp_utf16};
 use crate::pq::{
     aead_decrypt, aead_encrypt, derive_key, hybrid_combine, kem_decapsulate, kem_encapsulate,
     random_array, x25519_keygen, x25519_shared, AEAD_KEY_LEN, AEAD_NONCE_LEN,
@@ -285,14 +285,25 @@ pub fn seal_v2(
     let cek = random_array::<AEAD_KEY_LEN>()?;
     let nonce = random_array::<AEAD_NONCE_LEN>()?;
 
-    let base_val = serde_json::json!({ "text": text, "ts": now_ms });
-    let base_inner = Zeroizing::new(canonical_json_value(&base_val)?);
+    #[derive(Serialize)]
+    struct SealInnerPlain<'a> {
+        text: &'a str,
+        ts: i64,
+    }
+    let base_inner = Zeroizing::new(
+        serde_json::to_string(&SealInnerPlain { text, ts: now_ms })
+            .map_err(|e| CoreError::Crypto(format!("serialize seal inner: {e}")))?,
+    );
     let inner = if opts.pad_bucket {
         if let Some(target) = seal_padding_target_bytes(base_inner.len()) {
             let pad_len = target.saturating_sub(base_inner.len() + PAD_KEY_OVERHEAD);
             let pad = Zeroizing::new(build_random_pad_string(pad_len)?);
-            let padded_val = serde_json::json!({ "pad": pad.as_str(), "text": text, "ts": now_ms });
-            Zeroizing::new(canonical_json_value(&padded_val)?)
+            let mut padded = Zeroizing::new(String::with_capacity(target));
+            padded.push_str("{\"pad\":\"");
+            padded.push_str(pad.as_str());
+            padded.push_str("\",");
+            padded.push_str(&base_inner[1..]);
+            padded
         } else {
             base_inner
         }

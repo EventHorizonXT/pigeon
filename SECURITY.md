@@ -10,7 +10,7 @@
 
 | 版本 | 是否接受安全修复 |
 | :--- | :---: |
-| 最新正式版（如 `v26.12.27-fix1`）及 `main` 分支 | ✅ 是 |
+| 最新正式版及 `main` 分支 | ✅ 是 |
 | 历史旧版本 | ❌ 否（请升级至最新版本） |
 
 ---
@@ -51,10 +51,13 @@ sha256sum -c SHA256SUMS.txt --ignore-missing
 （在 macOS / Windows / Linux / Android 客户端内使用**应用内更新**时，客户端会自动基于 GitHub 官方 Release API 返回的预期摘要在下载与安装前执行双次常量时间 SHA-256 校验。）
 
 ### 2. 核验 GitHub SLSA 构建溯源证明（Artifact Attestations）
-安装 [GitHub CLI (`gh`)](https://cli.github.com/) 后，可直接验证任意下载的发行文件确由本仓库官方 `.github/workflows/release.yml` 构建产出：
+自 `v26.12.27-fix1` 之后发布的正式版本起，所有发行产物均附带 GitHub Artifact Attestations。安装 [GitHub CLI (`gh`)](https://cli.github.com/) 后，请锁定官方发布工作流进行验证（将 `<tag>` 替换为实际下载版本号）：
 
 ```bash
-gh attestation verify Pigeon_v26.12.27-fix1_macos_arm64.dmg --repo EventHorizonXT/pigeon
+gh attestation verify Pigeon_<tag>_macos_arm64.dmg \
+  --repo EventHorizonXT/pigeon \
+  --signer-workflow EventHorizonXT/pigeon/.github/workflows/release.yml \
+  --deny-self-hosted-runners
 ```
 
 ---

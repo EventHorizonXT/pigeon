@@ -188,7 +188,7 @@ export interface RelayHandlers {
   onSentAck?: (msgId: string, to: string, queued: boolean) => void;
   onDelivered?: (msgId: string, to: string) => void;
   onError?: (code: string, message: string, fatal?: boolean, ctx?: RelayErrorContext) => void;
-  onKey?: (fingerprint: string, publicKey: string | null, bundle?: string | null) => void;
+  onKey?: (fingerprint: string, publicKey: string | null, bundle?: string | null, handledByWaiter?: boolean) => void;
   onBundlePublished?: (generation: number, hash: string) => void;
   onBundlePublishResult?: (result: RelayBundlePublishResult) => void;
   onStaleBundleDetected?: (localGen: number, serverGen: number) => void;
@@ -320,6 +320,13 @@ export async function probeRelayEndpoint(
             maxBlocks: rawLimits.max_blocks,
             maxBlockBytes: rawLimits.max_block_bytes,
             maxGroupMembers: rawLimits.max_group_members,
+            ...(typeof rawLimits.queue_max === "number" && Number.isFinite(rawLimits.queue_max)
+              ? { queueMax: rawLimits.queue_max }
+              : {}),
+            ...(typeof rawLimits.max_queue_bytes_per_recipient === "number" &&
+            Number.isFinite(rawLimits.max_queue_bytes_per_recipient)
+              ? { maxQueueBytesPerRecipient: rawLimits.max_queue_bytes_per_recipient }
+              : {}),
           }
         : undefined;
     return {
@@ -725,10 +732,12 @@ export class RelayClient {
       clearTimeout(w.timer);
       w.resolve(null);
     }
-    const pendingKeys = [...this.keyWaiters.values()];
+    const pendingKeySets = [...this.keyWaiters.values()];
     this.keyWaiters.clear();
-    for (const resolveKey of pendingKeys) {
-      resolveKey(null);
+    for (const waiters of pendingKeySets) {
+      for (const entry of [...waiters]) {
+        entry.finish(null);
+      }
     }
     this.deviceSyncEnabled = false;
     this.pushWakeupEnabled = false;
@@ -975,7 +984,11 @@ export class RelayClient {
           count: typeof frame["count"] === "number" && Number.isFinite(frame["count"]) ? Math.max(0, Math.floor(frame["count"])) : 0,
           maxCount: typeof frame["max_count"] === "number" && Number.isFinite(frame["max_count"]) ? Math.max(1, Math.floor(frame["max_count"])) : 2000,
           bytes: typeof frame["bytes"] === "number" && Number.isFinite(frame["bytes"]) ? Math.max(0, Math.floor(frame["bytes"])) : 0,
-          maxBytes: typeof frame["max_bytes"] === "number" && Number.isFinite(frame["max_bytes"]) ? Math.max(1, Math.floor(frame["max_bytes"])) : 64 * 1024 * 1024,
+          // 0 表示服务端不限制离线队列字节上限（Rust 默认配置）
+          maxBytes:
+            typeof frame["max_bytes"] === "number" && Number.isFinite(frame["max_bytes"])
+              ? Math.max(0, Math.floor(frame["max_bytes"]))
+              : 64 * 1024 * 1024,
         };
         if (typeof frame["blob_bypass_enabled"] === "boolean") {
           const maxB =
@@ -1161,11 +1174,23 @@ export class RelayClient {
       }
       case "key": {
         const fpr = String(frame["fingerprint"] ?? "").trim().toLowerCase();
+        if (!fpr) break;
         const publicKey = (frame["public_key"] as string | null) ?? null;
         const bundle = typeof frame["bundle"] === "string" && frame["bundle"].trim() ? frame["bundle"].trim() : null;
         // P1-15: 优先返回包含抗量子公钥的 bundle，避免按指纹添加时静默降级为纯 PGP
-        this.keyWaiters.get(fpr)?.(bundle ?? publicKey);
-        this.handlers.onKey?.(fpr, publicKey, bundle);
+        // 若由 keyLookupOnce 主动发起（如邀请人 expectedBundleHash 防篡改核验），通知等待者独占决定是否入库，
+        // 同时以 handledByWaiter=true 告知 onKey 清理并发 inFlightKeyLookupsRef 而不执行自动加人。
+        const waiters = this.keyWaiters.get(fpr);
+        let handledByWaiter = false;
+        if (waiters && waiters.size > 0) {
+          handledByWaiter = true;
+          const snapshot = [...waiters];
+          this.keyWaiters.delete(fpr);
+          for (const entry of snapshot) {
+            entry.finish(bundle ?? publicKey);
+          }
+        }
+        this.handlers.onKey?.(fpr, publicKey, bundle, handledByWaiter);
         break;
       }
       case "error": {
@@ -1682,7 +1707,10 @@ export class RelayClient {
         count: typeof r.count === "number" && Number.isFinite(r.count) ? Math.max(0, Math.floor(r.count)) : 0,
         maxCount: typeof r.max_count === "number" && Number.isFinite(r.max_count) ? Math.max(1, Math.floor(r.max_count)) : 2000,
         bytes: typeof r.bytes === "number" && Number.isFinite(r.bytes) ? Math.max(0, Math.floor(r.bytes)) : 0,
-        maxBytes: typeof r.max_bytes === "number" && Number.isFinite(r.max_bytes) ? Math.max(1, Math.floor(r.max_bytes)) : 64 * 1024 * 1024,
+        maxBytes:
+          typeof r.max_bytes === "number" && Number.isFinite(r.max_bytes)
+            ? Math.max(0, Math.floor(r.max_bytes))
+            : 64 * 1024 * 1024,
       };
       this.handlers.onQueueStats?.(stats);
     }
@@ -1853,30 +1881,46 @@ export class RelayClient {
     });
   }
 
-  /** 一次性查询公钥（Promise 化，超时返回 null） */
+  /** 一次性查询公钥（Promise 化，支持同指纹并发独立等待者，超时仅注销自身，绝不覆盖/误删兄弟等待者） */
   keyLookupOnce(fingerprint: string, timeoutMs = 5000): Promise<string | null> {
     return new Promise((resolve) => {
       const norm = fingerprint.trim().toLowerCase();
-      let done = false;
-      let timer: ReturnType<typeof setTimeout> | null = null;
-      const finish = (pk: string | null) => {
-        if (done) return;
-        done = true;
-        if (timer) {
-          clearTimeout(timer);
-          timer = null;
-        }
-        this.keyWaiters.delete(norm);
-        resolve(pk);
-      };
-      this.keyWaiters.set(norm, finish);
-      if (!this.keyLookup(norm)) {
-        finish(null);
+      if (!norm) {
+        resolve(null);
         return;
       }
-      timer = setTimeout(() => finish(null), timeoutMs);
+      let done = false;
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      const entry = {
+        connGen: this.connGen,
+        finish: (pk: string | null) => {
+          if (done) return;
+          done = true;
+          if (timer) {
+            clearTimeout(timer);
+            timer = null;
+          }
+          const set = this.keyWaiters.get(norm);
+          if (set) {
+            set.delete(entry);
+            if (set.size === 0) this.keyWaiters.delete(norm);
+          }
+          resolve(pk);
+        },
+      };
+      let set = this.keyWaiters.get(norm);
+      if (!set) {
+        set = new Set();
+        this.keyWaiters.set(norm, set);
+      }
+      set.add(entry);
+      if (!this.keyLookup(norm)) {
+        entry.finish(null);
+        return;
+      }
+      timer = setTimeout(() => entry.finish(null), timeoutMs);
     });
   }
 
-  private keyWaiters = new Map<string, (pk: string | null) => void>();
+  private keyWaiters = new Map<string, Set<{ connGen: number; finish: (pk: string | null) => void }>>();
 }

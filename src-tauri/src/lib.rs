@@ -3067,6 +3067,36 @@ async fn core_pq_stage_rotate_kem(
     .map_err(|e| format!("PQ 封装钥轮换暂存任务异常中止: {e}"))?
 }
 
+#[allow(clippy::too_many_arguments)]
+#[tauri::command]
+async fn core_pq_stage_prune_retiring_kem(
+    pq_sessions: tauri::State<'_, PqSessions>,
+    renderer_id: String,
+    lock_gen: u64,
+    pq_session_rev: u64,
+    request_id: String,
+    passphrase: String,
+    now_ms: Option<i64>,
+) -> Result<Option<pigeon_core::pq_session::PqRotateStageResult>, String> {
+    let store = Arc::clone(&pq_sessions.0);
+    let pass = Zeroizing::new(passphrase);
+    let ts = resolve_now_ms(now_ms)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        store
+            .stage_prune_retiring_kem_with_active(
+                &renderer_id,
+                lock_gen,
+                pq_session_rev,
+                &request_id,
+                &pass,
+                ts,
+            )
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("PQ 过期封装钥清理暂存任务异常中止: {e}"))?
+}
+
 #[tauri::command]
 async fn core_pq_export_protected_keyring(
     pq_sessions: tauri::State<'_, PqSessions>,
@@ -3074,12 +3104,20 @@ async fn core_pq_export_protected_keyring(
     lock_gen: u64,
     pq_session_rev: u64,
     backup_passphrase: String,
+    now_ms: Option<i64>,
 ) -> Result<String, String> {
     let store = Arc::clone(&pq_sessions.0);
     let pass = Zeroizing::new(backup_passphrase);
+    let ts = resolve_now_ms(now_ms)?;
     tauri::async_runtime::spawn_blocking(move || {
         store
-            .export_protected_keyring_with_active(&renderer_id, lock_gen, pq_session_rev, &pass)
+            .export_protected_keyring_with_active_at(
+                &renderer_id,
+                lock_gen,
+                pq_session_rev,
+                &pass,
+                Some(ts),
+            )
             .map_err(|e| e.to_string())
     })
     .await
@@ -4022,6 +4060,7 @@ macro_rules! pigeon_invoke_handler {
             core_pq_verify_passphrase,
             core_pq_reprotect,
             core_pq_stage_rotate_kem,
+            core_pq_stage_prune_retiring_kem,
             core_pq_export_protected_keyring,
             core_pq_build_bundle,
             core_pq_sign_cert,
@@ -5889,6 +5928,7 @@ mod tests {
                 core_pq_verify_passphrase,
                 core_pq_reprotect,
                 core_pq_stage_rotate_kem,
+                core_pq_stage_prune_retiring_kem,
                 core_pq_export_protected_keyring,
                 core_pq_build_bundle,
                 core_pq_sign_cert,

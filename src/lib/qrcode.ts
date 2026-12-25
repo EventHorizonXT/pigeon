@@ -1,4 +1,4 @@
-// 零外部依赖 ISO/IEC 18004 二维码（QR Code）纯 TypeScript 编码器（Byte 模式，纠错等级 M，支持版本 1–20，最高约 660 UTF-8 字节）
+// 零外部依赖 ISO/IEC 18004 二维码（QR Code）纯 TypeScript 编码器（Byte 模式，纠错等级 M，支持版本 1–20，最高 666 UTF-8 字节）
 // 专用于本机离线生成「中继 + 指纹/Bundle 摘要」配网二维码，绝不向任何第三方二维码 API 外发敏感链接或口令。
 
 export interface QrMatrix {
@@ -136,7 +136,7 @@ function selectVersionForBytes(byteLen: number): number {
       return v;
     }
   }
-  throw new Error("二维码内容超过最大容量上限（660 字节）");
+  throw new Error("二维码内容超过最大容量上限（666 字节）");
 }
 
 function buildCodewords(bytes: Uint8Array, version: number): Uint8Array {
@@ -361,6 +361,22 @@ function penaltyScore(modules: boolean[], size: number): number {
       if (v === modules[r * size + c + 1] && v === modules[(r + 1) * size + c] && v === modules[(r + 1) * size + c + 1]) {
         score += 3;
       }
+    }
+  }
+  // Rule 3: finder-like 1:1:3:1:1 patterns (10111010000 or 00001011101) in rows and columns (+40 each)
+  const isFinderLike = (bits: number): boolean => bits === 0b10111010000 || bits === 0b00001011101;
+  for (let r = 0; r < size; r++) {
+    let win = 0;
+    for (let c = 0; c < size; c++) {
+      win = ((win << 1) | (modules[r * size + c] ? 1 : 0)) & 0x7ff;
+      if (c >= 10 && isFinderLike(win)) score += 40;
+    }
+  }
+  for (let c = 0; c < size; c++) {
+    let win = 0;
+    for (let r = 0; r < size; r++) {
+      win = ((win << 1) | (modules[r * size + c] ? 1 : 0)) & 0x7ff;
+      if (r >= 10 && isFinderLike(win)) score += 40;
     }
   }
   // Rule 4: dark ratio balance

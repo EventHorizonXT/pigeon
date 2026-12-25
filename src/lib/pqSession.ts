@@ -13,6 +13,7 @@ import {
   buildBundle,
   createKeyring,
   decodeStrictB64,
+  earliestRetiringExpiryMs,
   issueCert,
   issueRevocation,
   isSupportedKeyringEncAlg,
@@ -24,6 +25,7 @@ import {
   keyringIdentityAnchor,
   MAX_KEYRING_STORED_BYTES,
   protectKeyringWebCrypto,
+  pruneExpiredRetiringEpochs,
   rotateKeyring,
   unb64,
   unprotectKeyringWebCrypto,
@@ -82,6 +84,8 @@ export interface PqPublicMeta {
   xPk: string;
   gen: number;
   createdAt: number;
+  kemCreatedAt: number;
+  earliestRetiringExpiryMs: number;
   pqAnchor: string;
   pqFpr: string;
 }
@@ -198,7 +202,18 @@ function validatePqPublicMeta(raw: unknown, label: string): PqPublicMeta {
   const obj = raw as Record<string, unknown>;
   assertExactKeys(
     obj,
-    ["edPk", "mldsaPk", "kemPk", "xPk", "gen", "createdAt", "pqAnchor", "pqFpr"],
+    [
+      "edPk",
+      "mldsaPk",
+      "kemPk",
+      "xPk",
+      "gen",
+      "createdAt",
+      "kemCreatedAt",
+      "earliestRetiringExpiryMs",
+      "pqAnchor",
+      "pqFpr",
+    ],
     label,
   );
   const edPk = assertFixedB64(obj.edPk, 32, `${label}.edPk`);
@@ -216,6 +231,16 @@ function validatePqPublicMeta(raw: unknown, label: string): PqPublicMeta {
   if (typeof obj.createdAt !== "number" || !Number.isSafeInteger(obj.createdAt)) {
     throw new Error(`原生 PQ 核心返回的 ${label}.createdAt 非法`);
   }
+  if (typeof obj.kemCreatedAt !== "number" || !Number.isSafeInteger(obj.kemCreatedAt)) {
+    throw new Error(`原生 PQ 核心返回的 ${label}.kemCreatedAt 非法`);
+  }
+  if (
+    typeof obj.earliestRetiringExpiryMs !== "number" ||
+    !Number.isSafeInteger(obj.earliestRetiringExpiryMs) ||
+    obj.earliestRetiringExpiryMs < 0
+  ) {
+    throw new Error(`原生 PQ 核心返回的 ${label}.earliestRetiringExpiryMs 非法`);
+  }
   if (typeof obj.pqAnchor !== "string" || !HEX64_RE.test(obj.pqAnchor)) {
     throw new Error(`原生 PQ 核心返回的 ${label}.pqAnchor 非法`);
   }
@@ -229,6 +254,8 @@ function validatePqPublicMeta(raw: unknown, label: string): PqPublicMeta {
     xPk,
     gen: obj.gen,
     createdAt: obj.createdAt,
+    kemCreatedAt: obj.kemCreatedAt,
+    earliestRetiringExpiryMs: obj.earliestRetiringExpiryMs,
     pqAnchor: obj.pqAnchor,
     pqFpr: obj.pqFpr,
   };
@@ -489,6 +516,8 @@ export function pqPublicMetaFromKeyring(kr: PqKeyring): PqPublicMeta {
     xPk: kr.kem.xPk,
     gen: kr.gen ?? 1,
     createdAt: kr.createdAt ?? 0,
+    kemCreatedAt: kr.kem.createdAt ?? kr.createdAt ?? 0,
+    earliestRetiringExpiryMs: earliestRetiringExpiryMs(kr),
     pqAnchor: keyringIdentityAnchor(kr),
     pqFpr: keyringFingerprint(kr),
   };
@@ -1089,7 +1118,74 @@ export async function stageRotateKem(
   };
 }
 
-export async function exportProtectedKeyring(backupPassphrase: string): Promise<string> {
+export async function stagePruneRetiringKem(
+  passphrase: string,
+  nowMs = Date.now(),
+): Promise<PqRotateStageOutput | null> {
+  if (hasNativeCoreBridge()) {
+    const snap = await requireNativeActivePq();
+    pqStageReqCounter += 1;
+    const requestId = makeUniqueClientToken("pq_prune", pqStageReqCounter);
+    let parsed: PqRotateStageOutput | null = null;
+    try {
+      const raw = await invoke<unknown>("core_pq_stage_prune_retiring_kem", {
+        rendererId: snap.rendererId,
+        lockGen: snap.lockGen,
+        pqSessionRev: snap.pqSessionRev,
+        requestId,
+        passphrase,
+        nowMs,
+      });
+      if (raw === null || raw === undefined) {
+        assertNativeActivePqUnchanged(snap);
+        return null;
+      }
+      parsed = parsePqRotateStageResult(raw, snap.rendererId, snap.lockGen);
+    } catch (err) {
+      void invoke("core_pq_cancel_stage_request", {
+        rendererId: snap.rendererId,
+        requestId,
+        lockGen: snap.lockGen,
+      }).catch(() => {});
+      throw err;
+    }
+    try {
+      assertNativeActivePqUnchanged(snap);
+    } catch (err) {
+      void discardPendingPqKey(parsed.pqKeysRef);
+      void discardLocalPqHandle(parsed.stagedHandle);
+      throw err;
+    }
+    return parsed;
+  }
+
+  const { keyring, localDek } = requireWebTarget(null);
+  const startSeq = getNativeSessionSyncState().lockSeq;
+  const lockGen = getNativeSessionSyncState().lockGen;
+  const pruned = pruneExpiredRetiringEpochs(keyring, nowMs);
+  if (!pruned) return null;
+  const pqKeysRef = await protectKeyringWebCrypto(pruned, passphrase);
+  const sync1 = getNativeSessionSyncState();
+  if (sync1.lockSeq !== startSeq || sync1.lockGen !== lockGen || !webActiveKeyring) {
+    throw new StaleUnlockSessionError("清理过期封装钥期间会话已锁定");
+  }
+  const meta = pqPublicMetaFromKeyring(pruned);
+  return {
+    pqKeysRef,
+    meta,
+    stagedHandle: {
+      kind: "web",
+      keyring: pruned,
+      localDek: new Uint8Array(localDek),
+      meta,
+      lockGen,
+      wasLegacyPlaintext: false,
+      discarded: false,
+    },
+  };
+}
+
+export async function exportProtectedKeyring(backupPassphrase: string, nowMs = Date.now()): Promise<string> {
   if ([...backupPassphrase].length < 6) {
     throw new Error("请为完整身份备份设置至少 6 位加密口令");
   }
@@ -1100,13 +1196,15 @@ export async function exportProtectedKeyring(backupPassphrase: string): Promise<
       lockGen: snap.lockGen,
       pqSessionRev: snap.pqSessionRev,
       backupPassphrase,
+      nowMs,
     });
     const validated = validateEncryptedKeyringJson(raw, "export_protected_keyring");
     assertNativeActivePqUnchanged(snap);
     return validated;
   }
   const { keyring } = requireWebTarget(null);
-  return protectKeyringWebCrypto(keyring, backupPassphrase);
+  const scrubbed = pruneExpiredRetiringEpochs(keyring, nowMs) ?? keyring;
+  return protectKeyringWebCrypto(scrubbed, backupPassphrase);
 }
 
 // ---------- 2. Bundle v2 / Cert / Revocation / PigeonSeal v2 ----------

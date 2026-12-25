@@ -124,6 +124,8 @@ export interface AppSettings {
   syncSmallImages?: boolean;
   /** 发送图片时默认本地智能压缩（WebP/JPEG，可随时切原图） */
   compressImages?: boolean;
+  /** 大于 192 KiB 的文件在私人中继支持 R2/磁盘旁路时使用 PGB1 密文直传（需对端为支持版本；关闭则走兼容分片） */
+  useRelayBlobBypass?: boolean;
   /** 窗口级前向保密：单设备下自动轮换抗量子封装预钥的周期天数（0=关闭，默认 7 天） */
   autoRotatePrekeyDays?: number;
   /** 封装预钥滚动后旧子私钥保留宽限期天数（1–30 天，默认 14 天；到期自动安全擦除） */
@@ -146,6 +148,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   lockOnBlur: false,
   syncSmallImages: true,
   compressImages: true,
+  useRelayBlobBypass: true,
   autoRotatePrekeyDays: 7,
   prekeyGraceDays: 14,
   padSealedMessages: true,
@@ -184,6 +187,8 @@ export interface FileTransferState {
   totalChunks: number;
   stage?: "hashing" | "transferring" | "verifying" | "ready" | "error" | "cancelled";
   status: "sending" | "receiving" | "ready" | "error" | "cancelled";
+  /** 仅入站 PGB1 大对象旁路传输设为 true，用于在失败卡片精确展示「重试下载」按钮 */
+  canRetryDownload?: boolean;
   error?: string | null;
 }
 

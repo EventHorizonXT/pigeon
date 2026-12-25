@@ -1541,6 +1541,28 @@ impl Store {
         Ok(changed > 0)
     }
 
+    /// 仅当设备当前登记的 push_url 与 push_kind 均与失效配置一致时清理推送配置（RFC 8030 §5.2 404/410 失效订阅清理）
+    pub fn device_clear_push_if_url_matches(
+        &self,
+        fpr: &str,
+        device_id: &str,
+        push_url: &str,
+        push_kind: Option<&str>,
+    ) -> Result<bool, String> {
+        if device_id.is_empty() || push_url.is_empty() {
+            return Ok(false);
+        }
+        let kind_filter = push_kind.unwrap_or("");
+        let changed = self
+            .0
+            .execute(
+                "UPDATE devices SET push_url = '', push_kind = '', last_push_at = 0 WHERE fingerprint = ?1 AND device_id = ?2 AND push_url = ?3 AND (?4 = '' OR push_kind = ?4)",
+                params![fpr, device_id, push_url, kind_filter],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(changed > 0)
+    }
+
     /// 原子占位离线唤醒推送冷却窗口（最小 cooldown_ms 毫秒），仅在允许触发时返回目标配置
     pub fn device_claim_push_wakeup(
         &self,
@@ -2380,6 +2402,105 @@ impl Store {
         Ok(())
     }
 
+    /// 原子预占单账号与全局大对象配额（在写盘前入库占位，杜绝并发上传 TOCTOU 绕过）
+    #[allow(clippy::too_many_arguments)]
+    pub fn blob_reserve_quota(
+        &self,
+        blob_id: &str,
+        uploader_fpr: &str,
+        requested_size: Option<u64>,
+        max_single_bytes: u64,
+        max_blobs_per_uploader: usize,
+        max_bytes_per_uploader: u64,
+        max_total_bytes: u64,
+        reservation_ttl_ms: i64,
+    ) -> Result<Option<u64>, String> {
+        let now = now_ms();
+        let tx = self.0.unchecked_transaction().map_err(|e| e.to_string())?;
+        let (up_cnt, up_bytes): (usize, u64) = tx
+            .query_row(
+                "SELECT COUNT(*), COALESCE(SUM(size), 0) FROM blobs WHERE uploader_fpr = ?1 AND expires_at > ?2",
+                params![uploader_fpr, now],
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?.max(0) as usize,
+                        r.get::<_, i64>(1)?.max(0) as u64,
+                    ))
+                },
+            )
+            .map_err(|e| e.to_string())?;
+        if up_cnt >= max_blobs_per_uploader || up_bytes >= max_bytes_per_uploader {
+            tx.rollback().ok();
+            return Ok(None);
+        }
+        let total_bytes: u64 = tx
+            .query_row(
+                "SELECT COALESCE(SUM(size), 0) FROM blobs WHERE expires_at > ?1",
+                params![now],
+                |r| Ok(r.get::<_, i64>(0)?.max(0) as u64),
+            )
+            .map_err(|e| e.to_string())?;
+        if total_bytes >= max_total_bytes {
+            tx.rollback().ok();
+            return Ok(None);
+        }
+        let rem_up = max_bytes_per_uploader.saturating_sub(up_bytes);
+        let rem_total = max_total_bytes.saturating_sub(total_bytes);
+        let allowed_max = max_single_bytes.min(rem_up).min(rem_total);
+        if allowed_max == 0 {
+            tx.rollback().ok();
+            return Ok(None);
+        }
+        let reserve_bytes = match requested_size {
+            Some(req) if req > 0 && req <= allowed_max => req,
+            Some(_) => {
+                tx.rollback().ok();
+                return Ok(None);
+            }
+            None => allowed_max,
+        };
+        tx.execute(
+            "INSERT INTO blobs (blob_id, uploader_fpr, size, sha256, created_at, expires_at) VALUES (?1, ?2, ?3, '', ?4, ?5)",
+            params![
+                blob_id,
+                uploader_fpr,
+                reserve_bytes as i64,
+                now,
+                now.saturating_add(reservation_ttl_ms),
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(Some(reserve_bytes))
+    }
+
+    pub fn blob_touch_reservation(&self, blob_id: &str, expires_at: i64) -> Result<(), String> {
+        self.0
+            .execute(
+                "UPDATE blobs SET expires_at = ?1 WHERE blob_id = ?2 AND sha256 = ''",
+                params![expires_at, blob_id],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn blob_finalize(
+        &self,
+        blob_id: &str,
+        size: u64,
+        sha256: &str,
+        expires_at: i64,
+    ) -> Result<bool, String> {
+        let changed = self
+            .0
+            .execute(
+                "UPDATE blobs SET size = ?1, sha256 = ?2, expires_at = ?3 WHERE blob_id = ?4",
+                params![size as i64, sha256, expires_at, blob_id],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(changed > 0)
+    }
+
     pub fn blob_get(&self, blob_id: &str) -> Result<Option<BlobMetaRow>, String> {
         self.0
             .query_row(
@@ -2411,7 +2532,7 @@ impl Store {
         let now = now_ms();
         self.0
             .query_row(
-                "SELECT COUNT(*), COALESCE(SUM(size), 0) FROM blobs WHERE uploader_fpr = ?1 AND expires_at >= ?2",
+                "SELECT COUNT(*), COALESCE(SUM(size), 0) FROM blobs WHERE uploader_fpr = ?1 AND expires_at > ?2",
                 params![uploader_fpr, now],
                 |r| {
                     Ok((
@@ -2427,7 +2548,7 @@ impl Store {
         let now = now_ms();
         self.0
             .query_row(
-                "SELECT COALESCE(SUM(size), 0) FROM blobs WHERE expires_at >= ?1",
+                "SELECT COALESCE(SUM(size), 0) FROM blobs WHERE expires_at > ?1",
                 params![now],
                 |r| Ok(r.get::<_, i64>(0)?.max(0) as u64),
             )
@@ -2438,7 +2559,7 @@ impl Store {
         let now = now_ms();
         let mut stmt = self
             .0
-            .prepare("SELECT blob_id FROM blobs WHERE expires_at < ?1 ORDER BY expires_at ASC LIMIT ?2")
+            .prepare("SELECT blob_id FROM blobs WHERE expires_at <= ?1 ORDER BY expires_at ASC LIMIT ?2")
             .map_err(|e| e.to_string())?;
         let rows = stmt
             .query_map(params![now, limit as i64], |r| r.get::<_, String>(0))
