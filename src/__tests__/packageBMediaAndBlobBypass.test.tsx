@@ -783,10 +783,12 @@ describe("Package B1 & B3 — StoreProvider E2E blob bypass, fallback & ServerMo
     await act(async () => {
       await store.sendFile({ contact: bobContact }, { name: "fast-delivered.bin", type: "application/octet-stream", data: payload });
     });
-    const deliveredMem = (store.messages[String(bobContact.id)] ?? []).find((m) => m.body.includes("fast-delivered.bin"));
-    expect(deliveredMem?.status).toBe("sent");
-    const deliveredDb = mock.db.messages.find((m) => m.id === deliveredMem?.id);
-    expect(deliveredDb?.status).toBe("sent");
+    await waitFor(() => {
+      const deliveredMem = (store.messages[String(bobContact.id)] ?? []).find((m) => m.body.includes("fast-delivered.bin"));
+      expect(deliveredMem?.status).toBe("sent");
+      const deliveredDb = mock.db.messages.find((m) => m.id === deliveredMem?.id);
+      expect(deliveredDb?.status).toBe("sent");
+    });
 
     // M-5: ServerModal displays bytePct (10%) separately from countPct (90%) and surfaces refresh failure
     rerender(
@@ -1202,7 +1204,13 @@ describe("Package B1 & B3 — StoreProvider E2E blob bypass, fallback & ServerMo
           blob_bypass: { enabled: true, max_bytes: 50 * 1024 * 1024, max_total_bytes: 8 * 1024 * 1024 * 1024, ttl_secs: 604800 },
         });
         await waitFor(() => expect(ws.sent.some((f) => f.type === "auth" || f.type === "register" || f.type === "resume")).toBe(true));
-        ws.emit({ type: "auth_ok", token, queued: 0 });
+        ws.emit({
+          type: "auth_ok",
+          token,
+          queued: 0,
+          blob_bypass_enabled: true,
+          blob_max_bytes: 64 * 1024 * 1024,
+        });
       });
       await waitFor(() => expect(store.relayStatus).toBe("online"));
       return ws;
@@ -1418,7 +1426,13 @@ describe("Package B1 & B3 — StoreProvider E2E blob bypass, fallback & ServerMo
           blob_bypass: { enabled: true, max_bytes: 64 * 1024 * 1024, max_total_bytes: 2 * 1024 * 1024 * 1024, ttl_secs: 604800 },
         });
         await waitFor(() => expect(ws.sent.some((f) => f.type === "auth" || f.type === "register" || f.type === "resume")).toBe(true));
-        ws.emit({ type: "auth_ok", token, queued: 0 });
+        ws.emit({
+          type: "auth_ok",
+          token,
+          queued: 0,
+          blob_bypass_enabled: true,
+          blob_max_bytes: 64 * 1024 * 1024,
+        });
       });
       await waitFor(() => expect(store.relayStatus).toBe("online"));
       return ws;
@@ -1557,9 +1571,9 @@ describe("Package B1 & B3 — StoreProvider E2E blob bypass, fallback & ServerMo
     });
     expect(fetchSpyOversize).not.toHaveBeenCalled();
 
-    // 5. Round-3 I-6 (post-ACK disconnect during pendingAttachmentDeliveries persist + Snapshot A superseded by Snapshot B):
-    //    Hold settingsSet("pendingAttachmentDeliveriesEnc") after all packets ACKed -> emit partial delivered (Snapshot B) + manual disconnect ->
-    //    sendFile MUST wait until Snapshot B commits, MUST NOT downgrade to "partial", and reconnecting + delivering final packet upgrades to "sent"!
+    // 5. Round-3 & Round-4 I-6 (Snapshot B independently blocked + persisted payload verified + post-ACK immediate disconnect for BOTH chunked & PGB1 + continuous settingsSet failure -> reload safety):
+    //    Hold BOTH Snapshot A AND Snapshot B in settingsSet("pendingAttachmentDeliveriesEnc") ->
+    //    emit partial delivered (Snapshot B) + manual disconnect -> verify sendFile waits until Snapshot B commits AND DB only holds the remaining chunk ID!
     const postAckIds: string[] = [];
     const ws6 = await connectRelaySession("wss://relay-r3-i6.example", "tok_r3_6", (ws, frame) => {
       postAckIds.push(String(frame.msg_id));
@@ -1567,7 +1581,9 @@ describe("Package B1 & B3 — StoreProvider E2E blob bypass, fallback & ServerMo
     });
     let pendingDeliveriesWrites = 0;
     let releaseFirstPersist!: () => void;
+    let releaseSecondPersist!: () => void;
     let firstPersistEntered = false;
+    let secondPersistEntered = false;
     const origSettingsSet = tauri.settingsSet;
     const settingsSetSpy = vi.spyOn(tauri, "settingsSet").mockImplementation(async (k, v, ep, tok) => {
       if (k === "pendingAttachmentDeliveriesEnc") {
@@ -1576,6 +1592,11 @@ describe("Package B1 & B3 — StoreProvider E2E blob bypass, fallback & ServerMo
           firstPersistEntered = true;
           await new Promise<void>((resolve) => {
             releaseFirstPersist = resolve;
+          });
+        } else if (pendingDeliveriesWrites === 2) {
+          secondPersistEntered = true;
+          await new Promise<void>((resolve) => {
+            releaseSecondPersist = resolve;
           });
         }
       }
@@ -1598,14 +1619,26 @@ describe("Package B1 & B3 — StoreProvider E2E blob bypass, fallback & ServerMo
       store.disconnectRelay();
     });
     expect(sendR3Resolved).toBe(false);
-    // Release Snapshot A -> loop MUST proceed to persist Snapshot B before sendR3Promise resolves!
+    // Release Snapshot A -> Snapshot B enters settingsSet and is ALSO blocked; sendFile MUST STILL NOT resolve yet!
     releaseFirstPersist();
+    await waitFor(() => expect(secondPersistEntered).toBe(true));
+    await new Promise((r) => setTimeout(r, 30));
+    expect(sendR3Resolved).toBe(false);
+    // Release Snapshot B -> now sendFile resolves AND decrypted DB payload MUST contain ONLY chunk 0 (postAckIds[1]), NOT delivered manifest (postAckIds[0])!
+    releaseSecondPersist();
     await act(async () => {
       await sendR3Promise;
     });
     settingsSetSpy.mockRestore();
     expect(sendR3Resolved).toBe(true);
-    expect(pendingDeliveriesWrites).toBeGreaterThanOrEqual(2);
+    expect(pendingDeliveriesWrites).toBe(2);
+    const persistedRawB = mock.db.settings.get("pendingAttachmentDeliveriesEnc");
+    expect(persistedRawB).toBeTruthy();
+    const { decryptLocalStringWithSession } = await import("../lib/pqSession");
+    const persistedJsonB = JSON.parse(
+      await decryptLocalStringWithSession(null, persistedRawB!, "pending-att-delivery", { allowLegacyPlaintext: false }),
+    ) as Array<{ remainingQueuedMsgIds: string[] }>;
+    expect(persistedJsonB.some((r) => r.remainingQueuedMsgIds.length === 1 && r.remainingQueuedMsgIds[0] === postAckIds[1])).toBe(true);
     const postAckMsg = (store.messages[String(bobContact.id)] ?? []).find((m) => m.body.includes("post-ack-disconnect.bin"))!;
     expect(postAckMsg.status).toBe("queued");
     // Reconnect same relay and deliver final chunk -> upgrades cleanly to "sent"!
@@ -1617,6 +1650,94 @@ describe("Package B1 & B3 — StoreProvider E2E blob bypass, fallback & ServerMo
       const m = (store.messages[String(bobContact.id)] ?? []).find((x) => x.id === postAckMsg.id);
       expect(m?.status).toBe("sent");
     });
+
+    // 5b. Round-4 I6-2: Immediate disconnect RIGHT AFTER final sent_ack (0ms, zero trailing 55ms sleep!) for BOTH PGB1 single-manifest AND chunked direct send
+    await act(async () => {
+      await store.setSetting("useRelayBlobBypass", true);
+    });
+    const fetchPgb1Upload = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const bodyBytes = ArrayBuffer.isView(init?.body)
+        ? new Uint8Array(init.body.buffer, init.body.byteOffset, init.body.byteLength)
+        : init?.body
+          ? new Uint8Array(init.body as ArrayBuffer)
+          : new Uint8Array(0);
+      return new Response(
+        JSON.stringify({
+          blob_id: "b".repeat(32),
+          size: bodyBytes.byteLength,
+          sha256: sha256BytesHex(bodyBytes),
+          expires_at: Date.now() + 600000,
+        }),
+        {
+          status: 201,
+          headers: { "Content-Type": "application/json" },
+        },
+      );
+    });
+    vi.stubGlobal("fetch", fetchPgb1Upload);
+    const pgb1MsgIds: string[] = [];
+    await connectRelaySession("wss://relay-r4-imm.example", "tok_r4_imm_1", (ws, frame) => {
+      pgb1MsgIds.push(String(frame.msg_id));
+      ws.emit({ type: "sent_ack", msg_id: frame.msg_id, to: frame.to, queued: true });
+      // Disconnect synchronously on the very next microtask right after final PGB1 manifest ACK!
+      queueMicrotask(() => store.disconnectRelay());
+    });
+    const bigPgb1Data = new Uint8Array(FILE_CHUNK_SIZE + 8192).fill(0x2a);
+    await act(async () => {
+      await store.sendFile({ contact: bobContact }, { name: "pgb1-imm-disconnect.bin", type: "application/octet-stream", data: bigPgb1Data });
+    });
+    expect(pgb1MsgIds).toHaveLength(1);
+    const pgb1ImmMsg = (store.messages[String(bobContact.id)] ?? []).find((m) => m.body.includes("pgb1-imm-disconnect.bin"))!;
+    expect(pgb1ImmMsg.status).toBe("queued");
+
+    // Same immediate disconnect right after final chunk sent_ack in chunked mode -> MUST settle as "queued", NOT "partial"!
+    await act(async () => {
+      await store.setSetting("useRelayBlobBypass", false);
+    });
+    const chunkImmIds: string[] = [];
+    await connectRelaySession("wss://relay-r4-imm.example", "tok_r4_imm_2", (ws, frame) => {
+      chunkImmIds.push(String(frame.msg_id));
+      ws.emit({ type: "sent_ack", msg_id: frame.msg_id, to: frame.to, queued: true });
+      if (chunkImmIds.length === 2) {
+        queueMicrotask(() => store.disconnectRelay());
+      }
+    });
+    await act(async () => {
+      await store.sendFile({ contact: bobContact }, { name: "chunk-imm-disconnect.bin", type: "application/octet-stream", data: new Uint8Array(1024).fill(0x2b) });
+    });
+    expect(chunkImmIds).toHaveLength(2);
+    const chunkImmMsg = (store.messages[String(bobContact.id)] ?? []).find((m) => m.body.includes("chunk-imm-disconnect.bin"))!;
+    expect(chunkImmMsg.status).toBe("queued");
+
+    // 5c. Round-4 I6-1: Continuous settingsSet("pendingAttachmentDeliveriesEnc") failure MUST NOT prematurely write "queued" to SQLite;
+    //     on reload before recovery it converges "sending" -> "failed" cleanly (never permanently orphaned in "queued"!)
+    const failPersistIds: string[] = [];
+    await connectRelaySession("wss://relay-r4-failp.example", "tok_r4_failp", (ws, frame) => {
+      failPersistIds.push(String(frame.msg_id));
+      ws.emit({ type: "sent_ack", msg_id: frame.msg_id, to: frame.to, queued: true });
+    });
+    const failSettingsSpy = vi.spyOn(tauri, "settingsSet").mockImplementation(async (k, v, ep, tok) => {
+      if (k === "pendingAttachmentDeliveriesEnc") {
+        throw new Error("simulated sqlite busy");
+      }
+      return origSettingsSet(k, v, ep, tok);
+    });
+    await act(async () => {
+      await store.sendFile({ contact: bobContact }, { name: "persist-fail-reload.bin", type: "application/octet-stream", data: new Uint8Array(1024).fill(0x3d) });
+    });
+    const failPersistMsg = (store.messages[String(bobContact.id)] ?? []).find((m) => m.body.includes("persist-fail-reload.bin"))!;
+    // Because tracker persistence failed, DB row MUST NOT be falsely marked "queued"!
+    expect(mock.db.messages.find((m) => m.id === failPersistMsg.id)?.status).toBe("sending");
+    // Lock & unlock (simulating restart before persistence recovered) -> cleanly converges to "failed" rather than permanent stuck "queued"
+    act(() => store.lock());
+    await waitFor(() => expect(store.unlocked).toBe(false));
+    failSettingsSpy.mockRestore();
+    await act(async () => {
+      await store.unlock(pass);
+    });
+    await waitFor(() => expect(store.unlocked).toBe(true));
+    const reloadedFailPersist = (store.messages[String(bobContact.id)] ?? []).find((m) => m.id === failPersistMsg.id)!;
+    expect(reloadedFailPersist.status).toBe("failed");
 
     // 6. Round-3 M-1: Session lock while cancel catch is awaiting messageUpdateBody MUST NOT mutate status after unlock!
     const ws8 = await connectRelaySession("wss://relay-r3-m1.example", "tok_r3_8", () => {

@@ -1429,6 +1429,12 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
   const pendingAttachmentPersistSeqRef = useRef<number>(0);
   const pendingAttachmentPersistCommittedSeqRef = useRef<number>(0);
   const pendingAttachmentPersistRunningRef = useRef<Promise<void> | null>(null);
+  const pendingAttachmentPersistRetryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pendingAttachmentPersistRetryCountRef = useRef<number>(0);
+  const pendingAttachmentDeferredQueuedRef = useRef<
+    Map<string, { targetKey: string; msgRecordId: number; startEpoch: number; wsEpoch: string; writeToken: number | null }>
+  >(new Map());
+  const flushDeferredQueuedAttachmentStatusesRef = useRef<(() => void) | null>(null);
   const persistPendingAttachmentDeliveries = useCallback(
     (opts?: { startEpoch?: number; wsEpoch?: string; writeToken?: number | null }): Promise<boolean> => {
       const startEpoch = opts?.startEpoch ?? sessionEpochRef.current;
@@ -1444,7 +1450,23 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         return Promise.resolve(false);
       }
       const targetSeq = ++pendingAttachmentPersistSeqRef.current;
-      // I-6: 串行冲刷循环保证任意调用方（如快照 A）在被更新快照 B 覆盖时，必须等待包含自身变更的新快照 B 确实写入 SQLite 后才返回
+      const scheduleRetry = () => {
+        if (!isPersistSessionValid()) return;
+        if (pendingAttachmentPersistCommittedSeqRef.current >= pendingAttachmentPersistSeqRef.current) return;
+        if (pendingAttachmentPersistRetryTimerRef.current) return;
+        const backoffs = [200, 500, 1500, 5000] as const;
+        const delay = backoffs[Math.min(pendingAttachmentPersistRetryCountRef.current, backoffs.length - 1)];
+        pendingAttachmentPersistRetryCountRef.current += 1;
+        pendingAttachmentPersistRetryTimerRef.current = setTimeout(() => {
+          pendingAttachmentPersistRetryTimerRef.current = null;
+          if (!isPersistSessionValid()) return;
+          if (pendingAttachmentPersistCommittedSeqRef.current < pendingAttachmentPersistSeqRef.current) {
+            void persistPendingAttachmentDeliveries({ startEpoch, wsEpoch: fallbackWsEpoch, writeToken });
+          }
+        }, delay);
+      };
+      // I-6: 串行冲刷循环保证任意调用方（如快照 A）在被更新快照 B 覆盖时，必须等待包含 A+B 全部变更的最新快照确实提交至 SQLite 后才返回 true；
+      // 若落盘失败则不推进 committedSeq，并自动挂载后台指数退避重试直至提交成功
       const runFlushLoop = async (): Promise<void> => {
         while (pendingAttachmentPersistCommittedSeqRef.current < pendingAttachmentPersistSeqRef.current) {
           if (!isPersistSessionValid()) return;
@@ -1472,6 +1494,11 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                 pendingAttachmentPersistCommittedSeqRef.current,
                 snapshotSeq,
               );
+              pendingAttachmentPersistRetryCountRef.current = 0;
+              if (pendingAttachmentPersistRetryTimerRef.current) {
+                clearTimeout(pendingAttachmentPersistRetryTimerRef.current);
+                pendingAttachmentPersistRetryTimerRef.current = null;
+              }
               wrote = true;
             } catch {
               if (!isPersistSessionValid()) return;
@@ -1481,8 +1508,12 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
             }
           }
           if (!wrote) {
+            scheduleRetry();
             return;
           }
+        }
+        if (pendingAttachmentPersistCommittedSeqRef.current >= pendingAttachmentPersistSeqRef.current) {
+          flushDeferredQueuedAttachmentStatusesRef.current?.();
         }
       };
 
@@ -1499,15 +1530,20 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       };
 
       return (async (): Promise<boolean> => {
-        while (pendingAttachmentPersistCommittedSeqRef.current < targetSeq) {
+        while (
+          pendingAttachmentPersistCommittedSeqRef.current <
+          Math.max(targetSeq, pendingAttachmentPersistSeqRef.current)
+        ) {
           if (!isPersistSessionValid()) return false;
           const prevCommitted = pendingAttachmentPersistCommittedSeqRef.current;
           await startLoopIfIdle();
-          if (pendingAttachmentPersistCommittedSeqRef.current >= targetSeq) {
+          const requiredSeq = Math.max(targetSeq, pendingAttachmentPersistSeqRef.current);
+          if (pendingAttachmentPersistCommittedSeqRef.current >= requiredSeq) {
             return true;
           }
           if (pendingAttachmentPersistCommittedSeqRef.current <= prevCommitted) {
-            // 落盘失败未推进已提交序号：不死循环，返回 false 交由调用方感知或重试
+            // 最新快照（含并发到达的快照 B）落盘失败未推进已提交序号：挂好后台重试并返回 false，绝不谎报成功
+            scheduleRetry();
             return false;
           }
         }
@@ -1530,6 +1566,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
     ): Promise<boolean> => {
       let changed = false;
       if (storageId !== undefined) {
+        pendingAttachmentDeferredQueuedRef.current.delete(storageId);
         const rec = pendingAttachmentDeliveryRef.current.get(storageId);
         if (rec) {
           for (const pid of rec.trackedPacketMsgIds) {
@@ -1543,6 +1580,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       } else if (opts?.onlySending) {
         for (const [sid, rec] of [...pendingAttachmentDeliveryRef.current.entries()]) {
           if (rec.sending) {
+            pendingAttachmentDeferredQueuedRef.current.delete(sid);
             for (const pid of rec.trackedPacketMsgIds) {
               if (attachmentPacketToParentRef.current.get(pid) === sid) {
                 attachmentPacketToParentRef.current.delete(pid);
@@ -1556,6 +1594,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         const keepUrl = opts.onlyOtherRelayUrl;
         for (const [sid, rec] of [...pendingAttachmentDeliveryRef.current.entries()]) {
           if (rec.sending || (rec.relayUrl && rec.relayUrl !== keepUrl)) {
+            pendingAttachmentDeferredQueuedRef.current.delete(sid);
             for (const pid of rec.trackedPacketMsgIds) {
               if (attachmentPacketToParentRef.current.get(pid) === sid) {
                 attachmentPacketToParentRef.current.delete(pid);
@@ -1567,6 +1606,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         }
       } else {
         changed = pendingAttachmentDeliveryRef.current.size > 0;
+        pendingAttachmentDeferredQueuedRef.current.clear();
         pendingAttachmentDeliveryRef.current.clear();
         attachmentPacketToParentRef.current.clear();
       }
@@ -3090,6 +3130,27 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
     },
     [withSameSessionEpochRetry],
   );
+  flushDeferredQueuedAttachmentStatusesRef.current = () => {
+    for (const [sid, deferred] of [...pendingAttachmentDeferredQueuedRef.current.entries()]) {
+      pendingAttachmentDeferredQueuedRef.current.delete(sid);
+      const liveRec = pendingAttachmentDeliveryRef.current.get(sid);
+      const curMsg = (messagesRef.current[deferred.targetKey] ?? []).find((x) => x.id === deferred.msgRecordId);
+      if (!curMsg || curMsg.direction !== "out" || curMsg.status !== "sending") continue;
+      if (!liveRec || liveRec.remainingQueuedMsgIds.size === 0) {
+        setMessageStatusLocal(deferred.targetKey, deferred.msgRecordId, "sent", {
+          startEpoch: deferred.startEpoch,
+          wsEpoch: deferred.wsEpoch,
+          writeToken: deferred.writeToken,
+        });
+      } else if (!liveRec.sending) {
+        setMessageStatusLocal(deferred.targetKey, deferred.msgRecordId, "queued", {
+          startEpoch: deferred.startEpoch,
+          wsEpoch: deferred.wsEpoch,
+          writeToken: deferred.writeToken,
+        });
+      }
+    }
+  };
 
   const clearPendingRelayMessages = useCallback(() => {
     pendingRelayMessagesRef.current = [];
@@ -9985,6 +10046,12 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       pendingAttachmentPersistSeqRef.current = 0;
       pendingAttachmentPersistCommittedSeqRef.current = 0;
       pendingAttachmentPersistRunningRef.current = null;
+      pendingAttachmentPersistRetryCountRef.current = 0;
+      if (pendingAttachmentPersistRetryTimerRef.current) {
+        clearTimeout(pendingAttachmentPersistRetryTimerRef.current);
+        pendingAttachmentPersistRetryTimerRef.current = null;
+      }
+      pendingAttachmentDeferredQueuedRef.current.clear();
       void clearPendingAttachmentDelivery();
       setRelayQueueStats(null);
       setRelayQueueStatsUpdatedAt(null);
@@ -11010,11 +11077,16 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                 parent.deliveredMsgIds.add(msgId);
                 const removedQueued = parent.remainingQueuedMsgIds.delete(msgId);
                 if (!parent.sending && parent.remainingQueuedMsgIds.size === 0) {
+                  pendingAttachmentDeferredQueuedRef.current.delete(mappedParentSid);
                   void clearPendingAttachmentDelivery(mappedParentSid, { persist: true });
                   const curParentMsg = (messagesRef.current[parent.targetKey] ?? []).find(
                     (x) => x.id === parent.msgRecordId,
                   );
-                  if (curParentMsg && curParentMsg.direction === "out" && curParentMsg.status === "queued") {
+                  if (
+                    curParentMsg &&
+                    curParentMsg.direction === "out" &&
+                    (curParentMsg.status === "queued" || curParentMsg.status === "sending")
+                  ) {
                     setMessageStatusLocal(parent.targetKey, curParentMsg.id, "sent");
                   }
                 } else if (!parent.sending && removedQueued) {
@@ -20210,6 +20282,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         });
       }
       beginActiveFileTransfer();
+      let allPacketsAcked = false;
       const checkAborted = () => {
         if (
           sessionEpochRef.current !== startEpoch ||
@@ -20219,7 +20292,9 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         ) {
           throw new Error("已取消上传");
         }
-        assertBoundRelayUnchanged();
+        if (!allPacketsAcked) {
+          assertBoundRelayUnchanged();
+        }
         if (abortCtrl.signal.aborted) {
           throw new Error("已取消上传");
         }
@@ -20249,10 +20324,30 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       let attachmentDesc: AttachmentDescriptor | null = null;
       let overallStatus: Message["status"] = "sent";
       let verifiedLocalReady = false;
-      let allPacketsAcked = false;
       let sentPacketCount = 0;
       const queuedPacketMsgIds: string[] = [];
       const manifestMsgId = randomMsgId();
+      const markAllPacketsAckedNow = () => {
+        // I-6: 末包刚获服务端 ACK 即刻解除传输层断线/换线绑定并同步收口 tracker.sending=false，
+        // 确保后续任何时刻（含 0ms 后立刻断线或流式终验期间）disconnectRelay 绝不误清追踪器或降级已受理消息
+        allPacketsAcked = true;
+        outboundRelayAbortersRef.current.delete(storageId);
+        if (verifiedLocalReady) {
+          if (fileAbortersRef.current.get(storageId) === abortCtrl) fileAbortersRef.current.delete(storageId);
+          if (fileAbortersRef.current.get(fileId) === abortCtrl) fileAbortersRef.current.delete(fileId);
+        }
+        const tr = pendingAttachmentDeliveryRef.current.get(storageId);
+        if (tr && tr.sending) {
+          const rem = new Set<string>();
+          for (const id of queuedPacketMsgIds) {
+            if (!tr.deliveredMsgIds.has(id) && !earlyDeliveredReceiptsRef.current.has(id)) {
+              rem.add(id);
+            }
+          }
+          tr.sending = false;
+          tr.remainingQueuedMsgIds = rem;
+        }
+      };
       const fileSentAt =
         typeof opts.createdAt === "number" && Number.isSafeInteger(opts.createdAt) && opts.createdAt > 0
           ? opts.createdAt
@@ -20539,7 +20634,11 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
             abortCtrl.signal.addEventListener("abort", onAbort, { once: true });
           });
 
-        const sendPacketOnce = async (pktMsgId: string, pktBlocks: string[]): Promise<Message["status"]> => {
+        const sendPacketOnce = async (
+          pktMsgId: string,
+          pktBlocks: string[],
+          onAckSync?: (st: Message["status"]) => void,
+        ): Promise<Message["status"]> => {
           checkAborted();
           const useRoom = Boolean(boundOnline && boundEp);
           const useRelay = !useRoom && Boolean(legacyOnline && relayTarget);
@@ -20572,6 +20671,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
             packetAckWaitersRef.current.set(pktMsgId, {
               resolve: (st) => {
                 abortCtrl.signal.removeEventListener("abort", onAbort);
+                onAckSync?.(st);
                 resolve(st);
               },
               reject: (err) => {
@@ -20621,21 +20721,28 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
           }
         };
 
-        const sendPacket = async (pktMsgId: string, pktBlocks: string[]): Promise<Message["status"]> => {
+        const sendPacket = async (
+          pktMsgId: string,
+          pktBlocks: string[],
+          onAckSync?: (st: Message["status"]) => void,
+        ): Promise<Message["status"]> => {
           let rateRetries = 0;
           let queueRetries = 0;
           let queueWaitedMs = 0;
 
+          // I-6: 仅在发送后续分片之前限速等待；首包及末包收到服务端 ACK 后立即返回，绝不在末包 ACK 后空等 55ms 暴露断线竞态
+          if (sentPacketCount > 0) {
+            if (boundOnline && boundEp) {
+              await abortableSleep(25);
+            } else if (legacyOnline && relayTarget) {
+              await abortableSleep(55);
+            }
+          }
+
           while (true) {
             checkAborted();
             try {
-              const st = await sendPacketOnce(pktMsgId, pktBlocks);
-              if (boundOnline && boundEp) {
-                await abortableSleep(25);
-              } else if (legacyOnline && relayTarget) {
-                await abortableSleep(55);
-              }
-              return st;
+              return await sendPacketOnce(pktMsgId, pktBlocks, onAckSync);
             } catch (err) {
               checkAborted();
               if (!(err instanceof PacketSendError) || !err.retryable) {
@@ -20691,10 +20798,23 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
             createdAt: Date.now(),
           });
           attachmentPacketToParentRef.current.set(manifestMsgId, storageId);
-          const st = await sendPacket(manifestMsgId, manifestBlocks);
-          if (st === "queued") queuedPacketMsgIds.push(manifestMsgId);
+          const st = await sendPacket(manifestMsgId, manifestBlocks, (ackSt) => {
+            if (ackSt === "queued" && !queuedPacketMsgIds.includes(manifestMsgId)) {
+              queuedPacketMsgIds.push(manifestMsgId);
+            }
+            // I-6: PGB1 单清单旁路在 onSentAck 回调内同步解除传输层断线绑定（零微任务时间窗），杜绝立刻断线误标 failed
+            if (blobBypassPointer) {
+              markAllPacketsAckedNow();
+            }
+          });
+          if (st === "queued" && !queuedPacketMsgIds.includes(manifestMsgId)) {
+            queuedPacketMsgIds.push(manifestMsgId);
+          }
           overallStatus = worstDeliveryStatus(overallStatus, st);
           sentPacketCount += 1;
+          if (blobBypassPointer) {
+            markAllPacketsAckedNow();
+          }
         }
 
         const collectOfflineBlob = !viaNetwork && opts.autoDownloadOffline === false;
@@ -20787,10 +20907,23 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                 preferredChunkSize: NET_FILE_BLOCK_SIZE,
                 msgId: chunkMsgId,
               }).map((b) => b.text);
-              const st = await sendPacket(chunkMsgId, chunkBlocks);
-              if (st === "queued") queuedPacketMsgIds.push(chunkMsgId);
+              const st = await sendPacket(chunkMsgId, chunkBlocks, (ackSt) => {
+                if (ackSt === "queued" && !queuedPacketMsgIds.includes(chunkMsgId)) {
+                  queuedPacketMsgIds.push(chunkMsgId);
+                }
+                // I-6: 末片在 onSentAck 回调内同步解除传输层断线绑定（零微任务时间窗），杜绝立刻断线误标 partial
+                if (idx === totalChunks - 1) {
+                  markAllPacketsAckedNow();
+                }
+              });
+              if (st === "queued" && !queuedPacketMsgIds.includes(chunkMsgId)) {
+                queuedPacketMsgIds.push(chunkMsgId);
+              }
               overallStatus = worstDeliveryStatus(overallStatus, st);
               sentPacketCount += 1;
+              if (idx === totalChunks - 1) {
+                markAllPacketsAckedNow();
+              }
             } else {
               const line = formatOfflineStreamChunk({ idx, nonceB64: enc.nonceB64, ctB64: enc.ctB64 });
               if (exportWriter) {
@@ -20842,12 +20975,8 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         }
 
         if (viaNetwork) {
-          // I-6: 最后一包已获服务端 ACK 且本地副本已完成验证——立即解除传输层断线/换线中止绑定，
-          // 落定阶段若遇手动断开或切线绝不误清追踪器或将已受理消息降级为 partial
-          allPacketsAcked = true;
-          outboundRelayAbortersRef.current.delete(storageId);
-          if (fileAbortersRef.current.get(storageId) === abortCtrl) fileAbortersRef.current.delete(storageId);
-          if (fileAbortersRef.current.get(fileId) === abortCtrl) fileAbortersRef.current.delete(fileId);
+          // I-6: 最后一包已获服务端 ACK 且本地副本已完成验证——确保传输层断线/换线中止绑定已解除
+          markAllPacketsAckedNow();
           const isFinalizeSessionAlive = () =>
             sessionEpochRef.current === startEpoch &&
             activeWriteTokenRef.current === writeToken &&
@@ -20923,14 +21052,14 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                 attachmentPacketToParentRef.current.set(pid, storageId);
               }
             }
-            // I-6: 先有序等待包含本条变更的快照确实提交至 SQLite，再提交父消息 queued 状态；若落盘期间已收齐全部回执则单调升级为 sent
-            const persisted = await persistPendingAttachmentDeliveries({ startEpoch, wsEpoch, writeToken });
+            // I-6: 先有序等待包含本条及并发回执（快照 B）的最新快照确实提交至 SQLite，再提交父消息 queued 状态；
+            // 若补偿提交仍失败，绝不把父消息提前写为 queued（避免重启后丢失追踪器永久滞留），而是挂入延迟队列待后台重试落盘成功后自动提交 queued
+            let persisted = await persistPendingAttachmentDeliveries({ startEpoch, wsEpoch, writeToken });
             if (!isFinalizeSessionAlive()) {
               return { fileId, storageId };
             }
             if (!persisted) {
-              // 首次冲刷因暂态写入失败未提交时再做一次补偿提交，仍保留内存追踪器
-              await persistPendingAttachmentDeliveries({ startEpoch, wsEpoch, writeToken });
+              persisted = await persistPendingAttachmentDeliveries({ startEpoch, wsEpoch, writeToken });
               if (!isFinalizeSessionAlive()) {
                 return { fileId, storageId };
               }
@@ -20939,6 +21068,15 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
             if (!liveTrackerAfterPersist || liveTrackerAfterPersist.remainingQueuedMsgIds.size === 0) {
               const latestMsg = (messagesRef.current[msgKey] ?? []).find((x) => x.id === msg!.id);
               finalStatus = latestMsg?.status === "read" ? "read" : "sent";
+            } else if (!persisted) {
+              pendingAttachmentDeferredQueuedRef.current.set(storageId, {
+                targetKey: msgKey,
+                msgRecordId: msg!.id,
+                startEpoch,
+                wsEpoch,
+                writeToken,
+              });
+              toast("附件已由中继接收排队，本地回执追踪正在后台重试保存", "info");
             }
           } else {
             await clearPendingAttachmentDelivery(storageId, {
@@ -20951,13 +21089,26 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
               return { fileId, storageId };
             }
           }
-          setMessageStatusLocal(msgKey, msg!.id, finalStatus, { startEpoch, wsEpoch, writeToken });
+          if (!pendingAttachmentDeferredQueuedRef.current.has(storageId)) {
+            setMessageStatusLocal(msgKey, msg!.id, finalStatus, { startEpoch, wsEpoch, writeToken });
+          }
           // 私人中继附件同步镜像（独立于 pigeon-room）：小图（≤ 2 MiB 且开启开关）附带加密分片；其余仅发占位元数据
+          // 逐次核验与主上传相同的原始 boundRelayClient/connGen，切线时立即跳过镜像且绝不污染主消息状态
+          const isSameMirrorRelayBound = () => {
+            const mirrorClient = boundRelayClient as RelayClient | null;
+            return (
+              !isRelayBindingBroken() &&
+              mirrorClient !== null &&
+              relayClientRef.current === mirrorClient &&
+              mirrorClient.status === "online" &&
+              relayDeviceSyncEnabledRef.current &&
+              relayDeviceCountRef.current > 1
+            );
+          };
           if (
             legacyOnline &&
             !boundOnline &&
-            relayDeviceSyncEnabledRef.current &&
-            relayDeviceCountRef.current > 1 &&
+            isSameMirrorRelayBound() &&
             deviceIdRef.current
           ) {
             const canSyncInlineImg =
@@ -20987,8 +21138,10 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
               ...(syncKey ? { fileKeyB64: b64(syncKey) } : {}),
             };
             try {
-              await emitSelfSyncPayload(syncMeta);
-              if (syncKey) {
+              if (isSameMirrorRelayBound()) {
+                await emitSelfSyncPayload(syncMeta);
+              }
+              if (syncKey && isSameMirrorRelayBound()) {
                 // 若来源为一次性流式重发输入（已消费完毕），从已验证落盘的本地 PGA2 副本读取 ≤ 2 MiB 明文片，避免再调已耗尽的 streamReadChunk 发出 0 字节分片
                 let localSyncPlainChunks: Uint8Array[] | null = null;
                 if (isStreamInput) {
@@ -21035,7 +21188,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                     abortCtrl.signal.aborted ||
                     sessionEpochRef.current !== startEpoch ||
                     activeWriteTokenRef.current !== writeToken ||
-                    relayClientRef.current?.status !== "online" ||
+                    !isSameMirrorRelayBound() ||
                     tombstonedStorageIdsRef.current.has(storageId)
                   ) {
                     break;
@@ -21043,6 +21196,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                   const plainSlice = localSyncPlainChunks
                     ? (localSyncPlainChunks[idx] ?? new Uint8Array(0))
                     : await readSliceBytes(source!, idx * FILE_CHUNK_SIZE, FILE_CHUNK_SIZE);
+                  if (!isSameMirrorRelayBound()) break;
                   const encSlice = encryptFileChunk({
                     fileKey: syncKey,
                     fileId,
@@ -21051,6 +21205,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                     fileSha256,
                     plaintext: plainSlice,
                   });
+                  if (!isSameMirrorRelayBound()) break;
                   await emitSelfSyncPayload({
                     v: 1,
                     kind: "pigeon-sync-img-chunk",
@@ -21163,13 +21318,13 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
               );
             }
           }
-          // P1-11 & NEW9-P1-01 & I-2 & M-1: 同会话取消且已落盘取消标记（或尚未建气泡/未就绪）时清理副本；
-          // 若取消标记写库失败且副本已就绪则保留副本避免重载后出现无副本死重试；且始终复核原会话
+          // P1-11 & NEW9-P1-01 & I-2 & M-1: 若已建气泡且副本已验证但取消标记未写库成功（含离线导出取消），
+          // 先保留已验证副本避免重载后出现无副本死重试；其余场景同会话立即清理，且始终复核原会话
+          const keepVerifiedCopyBecauseCancelBodyUnpersisted =
+            cancelled && msgRecordId !== null && verifiedLocalReady && !cancelledBodyPersisted;
           const shouldDeleteLocalCopy =
-            (cancelled && (cancelledBodyPersisted || !verifiedLocalReady || msgRecordId === null)) ||
-            !viaNetwork ||
-            !verifiedLocalReady ||
-            msgRecordId === null;
+            !keepVerifiedCopyBecauseCancelBodyUnpersisted &&
+            (cancelled || !viaNetwork || !verifiedLocalReady || msgRecordId === null);
           if (shouldDeleteLocalCopy && isSameSendSession()) {
             const curEp = resolveSameSessionWsEpoch(startEpoch, writeToken, wsEpoch) || undefined;
             await tauri.attachmentDelete(storageId, curEp, writeToken ?? undefined).catch(() => {});

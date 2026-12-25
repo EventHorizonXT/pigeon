@@ -153,10 +153,12 @@ export default function GroupDetail({
   }
 
   return (
-    <Modal title="群组信息" onClose={onClose} drawer suspended={suspended} width={430}>
-      <div className="sheet-body">{bodyContent}</div>
-      {footerContent && <div className="sheet-footer">{footerContent}</div>}
+    <>
+      <Modal title="群组信息" onClose={onClose} drawer suspended={suspended || confirmLeave} width={430}>
+        <div className="sheet-body">{bodyContent}</div>
+        {footerContent && <div className="sheet-footer">{footerContent}</div>}
+      </Modal>
       {confirmModal}
-    </Modal>
+    </>
   );
 }

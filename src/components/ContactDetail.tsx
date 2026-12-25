@@ -253,10 +253,12 @@ export default function ContactDetail({
   }
 
   return (
-    <Modal title="联系人详情" onClose={onClose} drawer suspended={suspended} width={430}>
-      <div className="sheet-body">{bodyContent}</div>
-      <div className="sheet-footer">{footerContent}</div>
+    <>
+      <Modal title="联系人详情" onClose={onClose} drawer suspended={suspended || confirmDelete} width={430}>
+        <div className="sheet-body">{bodyContent}</div>
+        <div className="sheet-footer">{footerContent}</div>
+      </Modal>
       {confirmModal}
-    </Modal>
+    </>
   );
 }

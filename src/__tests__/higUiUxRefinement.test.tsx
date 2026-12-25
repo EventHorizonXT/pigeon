@@ -1360,5 +1360,60 @@ describe("Apple HIG UI/UX 升级回归测试", () => {
     await waitFor(() => expect(screen.queryByRole("button", { name: "重试" })).toBeNull());
     attInfoSpy.mockRestore();
     unmountMissing();
+
+    // 9. Round-4 H3 Minor-2: Narrow-screen ContactDetail drawer suspends when its ConfirmDialog opens,
+    //    both suspend cleanly for HistorySyncModal, and when HistorySyncModal closes ONLY ConfirmDialog re-opens on top,
+    //    keeps activeElement inside ConfirmDialog, and Escape closes ONLY ConfirmDialog to resume ContactDetail drawer!
+    mockMatchMedia(false);
+    const nestedBase = makeBaseStore({
+      view: { type: "chat", contactId: 1 },
+      incomingHistorySync: null,
+      outgoingHistorySync: null,
+    });
+    vi.mocked(useStore).mockReturnValue(nestedBase as unknown as ReturnType<typeof useStore>);
+    const { rerender: rerenderNested, unmount: unmountNested } = render(<App />);
+    fireEvent.click(screen.getByRole("button", { name: "联系人详情" }));
+    expect(document.querySelectorAll("dialog[open]")).toHaveLength(1);
+    fireEvent.click(screen.getByRole("button", { name: "删除联系人" }));
+    // Drawer itself suspends when its ConfirmDialog opens -> strictly 1 dialog[open] (ConfirmDialog only!)
+    expect(document.querySelectorAll("dialog[open]")).toHaveLength(1);
+    const delContactDlg = screen.getByRole("dialog", { name: "删除联系人？" });
+    expect(delContactDlg).toBeTruthy();
+
+    // HistorySyncModal arrives -> ConfirmDialog suspends, strictly 1 dialog[open] (HistorySyncModal)
+    vi.mocked(useStore).mockReturnValue(
+      makeBaseStore({
+        view: { type: "chat", contactId: 1 },
+        incomingHistorySync: {
+          syncId: "sync_nested_1",
+          requesterDeviceId: "dev_12",
+          requesterName: "Laptop",
+          pairCode: "112233",
+          phase: "awaiting_approval",
+          expiresAt: Date.now() + 60_000,
+          totalContacts: 1,
+          totalGroups: 0,
+          totalMessages: 2,
+          totalBatches: 1,
+          sentBatches: 0,
+        },
+        outgoingHistorySync: null,
+      }) as unknown as ReturnType<typeof useStore>,
+    );
+    rerenderNested(<App />);
+    expect(document.querySelectorAll("dialog[open]")).toHaveLength(1);
+    expect(screen.getByRole("dialog", { name: "收到历史记录同步请求" })).toBeTruthy();
+
+    // HistorySyncModal closes -> ONLY ConfirmDialog re-opens (drawer stays suspended!), focus is inside ConfirmDialog,
+    // and Escape closes ConfirmDialog and resumes ContactDetail drawer!
+    vi.mocked(useStore).mockReturnValue(nestedBase as unknown as ReturnType<typeof useStore>);
+    rerenderNested(<App />);
+    expect(document.querySelectorAll("dialog[open]")).toHaveLength(1);
+    const resumedConfirm = screen.getByRole("dialog", { name: "删除联系人？" });
+    expect(resumedConfirm.contains(document.activeElement)).toBe(true);
+    fireEvent.keyDown(resumedConfirm, { key: "Escape" });
+    expect(document.querySelectorAll("dialog[open]")).toHaveLength(1);
+    expect(screen.getByRole("dialog", { name: "联系人详情" })).toBeTruthy();
+    unmountNested();
   });
 });
