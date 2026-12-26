@@ -33,7 +33,7 @@ import { createMockTauriDb } from "./mockTauriDb";
 import { StoreProvider, useStore } from "../lib/store";
 import * as pgp from "../lib/pgp";
 import * as pqSession from "../lib/pqSession";
-import type { WebSocketLike } from "../lib/relay";
+import { RelayClient, type WebSocketLike } from "../lib/relay";
 import ChatView from "../components/ChatView";
 import ServerModal from "../components/ServerModal";
 
@@ -5361,7 +5361,7 @@ describe("Package B1 & B3 — StoreProvider E2E blob bypass, fallback & ServerMo
       msgId: preChunkMsgId,
     }).map((b) => b.text);
     const openSealSpy = vi.spyOn(pqSession, "openSealV2WithActive");
-    const wsSync16SendSpy = vi.spyOn(wsSync16, "send");
+    const relayAckSpy16 = vi.spyOn(RelayClient.prototype, "ack");
     act(() => {
       wsSync16.emit({
         type: "sync_message",
@@ -5374,12 +5374,9 @@ describe("Package B1 & B3 — StoreProvider E2E blob bypass, fallback & ServerMo
     await waitFor(() => expect(openSealSpy).toHaveBeenCalled());
     await new Promise((r) => setTimeout(r, 15));
     openSealSpy.mockRestore();
-    const acked9162ViaSend = wsSync16SendSpy.mock.calls.some(([raw]) => {
-      const f = JSON.parse(String(raw));
-      return f.type === "ack" && Array.isArray(f.ids) && f.ids.includes(9162);
-    });
-    wsSync16SendSpy.mockRestore();
-    expect(acked9162ViaSend).toBe(false);
+    const acked9162ViaClient = relayAckSpy16.mock.calls.some(([ids]) => Array.isArray(ids) && ids.includes(9162));
+    relayAckSpy16.mockRestore();
+    expect(acked9162ViaClient).toBe(false);
     expect(wsSync16.sent.some((f) => f.type === "ack" && Array.isArray(f.ids) && (f.ids as number[]).includes(9162))).toBe(false);
     expect(mock.db.fileTransfers.has(preCommitImgSid)).toBe(true);
     releaseDaveDelete();
@@ -5838,7 +5835,7 @@ describe("Package B1 & B3 — StoreProvider E2E blob bypass, fallback & ServerMo
       preferredChunkSize: NET_FILE_BLOCK_SIZE,
       msgId: finMsgId,
     }).map((b) => b.text);
-    const wsR17AckSendSpy = vi.spyOn(wsR17Ack, "send");
+    const relayAckSpy17 = vi.spyOn(RelayClient.prototype, "ack");
     act(() => {
       wsR17Ack.emit({
         type: "sync_message",
@@ -5853,17 +5850,15 @@ describe("Package B1 & B3 — StoreProvider E2E blob bypass, fallback & ServerMo
     dropWsOnFtDelSpy.mockRestore();
     void wsR17;
     void bundleR17;
-    const acked9179OnDeadWs = wsR17AckSendSpy.mock.calls.some(([raw]) => {
-      const f = JSON.parse(String(raw));
-      return f.type === "ack" && Array.isArray(f.ids) && f.ids.includes(9179);
-    });
-    wsR17AckSendSpy.mockRestore();
-    expect(acked9179OnDeadWs).toBe(false);
+    const acked9179ViaClient = relayAckSpy17.mock.calls.some(([ids]) => Array.isArray(ids) && ids.includes(9179));
+    relayAckSpy17.mockRestore();
+    expect(acked9179ViaClient).toBe(false);
     expect(wsR17Ack.sent.some((f) => f.type === "ack" && Array.isArray(f.ids) && (f.ids as number[]).includes(9179))).toBe(false);
     expect((await tauri.attachmentInfo(finSid)).verified).toBe(true);
 
-    // Round-18 Important 5 + Minor: Even after lock/unlock + reconnect on a fresh relay socket,
-    // re-delivering the exact same final chunk MUST find verified disk completion evidence and immediately ACK on the new connection!
+    // Round-18/19 Important 5 & 6 + Minor: Even after lock/unlock + reconnect on a fresh relay socket,
+    // re-delivering the exact same final chunk from the SAME originDeviceId with exact totalChunks MUST find
+    // verified completion evidence and immediately call RelayClient.ack([9180]), whereas a spoofed origin MUST NOT ACK!
     act(() => store.lock());
     await waitFor(() => expect(store.unlocked).toBe(false));
     await act(async () => {
@@ -5874,6 +5869,35 @@ describe("Package B1 & B3 — StoreProvider E2E blob bypass, fallback & ServerMo
       device_sync_enabled: true,
       device_count: 2,
     });
+    const relayAckSpy17Replay = vi.spyOn(RelayClient.prototype, "ack");
+    // Spoofed originDeviceId MUST NOT match completion evidence and MUST NOT ACK!
+    const spoofedPayload: SyncPayload = { ...finChunkPayload, originDeviceId: "spoofed_other_dev" };
+    const spoofedMid = randomMsgId();
+    const spoofedSeal = await pqSession.sealV2WithActive(
+      encodeSyncPayload(spoofedPayload),
+      myFpr,
+      [{ fpr: myFpr, bundle: bundleR17Ack }],
+      { bundle: bundleR17Ack, ctx: { roomId: selfSyncRoomId(myFpr), msgId: spoofedMid, recipients: [myFpr] } },
+    );
+    const spoofedBlocks = splitMessageForNetwork(sealToBytes(spoofedSeal), DEFAULT_RELAY_BLOCK_LIMITS, {
+      preferredChunkSize: NET_FILE_BLOCK_SIZE,
+      msgId: spoofedMid,
+    }).map((b) => b.text);
+    const openSpoofSpy = vi.spyOn(pqSession, "openSealV2WithActive");
+    act(() => {
+      wsR17Ack2.emit({
+        type: "sync_message",
+        from_device_id: "spoofed_other_dev",
+        msg_id: spoofedMid,
+        blocks: spoofedBlocks,
+        queue_id: 9181,
+      });
+    });
+    await waitFor(() => expect(openSpoofSpy).toHaveBeenCalled());
+    await new Promise((r) => setTimeout(r, 15));
+    openSpoofSpy.mockRestore();
+    expect(relayAckSpy17Replay.mock.calls.some(([ids]) => Array.isArray(ids) && ids.includes(9181))).toBe(false);
+
     act(() => {
       wsR17Ack2.emit({
         type: "sync_message",
@@ -5884,8 +5908,9 @@ describe("Package B1 & B3 — StoreProvider E2E blob bypass, fallback & ServerMo
       });
     });
     await waitFor(() =>
-      expect(wsR17Ack2.sent.some((f) => f.type === "ack" && Array.isArray(f.ids) && (f.ids as number[]).includes(9180))).toBe(true),
+      expect(relayAckSpy17Replay.mock.calls.some(([ids]) => Array.isArray(ids) && ids.includes(9180))).toBe(true),
     );
+    relayAckSpy17Replay.mockRestore();
   }, 60000);
 
   it("Round-18 regressions (Critical + Important 1..4): stale refresh version guard preserves deleted contact & pending deletion, scoped tracker prune preserves undecrypted contact's queued route, undecrypted duplicate manifest defers, post-encrypt OOO WAL guard, and sync-img checkpoint read error defers without overwriting receivedChunks", async () => {
@@ -6060,7 +6085,7 @@ describe("Package B1 & B3 — StoreProvider E2E blob bypass, fallback & ServerMo
     const bobQueuedPlainBody = (store.messages[String(bob18.id)] ?? []).find((m) => m.id === bobQueuedRow.id)!.body;
     // Give Carol a distinct ciphertext copy referencing the exact same storageId (so Bob fails decrypt while Carol decrypts cleanly!)
     mock.db.messages.push({
-      id: Math.max(0, ...mock.db.messages.map((m) => m.id)) + 1,
+      id: Math.max(100_000, ...mock.db.messages.map((m) => m.id)) + 1,
       contactId: carol18.id,
       groupId: null,
       direction: "out",
@@ -6114,7 +6139,7 @@ describe("Package B1 & B3 — StoreProvider E2E blob bypass, fallback & ServerMo
       fileKeyB64: b64(generateFileKey()),
     };
     const dup18Mid = "r18_undec_dup_mid";
-    const dup18DbId = Math.max(0, ...mock.db.messages.map((m) => m.id)) + 1;
+    const dup18DbId = Math.max(100_000, ...mock.db.messages.map((m) => m.id)) + 1;
     const dup18EncBody = await pqSession.encryptLocalStringWithSession(
       null,
       encodeAttachmentMessage({
@@ -6327,7 +6352,7 @@ describe("Package B1 & B3 — StoreProvider E2E blob bypass, fallback & ServerMo
       msgId: syncOutMsgId,
     }).map((b) => b.text);
     const failFtListSync18Spy = vi.spyOn(tauri, "fileTransferList").mockRejectedValueOnce(new Error("sqlite busy"));
-    const wsSync18SendSpy = vi.spyOn(wsSync18, "send");
+    const relayAckSpy18 = vi.spyOn(RelayClient.prototype, "ack");
     act(() => {
       wsSync18.emit({
         type: "sync_message",
@@ -6340,11 +6365,8 @@ describe("Package B1 & B3 — StoreProvider E2E blob bypass, fallback & ServerMo
     await waitFor(() => expect(failFtListSync18Spy).toHaveBeenCalledTimes(1));
     await new Promise((r) => setTimeout(r, 20));
     failFtListSync18Spy.mockRestore();
-    const acked9185 = wsSync18SendSpy.mock.calls.some(([raw]) => {
-      const f = JSON.parse(String(raw));
-      return f.type === "ack" && Array.isArray(f.ids) && f.ids.includes(9185);
-    });
-    wsSync18SendSpy.mockRestore();
+    const acked9185 = relayAckSpy18.mock.calls.some(([ids]) => Array.isArray(ids) && ids.includes(9185));
+    relayAckSpy18.mockRestore();
     void wsR18;
     void bundleR18;
     expect(acked9185).toBe(false);
@@ -6352,5 +6374,173 @@ describe("Package B1 & B3 — StoreProvider E2E blob bypass, fallback & ServerMo
       await pqSession.decryptLocalStringWithSession(null, mock.db.fileTransfers.get(sync18Sid)!.payload, "file-transfer", { allowLegacyPlaintext: false }),
     ) as { receivedChunks: number[] };
     expect(decSync18After.receivedChunks).toEqual([0]);
+
+    // 9m-vi (Round-19 Critical 1 & Important 4):
+    //   1) First-ever OOO chunk (NO prior WAL entry!) arriving while target contact is paused in pre-commit/delete
+    //      MUST be blocked by conversation-level deletingConversationOwnersRef!
+    //   2) If an OOO upsert already wrote to DB and ONLY uncommitted WAL became active during upsert (NOT DB commit),
+    //      it MUST NOT delete the same-key OOO row (preserving any concurrent already-ACKed row when delete rolls back)!
+    const conCleanKey = await pgp.generateIdentity({ name: "ConCleanR19", email: "ccr19@example.org", passphrase: pass });
+    const conCleanFpr = normalizeFpr(conCleanKey.fingerprint);
+    keyLookupMap.set(conCleanFpr, conCleanKey.publicKey);
+    let conClean!: Awaited<ReturnType<typeof store.addContactFromKey>>;
+    await act(async () => {
+      conClean = await store.addContactFromKey(conCleanKey.publicKey, "ConCleanR19");
+    });
+    let releaseCleanDel!: () => void;
+    let cleanDelPaused = false;
+    const pauseCleanDelSpy = vi.spyOn(tauri, "contactDeleteGuarded").mockImplementationOnce(async () => {
+      cleanDelPaused = true;
+      await new Promise<void>((resolve) => {
+        releaseCleanDel = resolve;
+      });
+      throw new Error("rollback clean delete");
+    });
+    const cleanDelPromise = store.deleteContact(conClean.id).catch(() => {});
+    await waitFor(() => expect(cleanDelPaused).toBe(true));
+
+    // Brand-new first OOO chunk for conClean (zero prior WAL entries!) -> blocked by deletingConversationOwnersRef!
+    const firstOooFid = "54545454545454545454545454540019";
+    const firstOooChunk = {
+      v: 1 as const,
+      kind: "pigeon-file-chunk" as const,
+      fileId: firstOooFid,
+      idx: 0,
+      totalChunks: 2,
+      nonceB64: b64(new Uint8Array(24).fill(6)),
+      ctB64: b64(new Uint8Array(32).fill(7)),
+    };
+    const firstOooCipher = await pgp.encryptAndSignWithKey(JSON.stringify(firstOooChunk), store.identity!.publicKey, conCleanKey.privateKey, pass);
+    const firstOooBlocks = splitMessage(firstOooCipher, { msgId: randomMsgId() }).map((b) => b.text).join("\n\n");
+    const firstOooRep = await act(async () => store.receivePaste(firstOooBlocks, conClean.id));
+    expect(firstOooRep.errors.length).toBeGreaterThan(0);
+    expect(firstOooRep.addedCount).toBe(0);
+    releaseCleanDel();
+    await cleanDelPromise;
+    pauseCleanDelSpy.mockRestore();
+
+    // Now test post-upsert uncommitted WAL conflict: pause OOO right inside fileTransferUpsert,
+    // enter pre-commit WAL (paused before DB commit), release upsert -> MUST NOT call fileTransferDelete on the OOO row!
+    const origFtUpsert19 = tauri.fileTransferUpsert;
+    let releaseUpsert19!: () => void;
+    let upsert19Paused = false;
+    const pauseUpsert19Spy = vi.spyOn(tauri, "fileTransferUpsert").mockImplementationOnce(async (rec, ep, tok) => {
+      const r = await origFtUpsert19(rec, ep, tok);
+      upsert19Paused = true;
+      await new Promise<void>((resolve) => {
+        releaseUpsert19 = resolve;
+      });
+      return r;
+    });
+    const postUpsertOooPromise = store.receivePaste(firstOooBlocks, conClean.id);
+    await waitFor(() => expect(upsert19Paused).toBe(true));
+    let releaseCleanDel2!: () => void;
+    let cleanDel2Paused = false;
+    const pauseCleanDelSpy2 = vi.spyOn(tauri, "contactDeleteGuarded").mockImplementationOnce(async () => {
+      cleanDel2Paused = true;
+      await new Promise<void>((resolve) => {
+        releaseCleanDel2 = resolve;
+      });
+      throw new Error("rollback clean delete 2");
+    });
+    const cleanDel2Promise = store.deleteContact(conClean.id).catch(() => {});
+    await waitFor(() => expect(cleanDel2Paused).toBe(true));
+    const ftDelSpy19 = vi.spyOn(tauri, "fileTransferDelete");
+    releaseUpsert19();
+    const postUpsertRep = await act(async () => postUpsertOooPromise);
+    pauseUpsert19Spy.mockRestore();
+    expect(postUpsertRep.errors.length).toBeGreaterThan(0);
+    expect(ftDelSpy19).not.toHaveBeenCalled();
+    ftDelSpy19.mockRestore();
+    releaseCleanDel2();
+    await cleanDel2Promise;
+    pauseCleanDelSpy2.mockRestore();
+
+    // 9m-vii (Round-19 Important 2): Untracked queued message whose body is still encrypted (undecrypted!)
+    //        MUST NOT be upgraded to "sent" on a single delivered receipt!
+    const undecQueuedMid = "r19_undec_queued_mid";
+    const undecQueuedId = Math.max(100_000, ...mock.db.messages.map((m) => m.id)) + 1;
+    const undecQueuedBody = await pqSession.encryptLocalStringWithSession(null, "secret-maybe-attachment", "msg");
+    mock.db.messages.push({
+      id: undecQueuedId,
+      contactId: conClean.id,
+      groupId: null,
+      direction: "out",
+      body: undecQueuedBody,
+      msgId: undecQueuedMid,
+      blocks: [],
+      signatureOk: true,
+      status: "queued",
+      senderFpr: null,
+      channel: "relay",
+      createdAt: Date.now(),
+    });
+    const failUndecQBatch = vi.spyOn(pqSession, "decryptLocalStringsBatchWithSession").mockImplementation(async (h, items) => {
+      if (items.some((it) => it.stored === undecQueuedBody)) throw new Error("undec queued batch fail");
+      return origDecryptBatch(h, items);
+    });
+    const failUndecQSingle = vi.spyOn(pqSession, "decryptLocalStringWithSession").mockImplementation(async (h, stored, scope, opts) => {
+      if (stored === undecQueuedBody && scope === "msg") throw new Error("undec queued single fail");
+      return origDecryptSingle(h, stored, scope, opts);
+    });
+    await act(async () => {
+      await store.refresh();
+    });
+    act(() => {
+      wsSync18.emit({ type: "delivered", msg_id: undecQueuedMid, to: conCleanFpr });
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(mock.db.messages.find((m) => m.id === undecQueuedId)?.status).toBe("queued");
+
+    // 9m-viii (Round-19 Critical 2): retryMessage replacing an old failed attachment whose storageId is shared with an
+    //         UNDECRYPTED surviving contact MUST defer deletion (NOT call attachmentDelete directly!), preserving the slot!
+    const retryRes19 = await act(async () =>
+      store.sendFile(
+        { contact: conClean },
+        { name: "r19-retry-shared.bin", type: "application/octet-stream", data: new Uint8Array(512).fill(0x55) },
+      ),
+    );
+    const oldSharedSid19 = retryRes19.storageId!;
+    const oldFailedMsg19 = (store.messages[String(conClean.id)] ?? []).find((m) => m.body.includes(oldSharedSid19))!;
+    // Mark old message as failed (so retryMessage is allowed) while undecQueuedBody on conClean (or bob18) stays undecrypted!
+    const bobCopyEnc19 = await pqSession.encryptLocalStringWithSession(null, oldFailedMsg19.body, "msg");
+    mock.db.messages.push({
+      id: Math.max(100_000, ...mock.db.messages.map((m) => m.id)) + 1,
+      contactId: bob18.id,
+      groupId: null,
+      direction: "out",
+      body: bobCopyEnc19,
+      msgId: "r19_bob_undec_shared_copy",
+      blocks: [],
+      signatureOk: true,
+      status: "sent",
+      senderFpr: null,
+      channel: "relay",
+      createdAt: Date.now(),
+    });
+    const oldRow19 = mock.db.messages.find((m) => m.id === oldFailedMsg19.id)!;
+    oldRow19.status = "failed";
+    failUndecQBatch.mockImplementation(async (h, items) => {
+      if (items.some((it) => it.stored === undecQueuedBody || it.stored === bobCopyEnc19)) throw new Error("undec batch fail 19");
+      return origDecryptBatch(h, items);
+    });
+    failUndecQSingle.mockImplementation(async (h, stored, scope, opts) => {
+      if ((stored === undecQueuedBody || stored === bobCopyEnc19) && scope === "msg") throw new Error("undec single fail 19");
+      return origDecryptSingle(h, stored, scope, opts);
+    });
+    await act(async () => {
+      await store.refresh();
+    });
+    const retryMsgArg19 = (store.messages[String(conClean.id)] ?? []).find((m) => m.id === oldFailedMsg19.id)!;
+    expect(retryMsgArg19.status).toBe("failed");
+    const attDelRetrySpy19 = vi.spyOn(tauri, "attachmentDelete");
+    await act(async () => {
+      await store.retryMessage(retryMsgArg19);
+    });
+    expect(attDelRetrySpy19).not.toHaveBeenCalledWith(oldSharedSid19, expect.anything(), expect.anything());
+    attDelRetrySpy19.mockRestore();
+    expect((await tauri.attachmentInfo(oldSharedSid19)).exists).toBe(true);
+    failUndecQBatch.mockRestore();
+    failUndecQSingle.mockRestore();
   }, 60000);
 });
