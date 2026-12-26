@@ -14,6 +14,7 @@ import {
 import { isAnimatedWebpOrApngBytes, maybeCompressImageFile } from "../lib/imageCompress";
 import {
   deriveLocalStorageId,
+  encryptFileChunk,
   encryptFileChunkRaw,
   decryptFileChunkRaw,
   encodeAttachmentMessage,
@@ -4886,10 +4887,17 @@ describe("Package B1 & B3 — StoreProvider E2E blob bypass, fallback & ServerMo
     failBobOnRefreshBatch.mockRestore();
     failBobOnRefreshSingle.mockRestore();
     expect((await tauri.attachmentInfo(sharedSid)).exists).toBe(true);
-    // Clean refresh so Bob's message decrypts cleanly again
+    // Clean refresh so Bob's message decrypts cleanly again -> MUST ALSO prune sharedSid from pendingAttachmentDeletionsEnc!
     await act(async () => {
       await store.refresh();
     });
+    const rawDelAfterCleanRefresh = mock.db.settings.get("pendingAttachmentDeletionsEnc");
+    if (rawDelAfterCleanRefresh) {
+      const arrAfterRefresh = JSON.parse(
+        await pqSession.decryptLocalStringWithSession(null, rawDelAfterCleanRefresh, "pending-att-deletions", { allowLegacyPlaintext: false }),
+      ) as string[];
+      expect(arrAfterRefresh).not.toContain(sharedSid);
+    }
 
     // Part 2: Seed a sync-receiving checkpoint owned by a DELETED contactId (99999) whose localStorageId === sharedSid (referenced by Bob!)
     const syncImgPayload = await pqSession.encryptLocalStringWithSession(
@@ -4926,9 +4934,10 @@ describe("Package B1 & B3 — StoreProvider E2E blob bypass, fallback & ServerMo
       payload: syncImgPayload,
       updatedAt: Date.now(),
     });
-    // Emit a late sync-img chunk for that dead contactId -> restoreSyncImageCheckpoint detects dead owner,
-    // MUST NOT delete Bob's surviving sharedSid verified slot on disk!
+    // Emit a late sync-img chunk for that dead contactId -> restoreSyncImageCheckpoint MUST decrypt the checkpoint
+    // (NOT short-circuit on stale pendingAttachmentDeletionsRef!), detect dead owner, and preserve Bob's sharedSid verified slot!
     const ftListCallsBeforeLate = vi.spyOn(tauri, "fileTransferList");
+    const decryptFtSpyLate = vi.spyOn(pqSession, "decryptLocalStringWithSession");
     const attDelSpyLate = vi.spyOn(tauri, "attachmentDelete");
     const lateChunkPayload: SyncPayload = {
       v: 1,
@@ -4966,8 +4975,10 @@ describe("Package B1 & B3 — StoreProvider E2E blob bypass, fallback & ServerMo
       expect(wsR16.sent.some((f) => f.type === "ack" && Array.isArray(f.ids) && (f.ids as number[]).includes(9161))).toBe(true),
     );
     expect(ftListCallsBeforeLate).toHaveBeenCalled();
+    expect(decryptFtSpyLate).toHaveBeenCalledWith(null, syncImgPayload, "file-transfer", expect.anything());
     expect(attDelSpyLate).not.toHaveBeenCalledWith(sharedSid, expect.anything(), expect.anything());
     ftListCallsBeforeLate.mockRestore();
+    decryptFtSpyLate.mockRestore();
     attDelSpyLate.mockRestore();
     expect((await tauri.attachmentInfo(sharedSid)).exists).toBe(true);
     // Clean synthetic sync-receiving row
@@ -5076,7 +5087,35 @@ describe("Package B1 & B3 — StoreProvider E2E blob bypass, fallback & ServerMo
     const grp16Sid = grp16AttRes.storageId!;
     mock.db.settings.delete("pigeon_sync_img_tombstones_v1");
 
-    // Fail pass-2 WAL write (after injecting a concurrent attachment during pass-1 WAL write) ->
+    // Part A (real groupDelete rejection): inject tauri.groupDelete failure -> MUST roll back WAL AND leave ZERO tombstone!
+    const failGroupDeleteSpy = vi
+      .spyOn(tauri, "groupDelete")
+      .mockRejectedValueOnce(new Error("simulated group_delete db failure"));
+    act(() => {
+      wsGrp16.emit({
+        type: "group_state",
+        group_id: grp16Id,
+        name: "R16AtomicGrp",
+        creator: normalizeFpr(bobKey.fingerprint),
+        members: [normalizeFpr(bobKey.fingerprint)],
+      });
+    });
+    await waitFor(() => expect(failGroupDeleteSpy).toHaveBeenCalledTimes(1));
+    await waitFor(async () => {
+      const walRaw = mock.db.settings.get("pendingAttachmentDeletionsEnc");
+      if (walRaw) {
+        const walArr = JSON.parse(
+          await pqSession.decryptLocalStringWithSession(null, walRaw, "pending-att-deletions", { allowLegacyPlaintext: false }),
+        ) as string[];
+        expect(walArr).toEqual([]);
+      }
+    });
+    failGroupDeleteSpy.mockRestore();
+    expect(mock.db.groups.some((g) => g.id === grp16Id)).toBe(true);
+    expect(mock.db.settings.get("pigeon_sync_img_tombstones_v1")).toBeUndefined();
+    expect((await tauri.attachmentInfo(grp16Sid)).exists).toBe(true);
+
+    // Part B: Fail pass-2 WAL write (after injecting a concurrent attachment during pass-1 WAL write) ->
     // MUST roll back pass-1 WAL AND leave ZERO tombstone in pigeon_sync_img_tombstones_v1!
     let grpWalWrites = 0;
     const failPass2GrpWalSpy = vi.spyOn(tauri, "settingsSet").mockImplementation(async (k, v, ep, tok) => {
@@ -5321,6 +5360,7 @@ describe("Package B1 & B3 — StoreProvider E2E blob bypass, fallback & ServerMo
       preferredChunkSize: NET_FILE_BLOCK_SIZE,
       msgId: preChunkMsgId,
     }).map((b) => b.text);
+    const openSealSpy = vi.spyOn(pqSession, "openSealV2WithActive");
     act(() => {
       wsSync16.emit({
         type: "sync_message",
@@ -5330,7 +5370,9 @@ describe("Package B1 & B3 — StoreProvider E2E blob bypass, fallback & ServerMo
         queue_id: 9162,
       });
     });
-    await new Promise((r) => setTimeout(r, 80));
+    await waitFor(() => expect(openSealSpy).toHaveBeenCalled());
+    await new Promise((r) => setTimeout(r, 15));
+    openSealSpy.mockRestore();
     expect(wsSync16.sent.some((f) => f.type === "ack" && Array.isArray(f.ids) && (f.ids as number[]).includes(9162))).toBe(false);
     expect(mock.db.fileTransfers.has(preCommitImgSid)).toBe(true);
     releaseDaveDelete();
@@ -5338,5 +5380,471 @@ describe("Package B1 & B3 — StoreProvider E2E blob bypass, fallback & ServerMo
     pauseDaveDelSpy.mockRestore();
     expect(mock.db.contacts.some((c) => c.id === daveContact.id)).toBe(true);
     expect(mock.db.fileTransfers.has(preCommitImgSid)).toBe(true);
+  }, 60000);
+
+  it("Round-17 regressions (Critical A/B + Important B/C): per-item decrypt check in retry, cross-conv ooo_ isolation, post-await WAL convergence, checkpoint read error defer, and finalize reconnect ACK guard", async () => {
+    vi.stubGlobal(
+      "WebSocket",
+      class extends FakeRelaySocket {
+        constructor(url: string) {
+          super(url);
+          queueMicrotask(() => this.onopen?.());
+        }
+      },
+    );
+    let store!: ReturnType<typeof useStore>;
+    function Harness() {
+      store = useStore();
+      return null;
+    }
+    render(
+      <StoreProvider allowInsecureRoomUrls>
+        <Harness />
+      </StoreProvider>,
+    );
+    await waitFor(() => expect(store.ready).toBe(true));
+    const pass = "Round17-Strong-Pass!2026";
+    await act(async () => {
+      await store.createIdentity({ name: "AliceR17", email: "ar17@example.org", passphrase: pass, curve: "curve25519" });
+      await store.setSetting("useRelayBlobBypass", false);
+    });
+    const myFpr = normalizeFpr(store.identity!.fingerprint);
+    const keyLookupMap = new Map<string, string>();
+    const connectRelaySession = async (wsUrl: string, token: string, extraAuthOk?: Record<string, unknown>) => {
+      act(() => store.connectRelay(wsUrl));
+      const ws = FakeRelaySocket.last!;
+      const origSend = ws.send.bind(ws);
+      ws.send = (data: string) => {
+        origSend(data);
+        const frame = JSON.parse(data);
+        if (frame.type === "key_lookup") {
+          const fpr = String(frame.fingerprint ?? "").toLowerCase();
+          ws.emit({ type: "key", fingerprint: frame.fingerprint, public_key: keyLookupMap.get(fpr) ?? "", bundle: null });
+        } else if (frame.type === "send") {
+          ws.emit({ type: "sent_ack", msg_id: frame.msg_id, to: frame.to, queued: false });
+        }
+      };
+      let bundle!: BundleV2;
+      await act(async () => {
+        ws.emit({
+          type: "hello",
+          server_name: "RelayR17",
+          nonce: `nr17_${token}`,
+          blob_bypass: { enabled: true, max_bytes: 64 * 1024 * 1024, max_total_bytes: 2 * 1024 * 1024 * 1024, ttl_secs: 604800 },
+        });
+        await waitFor(() => expect(ws.sent.some((f) => f.type === "auth" || f.type === "register" || f.type === "resume")).toBe(true));
+        const authFrame = ws.sent.find((f) => f.type === "auth" || f.type === "register" || f.type === "resume")!;
+        if (typeof authFrame.bundle === "string") {
+          bundle = JSON.parse(authFrame.bundle) as BundleV2;
+        }
+        ws.emit({
+          type: "auth_ok",
+          token,
+          queued: 0,
+          blob_bypass_enabled: true,
+          blob_max_bytes: 64 * 1024 * 1024,
+          ...(extraAuthOk ?? {}),
+        });
+      });
+      await waitFor(() => expect(store.relayStatus).toBe("online"));
+      return { ws, bundle };
+    };
+    const origDecryptBatch = pqSession.decryptLocalStringsBatchWithSession;
+    const origDecryptSingle = pqSession.decryptLocalStringWithSession;
+    const origAttDel = tauri.attachmentDelete;
+    const origFtList = tauri.fileTransferList;
+    const origFtDel = tauri.fileTransferDelete;
+    const origContactDelGuarded = tauri.contactDeleteGuarded;
+
+    // 9l-i (R17-1 Critical A): Per-item decrypt check inside drainPendingAttachmentDeletions
+    //       If refresh() makes a surviving contact's message undecrypted WHILE item-1 attachmentDelete is awaiting,
+    //       item-2 (shared slot) MUST NOT be deleted!
+    const bobKey = await pgp.generateIdentity({ name: "BobR17", email: "br17@example.org", passphrase: pass });
+    const carolKey = await pgp.generateIdentity({ name: "CarolR17", email: "cr17@example.org", passphrase: pass });
+    keyLookupMap.set(normalizeFpr(bobKey.fingerprint), bobKey.publicKey);
+    keyLookupMap.set(normalizeFpr(carolKey.fingerprint), carolKey.publicKey);
+    let bobContact!: Awaited<ReturnType<typeof store.addContactFromKey>>;
+    let carolContact!: Awaited<ReturnType<typeof store.addContactFromKey>>;
+    await act(async () => {
+      bobContact = await store.addContactFromKey(bobKey.publicKey, "BobR17");
+      carolContact = await store.addContactFromKey(carolKey.publicKey, "CarolR17");
+    });
+    const { ws: wsR17, bundle: bundleR17 } = await connectRelaySession("wss://relay-r17.example", "tok_r17", {
+      device_sync_enabled: true,
+      device_count: 2,
+    });
+    const bobFileRes = await act(async () =>
+      store.sendFile(
+        { contact: bobContact },
+        { name: "r17-shared-bob.bin", type: "application/octet-stream", data: new Uint8Array(512).fill(0x51) },
+      ),
+    );
+    const bobMsgRow = mock.db.messages.find((m) => m.contactId === bobContact.id)!;
+    void carolContact;
+    void bobFileRes;
+    // Seed [orphanSid1, sidGuard] in pendingAttachmentDeletionsEnc so background retry processes item-1 (orphanSid1) then item-2 (sidGuard)
+    const orphanSid1 = "12121212121212121212121212120001";
+    const encOrphan1 = await pqSession.encryptLocalAttachmentChunkWithSession(null, orphanSid1, 0, new Uint8Array(32).fill(1), 1);
+    await tauri.attachmentPutChunk(orphanSid1, 0, b64(encOrphan1));
+    await tauri.attachmentAssemble(orphanSid1, 1);
+    await tauri.attachmentMarkVerified(orphanSid1, { format: "pga2", plainSize: 32, sha256: sha256BytesHex(new Uint8Array(32).fill(1)), totalChunks: 1 });
+    const sidGuard = "12121212121212121212121212120002";
+    const encGuard = await pqSession.encryptLocalAttachmentChunkWithSession(null, sidGuard, 0, new Uint8Array(32).fill(2), 1);
+    await tauri.attachmentPutChunk(sidGuard, 0, b64(encGuard));
+    await tauri.attachmentAssemble(sidGuard, 1);
+    await tauri.attachmentMarkVerified(sidGuard, { format: "pga2", plainSize: 32, sha256: sha256BytesHex(new Uint8Array(32).fill(2)), totalChunks: 1 });
+    mock.db.settings.set(
+      "pendingAttachmentDeletionsEnc",
+      await pqSession.encryptLocalStringWithSession(null, JSON.stringify([orphanSid1, sidGuard]), "pending-att-deletions"),
+    );
+    let unlockPhase17 = true;
+    let pausedOnOrphan1 = false;
+    let releaseOrphan1!: () => void;
+    const retryPauseSpy = vi.spyOn(tauri, "attachmentDelete").mockImplementation(async (sid, ep, tok) => {
+      if (unlockPhase17 && (sid === orphanSid1 || sid === sidGuard)) {
+        throw new Error("temporary io err on unlock");
+      }
+      if (!unlockPhase17 && sid === orphanSid1 && !pausedOnOrphan1) {
+        pausedOnOrphan1 = true;
+        await new Promise<void>((resolve) => {
+          releaseOrphan1 = resolve;
+        });
+      }
+      return origAttDel(sid, ep, tok);
+    });
+    act(() => store.lock());
+    await waitFor(() => expect(store.unlocked).toBe(false));
+    await act(async () => {
+      await store.unlock(pass);
+    });
+    await waitFor(() => expect(store.unlocked).toBe(true));
+    unlockPhase17 = false;
+    await waitFor(() => expect(pausedOnOrphan1).toBe(true), { timeout: 3000 });
+    // While retry loop is paused inside item-1 (orphanSid1), make Bob's message undecrypted via refresh()!
+    const failBob17Batch = vi.spyOn(pqSession, "decryptLocalStringsBatchWithSession").mockImplementation(async (h, items) => {
+      if (items.some((it) => it.stored === bobMsgRow.body)) throw new Error("mid-retry decrypt fail");
+      return origDecryptBatch(h, items);
+    });
+    const failBob17Single = vi.spyOn(pqSession, "decryptLocalStringWithSession").mockImplementation(async (h, stored, scope, opts) => {
+      if (stored === bobMsgRow.body && scope === "msg") throw new Error("mid-retry single decrypt fail");
+      return origDecryptSingle(h, stored, scope, opts);
+    });
+    await act(async () => {
+      await store.refresh();
+    });
+    releaseOrphan1();
+    await waitFor(async () => {
+      expect((await tauri.attachmentInfo(orphanSid1)).exists).toBe(false);
+    });
+    await new Promise((r) => setTimeout(r, 30));
+    // Item-2 (sidGuard) MUST NOT have been deleted because mid-loop refresh() left Bob undecrypted!
+    expect((await tauri.attachmentInfo(sidGuard)).exists).toBe(true);
+    failBob17Batch.mockRestore();
+    failBob17Single.mockRestore();
+    retryPauseSpy.mockRestore();
+    // Clean up sidGuard and restore Bob decryption cleanly
+    mock.db.settings.delete("pendingAttachmentDeletionsEnc");
+    await act(async () => {
+      await store.refresh();
+    });
+
+    // 9l-ii (R17-2 Critical B): Cross-conversation ooo_ chunk with the SAME fileId as Contact A's deleted file
+    //       MUST NOT be added to Contact A's WAL or deleted when deleting Contact A!
+    const sameFileId = "f0f0f0f0f0f0f0f0f0f0f0f0f0f09999";
+    const aliceAKey = await pgp.generateIdentity({ name: "ConAR17", email: "car17@example.org", passphrase: pass });
+    const aliceBKey = await pgp.generateIdentity({ name: "ConBR17", email: "cbr17@example.org", passphrase: pass });
+    const fprA = normalizeFpr(aliceAKey.fingerprint);
+    const fprB = normalizeFpr(aliceBKey.fingerprint);
+    keyLookupMap.set(fprA, aliceAKey.publicKey);
+    keyLookupMap.set(fprB, aliceBKey.publicKey);
+    let conA!: Awaited<ReturnType<typeof store.addContactFromKey>>;
+    let conB!: Awaited<ReturnType<typeof store.addContactFromKey>>;
+    await act(async () => {
+      conA = await store.addContactFromKey(aliceAKey.publicKey, "ConAR17");
+      conB = await store.addContactFromKey(aliceBKey.publicKey, "ConBR17");
+    });
+    const sidConA = deriveLocalStorageId(fprA, sameFileId, { conversationKey: `c:${conA.id}`, manifestSha256: sameFileId.repeat(2) });
+    mock.db.messages.push({
+      id: Math.max(0, ...mock.db.messages.map((m) => m.id)) + 1,
+      contactId: conA.id,
+      groupId: null,
+      direction: "in",
+      body: await pqSession.encryptLocalStringWithSession(
+        null,
+        encodeAttachmentMessage({
+          fileId: sameFileId,
+          storageId: sidConA,
+          name: "conA-same-fileid.bin",
+          mime: "application/octet-stream",
+          size: 1024,
+          sha256: sameFileId.repeat(2),
+          totalChunks: 1,
+        }),
+        "msg",
+      ),
+      msgId: "r17_cona_same_fid",
+      blocks: [],
+      signatureOk: true,
+      status: "local",
+      senderFpr: fprA,
+      channel: "relay",
+      createdAt: Date.now(),
+    });
+    const oooKeyB = deriveLocalStorageId(fprB, sameFileId, { conversationKey: `c:${conB.id}` });
+    const oooSidB = `ooo_${oooKeyB}:0:deadbeef1234`;
+    await tauri.fileTransferUpsert({
+      storageId: oooSidB,
+      fileId: sameFileId, // SAME fileId as Contact A's attachment, owned by LIVE Contact B!
+      senderFpr: fprB,
+      direction: "in",
+      contactId: conB.id,
+      groupId: null,
+      status: "pending-ooo",
+      verified: false,
+      payload: await pqSession.encryptLocalStringWithSession(
+        null,
+        JSON.stringify({
+          oooKey: oooKeyB,
+          chunk: {
+            v: 1,
+            kind: "pigeon-file-chunk",
+            fileId: sameFileId,
+            idx: 0,
+            totalChunks: 2,
+            nonceB64: b64(new Uint8Array(24).fill(9)),
+            ctB64: b64(new Uint8Array(32).fill(8)),
+          },
+        }),
+        "file-transfer",
+      ),
+      updatedAt: Date.now(),
+    });
+    await act(async () => {
+      await store.refresh();
+    });
+    await act(async () => {
+      await store.deleteContact(conA.id);
+    });
+    // Contact B's live ACKed ooo_ chunk MUST survive untouched!
+    expect(mock.db.fileTransfers.has(oooSidB)).toBe(true);
+
+    // 9l-iii (R17-3 Critical B): New verified attachment arriving DURING preCommit's fileTransferList() scan
+    //        MUST be captured by post-await synchronous collectCandidatesNow() so lock right after DB delete shreds it on unlock!
+    await connectRelaySession("wss://relay-r17-c.example", "tok_r17_c");
+    const conCKey = await pgp.generateIdentity({ name: "ConCR17", email: "ccr17@example.org", passphrase: pass });
+    keyLookupMap.set(normalizeFpr(conCKey.fingerprint), conCKey.publicKey);
+    let conC!: Awaited<ReturnType<typeof store.addContactFromKey>>;
+    await act(async () => {
+      conC = await store.addContactFromKey(conCKey.publicKey, "ConCR17");
+    });
+    let ftCallsConC = 0;
+    let releasePreCommitFt!: () => void;
+    let preCommitFtPaused = false;
+    const pausePreCommitFtSpy = vi.spyOn(tauri, "fileTransferList").mockImplementation(async () => {
+      ftCallsConC += 1;
+      // 1st call is collectSyncImageTombstoneKeys, 2nd call is inside preCommitPendingDeletionsForConversation's collectCandidatesAsync!
+      if (ftCallsConC === 2 && !preCommitFtPaused) {
+        preCommitFtPaused = true;
+        await new Promise<void>((resolve) => {
+          releasePreCommitFt = resolve;
+        });
+      }
+      return origFtList();
+    });
+    const lockRightAfterConCDel = vi.spyOn(tauri, "contactDeleteGuarded").mockImplementationOnce(async (cid, opts) => {
+      const res = await origContactDelGuarded(cid, opts);
+      act(() => store.lock());
+      return res;
+    });
+    const delConCPromise = store.deleteContact(conC.id).catch(() => {});
+    await waitFor(() => expect(preCommitFtPaused).toBe(true));
+    // While preCommit's fileTransferList() is awaiting, send a new verified file to conC!
+    const concurrentConCRes = await act(async () =>
+      store.sendFile(
+        { contact: conC },
+        { name: "r17-late-concurrent.bin", type: "application/octet-stream", data: new Uint8Array(512).fill(0x66) },
+      ),
+    );
+    const lateConCSid = concurrentConCRes.storageId!;
+    expect((await tauri.attachmentInfo(lateConCSid)).exists).toBe(true);
+    releasePreCommitFt();
+    await delConCPromise;
+    pausePreCommitFtSpy.mockRestore();
+    lockRightAfterConCDel.mockRestore();
+    await waitFor(() => expect(store.unlocked).toBe(false));
+    // Unlock -> lateConCSid MUST have been recorded in WAL before contactDeleteGuarded and shredded on unlock!
+    await act(async () => {
+      await store.unlock(pass);
+    });
+    await waitFor(() => expect(store.unlocked).toBe(true));
+    expect((await tauri.attachmentInfo(lateConCSid)).exists).toBe(false);
+
+    // 9l-iv (R17-4 Important B): Duplicate manifest checkpoint read error (fileTransferList throws)
+    //       MUST defer without overwriting persisted receivedIndices:[0] with []!
+    const dupFid17 = "abababababababababababababab0017";
+    const dupSha17 = dupFid17.repeat(2);
+    const dupSid17 = deriveLocalStorageId(fprB, dupFid17, { conversationKey: `c:${conB.id}`, manifestSha256: dupSha17 });
+    const dupMan17 = {
+      v: 1 as const,
+      kind: "pigeon-file-manifest" as const,
+      fileId: dupFid17,
+      name: "r17-readerr-preserve.bin",
+      mime: "application/octet-stream",
+      size: 2048,
+      sha256: dupSha17,
+      chunkSize: 1024,
+      totalChunks: 2,
+      fileKeyB64: b64(generateFileKey()),
+    };
+    const dupMid17 = "r17_dup_readerr_mid";
+    const dupDbId17 = Math.max(0, ...mock.db.messages.map((m) => m.id)) + 1;
+    mock.db.messages.push({
+      id: dupDbId17,
+      contactId: conB.id,
+      groupId: null,
+      direction: "in",
+      body: await pqSession.encryptLocalStringWithSession(
+        null,
+        encodeAttachmentMessage({
+          fileId: dupFid17,
+          storageId: dupSid17,
+          name: dupMan17.name,
+          mime: dupMan17.mime,
+          size: dupMan17.size,
+          sha256: dupMan17.sha256,
+          totalChunks: 2,
+        }),
+        "msg",
+      ),
+      msgId: dupMid17,
+      blocks: [],
+      signatureOk: true,
+      status: "local",
+      senderFpr: fprB,
+      channel: "relay",
+      createdAt: Date.now(),
+    });
+    await tauri.fileTransferUpsert({
+      storageId: dupSid17,
+      fileId: dupFid17,
+      senderFpr: fprB,
+      direction: "in",
+      contactId: conB.id,
+      groupId: null,
+      status: "receiving",
+      verified: false,
+      payload: await pqSession.encryptLocalStringWithSession(
+        null,
+        JSON.stringify({ manifest: dupMan17, receivedIndices: [0], msgId: dupDbId17, msgKey: String(conB.id) }),
+        "file-transfer",
+      ),
+      updatedAt: Date.now(),
+    });
+    await act(async () => {
+      await store.refresh();
+    });
+    const dupCipher17 = await pgp.encryptAndSignWithKey(JSON.stringify(dupMan17), store.identity!.publicKey, aliceBKey.privateKey, pass);
+    const dupBlocks17 = splitMessage(dupCipher17, { msgId: dupMid17 }).map((b) => b.text).join("\n\n");
+    const failFtListReadSpy = vi.spyOn(tauri, "fileTransferList").mockRejectedValueOnce(new Error("transient sqlite read error"));
+    const dupRep17 = await act(async () => store.receivePaste(dupBlocks17, conB.id));
+    failFtListReadSpy.mockRestore();
+    expect(dupRep17.errors.length).toBeGreaterThan(0);
+    expect(dupRep17.addedCount).toBe(0);
+    expect(dupRep17.duplicates).toBe(0);
+    const decDupAfterErr = JSON.parse(
+      await pqSession.decryptLocalStringWithSession(null, mock.db.fileTransfers.get(dupSid17)!.payload, "file-transfer", { allowLegacyPlaintext: false }),
+    ) as { receivedIndices: number[] };
+    expect(decDupAfterErr.receivedIndices).toEqual([0]);
+
+    // 9l-v (R17-6 Important C): Reconnect/disconnect during final fileTransferDelete inside finalizeSyncImageChunk
+    //       MUST NOT emit ACK on the stale/disconnected relay client!
+    const { ws: wsR17Ack, bundle: bundleR17Ack } = await connectRelaySession("wss://relay-r17-ack.example", "tok_r17_ack", {
+      device_sync_enabled: true,
+      device_count: 2,
+    });
+    const finSid = "abababababababababababababab9917";
+    const finKey = generateFileKey();
+    const finPlain = new Uint8Array(64).fill(0x42);
+    const finSha = sha256BytesHex(finPlain);
+    const encFinChunk = encryptFileChunk({
+      fileKey: finKey,
+      fileId: finSid,
+      idx: 0,
+      totalChunks: 1,
+      fileSha256: finSha,
+      plaintext: finPlain,
+    });
+    await tauri.fileTransferUpsert({
+      storageId: finSid,
+      fileId: finSid,
+      senderFpr: myFpr,
+      direction: "out",
+      contactId: conB.id,
+      groupId: null,
+      status: "sync-receiving",
+      verified: false,
+      payload: await pqSession.encryptLocalStringWithSession(
+        null,
+        JSON.stringify({
+          kind: "sync-image",
+          originDeviceId: "sib_dev_r17_fin",
+          fileId: finSid,
+          localStorageId: finSid,
+          fileKeyB64: b64(finKey),
+          meta: { fileId: finSid, name: "fin.png", mime: "image/png", size: finPlain.byteLength, sha256: finSha, totalChunks: 1 },
+          receivedChunks: [],
+          peerFpr: fprB,
+        }),
+        "file-transfer",
+      ),
+      updatedAt: Date.now(),
+    });
+    let droppedDuringFtDel = false;
+    const dropWsOnFtDelSpy = vi.spyOn(tauri, "fileTransferDelete").mockImplementation(async (sid, ep, tok) => {
+      const r = await origFtDel(sid, ep, tok);
+      if (sid === finSid && !droppedDuringFtDel) {
+        droppedDuringFtDel = true;
+        act(() => store.disconnectRelay());
+      }
+      return r;
+    });
+    const finChunkPayload: SyncPayload = {
+      v: 1,
+      kind: "pigeon-sync-img-chunk",
+      originDeviceId: "sib_dev_r17_fin",
+      fileId: finSid,
+      storageKey: finSid,
+      idx: 0,
+      totalChunks: 1,
+      fileSha256: finSha,
+      nonceB64: encFinChunk.nonceB64,
+      ctB64: encFinChunk.ctB64,
+    };
+    const finMsgId = randomMsgId();
+    const finSeal = await pqSession.sealV2WithActive(
+      encodeSyncPayload(finChunkPayload),
+      myFpr,
+      [{ fpr: myFpr, bundle: bundleR17Ack }],
+      { bundle: bundleR17Ack, ctx: { roomId: selfSyncRoomId(myFpr), msgId: finMsgId, recipients: [myFpr] } },
+    );
+    const finBlocks = splitMessageForNetwork(sealToBytes(finSeal), DEFAULT_RELAY_BLOCK_LIMITS, {
+      preferredChunkSize: NET_FILE_BLOCK_SIZE,
+      msgId: finMsgId,
+    }).map((b) => b.text);
+    act(() => {
+      wsR17Ack.emit({
+        type: "sync_message",
+        from_device_id: "sib_dev_r17_fin",
+        msg_id: finMsgId,
+        blocks: finBlocks,
+        queue_id: 9179,
+      });
+    });
+    await waitFor(() => expect(droppedDuringFtDel).toBe(true));
+    await new Promise((r) => setTimeout(r, 20));
+    dropWsOnFtDelSpy.mockRestore();
+    void wsR17;
+    void bundleR17;
+    expect(wsR17Ack.sent.some((f) => f.type === "ack" && Array.isArray(f.ids) && (f.ids as number[]).includes(9179))).toBe(false);
   }, 60000);
 });

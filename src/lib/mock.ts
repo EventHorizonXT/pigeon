@@ -476,6 +476,11 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
       return delay({ ...g } as unknown as T);
     }
     case "group_delete": {
+      const expectedEpoch = typeof args.expectedEpoch === "string" ? args.expectedEpoch : undefined;
+      const curEpoch = s.settings.get("workspace_epoch_v1") ?? "demo-1";
+      if (expectedEpoch && expectedEpoch !== curEpoch) {
+        throw new Error("工作区代次已变更，写入已拒绝");
+      }
       const tombstoneEntry = (args.tombstoneEntry as SettingEntry | null | undefined) ?? null;
       if (tombstoneEntry?.key) s.settings.set(tombstoneEntry.key, tombstoneEntry.value);
       s.groups = s.groups.filter((g) => g.id !== args.id);
