@@ -10330,95 +10330,9 @@ describe("Package B1 & B3 — StoreProvider E2E blob bypass, fallback & ServerMo
     ) as { msgId: number };
     expect(persistedRebind.msgId).toBe(rowIdRebind);
 
-    // Verify 9t-iii (Critical 2): Network manifest gets outer messageExists=true right before offline rollback finishes deleting parent ->
-    // MUST NOT short-circuit to report.duplicates++ & ACK without parent; MUST enter lock, recreate parent & slot, then ACK 9603!
-    const fidRace26 = "26262626262626262626262626260003";
-    const keyRace26 = generateFileKey();
-    const plainRace26 = new Uint8Array(2048).fill(0x3c);
-    const shaRace26 = sha256BytesHex(plainRace26);
-    const sidRace26 = deriveLocalStorageId(peer26Fpr, fidRace26, {
-      conversationKey: `c:${con26.id}`,
-      manifestSha256: shaRace26,
-    });
-    const manRace26 = {
-      kind: "pigeon-file-manifest" as const,
-      v: 1 as const,
-      fileId: fidRace26,
-      name: "r26-rollback-race.bin",
-      mime: "application/octet-stream",
-      size: plainRace26.byteLength,
-      chunkSize: 1024,
-      totalChunks: 2,
-      sha256: shaRace26,
-      fileKeyB64: b64(keyRace26),
-    };
-    const msgIdRace26 = randomMsgId();
-    const blocksRace26 = await sealDmFrame26(manRace26, msgIdRace26);
-    const chunkRace0 = encryptFileChunk({
-      fileKey: keyRace26,
-      fileId: fidRace26,
-      idx: 0,
-      totalChunks: 2,
-      fileSha256: shaRace26,
-      plaintext: plainRace26.slice(0, 1024),
-    });
-    const pf1Race26 =
-      formatOfflineStreamHeader(blocksRace26) +
-      formatOfflineStreamChunk({ idx: 0, nonceB64: chunkRace0.nonceB64, ctB64: chunkRace0.ctB64 });
-
-    const origMsgDel26 = tauri.messageDelete;
-    const origMsgExists26 = tauri.messageExists;
-    let releaseRollbackMsgDel!: () => void;
-    let rollbackMsgDelPaused = false;
-    let releaseOuterExists!: () => void;
-    let outerExistsPaused = false;
-    const pauseRollbackMsgDelSpy = vi.spyOn(tauri, "messageDelete").mockImplementation(async (id, ep, tok) => {
-      const row = mock.db.messages.find((m) => m.id === id);
-      if (row?.msgId === msgIdRace26 && !rollbackMsgDelPaused) {
-        rollbackMsgDelPaused = true;
-        await new Promise<void>((resolve) => {
-          releaseRollbackMsgDel = resolve;
-        });
-      }
-      return origMsgDel26(id, ep, tok);
-    });
-    const pauseOuterExistsSpy = vi.spyOn(tauri, "messageExists").mockImplementation(async (mid, sfpr, gid) => {
-      const r = await origMsgExists26(mid, sfpr, gid);
-      if (mid === msgIdRace26 && rollbackMsgDelPaused && r === true && !outerExistsPaused) {
-        outerExistsPaused = true;
-        await new Promise<void>((resolve) => {
-          releaseOuterExists = resolve;
-        });
-      }
-      return r;
-    });
-
-    const raceImpPromise = store.importOfflineEncryptedFile(pf1Race26, con26.id).catch((e) => e);
-    await waitFor(() => expect(rollbackMsgDelPaused).toBe(true));
-    // Now incomingFilesRef & file_transfers are BOTH empty for sidRace26, while messageExists still returns true!
-    act(() => {
-      ws26.emit({ type: "message", from: peer26Fpr, msg_id: msgIdRace26, blocks: blocksRace26, queue_id: 9603, queued_at: Date.now() });
-    });
-    await waitFor(() => expect(outerExistsPaused).toBe(true));
-    // Finish offline rollback completely (deletes DB parent row AND removes UI row!) BEFORE outer messageExists returns true!
-    releaseRollbackMsgDel();
-    const raceImpErr = await act(async () => raceImpPromise);
-    expect(String(raceImpErr)).toMatch(/不完整/);
-    expect(mock.db.messages.some((m) => m.msgId === msgIdRace26)).toBe(false);
-    expect((store.messages[String(con26.id)] ?? []).some((m) => m.msgId === msgIdRace26)).toBe(false);
-    // Now let outer messageExists return its stale `true` -> MUST NOT short-circuit; MUST enter lock, recreate parent & slot, and ACK 9603!
-    releaseOuterExists();
-    await waitFor(() =>
-      expect(ack26Spy.mock.calls.flatMap(([ids]) => (Array.isArray(ids) ? ids : []))).toContain(9603),
-    );
-    pauseRollbackMsgDelSpy.mockRestore();
-    pauseOuterExistsSpy.mockRestore();
-    expect(mock.db.messages.some((m) => m.msgId === msgIdRace26)).toBe(true);
-    expect((store.messages[String(con26.id)] ?? []).some((m) => m.msgId === msgIdRace26)).toBe(true);
-    expect(mock.db.fileTransfers.has(sidRace26)).toBe(true);
-
     // Verify 9t-iv (Important I2): Dirty checkpoint when restoreResumableCheckpointLocked fails persistIncomingTransfer ->
-    // next manifest redelivery MUST rewrite file_transfers row before ACKing 9604!
+    // redeliver via receivePaste (NO relay URL change! msgId & msgKey already match!) so needsJournalPersist === true
+    // is the SOLE trigger forcing file_transfers rewrite before reporting success!
     const fidDirty26 = "26262626262626262626262626260004";
     const keyDirty26 = generateFileKey();
     const plainDirty26 = new Uint8Array(2048).fill(0x4d);
@@ -10480,13 +10394,11 @@ describe("Package B1 & B3 — StoreProvider E2E blob bypass, fallback & ServerMo
     expect(String(dirtyImpErr)).toMatch(/不完整/);
     expect(mock.db.messages.some((m) => m.msgId === msgIdDirty26)).toBe(true);
     expect(mock.db.fileTransfers.has(sidDirty26)).toBe(false);
-    // Redeliver manifest -> dirty slot MUST rewrite file_transfers row BEFORE ACKing 9604!
-    act(() => {
-      ws26.emit({ type: "message", from: peer26Fpr, msg_id: msgIdDirty26, blocks: blocksDirty26, queue_id: 9604, queued_at: Date.now() });
-    });
-    await waitFor(() =>
-      expect(ack26Spy.mock.calls.flatMap(([ids]) => (Array.isArray(ids) ? ids : []))).toContain(9604),
-    );
+    // Redeliver manifest WITHOUT relay/sourceRelayUrl (so needsJournalPersist is the SOLE patch trigger!) ->
+    // MUST rewrite file_transfers row!
+    const dirtyRedelRep = await act(async () => store.receivePaste(blocksDirty26.join("\n\n"), con26.id));
+    expect(dirtyRedelRep.errors).toHaveLength(0);
+    expect(dirtyRedelRep.duplicates).toBe(1);
     expect(mock.db.fileTransfers.has(sidDirty26)).toBe(true);
     ack26Spy.mockRestore();
 
@@ -10518,5 +10430,551 @@ describe("Package B1 & B3 — StoreProvider E2E blob bypass, fallback & ServerMo
     expect(mock.db.messages.some((m) => m.msgId === msgIdOffDone)).toBe(true);
     expect(mock.db.attVerified.has(sidOffDone)).toBe(true);
     expect(mock.db.fileTransfers.has(sidOffDone)).toBe(false);
+  }, 60000);
+
+  it("Round-27 isolated regressions (9t-iii isolated + Critical 1A legacy conflict & cross-conv chunk + Critical 2 dual-lock + Important multi-message offline header)", async () => {
+    vi.stubGlobal(
+      "WebSocket",
+      class extends FakeRelaySocket {
+        constructor(url: string) {
+          super(url);
+          queueMicrotask(() => this.onopen?.());
+        }
+      },
+    );
+    let store!: ReturnType<typeof useStore>;
+    function Harness() {
+      store = useStore();
+      return null;
+    }
+    render(
+      <StoreProvider>
+        <Harness />
+      </StoreProvider>,
+    );
+    await waitFor(() => expect(store.ready).toBe(true));
+    const pass = "Round27-Strong-Pass!2026";
+    await act(async () => {
+      await store.createIdentity({ name: "OwnerR27", email: "owner27@example.org", passphrase: pass, curve: "curve25519" });
+      await store.setSetting("useRelayBlobBypass", false);
+    });
+    const myFpr = normalizeFpr(store.identity!.fingerprint);
+    const peer27 = await pgp.generateIdentity({ name: "PeerR27", email: "peer27@example.org", passphrase: pass });
+    const peer27Fpr = normalizeFpr(peer27.fingerprint);
+    let con27!: Awaited<ReturnType<typeof store.addContactFromKey>>;
+    await act(async () => {
+      con27 = await store.addContactFromKey(peer27.publicKey, "PeerR27");
+    });
+    const dmRoomId27 = `relay-dm:${[myFpr, peer27Fpr].sort().join(":")}`;
+
+    act(() => store.connectRelay("wss://relay-r27.example"));
+    const ws27 = FakeRelaySocket.last!;
+    await act(async () => {
+      ws27.emit({
+        type: "hello",
+        server_name: "RelayR27",
+        nonce: "nr27_a",
+        blob_bypass: { enabled: true, max_bytes: 64 * 1024 * 1024, max_total_bytes: 2 * 1024 * 1024 * 1024, ttl_secs: 604800 },
+      });
+      await waitFor(() =>
+        expect(ws27.sent.some((f) => f.type === "auth" || f.type === "register" || f.type === "resume")).toBe(true),
+      );
+      ws27.emit({
+        type: "auth_ok",
+        token: "tok_r27_a",
+        queued: 0,
+        blob_bypass_enabled: true,
+        blob_max_bytes: 64 * 1024 * 1024,
+        device_sync_enabled: true,
+        device_count: 2,
+      });
+    });
+    await waitFor(() => expect(store.relayStatus).toBe("online"));
+    const ack27Spy = vi.spyOn(RelayClient.prototype, "ack");
+
+    const sealDmFrame27 = async (payload: object, mid: string) => {
+      const ct = await pgp.encryptAndSignWithKey(
+        pgp.encodePgpContext({
+          text: JSON.stringify(payload),
+          from: peer27Fpr,
+          roomId: dmRoomId27,
+          msgId: mid,
+          recipients: [myFpr],
+          ts: Date.now(),
+        }),
+        store.identity!.publicKey,
+        peer27.privateKey,
+        pass,
+      );
+      return splitMessage(ct, { msgId: mid }).map((b) => b.text);
+    };
+
+    // 9t-iii (ISOLATED! ZERO other active incomingFilesRef, ZERO OOO, ZERO fileTransfers!):
+    // Outer messageExists=true races with offline rollback deleting DB+UI parent ->
+    // ONLY !hasVerifiedPlainTextParentInUi keeps it from short-circuiting to report.duplicates++!
+    expect(mock.db.fileTransfers.size).toBe(0);
+    const fidRace27 = "27272727272727272727272727270001";
+    const keyRace27 = generateFileKey();
+    const plainRace27 = new Uint8Array(2048).fill(0x3d);
+    const shaRace27 = sha256BytesHex(plainRace27);
+    const sidRace27 = deriveLocalStorageId(peer27Fpr, fidRace27, {
+      conversationKey: `c:${con27.id}`,
+      manifestSha256: shaRace27,
+    });
+    const manRace27 = {
+      kind: "pigeon-file-manifest" as const,
+      v: 1 as const,
+      fileId: fidRace27,
+      name: "r27-isolated-race.bin",
+      mime: "application/octet-stream",
+      size: plainRace27.byteLength,
+      chunkSize: 1024,
+      totalChunks: 2,
+      sha256: shaRace27,
+      fileKeyB64: b64(keyRace27),
+    };
+    const msgIdRace27 = randomMsgId();
+    const blocksRace27 = await sealDmFrame27(manRace27, msgIdRace27);
+    const chunkRace0 = encryptFileChunk({
+      fileKey: keyRace27,
+      fileId: fidRace27,
+      idx: 0,
+      totalChunks: 2,
+      fileSha256: shaRace27,
+      plaintext: plainRace27.slice(0, 1024),
+    });
+    const pf1Race27 =
+      formatOfflineStreamHeader(blocksRace27) +
+      formatOfflineStreamChunk({ idx: 0, nonceB64: chunkRace0.nonceB64, ctB64: chunkRace0.ctB64 });
+
+    const origMsgDel27 = tauri.messageDelete;
+    const origMsgExists27 = tauri.messageExists;
+    let releaseRollbackMsgDel27!: () => void;
+    let rollbackMsgDelPaused27 = false;
+    let releaseOuterExists27!: () => void;
+    let outerExistsPaused27 = false;
+    const pauseMsgDel27 = vi.spyOn(tauri, "messageDelete").mockImplementation(async (id, ep, tok) => {
+      const row = mock.db.messages.find((m) => m.id === id);
+      if (row?.msgId === msgIdRace27 && !rollbackMsgDelPaused27) {
+        rollbackMsgDelPaused27 = true;
+        await new Promise<void>((resolve) => {
+          releaseRollbackMsgDel27 = resolve;
+        });
+      }
+      return origMsgDel27(id, ep, tok);
+    });
+    const pauseOuterExists27 = vi.spyOn(tauri, "messageExists").mockImplementation(async (mid, sfpr, gid) => {
+      const r = await origMsgExists27(mid, sfpr, gid);
+      if (mid === msgIdRace27 && rollbackMsgDelPaused27 && r === true && !outerExistsPaused27) {
+        outerExistsPaused27 = true;
+        await new Promise<void>((resolve) => {
+          releaseOuterExists27 = resolve;
+        });
+      }
+      return r;
+    });
+    const raceImpPromise27 = store.importOfflineEncryptedFile(pf1Race27, con27.id).catch((e) => e);
+    await waitFor(() => expect(rollbackMsgDelPaused27).toBe(true));
+    expect(mock.db.fileTransfers.size).toBe(0);
+    act(() => {
+      ws27.emit({ type: "message", from: peer27Fpr, msg_id: msgIdRace27, blocks: blocksRace27, queue_id: 9701, queued_at: Date.now() });
+    });
+    await waitFor(() => expect(outerExistsPaused27).toBe(true));
+    releaseRollbackMsgDel27();
+    const raceImpErr27 = await act(async () => raceImpPromise27);
+    expect(String(raceImpErr27)).toMatch(/不完整/);
+    expect(mock.db.messages.some((m) => m.msgId === msgIdRace27)).toBe(false);
+    expect((store.messages[String(con27.id)] ?? []).some((m) => m.msgId === msgIdRace27)).toBe(false);
+    expect(mock.db.fileTransfers.size).toBe(0);
+    releaseOuterExists27();
+    await waitFor(() =>
+      expect(ack27Spy.mock.calls.flatMap(([ids]) => (Array.isArray(ids) ? ids : []))).toContain(9701),
+    );
+    pauseMsgDel27.mockRestore();
+    pauseOuterExists27.mockRestore();
+    expect(mock.db.messages.some((m) => m.msgId === msgIdRace27)).toBe(true);
+    expect((store.messages[String(con27.id)] ?? []).some((m) => m.msgId === msgIdRace27)).toBe(true);
+    expect(mock.db.fileTransfers.has(sidRace27)).toBe(true);
+
+    // 9u-i (Critical 1A): Same parent row + same (sender, conv, fileId, sha256, size, totalChunks) at legacySid
+    // with KEY_1 in file_transfers -> redelivered manifest with DIFFERENT fileKeyB64 = KEY_2 MUST reject legacy fallback
+    // (NO overwrite of KEY_1 checkpoint & NO ACK)!
+    const fidConf27 = "27272727272727272727272727270002";
+    const keyConf1 = generateFileKey();
+    const keyConf2 = generateFileKey();
+    const plainConf = new Uint8Array(2048).fill(0x71);
+    const shaConf = sha256BytesHex(plainConf);
+    const legacySidConf = deriveLocalStorageId(peer27Fpr, fidConf27);
+    const manConf1 = {
+      kind: "pigeon-file-manifest" as const,
+      v: 1 as const,
+      fileId: fidConf27,
+      name: "r27-legacy-key1.bin",
+      mime: "application/octet-stream",
+      size: plainConf.byteLength,
+      chunkSize: 1024,
+      totalChunks: 2,
+      sha256: shaConf,
+      fileKeyB64: b64(keyConf1),
+    };
+    const manConf2 = { ...manConf1, fileKeyB64: b64(keyConf2) };
+    const msgIdConf = randomMsgId();
+    const encBodyConf = await pqSession.encryptLocalStringWithSession(
+      null,
+      encodeAttachmentMessage({
+        fileId: fidConf27,
+        storageId: legacySidConf,
+        name: manConf1.name,
+        mime: manConf1.mime,
+        size: manConf1.size,
+        sha256: shaConf,
+        totalChunks: 2,
+      }),
+      "msg",
+    );
+    const rowIdConf = Math.max(320_000, ...mock.db.messages.map((m) => m.id)) + 1;
+    mock.db.messages.push({
+      id: rowIdConf,
+      contactId: con27.id,
+      groupId: null,
+      direction: "in",
+      body: encBodyConf,
+      msgId: msgIdConf,
+      blocks: [],
+      signatureOk: true,
+      status: "local",
+      senderFpr: peer27Fpr,
+      channel: "relay",
+      createdAt: Date.now() - 2000,
+    });
+    // Persist legacy checkpoint with KEY_1 & receivedIndices=[0] in DB (NOT in incomingFilesRef so restoreExistingInLock runs!)
+    await tauri.fileTransferUpsert({
+      storageId: legacySidConf,
+      fileId: fidConf27,
+      senderFpr: peer27Fpr,
+      direction: "in",
+      contactId: con27.id,
+      groupId: null,
+      status: "receiving",
+      verified: false,
+      payload: await pqSession.encryptLocalStringWithSession(
+        null,
+        JSON.stringify({
+          manifest: manConf1,
+          receivedIndices: [0],
+          consumedOooStorageIds: [],
+          seenChunkKeys: [],
+          msgId: rowIdConf,
+          msgKey: String(con27.id),
+        }),
+        "file-transfer",
+      ),
+      updatedAt: Date.now(),
+    });
+    const blocksConf2 = await sealDmFrame27(manConf2, msgIdConf);
+    const confRep = await act(async () => store.receivePaste(blocksConf2.join("\n\n"), con27.id));
+    expect(confRep.errors.length).toBeGreaterThan(0);
+    expect(confRep.errors[0]).toMatch(/冲突/);
+    // KEY_1 checkpoint & receivedIndices=[0] MUST remain completely untouched!
+    const afterConfRec = JSON.parse(
+      await pqSession.decryptLocalStringWithSession(null, mock.db.fileTransfers.get(legacySidConf)!.payload, "file-transfer", {
+        allowLegacyPlaintext: true,
+      }),
+    ) as { manifest: { fileKeyB64: string }; receivedIndices: number[] };
+    expect(afterConfRec.manifest.fileKeyB64).toBe(b64(keyConf1));
+    expect(afterConfRec.receivedIndices).toEqual([0]);
+
+    // 9u-i (B) Cross-conversation legacy chunk isolation:
+    // Seed an active legacy slot in Group 1 (`grp_r27_1`), then send a matching-key chunk in DM ->
+    // DM chunk MUST NOT be delivered into Group 1's active legacy slot!
+    const grpId27 = "grp_r27_1";
+    mock.db.groups.push({
+      id: grpId27,
+      name: "R27 Group",
+      creator: myFpr,
+      members: [myFpr, peer27Fpr],
+      membershipUnverified: false,
+      createdAt: Date.now(),
+    });
+    const fidXconv = "27272727272727272727272727270003";
+    const keyXconv = generateFileKey();
+    const plainXconv = new Uint8Array(2048).fill(0x82);
+    const shaXconv = sha256BytesHex(plainXconv);
+    const legacySidXconv = deriveLocalStorageId(peer27Fpr, fidXconv);
+    const manXconv = {
+      kind: "pigeon-file-manifest" as const,
+      v: 1 as const,
+      fileId: fidXconv,
+      name: "r27-grp-legacy.bin",
+      mime: "application/octet-stream",
+      size: plainXconv.byteLength,
+      chunkSize: 1024,
+      totalChunks: 2,
+      sha256: shaXconv,
+      fileKeyB64: b64(keyXconv),
+    };
+    const rowIdXconv = rowIdConf + 1;
+    mock.db.messages.push({
+      id: rowIdXconv,
+      contactId: null,
+      groupId: grpId27,
+      direction: "in",
+      body: await pqSession.encryptLocalStringWithSession(
+        null,
+        encodeAttachmentMessage({
+          fileId: fidXconv,
+          storageId: legacySidXconv,
+          name: manXconv.name,
+          mime: manXconv.mime,
+          size: manXconv.size,
+          sha256: shaXconv,
+          totalChunks: 2,
+        }),
+        "msg",
+      ),
+      msgId: randomMsgId(),
+      blocks: [],
+      signatureOk: true,
+      status: "local",
+      senderFpr: peer27Fpr,
+      channel: "relay",
+      createdAt: Date.now(),
+    });
+    await tauri.fileTransferUpsert({
+      storageId: legacySidXconv,
+      fileId: fidXconv,
+      senderFpr: peer27Fpr,
+      direction: "in",
+      contactId: null,
+      groupId: grpId27,
+      status: "receiving",
+      verified: false,
+      payload: await pqSession.encryptLocalStringWithSession(
+        null,
+        JSON.stringify({
+          manifest: manXconv,
+          receivedIndices: [],
+          consumedOooStorageIds: [],
+          seenChunkKeys: [],
+          msgId: rowIdXconv,
+          msgKey: grpId27,
+        }),
+        "file-transfer",
+      ),
+      updatedAt: Date.now(),
+    });
+    act(() => store.lock());
+    await waitFor(() => expect(store.unlocked).toBe(false));
+    await act(async () => {
+      await store.unlock(pass);
+    });
+    await waitFor(() => expect(store.unlocked).toBe(true));
+    const chunkXconv0 = encryptFileChunk({
+      fileKey: keyXconv,
+      fileId: fidXconv,
+      idx: 0,
+      totalChunks: 2,
+      fileSha256: shaXconv,
+      plaintext: plainXconv.slice(0, 1024),
+    });
+    const dmChunkBlocks = await sealDmFrame27(
+      {
+        kind: "pigeon-file-chunk",
+        v: 1,
+        fileId: fidXconv,
+        idx: 0,
+        totalChunks: 2,
+        nonceB64: chunkXconv0.nonceB64,
+        ctB64: chunkXconv0.ctB64,
+      },
+      randomMsgId(),
+    );
+    const dmChunkRep = await act(async () => store.receivePaste(dmChunkBlocks.join("\n\n"), con27.id));
+    expect(dmChunkRep.errors).toHaveLength(0);
+    // Group 1's active legacy slot MUST NOT have received DM's chunk 0 (chunk 0 goes to DM OOO instead)!
+    expect(mock.db.attChunks.has(`${legacySidXconv}:0`)).toBe(false);
+
+    // 9u-ii-dual-lock (Critical 2): While withFileSlotLock(legacySidXconv) is held by a Group 1 chunk write,
+    // a concurrent manifest redelivery for manXconv MUST block on withFileSlotLocks([modernSid, legacySidXconv])
+    // until the legacy slot lock releases (never interleaving via a separate modern lock)!
+    const origPutChunk27 = tauri.attachmentPutChunk;
+    const origAttInfo27 = tauri.attachmentInfo;
+    let releaseLegacyChunkLock!: () => void;
+    let legacyChunkLockHeld = false;
+    let manifestEnteredLockEarly = false;
+    const holdLegacyLockSpy = vi.spyOn(tauri, "attachmentPutChunk").mockImplementation(async (sid, idx, data, ep, tok) => {
+      const r = await origPutChunk27(sid, idx, data, ep, tok);
+      if (sid === legacySidXconv && idx === 0 && !legacyChunkLockHeld) {
+        legacyChunkLockHeld = true;
+        await new Promise<void>((resolve) => {
+          releaseLegacyChunkLock = resolve;
+        });
+      }
+      return r;
+    });
+    const grpRoomId27 = `relay-group:${grpId27}`;
+    const sealGrpFrame27 = async (payload: object, mid: string) => {
+      const ct = await pgp.encryptAndSignWithKey(
+        pgp.encodePgpContext({
+          text: JSON.stringify(payload),
+          from: peer27Fpr,
+          roomId: grpRoomId27,
+          msgId: mid,
+          recipients: [myFpr],
+          ts: Date.now(),
+        }),
+        store.identity!.publicKey,
+        peer27.privateKey,
+        pass,
+      );
+      return splitMessage(ct, { msgId: mid }).map((b) => b.text);
+    };
+    const grpChunkMid27 = randomMsgId();
+    const grpChunkBlocks27 = await sealGrpFrame27(
+      {
+        kind: "pigeon-file-chunk",
+        v: 1,
+        fileId: fidXconv,
+        idx: 0,
+        totalChunks: 2,
+        nonceB64: chunkXconv0.nonceB64,
+        ctB64: chunkXconv0.ctB64,
+      },
+      grpChunkMid27,
+    );
+    const grpManMid27 = mock.db.messages.find((m) => m.id === rowIdXconv)!.msgId;
+    const grpManBlocks27 = await sealGrpFrame27(manXconv, grpManMid27);
+
+    // Reconnect relay so ws27 delivers group frames
+    act(() => store.connectRelay("wss://relay-r27-grp.example"));
+    const ws27g = FakeRelaySocket.last!;
+    await act(async () => {
+      ws27g.emit({
+        type: "hello",
+        server_name: "RelayR27G",
+        nonce: "nr27_g",
+        blob_bypass: { enabled: true, max_bytes: 64 * 1024 * 1024, max_total_bytes: 2 * 1024 * 1024 * 1024, ttl_secs: 604800 },
+      });
+      await waitFor(() =>
+        expect(ws27g.sent.some((f) => f.type === "auth" || f.type === "register" || f.type === "resume")).toBe(true),
+      );
+      ws27g.emit({
+        type: "auth_ok",
+        token: "tok_r27_g",
+        queued: 0,
+        blob_bypass_enabled: true,
+        blob_max_bytes: 64 * 1024 * 1024,
+        device_sync_enabled: true,
+        device_count: 2,
+      });
+    });
+    await waitFor(() => expect(store.relayStatus).toBe("online"));
+    const modernSidXconv = deriveLocalStorageId(peer27Fpr, fidXconv, {
+      conversationKey: `g:${grpId27}`,
+      manifestSha256: shaXconv,
+    });
+    expect(modernSidXconv).not.toBe(legacySidXconv);
+    const checkEarlyLockSpy = vi.spyOn(tauri, "attachmentInfo").mockImplementation(async (sid) => {
+      if ((sid === modernSidXconv || sid === legacySidXconv) && legacyChunkLockHeld) {
+        manifestEnteredLockEarly = true;
+      }
+      return origAttInfo27(sid);
+    });
+    const origDecFrom27 = pgp.decryptFrom;
+    let grpManDecrypted = false;
+    const grpManDecSpy = vi.spyOn(pgp, "decryptFrom").mockImplementation(async (bin, pub) => {
+      const r = await origDecFrom27(bin, pub);
+      if (legacyChunkLockHeld) grpManDecrypted = true;
+      return r;
+    });
+    act(() => {
+      ws27g.emit({ type: "message", from: peer27Fpr, group_id: grpId27, msg_id: grpChunkMid27, blocks: grpChunkBlocks27, queue_id: 9702, queued_at: Date.now() });
+    });
+    await waitFor(() => expect(legacyChunkLockHeld).toBe(true));
+    act(() => {
+      ws27g.emit({ type: "message", from: peer27Fpr, group_id: grpId27, msg_id: grpManMid27, blocks: grpManBlocks27, queue_id: 9703, queued_at: Date.now() });
+    });
+    await waitFor(() => expect(grpManDecrypted).toBe(true));
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(manifestEnteredLockEarly).toBe(false);
+    legacyChunkLockHeld = false;
+    releaseLegacyChunkLock();
+    await waitFor(() =>
+      expect(ack27Spy.mock.calls.flatMap(([ids]) => (Array.isArray(ids) ? ids : []))).toContain(9703),
+    );
+    holdLegacyLockSpy.mockRestore();
+    checkEarlyLockSpy.mockRestore();
+    grpManDecSpy.mockRestore();
+
+    // 9u-ii (Important 2): Multi-message offline header containing already-completed File A + brand-new File B
+    // MUST be rejected BEFORE calling receivePasteInternal / inserting File B into DB!
+    const fidMixA = "27272727272727272727272727270004";
+    const keyMixA = generateFileKey();
+    const plainMixA = new Uint8Array(1024).fill(0x91);
+    const shaMixA = sha256BytesHex(plainMixA);
+    const sidMixA = deriveLocalStorageId(peer27Fpr, fidMixA, { conversationKey: `c:${con27.id}`, manifestSha256: shaMixA });
+    const manMixA = {
+      kind: "pigeon-file-manifest" as const,
+      v: 1 as const,
+      fileId: fidMixA,
+      name: "r27-mix-a.bin",
+      mime: "application/octet-stream",
+      size: plainMixA.byteLength,
+      chunkSize: 1024,
+      totalChunks: 1,
+      sha256: shaMixA,
+      fileKeyB64: b64(keyMixA),
+    };
+    const encMixA0 = await pqSession.encryptLocalAttachmentChunkWithSession(null, sidMixA, 0, plainMixA, 1);
+    await tauri.attachmentPutChunk(sidMixA, 0, b64(encMixA0));
+    await tauri.attachmentAssemble(sidMixA, 1);
+    await tauri.attachmentMarkVerified(sidMixA, { format: "pga2", plainSize: plainMixA.byteLength, sha256: shaMixA, totalChunks: 1 });
+    const msgIdMixA = randomMsgId();
+    const blocksMixA = await sealDmFrame27(manMixA, msgIdMixA);
+
+    const fidMixB = "27272727272727272727272727270005";
+    const keyMixB = generateFileKey();
+    const plainMixB = new Uint8Array(1024).fill(0x92);
+    const shaMixB = sha256BytesHex(plainMixB);
+    const sidMixB = deriveLocalStorageId(peer27Fpr, fidMixB, { conversationKey: `c:${con27.id}`, manifestSha256: shaMixB });
+    const manMixB = {
+      kind: "pigeon-file-manifest" as const,
+      v: 1 as const,
+      fileId: fidMixB,
+      name: "r27-mix-b.bin",
+      mime: "application/octet-stream",
+      size: plainMixB.byteLength,
+      chunkSize: 1024,
+      totalChunks: 1,
+      sha256: shaMixB,
+      fileKeyB64: b64(keyMixB),
+    };
+    const msgIdMixB = randomMsgId();
+    const blocksMixB = await sealDmFrame27(manMixB, msgIdMixB);
+    const chunkMixB0 = encryptFileChunk({
+      fileKey: keyMixB,
+      fileId: fidMixB,
+      idx: 0,
+      totalChunks: 1,
+      fileSha256: shaMixB,
+      plaintext: plainMixB,
+    });
+    const mixedHeaderPf1 =
+      formatOfflineStreamHeader([...blocksMixA, ...blocksMixB]) +
+      formatOfflineStreamChunk({ idx: 0, nonceB64: chunkMixB0.nonceB64, ctB64: chunkMixB0.ctB64 });
+
+    let mixedErr: unknown = null;
+    await act(async () => {
+      try {
+        await store.importOfflineEncryptedFile(mixedHeaderPf1, con27.id);
+      } catch (e) {
+        mixedErr = e;
+      }
+    });
+    expect(String(mixedErr)).toMatch(/单个文件/);
+    expect(mock.db.messages.some((m) => m.msgId === msgIdMixB)).toBe(false);
+    expect(mock.db.fileTransfers.has(sidMixB)).toBe(false);
+    ack27Spy.mockRestore();
   }, 60000);
 });

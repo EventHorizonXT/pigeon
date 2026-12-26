@@ -7025,6 +7025,20 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
     }
   }, []);
 
+  /** Round-27 Critical 2: 按字典序同时获取多个槽锁（如现代 storageId 与历史 legacyStorageId），
+   *  彻底杜绝回滚摘除旧槽后清单改锁现代槽并发读写同一父行/旧槽，同时保证全序加锁零死锁 */
+  const withFileSlotLocks = useCallback(
+    async <T,>(storageIds: string[], fn: () => Promise<T>): Promise<T> => {
+      const uniqueSorted = [...new Set(storageIds.filter(Boolean))].sort();
+      const acquire = (idx: number): Promise<T> => {
+        if (idx >= uniqueSorted.length) return fn();
+        return withFileSlotLock(uniqueSorted[idx], () => acquire(idx + 1));
+      };
+      return acquire(0);
+    },
+    [withFileSlotLock],
+  );
+
   /** I-7: 严格有界并发（≤2 路）与总内存字节预算（严格 ≤64 MiB）的 PGB1 旁路下载调度器（含账号级 429 冷却） */
   const MAX_CONCURRENT_BYPASS_DOWNLOADS = 2;
   const MAX_INFLIGHT_BYPASS_BYTES = 64 * 1024 * 1024;
@@ -7820,6 +7834,11 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         if (!groupsMap.has(b.msgId)) groupsMap.set(b.msgId, []);
         groupsMap.get(b.msgId)!.push(b);
       }
+      // Round-27 Important: 离线导入清单头仅允许包含单个文件的清单消息，在任何落库前拒绝混合多消息头
+      if (opts.allowInspectDuplicateManifest && groupsMap.size !== 1) {
+        report.errors.push("离线加密文件清单头只能包含单个文件的清单消息，已拒绝导入");
+        return report;
+      }
 
       for (const [msgId, group] of groupsMap) {
         if (opts.expectedOuterMsgId && opts.expectedOuterMsgId !== msgId) {
@@ -8098,18 +8117,17 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                   report.duplicates++;
                   continue;
                 }
-                // P1-10 & NEW5-P0-01: 按发送者 + 会话 + fileId 收集候选清单，并统一通过 AEAD 认证精确匹配归属；
-                // 若当前已到清单均无法解开该已验签分片，说明它属于同 fileId 另一份清单尚未到达的在途文件，进入 OOO 缓冲而非错配报错！
+                // P1-10 & NEW5-P0-01 & Round-27 Critical 1A: 严格按发送者 + 同会话（群 ID 或私聊 contactId）+ fileId 收集候选清单，
+                // 再经 AEAD 认证精确匹配归属，绝不把异会话历史旧槽加入分片候选！
+                const chunkContactId = !groupId ? (resolved.contact?.id ?? null) : null;
                 const candidates = [...incomingFilesRef.current.values()].filter(
                   (st) =>
-                    st.senderFpr === senderNorm &&
+                    normalizeFpr(st.senderFpr) === senderNorm &&
                     st.manifest.fileId === fileCtrl.fileId &&
-                    (groupId ? st.groupId === groupId : st.groupId === null),
+                    (groupId
+                      ? st.groupId === groupId
+                      : st.groupId === null && st.contactId === chunkContactId),
                 );
-                const legacyCand = incomingFilesRef.current.get(deriveLocalStorageId(senderNorm, fileCtrl.fileId));
-                if (legacyCand && legacyCand.senderFpr === senderNorm && !candidates.includes(legacyCand)) {
-                  candidates.push(legacyCand);
-                }
                 let matchedState: IncomingFileEntry | undefined;
                 for (const cand of candidates) {
                   if (
@@ -8403,16 +8421,14 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                     : undefined;
                 const lockStorageId = matchesLegacySlot(legacyLiveCandidate) ? legacyStorageId : storageId;
 
-                // Round-22/23/25 Critical (I3, C1, C2):
-                // 将全部清单路径（磁盘已终验、活跃槽重复/补绑、DB 已有恢复、新建入库）统一串行纳入 withFileSlotLock(lockStorageId)：
-                // 1) 任何 completed / existing 出口前必先核验并补建/补显 DB 与 UI 真实明文父消息，绝不无父行或携 msgId=0 直接 ACK；
-                // 2) 非离线网络重复清单命中既有槽位时必在槽锁内标记 hasExternalProgress = true，阻断并发离线缺片回滚误删父行与槽位；
-                // 3) 仅当锁内确证为真实新插（inserted === true）且独占槽位时返回 kind="created" 并上报 manifestAdded。
+                // Round-22/23/25/27 Critical (I3, C1, C2):
+                // 使用 withFileSlotLocks([storageId, legacyStorageId]) 按字典序同时锁住现代槽与潜在历史旧槽，
+                // 彻底消除“旧槽回滚刚摘除内存槽、重投清单改锁现代槽并发读写同一父行/旧槽”的双锁竞态！
                 type ManifestLockResult =
                   | { kind: "completed" }
                   | { kind: "existing"; state: IncomingFileEntry; storageId: string }
                   | { kind: "created"; state: IncomingFileEntry; storageId: string };
-                const lockResult = await withFileSlotLock(lockStorageId, async (): Promise<ManifestLockResult> => {
+                const lockResult = await withFileSlotLocks([storageId, legacyStorageId], async (): Promise<ManifestLockResult> => {
                   if (!isCallSessionActive()) {
                     throw new Error("会话已锁定，拒绝保存文件清单");
                   }
@@ -8604,6 +8620,50 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                     return { kind: "completed" };
                   }
 
+                  // 辅助函数：统一在双槽锁内补绑活跃槽位（msgId / msgKey / sourceRelayUrl / 脏检查点）并先落盘后发布，供 Branch 2 与 !insertedNewMsg 共用
+                  const rebindLiveSlotLocked = async (liveSlot: IncomingFileEntry): Promise<ManifestLockResult> => {
+                    const parentRow = await ensureParentMessageLocked(liveSlot.storageId);
+                    const nextSourceRelayUrl =
+                      (opts.sourceRelayUrl
+                        ? normalizeRelayUrl(opts.sourceRelayUrl, { allowInsecure: true })
+                        : undefined) ??
+                      liveSlot.sourceRelayUrl ??
+                      (opts.channel === "relay" && relayUrlRef.current
+                        ? normalizeRelayUrl(relayUrlRef.current, { allowInsecure: true })
+                        : undefined);
+                    const needsPersistPatch =
+                      Boolean(liveSlot.needsJournalPersist) ||
+                      liveSlot.msgId !== parentRow.id ||
+                      liveSlot.msgKey !== key ||
+                      Boolean(nextSourceRelayUrl && liveSlot.sourceRelayUrl !== nextSourceRelayUrl);
+                    if (needsPersistPatch) {
+                      const candidatePatched: IncomingFileEntry = {
+                        ...liveSlot,
+                        msgId: parentRow.id,
+                        msgKey: key,
+                        ...(nextSourceRelayUrl ? { sourceRelayUrl: nextSourceRelayUrl } : {}),
+                      };
+                      await persistIncomingTransfer(candidatePatched, "receiving", false, {
+                        startEpoch,
+                        wsEpoch,
+                        writeToken: callWriteToken,
+                      });
+                      if (!isCallSessionActive()) {
+                        throw new Error("会话在补全文件消息编号期间已锁定");
+                      }
+                      // Round-26 Critical 1: 仅在检查点成功落盘后才发布到内存对象，杜绝落盘失败后下次重投跳过补写直接 ACK！
+                      liveSlot.msgId = parentRow.id;
+                      liveSlot.msgKey = key;
+                      if (nextSourceRelayUrl) liveSlot.sourceRelayUrl = nextSourceRelayUrl;
+                      liveSlot.needsJournalPersist = false;
+                    }
+                    // Round-25 Critical 2: 网络重复清单接管离线先建槽时立即在槽锁内标记非独占外部进度！
+                    if (isExternalManifest) {
+                      liveSlot.hasExternalProgress = true;
+                    }
+                    return { kind: "existing", state: liveSlot, storageId: liveSlot.storageId };
+                  };
+
                   // Branch 2: 锁内重查是否已有活跃槽位（legacyStorageId 必须严格匹配同会话及完整清单字段）；
                   // - 若 DB 确有父消息：校验/补显 UI 明文，若活跃槽位 msgId <= 0/失配或存在未落盘脏检查点，
                   //   必须先落盘成功再发布到内存对象（防止写失败后重投跳过补写直接 ACK），
@@ -8624,46 +8684,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                       throw new Error("会话在锁内核验父消息归属期间已锁定");
                     }
                     if (existsInDb) {
-                      const parentRow = await ensureParentMessageLocked(liveExisting.storageId);
-                      const nextSourceRelayUrl =
-                        (opts.sourceRelayUrl
-                          ? normalizeRelayUrl(opts.sourceRelayUrl, { allowInsecure: true })
-                          : undefined) ??
-                        liveExisting.sourceRelayUrl ??
-                        (opts.channel === "relay" && relayUrlRef.current
-                          ? normalizeRelayUrl(relayUrlRef.current, { allowInsecure: true })
-                          : undefined);
-                      const needsPersistPatch =
-                        Boolean(liveExisting.needsJournalPersist) ||
-                        liveExisting.msgId !== parentRow.id ||
-                        liveExisting.msgKey !== key ||
-                        Boolean(nextSourceRelayUrl && liveExisting.sourceRelayUrl !== nextSourceRelayUrl);
-                      if (needsPersistPatch) {
-                        const candidatePatched: IncomingFileEntry = {
-                          ...liveExisting,
-                          msgId: parentRow.id,
-                          msgKey: key,
-                          ...(nextSourceRelayUrl ? { sourceRelayUrl: nextSourceRelayUrl } : {}),
-                        };
-                        await persistIncomingTransfer(candidatePatched, "receiving", false, {
-                          startEpoch,
-                          wsEpoch,
-                          writeToken: callWriteToken,
-                        });
-                        if (!isCallSessionActive()) {
-                          throw new Error("会话在补全文件消息编号期间已锁定");
-                        }
-                        // Round-26 Critical 1: 仅在检查点成功落盘后才发布到内存对象，杜绝落盘失败后下次重投跳过补写直接 ACK！
-                        liveExisting.msgId = parentRow.id;
-                        liveExisting.msgKey = key;
-                        if (nextSourceRelayUrl) liveExisting.sourceRelayUrl = nextSourceRelayUrl;
-                        liveExisting.needsJournalPersist = false;
-                      }
-                      // Round-25 Critical 2: 网络重复清单接管离线先建槽时立即在槽锁内标记非独占外部进度！
-                      if (isExternalManifest) {
-                        liveExisting.hasExternalProgress = true;
-                      }
-                      return { kind: "existing", state: liveExisting, storageId: liveExisting.storageId };
+                      return await rebindLiveSlotLocked(liveExisting);
                     }
                     orphanRecoveredSlot = liveExisting;
                   }
@@ -8719,18 +8740,26 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                     const prevRecModern = persisted.find(
                       (r) => r.storageId === storageId && r.direction === "in" && !r.verified,
                     );
-                    const prevRecLegacy =
-                      !prevRecModern && legacyStorageId !== storageId
+                    const anyLegacyRec =
+                      legacyStorageId !== storageId
                         ? persisted.find(
-                            (r) =>
-                              r.storageId === legacyStorageId &&
-                              r.direction === "in" &&
-                              !r.verified &&
-                              normalizeFpr(r.senderFpr) === senderNorm &&
-                              r.contactId === targetContactId &&
-                              r.groupId === targetGroupId,
+                            (r) => r.storageId === legacyStorageId && r.direction === "in" && !r.verified,
                           )
                         : undefined;
+                    const activeLegacyInMem =
+                      legacyStorageId !== storageId ? incomingFilesRef.current.get(legacyStorageId) : undefined;
+                    let legacySlotConflict = Boolean(activeLegacyInMem && !matchesLegacySlot(activeLegacyInMem));
+                    const prevRecLegacy =
+                      !prevRecModern &&
+                      anyLegacyRec &&
+                      normalizeFpr(anyLegacyRec.senderFpr) === senderNorm &&
+                      anyLegacyRec.contactId === targetContactId &&
+                      anyLegacyRec.groupId === targetGroupId
+                        ? anyLegacyRec
+                        : undefined;
+                    if (anyLegacyRec && !prevRecLegacy && !prevRecModern) {
+                      legacySlotConflict = true;
+                    }
                     let matchedPrevRec = prevRecModern;
                     let matchedPrevData: {
                       manifest?: FileManifestPayload;
@@ -8757,22 +8786,37 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                         seenChunkKeys?: string[];
                         sourceRelayUrl?: string;
                       };
-                      // Round-26 Critical 1: 历史 legacy 检查点必须通过完整清单核验（sha256/size/totalChunks/fileKeyB64）后才可复用！
+                      // Round-26/27 Critical 1A: 历史 legacy 检查点必须通过完整清单核验（含 fileKeyB64）后才可复用；
+                      // 若存在同 legacyStorageId 但不同归属/清单/密钥的记录，标记 legacySlotConflict 并禁止描述符兜底覆写该旧槽！
                       if (candidatePrevRec === prevRecModern || matchesFullManifest(parsedPrev?.manifest)) {
                         matchedPrevRec = candidatePrevRec;
                         matchedPrevData = parsedPrev;
+                      } else {
+                        legacySlotConflict = true;
                       }
                     }
                     const parsedAttMatchesLegacy =
+                      !legacySlotConflict &&
                       parsedExistingAtt.storageId === legacyStorageId &&
                       legacyStorageId !== storageId &&
                       parsedExistingAtt.sha256.toLowerCase() === fileCtrl.sha256.toLowerCase() &&
                       parsedExistingAtt.size === fileCtrl.size &&
                       parsedExistingAtt.totalChunks === fileCtrl.totalChunks;
+                    if (legacySlotConflict && parsedExistingAtt.storageId === legacyStorageId && !prevRecModern) {
+                      throw new Error("历史文件槽位与当前清单密钥或归属冲突，已拒绝覆盖并暂缓确认");
+                    }
                     const restoredStorageId =
                       orphanRecoveredSlot?.storageId ??
                       matchedPrevRec?.storageId ??
                       (parsedAttMatchesLegacy ? legacyStorageId : storageId);
+                    // Round-27 Critical 2: 写检查点前在双槽锁内再次核验父行仍在 DB，杜绝任何竞态恢复已删父行
+                    const parentStillInDb = await tauri.messageExists(effectiveMsgId, senderNorm, targetGroupId);
+                    if (!isCallSessionActive()) {
+                      throw new Error("会话在恢复检查点前复核父消息期间已锁定");
+                    }
+                    if (!parentStillInDb) {
+                      throw new Error("目标文件父消息已不存在，暂缓恢复待重试");
+                    }
                     if (matchedPrevData) {
                       if (Array.isArray(matchedPrevData?.receivedIndices)) {
                         for (const idx of matchedPrevData.receivedIndices) restoredIndices.add(idx);
@@ -9019,38 +9063,12 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                     await rollbackInsertedManifestMsg();
                     throw new Error("会话在写入文件消息期间已锁定或已删除，中止提交与 ACK");
                   }
-                  // Round-23/25/26 Critical (I3, C1, C2): 若 messageAddIfAbsent 返回 inserted=false，说明父消息已由其他路径落盘，
-                  // 绝不作为新创建实例返回 manifestAdded，改为核验明文、先落盘后发布真实 msgId、标记外部接管并复用/恢复既有状态！
+                  // Round-23/25/26/27 Critical (I3, C1, C2) & Important: 若 messageAddIfAbsent 返回 inserted=false，说明父消息已由其他路径落盘，
+                  // 绝不作为新创建实例返回 manifestAdded，统一复用 rebindLiveSlotLocked（含 sourceRelayUrl 与脏检查点先落盘后发布）或恢复既有状态！
                   if (!insertedNewMsg) {
                     const liveNowAfterInsert = incomingFilesRef.current.get(targetStorageId);
                     if (liveNowAfterInsert) {
-                      const parentRow = await ensureParentMessageLocked(liveNowAfterInsert.storageId);
-                      const needsAfterInsertPatch =
-                        Boolean(liveNowAfterInsert.needsJournalPersist) ||
-                        liveNowAfterInsert.msgId !== parentRow.id ||
-                        liveNowAfterInsert.msgKey !== key;
-                      if (needsAfterInsertPatch) {
-                        const candidateAfterInsert: IncomingFileEntry = {
-                          ...liveNowAfterInsert,
-                          msgId: parentRow.id,
-                          msgKey: key,
-                        };
-                        await persistIncomingTransfer(candidateAfterInsert, "receiving", false, {
-                          startEpoch,
-                          wsEpoch,
-                          writeToken: callWriteToken,
-                        });
-                        if (!isCallSessionActive()) {
-                          throw new Error("会话在补绑已有槽位消息编号期间已锁定");
-                        }
-                        liveNowAfterInsert.msgId = parentRow.id;
-                        liveNowAfterInsert.msgKey = key;
-                        liveNowAfterInsert.needsJournalPersist = false;
-                      }
-                      if (isExternalManifest) {
-                        liveNowAfterInsert.hasExternalProgress = true;
-                      }
-                      return { kind: "existing", state: liveNowAfterInsert, storageId: liveNowAfterInsert.storageId };
+                      return await rebindLiveSlotLocked(liveNowAfterInsert);
                     }
                     return await restoreExistingInLock(savedMsg);
                   }
@@ -9457,6 +9475,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       verifyAssembledFileIntegrity,
       wasConvDeletedSince,
       withFileSlotLock,
+      withFileSlotLocks,
       withSameSessionEpochRetry,
     ],
   );
@@ -25944,7 +25963,18 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
               if (importAbort.signal.aborted || sessionEpochRef.current !== startEpoch) {
                 throw new Error("已取消导入");
               }
-              const report = await receivePasteInternal(manifestBlocks.join("\n\n"), contextContactId, {
+              // Round-27 Important: 在任何落库前校验离线清单头仅包含单个文件的清单消息，
+              // 杜绝混合头（已完成 A + 新增 B）因 A 的 completedFile 跳过 B 全部分片并误报成功！
+              const headerText = manifestBlocks.join("\n\n");
+              const parsedHeader = parseBlocks(headerText);
+              if (parsedHeader.blocks.length === 0) {
+                throw new Error("离线加密文件缺少有效的清单密文块");
+              }
+              const headerMsgIds = new Set(parsedHeader.blocks.map((b) => b.msgId));
+              if (headerMsgIds.size !== 1) {
+                throw new Error("离线加密文件清单头只能包含单个文件的清单消息，已拒绝导入");
+              }
+              const report = await receivePasteInternal(headerText, contextContactId, {
                 allowInspectDuplicateManifest: true,
               });
               if (report.errors.length > 0) {
