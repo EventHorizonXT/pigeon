@@ -2384,6 +2384,7 @@ describe("Package B1 & B3 — StoreProvider E2E blob bypass, fallback & ServerMo
     ) as Array<Record<string, unknown>>;
     const e1Entry = decryptedArr.find((x) => x.sid === e1Sid)!;
     expect(e1Entry).toBeTruthy();
+    const e1CreatedAt = Number(e1Entry.createdAt ?? Date.now());
     const padded500: Array<Record<string, unknown>> = [e1Entry];
     const encE1Body = mock.db.messages.find((m) => m.id === msgE1.id)!.body;
     const baseMsgId = Math.max(0, ...mock.db.messages.map((m) => m.id)) + 1000;
@@ -2391,6 +2392,7 @@ describe("Package B1 & B3 — StoreProvider E2E blob bypass, fallback & ServerMo
     for (let i = 0; i < 499; i += 1) {
       const dummyId = baseMsgId + i;
       dummyPadIds.push(dummyId);
+      const padTs = e1CreatedAt + 1 + i;
       mock.db.messages.push({
         id: dummyId,
         contactId: bobContact.id,
@@ -2403,7 +2405,7 @@ describe("Package B1 & B3 — StoreProvider E2E blob bypass, fallback & ServerMo
         status: "queued",
         senderFpr: null,
         channel: "relay",
-        createdAt: Date.now() - 10_000 + i,
+        createdAt: padTs,
       });
       padded500.push({
         sid: `pad_sid_${i}`,
@@ -2414,7 +2416,7 @@ describe("Package B1 & B3 — StoreProvider E2E blob bypass, fallback & ServerMo
         deliveryMode: "chunked",
         multiPacket: true,
         remainingQueuedMsgIds: [`pad_chk_${i}`],
-        createdAt: Date.now() - 10_000 + i,
+        createdAt: padTs,
       });
     }
     const enc500 = await pqSession.encryptLocalStringWithSession(null, JSON.stringify(padded500), "pending-att-delivery");

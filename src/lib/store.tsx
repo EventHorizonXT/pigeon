@@ -842,12 +842,15 @@ function serializePendingAttachmentDeliveries(
     else if (isProtectedPending) finalizingEntries.push(item);
     else pendingEntries.push(item);
   }
-  // Round-8 Important: 瞬态待提交 sent 与尚在落定父状态的保护记录独立完整保留，不挤占已落定 queued 记录的 500 项配额；仅将实际入选的 sid 纳入 includedSids
+  // Round-8/9 Important: 瞬态待提交 sent 与尚在落定父状态的保护记录独立完整保留，不挤占已落定 queued 记录的 500 项配额；
+  // 已落定记录按 createdAt 升序保留最新 500 条，且 finalizingEntries 置于末尾避免解锁后最新附件排在最前被优先淘汰；仅将实际入选的 sid 纳入 includedSids
+  pendingEntries.sort((a, b) => a.createdAt - b.createdAt);
+  finalizingEntries.sort((a, b) => a.createdAt - b.createdAt);
   const boundedPending =
     pendingEntries.length > MAX_PERSISTED_PENDING_ATTACHMENT_DELIVERIES
       ? pendingEntries.slice(pendingEntries.length - MAX_PERSISTED_PENDING_ATTACHMENT_DELIVERIES)
       : pendingEntries;
-  const finalEntries = [...completedEntries, ...finalizingEntries, ...boundedPending];
+  const finalEntries = [...completedEntries, ...boundedPending, ...finalizingEntries];
   const includedSids = new Set<string>(finalEntries.map((e) => e.sid));
   return { json: JSON.stringify(finalEntries), includedSids };
 }
@@ -21496,16 +21499,18 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
           // 满额淘汰时严格保护在途、待落定父状态（finalizing/未落盘基础路由/延迟队列中）及待提交 sent 条目
           if (pendingAttachmentDeliveryRef.current.size >= MAX_PERSISTED_PENDING_ATTACHMENT_DELIVERIES) {
             let evictSid: string | undefined;
+            let evictCreatedAt = Infinity;
             for (const [candSid, candRec] of pendingAttachmentDeliveryRef.current.entries()) {
               if (
                 !candRec.sending &&
                 !candRec.finalizing &&
                 !candRec.completedAwaitingSentCommit &&
                 candRec.baseTrackerPersisted &&
-                !pendingAttachmentDeferredQueuedRef.current.has(candSid)
+                !pendingAttachmentDeferredQueuedRef.current.has(candSid) &&
+                candRec.createdAt < evictCreatedAt
               ) {
                 evictSid = candSid;
-                break;
+                evictCreatedAt = candRec.createdAt;
               }
             }
             if (evictSid !== undefined) clearPendingAttachmentDelivery(evictSid);
@@ -21810,16 +21815,18 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
               } else {
                 if (pendingAttachmentDeliveryRef.current.size >= MAX_PERSISTED_PENDING_ATTACHMENT_DELIVERIES) {
                   let evictSid: string | undefined;
+                  let evictCreatedAt = Infinity;
                   for (const [candSid, candRec] of pendingAttachmentDeliveryRef.current.entries()) {
                     if (
                       !candRec.sending &&
                       !candRec.finalizing &&
                       !candRec.completedAwaitingSentCommit &&
                       candRec.baseTrackerPersisted &&
-                      !pendingAttachmentDeferredQueuedRef.current.has(candSid)
+                      !pendingAttachmentDeferredQueuedRef.current.has(candSid) &&
+                      candRec.createdAt < evictCreatedAt
                     ) {
                       evictSid = candSid;
-                      break;
+                      evictCreatedAt = candRec.createdAt;
                     }
                   }
                   if (evictSid !== undefined) void clearPendingAttachmentDelivery(evictSid);
