@@ -587,10 +587,12 @@ describe("Pigeon Round-3 专项回归：全部 NEW2-P0 / NEW2-P1 / 剩余 PARTIA
     expect(ui.getStore().unlocked).toBe(false);
     expect(Object.keys(ui.getStore().fileTransfers)).toHaveLength(0);
 
-    // 重新解锁并正常接收清单
+    // 重新解锁并正常接收清单（Step 1 在 messageAddIfAbsent 前锁定仅留下 msgId=0 槽，重投清单补建真实父消息后再续传分片）
     await act(async () => {
       await ui.getStore().unlock("RecPass#1");
     });
+    const manRep = await act(async () => ui.getStore().receivePaste(manifestBlock, bobCid));
+    expect(manRep.errors).toHaveLength(0);
     const sid = deriveLocalStorageId(bob.fingerprint, fileId, { conversationKey: `c:${bobCid}`, manifestSha256: fileSha });
 
     // 2. P0-10: 在末片组装后的首次复读注入瞬时 I/O 错误 -> 绝不删除已组装文件或日志；再次解锁自动幂等恢复到 ready！
