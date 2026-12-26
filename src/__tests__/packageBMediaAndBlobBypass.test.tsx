@@ -2014,6 +2014,7 @@ describe("Package B1 & B3 — StoreProvider E2E blob bypass, fallback & ServerMo
     });
     const bobKey = await pgp.generateIdentity({ name: "BobR6", email: "br6@example.org", passphrase: pass });
     const bobFpr = bobKey.fingerprint.toLowerCase();
+    const keyLookupMap = new Map<string, string>([[bobFpr, bobKey.publicKey]]);
     let bobContact!: Awaited<ReturnType<typeof store.addContactFromKey>>;
     await act(async () => {
       bobContact = await store.addContactFromKey(bobKey.publicKey, "BobR6");
@@ -2031,7 +2032,8 @@ describe("Package B1 & B3 — StoreProvider E2E blob bypass, fallback & ServerMo
         origSend(data);
         const frame = JSON.parse(data);
         if (frame.type === "key_lookup") {
-          ws.emit({ type: "key", fingerprint: frame.fingerprint, public_key: bobKey.publicKey, bundle: null });
+          const fpr = String(frame.fingerprint ?? "").toLowerCase();
+          ws.emit({ type: "key", fingerprint: frame.fingerprint, public_key: keyLookupMap.get(fpr) ?? bobKey.publicKey, bundle: null });
         } else if (frame.type === "send") {
           onSend?.(ws, frame);
         }
@@ -2722,8 +2724,10 @@ describe("Package B1 & B3 — StoreProvider E2E blob bypass, fallback & ServerMo
 
     const a9fMsgIds: string[] = [];
     let collectingA9f = true;
+    let b9fFramesSent = 0;
     const ws9f = await connectRelaySession("wss://relay-r9-9f.example", "tok_r9_9f", (ws, frame) => {
       if (collectingA9f) a9fMsgIds.push(String(frame.msg_id));
+      else b9fFramesSent += 1;
       ws.emit({ type: "sent_ack", msg_id: frame.msg_id, to: frame.to, queued: true });
     });
 
@@ -2757,12 +2761,13 @@ describe("Package B1 & B3 — StoreProvider E2E blob bypass, fallback & ServerMo
       expect(mA?.status).toBe("sent");
     });
 
-    // Now B enters and fills the map back to 500 (499 norm + B), then release A!
+    // Now B enters and fills the map back to 500 (499 norm + B) — wait deterministically for B's manifest+chunk frames BEFORE releasing A!
     const send9fBPromise = store.sendFile(
       { contact: bobContact },
       { name: "r9-imp1-B.bin", type: "application/octet-stream", data: new Uint8Array(1024).fill(0x98) },
     );
-    await new Promise((r) => setTimeout(r, 80));
+    await waitFor(() => expect(b9fFramesSent).toBeGreaterThanOrEqual(2));
+    await new Promise((r) => setTimeout(r, 20));
     releaseEnc9fA();
     const [res9fA, res9fB] = await act(async () => Promise.all([send9fAPromise, send9fBPromise]));
     pauseEnc9fSpy.mockRestore();
@@ -2844,5 +2849,242 @@ describe("Package B1 & B3 — StoreProvider E2E blob bypass, fallback & ServerMo
     statusImp2Spy.mockRestore();
     settingsImp2Spy.mockRestore();
     bodyImp2Spy.mockRestore();
+
+    // 9g-i. Round-10 Important 1: 499 other-contact routes + Carol streaming retry paused in attachmentAssemble ->
+    //       deleteContact(Carol) removes Carol + B fills Bob's map to 500 -> release Carol's assemble (rejects) ->
+    //       Carol MUST exit early without re-registering or evicting any of the 500 valid Bob routes!
+    const carolKey = await pgp.generateIdentity({ name: "CarolR10", email: "cr10@example.org", passphrase: pass });
+    keyLookupMap.set(carolKey.fingerprint.toLowerCase(), carolKey.publicKey);
+    let carolContact!: Awaited<ReturnType<typeof store.addContactFromKey>>;
+    await act(async () => {
+      carolContact = await store.addContactFromKey(carolKey.publicKey, "CarolR10");
+    });
+    // Create a failed outgoing attachment for Carol WITH a verified local copy
+    await connectRelaySession("wss://relay-r10-9g.example", "tok_r10_9g_fail", (ws, frame) => {
+      ws.emit({ type: "error", code: "forbidden", op: "send", msg_id: frame.msg_id, message: "blocked" });
+    });
+    await expect(
+      store.sendFile(
+        { contact: carolContact },
+        { name: "r10-carol-stream.bin", type: "application/octet-stream", data: new Uint8Array(1024).fill(0xa1) },
+      ),
+    ).rejects.toThrow();
+    await waitFor(() => {
+      expect(
+        (store.messages[String(carolContact.id)] ?? []).some(
+          (m) => m.body.includes("r10-carol-stream.bin") && m.status === "failed",
+        ),
+      ).toBe(true);
+    });
+    const carolFailedMsg = (store.messages[String(carolContact.id)] ?? []).find(
+      (m) => m.body.includes("r10-carol-stream.bin") && m.status === "failed",
+    )!;
+
+    // Pre-seed 499 normal queued routes for Bob
+    const norm9g: Array<Record<string, unknown>> = [];
+    const norm9gIds: number[] = [];
+    const base9gId = Math.max(0, ...mock.db.messages.map((m) => m.id)) + 4000;
+    const ts9g = Date.now() - 5000;
+    for (let i = 0; i < 499; i += 1) {
+      const nid = base9gId + i;
+      norm9gIds.push(nid);
+      mock.db.messages.push({
+        id: nid,
+        contactId: bobContact.id,
+        groupId: null,
+        direction: "out",
+        body: encE1Body,
+        msgId: `norm9g_man_${i}`,
+        blocks: [],
+        signatureOk: true,
+        status: "queued",
+        senderFpr: null,
+        channel: "relay",
+        createdAt: ts9g + i,
+      });
+      norm9g.push({
+        sid: `norm9g_sid_${i}`,
+        targetKey: String(bobContact.id),
+        msgRecordId: nid,
+        manifestMsgId: `norm9g_man_${i}`,
+        relayUrl: "wss://relay-r10-9g.example",
+        deliveryMode: "chunked",
+        multiPacket: true,
+        remainingQueuedMsgIds: [`norm9g_chk_${i}`],
+        createdAt: ts9g + i,
+      });
+    }
+    const encNorm9g = await pqSession.encryptLocalStringWithSession(null, JSON.stringify(norm9g), "pending-att-delivery");
+    mock.db.settings.set("pendingAttachmentDeliveriesEnc", encNorm9g);
+    act(() => store.lock());
+    await waitFor(() => expect(store.unlocked).toBe(false));
+    await act(async () => {
+      await store.unlock(pass);
+    });
+    await waitFor(() => expect(store.unlocked).toBe(true));
+    await connectRelaySession("wss://relay-r10-9g.example", "tok_r10_9g_2", (ws, frame) => {
+      ws.emit({ type: "sent_ack", msg_id: frame.msg_id, to: frame.to, queued: true });
+    });
+
+    const origAssemble9g = tauri.attachmentAssemble;
+    let releaseCarolAssemble!: () => void;
+    let carolAssemblePaused = false;
+    const carolAssembleSpy = vi.spyOn(tauri, "attachmentAssemble").mockImplementationOnce(async (..._args) => {
+      carolAssemblePaused = true;
+      await new Promise<void>((resolve) => {
+        releaseCarolAssemble = resolve;
+      });
+      throw new Error("deleted slot during assemble");
+    });
+    const carolRetryPromise = store.retryMessage(carolFailedMsg);
+    await waitFor(() => expect(carolAssemblePaused).toBe(true));
+
+    // Delete Carol while her streaming retry is paused in attachmentAssemble -> clears Carol's tracker & tombstones slot
+    await act(async () => {
+      await store.deleteContact(carolContact.id);
+    });
+    // Send attachment B to Bob -> fills map back to 500 (499 norm9g + B)
+    const res9gB = await act(async () =>
+      store.sendFile(
+        { contact: bobContact },
+        { name: "r10-bob-fill500.bin", type: "application/octet-stream", data: new Uint8Array(1024).fill(0xa2) },
+      ),
+    );
+    // Release Carol's paused attachmentAssemble -> MUST exit early WITHOUT evicting norm9g_sid_0 or writing Carol back!
+    releaseCarolAssemble();
+    await act(async () => {
+      await carolRetryPromise;
+    });
+    carolAssembleSpy.mockRestore();
+    void origAssemble9g;
+
+    const rawAfter9g = mock.db.settings.get("pendingAttachmentDeliveriesEnc")!;
+    const arrAfter9g = JSON.parse(
+      await pqSession.decryptLocalStringWithSession(null, rawAfter9g, "pending-att-delivery", { allowLegacyPlaintext: false }),
+    ) as Array<{ sid: string; targetKey: string }>;
+    expect(arrAfter9g.some((x) => x.sid === "norm9g_sid_0")).toBe(true);
+    expect(arrAfter9g.some((x) => x.sid === res9gB.storageId)).toBe(true);
+    expect(arrAfter9g.some((x) => x.targetKey === String(carolContact.id))).toBe(false);
+    expect(arrAfter9g).toHaveLength(500);
+
+    const norm9gSet = new Set(norm9gIds);
+    mock.db.messages = mock.db.messages.filter((m) => !norm9gSet.has(m.id));
+    mock.db.settings.delete("pendingAttachmentDeliveriesEnc");
+
+    // 9g-ii. Round-10 Important 2: Stale cleanupAttachmentsFromMessages paused in fileTransferList() across lock/re-unlock
+    //        MUST NOT clear the newly unlocked session's tracker for the same numeric contact ID or write with the new writeToken!
+    await connectRelaySession("wss://relay-r10-9g2.example", "tok_r10_9g2", (ws, frame) => {
+      ws.emit({ type: "sent_ack", msg_id: frame.msg_id, to: frame.to, queued: true });
+    });
+    const daveKey = await pgp.generateIdentity({ name: "DaveR10", email: "dr10@example.org", passphrase: pass });
+    keyLookupMap.set(daveKey.fingerprint.toLowerCase(), daveKey.publicKey);
+    let daveContact!: Awaited<ReturnType<typeof store.addContactFromKey>>;
+    await act(async () => {
+      daveContact = await store.addContactFromKey(daveKey.publicKey, "DaveR10");
+    });
+    const resDave = await act(async () =>
+      store.sendFile(
+        { contact: daveContact },
+        { name: "r10-dave-queued.bin", type: "application/octet-stream", data: new Uint8Array(1024).fill(0xa3) },
+      ),
+    );
+    const origFtList = tauri.fileTransferList;
+    let releaseStaleFtList!: () => void;
+    let staleFtListPaused = false;
+    const pauseFtListSpy = vi.spyOn(tauri, "fileTransferList").mockImplementation(async () => {
+      if (!staleFtListPaused && !mock.db.contacts.some((c) => c.id === daveContact.id)) {
+        staleFtListPaused = true;
+        await new Promise<void>((resolve) => {
+          releaseStaleFtList = resolve;
+        });
+      }
+      return origFtList();
+    });
+    const deleteDavePromise = store.deleteContact(daveContact.id);
+    await waitFor(() => expect(staleFtListPaused).toBe(true));
+
+    // Synchronously BEFORE fileTransferList resolved, Dave's tracker MUST ALREADY have been pruned!
+    await waitFor(async () => {
+      const rawBeforeUnlock = mock.db.settings.get("pendingAttachmentDeliveriesEnc")!;
+      const arrBeforeUnlock = JSON.parse(
+        await pqSession.decryptLocalStringWithSession(null, rawBeforeUnlock, "pending-att-delivery", { allowLegacyPlaintext: false }),
+      ) as Array<{ sid: string }>;
+      expect(arrBeforeUnlock.some((x) => x.sid === resDave.storageId)).toBe(false);
+    });
+
+    // Lock & re-unlock (new sessionEpoch & writeToken!), simulate a newly switched profile having a contact with the SAME numeric ID and active queued tracker!
+    act(() => store.lock());
+    await waitFor(() => expect(store.unlocked).toBe(false));
+    mock.db.contacts.push({
+      id: daveContact.id,
+      name: "Profile2SameId",
+      publicKey: daveKey.publicKey,
+      fingerprint: daveKey.fingerprint,
+      verified: false,
+      createdAt: Date.now(),
+    });
+    const newSessionMsgId = Math.max(0, ...mock.db.messages.map((m) => m.id)) + 900;
+    mock.db.messages.push({
+      id: newSessionMsgId,
+      contactId: daveContact.id,
+      groupId: null,
+      direction: "out",
+      body: encE1Body,
+      msgId: "new_sess_man_same_id",
+      blocks: [],
+      signatureOk: true,
+      status: "queued",
+      senderFpr: null,
+      channel: "relay",
+      createdAt: Date.now(),
+    });
+    await act(async () => {
+      await store.unlock(pass);
+    });
+    await waitFor(() => expect(store.unlocked).toBe(true));
+    const newSessEntry = [
+      {
+        sid: "new_sess_sid_same_cid",
+        targetKey: String(daveContact.id),
+        msgRecordId: newSessionMsgId,
+        manifestMsgId: "new_sess_man_same_id",
+        relayUrl: "wss://relay-r10-9g2.example",
+        deliveryMode: "chunked",
+        multiPacket: true,
+        remainingQueuedMsgIds: ["new_sess_chk_same_id"],
+        createdAt: Date.now(),
+      },
+    ];
+    mock.db.settings.set(
+      "pendingAttachmentDeliveriesEnc",
+      await pqSession.encryptLocalStringWithSession(null, JSON.stringify(newSessEntry), "pending-att-delivery"),
+    );
+    // Re-unlock so new_sess_sid_same_cid hydrates into live pendingAttachmentDeliveryRef of the new session!
+    act(() => store.lock());
+    await waitFor(() => expect(store.unlocked).toBe(false));
+    await act(async () => {
+      await store.unlock(pass);
+    });
+    await waitFor(() => expect(store.unlocked).toBe(true));
+
+    const settingsSpyAfterSwitch = vi.spyOn(tauri, "settingsSet");
+    settingsSpyAfterSwitch.mockClear();
+    // Release stale fileTransferList from old session -> MUST exit without touching new session's tracker or writing snapshot!
+    releaseStaleFtList();
+    await deleteDavePromise;
+    await new Promise((r) => setTimeout(r, 60));
+    expect(settingsSpyAfterSwitch).not.toHaveBeenCalledWith(
+      "pendingAttachmentDeliveriesEnc",
+      expect.anything(),
+      expect.anything(),
+      expect.anything(),
+    );
+    const rawFinal9g2 = mock.db.settings.get("pendingAttachmentDeliveriesEnc")!;
+    const arrFinal9g2 = JSON.parse(
+      await pqSession.decryptLocalStringWithSession(null, rawFinal9g2, "pending-att-delivery", { allowLegacyPlaintext: false }),
+    ) as Array<{ sid: string }>;
+    expect(arrFinal9g2.some((x) => x.sid === "new_sess_sid_same_cid")).toBe(true);
+    settingsSpyAfterSwitch.mockRestore();
+    pauseFtListSpy.mockRestore();
   }, 60000);
 });

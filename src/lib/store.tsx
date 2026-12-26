@@ -2867,6 +2867,13 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         skipTombstonePersist?: boolean;
       },
     ) => {
+      const cleanupStartEpoch = sessionEpochRef.current;
+      const cleanupWriteToken = activeWriteTokenRef.current;
+      const cleanupWsEpoch = workspaceEpochRef.current;
+      const isCleanupSessionAlive = () =>
+        sessionEpochRef.current === cleanupStartEpoch &&
+        activeWriteTokenRef.current === cleanupWriteToken &&
+        unlockedRef.current;
       const contactFpr =
         normalizeFpr(convScope?.contactFpr) ||
         (convScope?.contactId != null
@@ -2903,6 +2910,43 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
           }
         }
       }
+      // Round-10 Important 2: 在首个 await 之前同步按原会话范围清理待确认附件追踪记录（含 finalizing 项）并标记墓碑/中止上传，
+      // 严禁在异步 fileTransferList() 返回后跨档案按相同数字联系人 ID 误删新档案路由！
+      const prunePendingAttachmentTrackersForCleanup = (extraIds?: Set<string>) => {
+        if (!isCleanupSessionAlive()) return;
+        let removedAny = false;
+        for (const [pendSid, pendRec] of [...pendingAttachmentDeliveryRef.current.entries()]) {
+          const matchScope =
+            !extraIds &&
+            ((convScope?.contactId != null && pendRec.targetKey === String(convScope.contactId)) ||
+              (convScope?.groupId != null && pendRec.targetKey === convScope.groupId));
+          const matchId = extraIds ? extraIds.has(pendSid) : attachmentIds.has(pendSid);
+          if (matchId || matchScope) {
+            tombstonedStorageIdsRef.current.add(pendSid);
+            const ctrl = fileAbortersRef.current.get(pendSid);
+            if (ctrl) {
+              ctrl.abort();
+              fileAbortersRef.current.delete(pendSid);
+            }
+            pendingAttachmentDeferredQueuedRef.current.delete(pendSid);
+            for (const pid of pendRec.trackedPacketMsgIds) {
+              if (attachmentPacketToParentRef.current.get(pid) === pendSid) {
+                attachmentPacketToParentRef.current.delete(pid);
+              }
+            }
+            pendingAttachmentDeliveryRef.current.delete(pendSid);
+            removedAny = true;
+          }
+        }
+        if (removedAny) {
+          void persistPendingAttachmentDeliveries({
+            startEpoch: cleanupStartEpoch,
+            wsEpoch: cleanupWsEpoch,
+            writeToken: cleanupWriteToken,
+          });
+        }
+      };
+      prunePendingAttachmentTrackersForCleanup();
       // 同时中止该会话内仍在进行的收发传输，并标记 tombstone 阻断晚到分片重建残片（P1-07）
       for (const [sid, st] of incomingFilesRef.current.entries()) {
         const matchContact = convScope?.contactId != null && st.contactId === convScope.contactId;
@@ -2983,6 +3027,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       if (convScope?.contactId != null || contactFpr !== "" || convScope?.groupId != null) {
         try {
           const persisted = await tauri.fileTransferList();
+          if (!isCleanupSessionAlive()) return;
           for (const rec of persisted) {
             let syncPeerFpr = "";
             if (rec.status === "sync-receiving" && rec.payload && isLocalCryptoReady()) {
@@ -2990,12 +3035,14 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                 const plain = await pqSession.decryptLocalStringWithSession(null, rec.payload, "file-transfer", {
                   allowLegacyPlaintext: false,
                 });
+                if (!isCleanupSessionAlive()) return;
                 const parsed = JSON.parse(plain) as { peerFpr?: string | null };
                 if (typeof parsed.peerFpr === "string") syncPeerFpr = normalizeFpr(parsed.peerFpr);
               } catch {
                 // 忽略无法解密条目
               }
             }
+            if (!isCleanupSessionAlive()) return;
             const matchContact =
               (convScope?.contactId != null && rec.contactId === convScope.contactId) ||
               (contactFpr !== "" &&
@@ -3022,6 +3069,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
           // 忽略列表读取不支持的精简测试替身
         }
       }
+      if (!isCleanupSessionAlive()) return;
       for (const sid of attachmentIds) {
         tombstonedStorageIdsRef.current.add(sid);
         const ctrl = fileAbortersRef.current.get(sid);
@@ -3030,28 +3078,11 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
           fileAbortersRef.current.delete(sid);
         }
       }
-      // Round-9 Minor 1: 同步清理被删联系人/群聊/消息对应的待确认附件追踪记录（含 finalizing 项），避免失去父消息后长期滞留主快照
-      let removedPendingTrackers = false;
-      for (const [pendSid, pendRec] of [...pendingAttachmentDeliveryRef.current.entries()]) {
-        const matchScope =
-          (convScope?.contactId != null && pendRec.targetKey === String(convScope.contactId)) ||
-          (convScope?.groupId != null && pendRec.targetKey === convScope.groupId);
-        if (attachmentIds.has(pendSid) || matchScope) {
-          pendingAttachmentDeferredQueuedRef.current.delete(pendSid);
-          for (const pid of pendRec.trackedPacketMsgIds) {
-            if (attachmentPacketToParentRef.current.get(pid) === pendSid) {
-              attachmentPacketToParentRef.current.delete(pid);
-            }
-          }
-          pendingAttachmentDeliveryRef.current.delete(pendSid);
-          removedPendingTrackers = true;
-        }
-      }
-      if (removedPendingTrackers) {
-        void persistPendingAttachmentDeliveries();
-      }
-      const cleanupWsEpoch = workspaceEpochRef.current || undefined;
-      const cleanupWriteToken = activeWriteTokenRef.current ?? undefined;
+      // 仅对原会话仍存活时由 fileTransferList 补充发现的 storageId 补做一次精确清理（显式绑定原代次与令牌）
+      prunePendingAttachmentTrackersForCleanup(attachmentIds);
+      const effectiveCleanupWsEpoch =
+        resolveSameSessionWsEpoch(cleanupStartEpoch, cleanupWriteToken, cleanupWsEpoch) || undefined;
+      const effectiveCleanupWriteToken = cleanupWriteToken ?? undefined;
       const errs: string[] = [];
       let tombstonePersistFailed = false;
       if (!convScope?.skipTombstonePersist && syncImgTombstoneKeys.size > 0) {
@@ -3062,30 +3093,33 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
           errs.push(e instanceof Error ? e.message : String(e));
         }
       }
+      if (!isCleanupSessionAlive()) return;
       for (const sid of attachmentIds) {
         if (!/^[0-9a-f]{16,64}$/.test(sid)) continue;
+        if (!isCleanupSessionAlive()) return;
         try {
-          await tauri.attachmentDelete(sid, cleanupWsEpoch, cleanupWriteToken);
+          await tauri.attachmentDelete(sid, effectiveCleanupWsEpoch, effectiveCleanupWriteToken);
         } catch (e) {
           errs.push(e instanceof Error ? e.message : String(e));
         }
       }
       for (const tid of transferIds) {
         if (!/^[0-9a-f]{16,64}$/.test(tid) && !tid.startsWith("ooo_")) continue;
+        if (!isCleanupSessionAlive()) return;
         // R3-P2-01: 若墓碑尚未持久落盘，保留对应同步传输检查点以便重试或后续恢复，绝不静默丢弃
         if (tombstonePersistFailed && syncImgTombstoneKeys.has(tid)) continue;
         try {
-          await tauri.fileTransferDelete(tid, cleanupWsEpoch, cleanupWriteToken);
+          await tauri.fileTransferDelete(tid, effectiveCleanupWsEpoch, effectiveCleanupWriteToken);
         } catch (e) {
           const msg = e instanceof Error ? e.message : String(e);
           if (!/unknown|unsupported|未实现|未知/i.test(msg)) errs.push(msg);
         }
       }
-      if (errs.length > 0) {
+      if (errs.length > 0 && isCleanupSessionAlive()) {
         toast(`部分附件清理失败，将在下次重启后重试：${errs[0]}`, "error");
       }
     },
-    [persistPendingAttachmentDeliveries, persistSyncImgTombstones, toast],
+    [persistPendingAttachmentDeliveries, persistSyncImgTombstones, resolveSameSessionWsEpoch, toast],
   );
 
   /** R7-P2-01: 在 withSyncImgTombstoneWriteLock 下串行提交群聊同步图片墓碑、删除群记录并同步移除 groupsRef，彻底闭合群删与在途同步图片清单的竞态 */
@@ -3321,7 +3355,18 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         state: "upgrade_sent" | "missing" | "stale_persist",
       ): Promise<boolean> => {
         if (state === "upgrade_sent") {
-          return commitAttachmentStatusDurable(storageId, targetKey, msgRecordId, "sent", guard);
+          // Round-10 Minor 1: 递归提交 sent 成功后同步清理待提交追踪器，避免外层仍按 queued 跳过清理
+          return commitAttachmentStatusDurable(storageId, targetKey, msgRecordId, "sent", guard).then((upgraded) => {
+            if (upgraded) {
+              void clearPendingAttachmentDelivery(storageId, {
+                persist: true,
+                startEpoch: guard.startEpoch,
+                wsEpoch: guard.wsEpoch,
+                writeToken: guard.writeToken,
+              });
+            }
+            return upgraded;
+          });
         }
         if (state === "missing") {
           pendingAttachmentDeferredQueuedRef.current.delete(storageId);
@@ -21815,6 +21860,21 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
           if (!isFinalizeSessionAlive()) {
             return { fileId, storageId, localCopyReady: false };
           }
+          // Round-10 Important 1: 进入落定阶段前先检查父消息仍存活且未命中删除墓碑；
+          // 若流式终验期间联系人/群聊已被删除，立即清理自身残余追踪器并早退，严禁进入首次登记淘汰其他有效路由！
+          const curLiveMsgAtEntry = (messagesRef.current[msgKey] ?? []).find((x) => x.id === msg!.id);
+          if (!curLiveMsgAtEntry || tombstonedStorageIdsRef.current.has(storageId)) {
+            const liveOrphan = pendingAttachmentDeliveryRef.current.get(storageId);
+            if (liveOrphan && liveOrphan.msgRecordId === msg!.id) {
+              await clearPendingAttachmentDelivery(storageId, {
+                persist: true,
+                startEpoch,
+                wsEpoch,
+                writeToken,
+              });
+            }
+            return { fileId, storageId, localCopyReady: false };
+          }
           // I-6: 最后一包已获服务端 ACK——确保传输层断线/换线中止绑定已解除
           markAllPacketsAckedNow();
           if (!postAckLocalVerifyFailed) {
@@ -21851,7 +21911,13 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
             const deliveryMode: "blob" | "chunked" = blobBypassPointer ? "blob" : "chunked";
             const isMultiPacket = deliveryMode === "chunked";
             const ensureQueuedTrackerRegistered = () => {
-              if (remainingSet.size === 0) return;
+              if (
+                remainingSet.size === 0 ||
+                tombstonedStorageIdsRef.current.has(storageId) ||
+                !(messagesRef.current[msgKey] ?? []).some((x) => x.id === msg!.id)
+              ) {
+                return;
+              }
               const curTr = pendingAttachmentDeliveryRef.current.get(storageId);
               if (curTr && curTr.msgRecordId === msg!.id) {
                 curTr.sending = false;
