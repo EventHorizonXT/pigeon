@@ -281,9 +281,15 @@ export const tauri = {
       ...(expectedEpoch !== undefined ? { expectedEpoch } : {}),
       ...(expectedSessionToken !== undefined ? { expectedSessionToken } : {}),
     }),
-  groupDelete: (id: string, expectedEpoch?: string, expectedSessionToken?: number) =>
+  groupDelete: (
+    id: string,
+    expectedEpoch?: string,
+    expectedSessionToken?: number,
+    tombstoneEntry?: SettingEntry | null,
+  ) =>
     call<void>("group_delete", {
       id,
+      ...(tombstoneEntry ? { tombstoneEntry } : {}),
       ...(expectedEpoch !== undefined ? { expectedEpoch } : {}),
       ...(expectedSessionToken !== undefined ? { expectedSessionToken } : {}),
     }),

@@ -2079,17 +2079,21 @@ pub fn group_get(conn: &Connection, id: &str) -> Result<Option<Group>, String> {
 
 #[cfg(test)]
 pub fn group_delete(conn: &Connection, id: &str) -> Result<(), String> {
-    group_delete_guarded(conn, id, None)
+    group_delete_guarded(conn, id, None, None)
 }
 
 pub fn group_delete_guarded(
     conn: &Connection,
     id: &str,
     expected_epoch: Option<&str>,
+    tombstone_entry: Option<&SettingEntry>,
 ) -> Result<(), String> {
     conn.execute_batch("BEGIN IMMEDIATE;").map_err(|e| e.to_string())?;
     let res = (|| -> Result<(), String> {
         let _ = check_expected_epoch(conn, expected_epoch)?;
+        if let Some(entry) = tombstone_entry {
+            settings_set(conn, &entry.key, &entry.value)?;
+        }
         conn.execute("DELETE FROM messages WHERE group_id = ?1", params![id])
             .map_err(|e| e.to_string())?;
         conn.execute("DELETE FROM groups WHERE id = ?1", params![id])
@@ -4986,5 +4990,39 @@ mod tests {
             message_set_status(&conn, out_msg.id, stale).unwrap();
         }
         assert_eq!(messages_list(&conn, Some(c.id)).unwrap()[0].status, "read");
+    }
+
+    #[test]
+    fn group_delete_guarded_commits_tombstone_atomically_and_rolls_back_on_epoch_mismatch() {
+        let conn = memory_db();
+        settings_set(&conn, "workspace_epoch_v1", "ep-grp-1").unwrap();
+        group_upsert(
+            &conn,
+            &Group {
+                id: "g_atomic_1".into(),
+                name: "AtomicGrp".into(),
+                creator: "aa".into(),
+                members: vec!["aa".into(), "bb".into()],
+                membership_unverified: false,
+                created_at: 100,
+            },
+        )
+        .unwrap();
+        let tomb = SettingEntry {
+            key: "pigeon_sync_img_tombstones_v1".into(),
+            value: "enc:tomb-atomic".into(),
+        };
+        // Epoch mismatch MUST roll back BOTH tombstone and group delete!
+        assert!(group_delete_guarded(&conn, "g_atomic_1", Some("wrong-ep"), Some(&tomb)).is_err());
+        assert_eq!(groups_list(&conn).unwrap().len(), 1);
+        assert_eq!(settings_get(&conn, "pigeon_sync_img_tombstones_v1").unwrap(), None);
+
+        // Matching epoch MUST commit BOTH group delete and tombstone in one transaction!
+        group_delete_guarded(&conn, "g_atomic_1", Some("ep-grp-1"), Some(&tomb)).unwrap();
+        assert!(groups_list(&conn).unwrap().is_empty());
+        assert_eq!(
+            settings_get(&conn, "pigeon_sync_img_tombstones_v1").unwrap().as_deref(),
+            Some("enc:tomb-atomic")
+        );
     }
 }

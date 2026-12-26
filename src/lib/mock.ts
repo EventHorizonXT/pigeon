@@ -475,10 +475,13 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
       else s.groups.push({ ...g });
       return delay({ ...g } as unknown as T);
     }
-    case "group_delete":
+    case "group_delete": {
+      const tombstoneEntry = (args.tombstoneEntry as SettingEntry | null | undefined) ?? null;
+      if (tombstoneEntry?.key) s.settings.set(tombstoneEntry.key, tombstoneEntry.value);
       s.groups = s.groups.filter((g) => g.id !== args.id);
       s.messages = s.messages.filter((m) => m.groupId !== args.id);
       return delay(null as unknown as T);
+    }
     case "message_exists_by_msg_id":
       return delay(s.messages.some((m) => m.msgId === args.msgId) as unknown as T);
     case "partial_list":

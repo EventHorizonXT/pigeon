@@ -1654,13 +1654,18 @@ export async function webDbInvoke<T>(cmd: string, args: Record<string, unknown> 
     }
     case "group_delete": {
       const id = String(args.id ?? "");
+      const tombstoneEntry = (args.tombstoneEntry as { key: string; value: string } | null | undefined) ?? null;
       const expectedEpoch = typeof args.expectedEpoch === "string" ? args.expectedEpoch : undefined;
       const expectedSessionToken =
         typeof args.expectedSessionToken === "number" ? args.expectedSessionToken : undefined;
       assertActiveWriteSession(expectedSessionToken);
       await runTx([STORE_META, STORE_GROUPS, STORE_MESSAGES], "readwrite", async (tx) => {
-        await assertExpectedEpoch(tx.objectStore(STORE_META), expectedEpoch);
+        const metaStore = tx.objectStore(STORE_META);
+        await assertExpectedEpoch(metaStore, expectedEpoch);
         assertSessionOrAbort(tx, expectedSessionToken);
+        if (tombstoneEntry && typeof tombstoneEntry.key === "string" && tombstoneEntry.key) {
+          await reqPromise(metaStore.put(tombstoneEntry.value, `setting:${tombstoneEntry.key}`));
+        }
         const msgStore = tx.objectStore(STORE_MESSAGES);
         const all = await reqPromise<Message[]>(msgStore.getAll());
         assertSessionOrAbort(tx, expectedSessionToken);

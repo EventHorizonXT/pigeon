@@ -1243,15 +1243,20 @@ export function createMockTauriDb(): {
         db.groups = [...db.groups.filter((x) => x.id !== g.id), { ...g }];
         return { ...g };
       }
-      case "group_delete":
+      case "group_delete": {
         if (typeof args.rendererId === "string" && typeof args.lockGen === "number") {
           ensureRendererAndGen(args.rendererId, args.lockGen);
         }
         assertActiveWriteSession(typeof args.expectedSessionToken === "number" ? args.expectedSessionToken : undefined);
         ensureEpochMatches(args.expectedEpoch, false);
+        const tombstoneEntry = (args.tombstoneEntry as { key: string; value: string } | null | undefined) ?? null;
+        if (tombstoneEntry && typeof tombstoneEntry.key === "string" && tombstoneEntry.key) {
+          db.settings.set(tombstoneEntry.key, tombstoneEntry.value);
+        }
         db.groups = db.groups.filter((x) => x.id !== args.id);
         db.messages = db.messages.filter((m) => m.groupId !== args.id);
         return null;
+      }
       case "partial_list":
         return db.partials.map((p) => ({ ...p }));
       case "partial_upsert": {

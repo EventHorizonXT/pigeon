@@ -1168,12 +1168,14 @@ fn group_upsert(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 #[tauri::command]
 fn group_delete(
     vault: tauri::State<ActiveVault>,
     pgp_sessions: tauri::State<PgpSessions>,
     pq_sessions: tauri::State<PqSessions>,
     id: String,
+    tombstone_entry: Option<SettingEntry>,
     expected_epoch: Option<String>,
     renderer_id: Option<String>,
     lock_gen: Option<u64>,
@@ -1185,7 +1187,7 @@ fn group_delete(
             renderer_id.as_deref(),
             lock_gen,
         )?;
-        db::group_delete_guarded(c, &id, expected_epoch.as_deref())
+        db::group_delete_guarded(c, &id, expected_epoch.as_deref(), tombstone_entry.as_ref())
     })
 }
 

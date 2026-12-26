@@ -253,7 +253,7 @@ it.each(["Rust serde", "mockTauriDb"])("%s → real native unlock, rotation, sea
     tombstoneEntry: t.SettingEntry,
   });
   await tauri.contactDelete(contact.id);
-  await tauri.groupDelete("g");
+  await tauri.groupDelete("g", curEpoch, undefined, t.SettingEntry);
   await tauri.partialUpsert(t.PartialMessage, curEpoch);
   await tauri.partialList();
   await tauri.partialDelete("m", curEpoch);

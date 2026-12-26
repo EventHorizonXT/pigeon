@@ -563,5 +563,39 @@ describe("Web/PWA IndexedDB 持久化存储（P0-1 & P1-13）", () => {
       await setSt(stale);
     }
     expect(await curSt()).toBe("read");
+
+    // Round-16 Important A: group_delete commits tombstoneEntry atomically and rolls back both on epoch mismatch!
+    await webDbInvoke("group_upsert", {
+      group: {
+        id: "g_web_atomic",
+        name: "WebAtomicGrp",
+        creator: "aa",
+        members: ["aa", "bb"],
+        membershipUnverified: false,
+        createdAt: 100,
+      },
+      expectedEpoch: created.workspaceEpoch,
+      expectedSessionToken: tok,
+    });
+    const tomb = { key: "pigeon_sync_img_tombstones_v1", value: "enc:web-atomic-tomb" };
+    await expect(
+      webDbInvoke("group_delete", {
+        id: "g_web_atomic",
+        tombstoneEntry: tomb,
+        expectedEpoch: "wrong-epoch",
+        expectedSessionToken: tok,
+      }),
+    ).rejects.toThrow();
+    expect(await webDbInvoke<string | null>("settings_get", { key: tomb.key })).toBeNull();
+    expect((await webDbInvoke<Array<{ id: string }>>("groups_list")).some((g) => g.id === "g_web_atomic")).toBe(true);
+
+    await webDbInvoke("group_delete", {
+      id: "g_web_atomic",
+      tombstoneEntry: tomb,
+      expectedEpoch: created.workspaceEpoch,
+      expectedSessionToken: tok,
+    });
+    expect(await webDbInvoke<string | null>("settings_get", { key: tomb.key })).toBe(tomb.value);
+    expect((await webDbInvoke<Array<{ id: string }>>("groups_list")).some((g) => g.id === "g_web_atomic")).toBe(false);
   });
 });
