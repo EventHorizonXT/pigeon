@@ -281,11 +281,18 @@ export const tauri = {
     }),
 
   groupsList: () => call<Group[]>("groups_list"),
-  groupUpsert: (group: Group, expectedEpoch?: string, expectedSessionToken?: number) =>
+  groupUpsert: (
+    group: Group,
+    expectedEpoch?: string,
+    expectedSessionToken?: number,
+    opts?: { renameOnlyIfExists?: boolean; expectedCurrentName?: string },
+  ) =>
     call<Group>("group_upsert", {
       group: { ...group, membershipUnverified: Boolean(group.membershipUnverified) },
       ...(expectedEpoch !== undefined ? { expectedEpoch } : {}),
       ...(expectedSessionToken !== undefined ? { expectedSessionToken } : {}),
+      ...(opts?.renameOnlyIfExists ? { renameOnlyIfExists: true } : {}),
+      ...(opts?.expectedCurrentName !== undefined ? { expectedCurrentName: opts.expectedCurrentName } : {}),
     }),
   groupDelete: (
     id: string,

@@ -735,5 +735,70 @@ describe("Web/PWA IndexedDB 持久化存储（P0-1 & P1-13）", () => {
       onlyIfEmptyMaxMembers: 1,
     });
     expect((await webDbInvoke<Array<{ id: string }>>("groups_list")).some((g) => g.id === "g_web_cond")).toBe(false);
+
+    // Round-23 Important (I1): group_upsert with renameOnlyIfExists / expectedCurrentName updates ONLY name and NEVER resurrects concurrently kicked members!
+    await webDbInvoke("group_upsert", {
+      group: {
+        id: "g_web_ren",
+        name: "OrigName",
+        creator: creatorFpr,
+        members: [creatorFpr],
+        membershipUnverified: false,
+        createdAt: 3000,
+      },
+      expectedEpoch: created.workspaceEpoch,
+      expectedSessionToken: tok,
+      renameOnlyIfExists: true,
+    });
+    const renamedLive = await webDbInvoke<{ name: string; members: string[] }>("group_upsert", {
+      group: {
+        id: "g_web_ren",
+        name: "EditedName",
+        creator: creatorFpr,
+        members: [creatorFpr, "cc".repeat(20)], // stale member list must be ignored!
+        membershipUnverified: false,
+        createdAt: 3000,
+      },
+      expectedEpoch: created.workspaceEpoch,
+      expectedSessionToken: tok,
+      renameOnlyIfExists: true,
+    });
+    expect(renamedLive.name).toBe("EditedName");
+    expect(renamedLive.members).toEqual([creatorFpr]);
+
+    // Rollback with wrong expectedCurrentName -> no-op
+    const rollbackNoop = await webDbInvoke<{ name: string; members: string[] }>("group_upsert", {
+      group: {
+        id: "g_web_ren",
+        name: "OrigName",
+        creator: creatorFpr,
+        members: [creatorFpr, "cc".repeat(20)],
+        membershipUnverified: false,
+        createdAt: 3000,
+      },
+      expectedEpoch: created.workspaceEpoch,
+      expectedSessionToken: tok,
+      renameOnlyIfExists: true,
+      expectedCurrentName: "WrongName",
+    });
+    expect(rollbackNoop.name).toBe("EditedName");
+
+    // Rollback with matching expectedCurrentName -> restores OrigName without resurrecting kicked member!
+    const rollbackOk = await webDbInvoke<{ name: string; members: string[] }>("group_upsert", {
+      group: {
+        id: "g_web_ren",
+        name: "OrigName",
+        creator: creatorFpr,
+        members: [creatorFpr, "cc".repeat(20)],
+        membershipUnverified: false,
+        createdAt: 3000,
+      },
+      expectedEpoch: created.workspaceEpoch,
+      expectedSessionToken: tok,
+      renameOnlyIfExists: true,
+      expectedCurrentName: "EditedName",
+    });
+    expect(rollbackOk.name).toBe("OrigName");
+    expect(rollbackOk.members).toEqual([creatorFpr]);
   });
 });

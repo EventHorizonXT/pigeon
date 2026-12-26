@@ -1248,6 +1248,20 @@ export function createMockTauriDb(): {
         assertActiveWriteSession(typeof args.expectedSessionToken === "number" ? args.expectedSessionToken : undefined);
         ensureEpochMatches(args.expectedEpoch, false);
         const g: Group = { ...(args.group as Group), membershipUnverified: Boolean((args.group as Group)?.membershipUnverified) };
+        const renameOnlyIfExists = args.renameOnlyIfExists === true;
+        const expectedCurrentName = typeof args.expectedCurrentName === "string" ? args.expectedCurrentName : undefined;
+        const existingIdx = db.groups.findIndex((x) => x.id === g.id);
+        if (expectedCurrentName !== undefined) {
+          if (existingIdx < 0) return { ...g };
+          if (db.groups[existingIdx].name === expectedCurrentName) {
+            db.groups[existingIdx] = { ...db.groups[existingIdx], name: g.name };
+          }
+          return { ...db.groups[existingIdx] };
+        }
+        if (renameOnlyIfExists && existingIdx >= 0) {
+          db.groups[existingIdx] = { ...db.groups[existingIdx], name: g.name };
+          return { ...db.groups[existingIdx] };
+        }
         db.groups = [...db.groups.filter((x) => x.id !== g.id), { ...g }];
         return { ...g };
       }

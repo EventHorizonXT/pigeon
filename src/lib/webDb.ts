@@ -1660,13 +1660,37 @@ export async function webDbInvoke<T>(cmd: string, args: Record<string, unknown> 
       const expectedEpoch = typeof args.expectedEpoch === "string" ? args.expectedEpoch : undefined;
       const expectedSessionToken =
         typeof args.expectedSessionToken === "number" ? args.expectedSessionToken : undefined;
+      const renameOnlyIfExists = args.renameOnlyIfExists === true;
+      const expectedCurrentName = typeof args.expectedCurrentName === "string" ? args.expectedCurrentName : undefined;
       assertActiveWriteSession(expectedSessionToken);
-      await runTx([STORE_META, STORE_GROUPS], "readwrite", async (tx) => {
+      const out = await runTx([STORE_META, STORE_GROUPS], "readwrite", async (tx) => {
         await assertExpectedEpoch(tx.objectStore(STORE_META), expectedEpoch);
         assertSessionOrAbort(tx, expectedSessionToken);
-        await reqPromise(tx.objectStore(STORE_GROUPS).put(g));
+        const groupStore = tx.objectStore(STORE_GROUPS);
+        if (expectedCurrentName !== undefined) {
+          const existing = await reqPromise<Group | undefined>(groupStore.get(g.id));
+          assertSessionOrAbort(tx, expectedSessionToken);
+          if (!existing) return g;
+          if (existing.name === expectedCurrentName) {
+            const updated: Group = { ...existing, name: g.name };
+            await reqPromise(groupStore.put(updated));
+            return updated;
+          }
+          return existing;
+        }
+        if (renameOnlyIfExists) {
+          const existing = await reqPromise<Group | undefined>(groupStore.get(g.id));
+          assertSessionOrAbort(tx, expectedSessionToken);
+          if (existing) {
+            const updated: Group = { ...existing, name: g.name };
+            await reqPromise(groupStore.put(updated));
+            return updated;
+          }
+        }
+        await reqPromise(groupStore.put(g));
+        return g;
       });
-      return g as unknown as T;
+      return out as unknown as T;
     }
     case "group_delete": {
       const id = String(args.id ?? "");

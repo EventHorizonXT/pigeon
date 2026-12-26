@@ -2066,15 +2066,65 @@ pub fn group_upsert(conn: &Connection, g: &Group) -> Result<Group, String> {
     group_upsert_guarded(conn, g, None)
 }
 
+#[cfg(test)]
 pub fn group_upsert_guarded(
     conn: &Connection,
     g: &Group,
     expected_epoch: Option<&str>,
 ) -> Result<Group, String> {
+    group_upsert_guarded_with_opts(conn, g, expected_epoch, false, None)
+}
+
+pub fn group_upsert_guarded_with_opts(
+    conn: &Connection,
+    g: &Group,
+    expected_epoch: Option<&str>,
+    rename_only_if_exists: bool,
+    expected_current_name: Option<&str>,
+) -> Result<Group, String> {
     let members_json = serde_json::to_string(&g.members).map_err(|e| e.to_string())?;
     conn.execute_batch("BEGIN IMMEDIATE;").map_err(|e| e.to_string())?;
     let res = (|| -> Result<Group, String> {
         let _ = check_expected_epoch(conn, expected_epoch)?;
+        if let Some(exp_name) = expected_current_name {
+            conn.execute(
+                "UPDATE groups SET name = ?2 WHERE id = ?1 AND name = ?3",
+                params![g.id, g.name, exp_name],
+            )
+            .map_err(|e| e.to_string())?;
+            let live = conn
+                .query_row(
+                    &format!("SELECT {GROUP_COLS} FROM groups WHERE id = ?1"),
+                    params![g.id],
+                    row_group,
+                )
+                .optional()
+                .map_err(|e| e.to_string())?;
+            return Ok(live.unwrap_or_else(|| g.clone()));
+        }
+        if rename_only_if_exists {
+            conn.execute(
+                "INSERT INTO groups (id, name, creator, members, created_at, membership_unverified) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(id) DO UPDATE SET name = ?2",
+                params![
+                    g.id,
+                    g.name,
+                    g.creator,
+                    members_json,
+                    g.created_at,
+                    g.membership_unverified as i64
+                ],
+            )
+            .map_err(|e| e.to_string())?;
+            let live = conn
+                .query_row(
+                    &format!("SELECT {GROUP_COLS} FROM groups WHERE id = ?1"),
+                    params![g.id],
+                    row_group,
+                )
+                .map_err(|e| e.to_string())?;
+            return Ok(live);
+        }
         conn.execute(
             "INSERT INTO groups (id, name, creator, members, created_at, membership_unverified) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
              ON CONFLICT(id) DO UPDATE SET name = ?2, creator = ?3, members = ?4, membership_unverified = ?6",
@@ -3209,9 +3259,11 @@ pub fn attachment_info(app_dir: &std::path::Path, file_id: &str) -> Result<Attac
     let fid = validate_file_id(file_id)?;
     let root = attachments_root(app_dir);
     let path = root.join(format!("{fid}.bin"));
+    // Round-23 Important (I4): 仅明确 ErrorKind::NotFound 返回 exists=false；任何真实 I/O 错或非文件异常必须向上报错，防止调用方误判损坏并删除/ACK！
     let bin_meta = match std::fs::symlink_metadata(&path) {
         Ok(m) if m.file_type().is_file() => m,
-        _ => {
+        Ok(_) => return Err("附件路径不是常规文件".into()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             return Ok(AttachmentInfo {
                 exists: false,
                 size: 0,
@@ -3223,42 +3275,47 @@ pub fn attachment_info(app_dir: &std::path::Path, file_id: &str) -> Result<Attac
                 total_chunks: None,
             });
         }
+        Err(e) => return Err(format!("读取附件元信息失败: {e}")),
     };
     let verified_path = root.join(format!("{fid}.verified"));
     let unverified_path = root.join(format!("{fid}.unverified"));
-    if std::fs::symlink_metadata(&verified_path)
-        .map(|m| m.file_type().is_file())
-        .unwrap_or(false)
-    {
-        let parsed: AttachmentVerifiedMeta = std::fs::read_to_string(&verified_path)
-            .ok()
-            .and_then(|s| serde_json::from_str::<AttachmentVerifiedMeta>(&s).ok())
-            .unwrap_or_default();
-        return Ok(AttachmentInfo {
-            exists: true,
-            size: bin_meta.len(),
-            verified: true,
-            legacy: false,
-            format: parsed.format,
-            plain_size: parsed.plain_size,
-            sha256: parsed.sha256,
-            total_chunks: parsed.total_chunks,
-        });
+    match std::fs::symlink_metadata(&verified_path) {
+        Ok(m) if m.file_type().is_file() => {
+            let raw = std::fs::read_to_string(&verified_path)
+                .map_err(|e| format!("读取附件校验标记内容失败: {e}"))?;
+            let parsed: AttachmentVerifiedMeta =
+                serde_json::from_str::<AttachmentVerifiedMeta>(&raw).unwrap_or_default();
+            return Ok(AttachmentInfo {
+                exists: true,
+                size: bin_meta.len(),
+                verified: true,
+                legacy: false,
+                format: parsed.format,
+                plain_size: parsed.plain_size,
+                sha256: parsed.sha256,
+                total_chunks: parsed.total_chunks,
+            });
+        }
+        Ok(_) => return Err("附件校验标记路径不是常规文件".into()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("读取附件校验标记状态失败: {e}")),
     }
-    if std::fs::symlink_metadata(&unverified_path)
-        .map(|m| m.file_type().is_file())
-        .unwrap_or(false)
-    {
-        return Ok(AttachmentInfo {
-            exists: true,
-            size: bin_meta.len(),
-            verified: false,
-            legacy: false,
-            format: None,
-            plain_size: None,
-            sha256: None,
-            total_chunks: None,
-        });
+    match std::fs::symlink_metadata(&unverified_path) {
+        Ok(m) if m.file_type().is_file() => {
+            return Ok(AttachmentInfo {
+                exists: true,
+                size: bin_meta.len(),
+                verified: false,
+                legacy: false,
+                format: None,
+                plain_size: None,
+                sha256: None,
+                total_chunks: None,
+            });
+        }
+        Ok(_) => return Err("附件未校验标记路径不是常规文件".into()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("读取附件未校验标记状态失败: {e}")),
     }
     // 既无 .verified 也无 .unverified：来自 v26.12.15 升级前的历史完整附件（NEW-P0-01）
     Ok(AttachmentInfo {
@@ -5354,5 +5411,137 @@ mod tests {
         )
         .unwrap());
         assert!(group_get(&conn, "grp_atomic").unwrap().is_none());
+    }
+
+    #[test]
+    fn group_upsert_rename_only_preserves_live_members_and_conditional_rollback_name() {
+        let conn = memory_db();
+        settings_set(&conn, WORKSPACE_EPOCH_KEY, "ep-ren-1").unwrap();
+        let owner = "aa".repeat(20);
+        let peer = "bb".repeat(20);
+        // Initial insert via rename_only_if_exists creates the group
+        let created = group_upsert_guarded_with_opts(
+            &conn,
+            &Group {
+                id: "grp_ren".into(),
+                name: "OldName".into(),
+                creator: owner.clone(),
+                members: vec![owner.clone(), peer.clone()],
+                membership_unverified: false,
+                created_at: 1000,
+            },
+            Some("ep-ren-1"),
+            true,
+            None,
+        )
+        .unwrap();
+        assert_eq!(created.members.len(), 2);
+
+        // Concurrent kick removes `peer` in DB!
+        group_upsert_guarded(
+            &conn,
+            &Group {
+                id: "grp_ren".into(),
+                name: "OldName".into(),
+                creator: owner.clone(),
+                members: vec![owner.clone()],
+                membership_unverified: false,
+                created_at: 1000,
+            },
+            Some("ep-ren-1"),
+        )
+        .unwrap();
+
+        // Stale caller attempts rename_only_if_exists with old 2-member snapshot -> MUST NOT resurrect kicked `peer`!
+        let renamed = group_upsert_guarded_with_opts(
+            &conn,
+            &Group {
+                id: "grp_ren".into(),
+                name: "NewName".into(),
+                creator: owner.clone(),
+                members: vec![owner.clone(), peer.clone()],
+                membership_unverified: false,
+                created_at: 1000,
+            },
+            Some("ep-ren-1"),
+            true,
+            None,
+        )
+        .unwrap();
+        assert_eq!(renamed.name, "NewName");
+        assert_eq!(renamed.members, vec![owner.clone()]);
+
+        // Conditional rollback with mismatched expected_current_name MUST be a no-op
+        let no_op = group_upsert_guarded_with_opts(
+            &conn,
+            &Group {
+                id: "grp_ren".into(),
+                name: "OldName".into(),
+                creator: owner.clone(),
+                members: vec![owner.clone(), peer.clone()],
+                membership_unverified: false,
+                created_at: 1000,
+            },
+            Some("ep-ren-1"),
+            true,
+            Some("DifferentName"),
+        )
+        .unwrap();
+        assert_eq!(no_op.name, "NewName");
+        assert_eq!(no_op.members, vec![owner.clone()]);
+
+        // Conditional rollback with matching expected_current_name restores name WITHOUT resurrecting kicked member!
+        let rolled = group_upsert_guarded_with_opts(
+            &conn,
+            &Group {
+                id: "grp_ren".into(),
+                name: "OldName".into(),
+                creator: owner.clone(),
+                members: vec![owner.clone(), peer],
+                membership_unverified: false,
+                created_at: 1000,
+            },
+            Some("ep-ren-1"),
+            true,
+            Some("NewName"),
+        )
+        .unwrap();
+        assert_eq!(rolled.name, "OldName");
+        assert_eq!(rolled.members, vec![owner]);
+    }
+
+    #[test]
+    fn attachment_info_returns_not_found_only_for_missing_and_errors_on_non_file_or_io_failure() {
+        let dir = std::env::temp_dir().join(format!(
+            "pigeon_att_info_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(attachments_root(&dir)).unwrap();
+        let fid_missing = "aa".repeat(16);
+        let missing = attachment_info(&dir, &fid_missing).unwrap();
+        assert!(!missing.exists);
+
+        // Non-file (directory) at .bin MUST return Err, not exists=false!
+        let fid_dir = "bb".repeat(16);
+        std::fs::create_dir_all(attachments_root(&dir).join(format!("{fid_dir}.bin"))).unwrap();
+        assert!(attachment_info(&dir, &fid_dir).is_err());
+
+        // Non-file (directory) at .verified MUST return Err, not legacy=true!
+        let fid_bad_ver = "cc".repeat(16);
+        std::fs::write(attachments_root(&dir).join(format!("{fid_bad_ver}.bin")), b"abc").unwrap();
+        std::fs::create_dir_all(attachments_root(&dir).join(format!("{fid_bad_ver}.verified"))).unwrap();
+        assert!(attachment_info(&dir, &fid_bad_ver).is_err());
+
+        // Non-file (directory) at .unverified MUST return Err, not legacy=true!
+        let fid_bad_unv = "dd".repeat(16);
+        std::fs::write(attachments_root(&dir).join(format!("{fid_bad_unv}.bin")), b"abc").unwrap();
+        std::fs::create_dir_all(attachments_root(&dir).join(format!("{fid_bad_unv}.unverified"))).unwrap();
+        assert!(attachment_info(&dir, &fid_bad_unv).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

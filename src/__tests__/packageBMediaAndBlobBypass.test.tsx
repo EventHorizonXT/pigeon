@@ -8291,6 +8291,7 @@ describe("Package B1 & B3 — StoreProvider E2E blob bypass, fallback & ServerMo
     });
     const ftDelSharedSpy = vi.spyOn(tauri, "fileTransferDelete");
     const attDelSharedSpy = vi.spyOn(tauri, "attachmentDelete");
+    const msgDelSharedSpy = vi.spyOn(tauri, "messageDelete");
     let sharedImpErr: unknown = null;
     await act(async () => {
       try {
@@ -8302,8 +8303,10 @@ describe("Package B1 & B3 — StoreProvider E2E blob bypass, fallback & ServerMo
     expect(String(sharedImpErr)).toMatch(/不完整/);
     expect(ftDelSharedSpy).not.toHaveBeenCalledWith(sharedImpSid, expect.anything(), expect.anything());
     expect(attDelSharedSpy).not.toHaveBeenCalledWith(sharedImpSid, expect.anything(), expect.anything());
+    expect(msgDelSharedSpy).not.toHaveBeenCalled();
     ftDelSharedSpy.mockRestore();
     attDelSharedSpy.mockRestore();
+    msgDelSharedSpy.mockRestore();
 
     // 9p-iv (Important 4):
     //   1) attachmentInfo error during finalizeSyncImageChunk MUST defer (0 attachmentPutChunk calls, 0 ACKs)!
@@ -8530,5 +8533,374 @@ describe("Package B1 & B3 — StoreProvider E2E blob bypass, fallback & ServerMo
     expect(dupAcks).toContain(9227);
     disp22Spy.mockRestore();
     ack22Spy.mockRestore();
+  }, 60000);
+
+  it("Round-23 regressions (Critical I3 + Important C2/I1/I2/I5): concurrent duplicate manifest in-lock preservation, same-session sync redelivery UI hydration, rename-only preserves kicked members & versioned messages, per-attempt epoch retry re-verify, and pre-manifest cap defers without ACK", async () => {
+    vi.stubGlobal(
+      "WebSocket",
+      class extends FakeRelaySocket {
+        constructor(url: string) {
+          super(url);
+          queueMicrotask(() => this.onopen?.());
+        }
+      },
+    );
+    const roomUrl23 = "https://room-r23-rename.example";
+    const roomGroupId23 = stableGroupIdForRoomUrl(roomUrl23);
+    const mockRoomFetch23: typeof fetch = async (input) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes("/health")) {
+        return new Response(
+          JSON.stringify({ ok: true, kind: "pigeon-room", mode: "group", name: "R23 Renamed", join_approval: false, version: "1.0" }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { "content-type": "application/json" } });
+    };
+    let store!: ReturnType<typeof useStore>;
+    function Harness() {
+      store = useStore();
+      return null;
+    }
+    render(
+      <StoreProvider allowInsecureRoomUrls roomFetch={mockRoomFetch23}>
+        <Harness />
+      </StoreProvider>,
+    );
+    await waitFor(() => expect(store.ready).toBe(true));
+    const pass = "Round23-Strong-Pass!2026";
+    await act(async () => {
+      await store.createIdentity({ name: "OwnerR23", email: "owner23@example.org", passphrase: pass, curve: "curve25519" });
+      await store.setSetting("useRelayBlobBypass", false);
+    });
+    const myFpr = normalizeFpr(store.identity!.fingerprint);
+    const peer23 = await pgp.generateIdentity({ name: "PeerR23", email: "peer23@example.org", passphrase: pass });
+    const peer23Fpr = normalizeFpr(peer23.fingerprint);
+    let con23!: Awaited<ReturnType<typeof store.addContactFromKey>>;
+    await act(async () => {
+      con23 = await store.addContactFromKey(peer23.publicKey, "PeerR23");
+    });
+
+    // 9q-i (Critical I3): Two concurrent deliveries of the SAME manifest (Call #1 normal receivePaste + Call #2 incomplete offline import)
+    // both see duplicateInDb=false before lock -> Call #2 MUST see existing in-lock (duplicateManifest, NOT manifestAdded)
+    // and MUST NOT delete Call #1's parent message or already-persisted chunk 0!
+    const concFid = "23232323232323232323232323230001";
+    const concKey = generateFileKey();
+    const concPlain = new Uint8Array(2048).fill(0x41);
+    const concSha = sha256BytesHex(concPlain);
+    const concSid = deriveLocalStorageId(peer23Fpr, concFid, {
+      conversationKey: `c:${con23.id}`,
+      manifestSha256: concSha,
+    });
+    const concManifest = {
+      kind: "pigeon-file-manifest" as const,
+      v: 1 as const,
+      fileId: concFid,
+      name: "r23-conc-manifest.bin",
+      mime: "application/octet-stream",
+      size: concPlain.byteLength,
+      chunkSize: 1024,
+      totalChunks: 2,
+      sha256: concSha,
+      fileKeyB64: b64(concKey),
+    };
+    const concCipher = await pgp.encryptAndSignWithKey(
+      JSON.stringify(concManifest),
+      store.identity!.publicKey,
+      peer23.privateKey,
+      pass,
+    );
+    const concMsgId = randomMsgId();
+    const concBlocks = splitMessage(concCipher, { msgId: concMsgId }).map((b) => b.text);
+    const concChunk0 = encryptFileChunk({
+      fileKey: concKey,
+      fileId: concFid,
+      idx: 0,
+      totalChunks: 2,
+      fileSha256: concSha,
+      plaintext: concPlain.slice(0, 1024),
+    });
+    const concIncompletePf1 =
+      formatOfflineStreamHeader(concBlocks) +
+      formatOfflineStreamChunk({ idx: 0, nonceB64: concChunk0.nonceB64, ctB64: concChunk0.ctB64 });
+
+    // Pause Call #1 inside messageAddIfAbsent while Call #2 passes outer duplicateInDb=false and queues on withFileSlotLock!
+    const origMsgAddAbs23 = tauri.messageAddIfAbsent;
+    let releaseCall1Add!: () => void;
+    let call1AddPaused = false;
+    const pauseCall1Spy = vi.spyOn(tauri, "messageAddIfAbsent").mockImplementation(async (m, ep, tok, opts) => {
+      if (m.msgId === concMsgId && !call1AddPaused) {
+        call1AddPaused = true;
+        await new Promise<void>((resolve) => {
+          releaseCall1Add = resolve;
+        });
+      }
+      return origMsgAddAbs23(m, ep, tok, opts);
+    });
+    const call1Promise = store.receivePaste(concBlocks.join("\n\n"), con23.id);
+    await waitFor(() => expect(call1AddPaused).toBe(true));
+    // Start Call #2 (incomplete offline import of the SAME manifest) BEFORE Call #1 finishes messageAddIfAbsent -> Call #2 sees duplicateInDb=false outside lock!
+    const call2Promise = store.importOfflineEncryptedFile(concIncompletePf1, con23.id).catch((e) => e);
+    await new Promise((r) => setTimeout(r, 30));
+    releaseCall1Add();
+    const call1Rep = await act(async () => call1Promise);
+    pauseCall1Spy.mockRestore();
+    const call2Err = await act(async () => call2Promise);
+    expect(call1Rep.manifestAdded?.storageId).toBe(concSid);
+    expect(String(call2Err)).toMatch(/不完整/);
+    // Call #1's parent message & persisted chunk 0 MUST remain intact!
+    expect(mock.db.messages.some((m) => m.msgId === concMsgId)).toBe(true);
+    expect(mock.db.attChunks.has(`${concSid}:0`)).toBe(true);
+    expect(mock.db.fileTransfers.has(concSid)).toBe(true);
+
+    // 9q-ii (Important I1):
+    //   1) Concurrent member kick in DB between groupsList & groupUpsert during rename MUST NOT resurrect kicked member!
+    //   2) Concurrent message delete during updateRoomEndpoint commit MUST NOT resurrect deleted message from stale prevGroupMsgs!
+    const epRen23 = {
+      id: "ep_r23_ren",
+      url: roomUrl23,
+      secret: "sec23",
+      mode: "group" as const,
+      name: "R23 OldName",
+      transport: "http" as const,
+      contactId: null,
+      groupId: roomGroupId23,
+      expectedPeerFpr: null,
+      approvalStatus: null,
+      approvalReason: null,
+      pendingToken: null,
+      pendingNote: null,
+      revision: 1,
+      wasApproved: true,
+      createdAt: Date.now(),
+    };
+    mock.db.groups.push({
+      id: roomGroupId23,
+      name: "R23 OldName",
+      creator: myFpr,
+      members: [myFpr, peer23Fpr],
+      membershipUnverified: false,
+      createdAt: epRen23.createdAt,
+    });
+    const delGrpMsgEnc = await pqSession.encryptLocalStringWithSession(null, "to-be-deleted-during-edit", "msg");
+    const delGrpMsgId = Math.max(250_000, ...mock.db.messages.map((m) => m.id)) + 1;
+    mock.db.messages.push({
+      id: delGrpMsgId,
+      contactId: null,
+      groupId: roomGroupId23,
+      direction: "in",
+      body: delGrpMsgEnc,
+      msgId: "r23_del_during_edit",
+      blocks: [],
+      signatureOk: true,
+      status: "local",
+      senderFpr: peer23Fpr,
+      channel: "room",
+      createdAt: Date.now() - 1000,
+    });
+    mock.db.settings.set(
+      "roomEndpoints",
+      await pqSession.encryptLocalStringWithSession(null, JSON.stringify([epRen23]), "endpoints"),
+    );
+    act(() => store.lock());
+    await waitFor(() => expect(store.unlocked).toBe(false));
+    await act(async () => {
+      await store.unlock(pass);
+    });
+    await waitFor(() => expect(store.groups.some((g) => g.id === roomGroupId23)).toBe(true));
+
+    // Kick peer23Fpr in DB right after groupsList returns 2 members, BEFORE groupUpsert runs!
+    const origGrpsList23 = tauri.groupsList;
+    let kickedInDb = false;
+    const kickBeforeUpsertSpy = vi.spyOn(tauri, "groupsList").mockImplementation(async () => {
+      const res = await origGrpsList23();
+      if (!kickedInDb) {
+        kickedInDb = true;
+        const g = mock.db.groups.find((x) => x.id === roomGroupId23);
+        if (g) g.members = [myFpr];
+      }
+      return res;
+    });
+    await act(async () => {
+      await store.updateRoomEndpoint(epRen23.id, {
+        url: roomUrl23,
+        secret: "sec23_new",
+        name: "R23 Renamed",
+      });
+    });
+    kickBeforeUpsertSpy.mockRestore();
+    expect(kickedInDb).toBe(true);
+    expect(mock.db.groups.find((g) => g.id === roomGroupId23)?.name).toBe("R23 Renamed");
+    expect(mock.db.groups.find((g) => g.id === roomGroupId23)?.members).toEqual([myFpr]);
+
+    // Same-name edit while a message in the group is concurrently deleted (bumping refreshStateVersionRef) -> stale prevGroupMsgs MUST be discarded and deleted message MUST NOT resurrect!
+    const tmpPeer23 = await pgp.generateIdentity({ name: "TmpPeer23", email: "tmp23@example.org", passphrase: pass });
+    let tmpCon23!: Awaited<ReturnType<typeof store.addContactFromKey>>;
+    await act(async () => {
+      tmpCon23 = await store.addContactFromKey(tmpPeer23.publicKey, "TmpPeer23");
+    });
+    const origBatch23 = tauri.settingsBatchSetGuarded;
+    let deletedMsgDuringEdit = false;
+    const delMsgDuringEditSpy = vi.spyOn(tauri, "settingsBatchSetGuarded").mockImplementation(async (entries, ep, adv) => {
+      const r = await origBatch23(entries, ep, adv);
+      if (!deletedMsgDuringEdit && entries.some((e) => e.key === "roomEndpoints")) {
+        deletedMsgDuringEdit = true;
+        await tauri.messageDelete(delGrpMsgId);
+        // Trigger real refreshStateVersionRef increment (concurrent deletion) & refresh live messagesRef without holding endpoint write lock
+        await store.deleteContact(tmpCon23.id);
+        await store.refresh();
+      }
+      return r;
+    });
+    await act(async () => {
+      await store.updateRoomEndpoint(epRen23.id, {
+        url: roomUrl23,
+        secret: "sec23_same",
+        name: "R23 Renamed",
+      });
+    });
+    delMsgDuringEditSpy.mockRestore();
+    expect(deletedMsgDuringEdit).toBe(true);
+    expect((store.messages[roomGroupId23] ?? []).some((m) => m.id === delGrpMsgId)).toBe(false);
+
+    // 9q-iii (Important C2 same-session redelivery + Important I5 pre-manifest cap no-ACK):
+    const connectRelay23 = async (token: string) => {
+      act(() => store.connectRelay("wss://relay-r23.example"));
+      const ws = FakeRelaySocket.last!;
+      let bundle: BundleV2 | undefined;
+      await act(async () => {
+        ws.emit({
+          type: "hello",
+          server_name: "RelayR23",
+          nonce: `nr23_${token}`,
+          blob_bypass: { enabled: true, max_bytes: 64 * 1024 * 1024, max_total_bytes: 2 * 1024 * 1024 * 1024, ttl_secs: 604800 },
+        });
+        await waitFor(() =>
+          expect(ws.sent.some((f) => f.type === "auth" || f.type === "register" || f.type === "resume")).toBe(true),
+        );
+        const authFrame = ws.sent.find((f) => f.type === "auth" || f.type === "register" || f.type === "resume")!;
+        if (typeof authFrame.bundle === "string") bundle = JSON.parse(authFrame.bundle) as BundleV2;
+        ws.emit({
+          type: "auth_ok",
+          token,
+          queued: 0,
+          blob_bypass_enabled: true,
+          blob_max_bytes: 64 * 1024 * 1024,
+          device_sync_enabled: true,
+          device_count: 2,
+        });
+      });
+      await waitFor(() => expect(store.relayStatus).toBe("online"));
+      return { ws, bundle };
+    };
+    const { ws: ws23a, bundle: b23a } = await connectRelay23("tok_r23_a");
+    const bundle23 = b23a!;
+    const sealSync23 = async (p: SyncPayload) => {
+      const mid = randomMsgId();
+      const s = await pqSession.sealV2WithActive(encodeSyncPayload(p), myFpr, [{ fpr: myFpr, bundle: bundle23 }], {
+        bundle: bundle23,
+        ctx: { roomId: selfSyncRoomId(myFpr), msgId: mid, recipients: [myFpr] },
+      });
+      return {
+        mid,
+        blocks: splitMessageForNetwork(sealToBytes(s), DEFAULT_RELAY_BLOCK_LIMITS, {
+          preferredChunkSize: NET_FILE_BLOCK_SIZE,
+          msgId: mid,
+        }).map((b) => b.text),
+      };
+    };
+
+    // Important C2: Disconnect relay while fileTransferUpsert pauses (same unlocked session!), then reconnect & redeliver ->
+    // messageAddIfAbsent returns inserted=false, MUST hydrate into live store.messages BEFORE ACKing!
+    const redelFid = "23232323232323232323232323230002";
+    const redelMeta = await sealSync23({
+      v: 1,
+      kind: "pigeon-sync-out-attachment",
+      originDeviceId: "dev_r23_redel",
+      targetType: "dm",
+      peerFpr: peer23Fpr,
+      msgId: "r23_same_session_redel_msg",
+      attachment: {
+        fileId: redelFid,
+        name: "redel-ui.png",
+        mime: "image/png",
+        size: 32,
+        sha256: "f".repeat(64),
+        totalChunks: 1,
+      },
+      createdAt: Date.now(),
+      hasInlineImageSync: true,
+      fileKeyB64: b64(generateFileKey()),
+    });
+    const origFtUpsert23 = tauri.fileTransferUpsert;
+    let releaseRedelUpsert!: () => void;
+    let redelUpsertPaused = false;
+    const pauseRedelSpy = vi.spyOn(tauri, "fileTransferUpsert").mockImplementation(async (rec, ep, tok) => {
+      const r = await origFtUpsert23(rec, ep, tok);
+      if (rec.fileId === redelFid && !redelUpsertPaused) {
+        redelUpsertPaused = true;
+        await new Promise<void>((resolve) => {
+          releaseRedelUpsert = resolve;
+        });
+      }
+      return r;
+    });
+    const disp23Spy = vi.spyOn(RelayClient.prototype, "dispatchSyncMessage");
+    const ack23Spy = vi.spyOn(RelayClient.prototype, "ack");
+    act(() => {
+      ws23a.emit({ type: "sync_message", from_device_id: "dev_r23_redel", msg_id: redelMeta.mid, blocks: redelMeta.blocks, queue_id: 9231 });
+    });
+    await waitFor(() => expect(redelUpsertPaused).toBe(true));
+    pauseRedelSpy.mockRestore();
+    // Same-session relay disconnect BEFORE fileTransferUpsert resolves -> old handler exits without insertMessageSorted & without ACK!
+    act(() => store.disconnectRelay());
+    releaseRedelUpsert();
+    await act(async () => {
+      await disp23Spy.mock.results[0].value;
+    });
+    expect((store.messages[String(con23.id)] ?? []).some((m) => m.msgId === "r23_same_session_redel_msg")).toBe(false);
+    expect(ack23Spy.mock.calls.flatMap(([ids]) => (Array.isArray(ids) ? ids : []))).not.toContain(9231);
+
+    // Reconnect in SAME unlocked session & redeliver -> DB already has row (inserted=false), MUST hydrate into UI & ACK 9232!
+    const { ws: ws23b } = await connectRelay23("tok_r23_b");
+    const dispBeforeRedel2 = disp23Spy.mock.calls.length;
+    act(() => {
+      ws23b.emit({ type: "sync_message", from_device_id: "dev_r23_redel", msg_id: redelMeta.mid, blocks: redelMeta.blocks, queue_id: 9232 });
+    });
+    await waitFor(() => expect(disp23Spy).toHaveBeenCalledTimes(dispBeforeRedel2 + 1));
+    await act(async () => {
+      await disp23Spy.mock.results[dispBeforeRedel2].value;
+    });
+    expect((store.messages[String(con23.id)] ?? []).some((m) => m.msgId === "r23_same_session_redel_msg")).toBe(true);
+    expect(ack23Spy.mock.calls.flatMap(([ids]) => (Array.isArray(ids) ? ids : []))).toContain(9232);
+
+    // Important I5: 17th distinct pre-manifest sync-img file (exceeding MAX_INFLIGHT_SYNC_IMAGES=16) MUST defer WITHOUT ACKing!
+    ack23Spy.mockClear();
+    const dispBeforeCap = disp23Spy.mock.calls.length;
+    for (let i = 0; i < 17; i++) {
+      const capFid = `232323232323232323232323232301${String(i).padStart(2, "0")}`;
+      const f = await sealSync23({
+        v: 1,
+        kind: "pigeon-sync-img-chunk",
+        originDeviceId: "dev_r23_cap",
+        fileId: capFid,
+        storageKey: capFid,
+        idx: 0,
+        totalChunks: 2,
+        fileSha256: "a".repeat(64),
+        nonceB64: b64(new Uint8Array(24).fill(i + 1)),
+        ctB64: b64(new Uint8Array(32).fill(i + 1)),
+      });
+      act(() => {
+        ws23b.emit({ type: "sync_message", from_device_id: "dev_r23_cap", msg_id: f.mid, blocks: f.blocks, queue_id: 9300 + i });
+      });
+    }
+    await waitFor(() => expect(disp23Spy).toHaveBeenCalledTimes(dispBeforeCap + 17));
+    await act(async () => {
+      await Promise.all(disp23Spy.mock.results.slice(dispBeforeCap).map((r) => r.value));
+    });
+    expect(ack23Spy.mock.calls.flatMap(([ids]) => (Array.isArray(ids) ? ids : []))).not.toContain(9316);
+    disp23Spy.mockRestore();
+    ack23Spy.mockRestore();
   }, 60000);
 });

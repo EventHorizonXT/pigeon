@@ -483,7 +483,20 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
         throw new Error("[WORKSPACE_EPOCH_MISMATCH] 工作区代次已变更，写入已拒绝");
       }
       const g: Group = { ...(args.group as unknown as Group), membershipUnverified: Boolean((args.group as Group)?.membershipUnverified) };
+      const renameOnlyIfExists = args.renameOnlyIfExists === true;
+      const expectedCurrentName = typeof args.expectedCurrentName === "string" ? args.expectedCurrentName : undefined;
       const i = s.groups.findIndex((x) => x.id === g.id);
+      if (expectedCurrentName !== undefined) {
+        if (i < 0) return delay({ ...g } as unknown as T);
+        if (s.groups[i].name === expectedCurrentName) {
+          s.groups[i] = { ...s.groups[i], name: g.name };
+        }
+        return delay({ ...s.groups[i] } as unknown as T);
+      }
+      if (renameOnlyIfExists && i >= 0) {
+        s.groups[i] = { ...s.groups[i], name: g.name };
+        return delay({ ...s.groups[i] } as unknown as T);
+      }
       if (i >= 0) s.groups[i] = { ...g };
       else s.groups.push({ ...g });
       return delay({ ...g } as unknown as T);

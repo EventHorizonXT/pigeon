@@ -1154,6 +1154,7 @@ fn groups_list(vault: tauri::State<ActiveVault>) -> Result<Vec<db::Group>, Strin
     with_conn(&vault, db::groups_list)
 }
 
+#[allow(clippy::too_many_arguments)]
 #[tauri::command]
 fn group_upsert(
     vault: tauri::State<ActiveVault>,
@@ -1163,6 +1164,8 @@ fn group_upsert(
     expected_epoch: Option<String>,
     renderer_id: Option<String>,
     lock_gen: Option<u64>,
+    rename_only_if_exists: Option<bool>,
+    expected_current_name: Option<String>,
 ) -> Result<db::Group, String> {
     with_conn(&vault, |c| {
         check_optional_native_session_guard(
@@ -1171,7 +1174,13 @@ fn group_upsert(
             renderer_id.as_deref(),
             lock_gen,
         )?;
-        db::group_upsert_guarded(c, &group, expected_epoch.as_deref())
+        db::group_upsert_guarded_with_opts(
+            c,
+            &group,
+            expected_epoch.as_deref(),
+            rename_only_if_exists.unwrap_or(false),
+            expected_current_name.as_deref(),
+        )
     })
 }
 
