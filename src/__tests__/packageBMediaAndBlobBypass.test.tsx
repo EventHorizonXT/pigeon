@@ -11612,8 +11612,42 @@ describe("Package B1 & B3 — StoreProvider E2E blob bypass, fallback & ServerMo
     const reboundDbPlain = await pqSession.decryptLocalStringWithSession(null, reboundDbNoSid.body, "msg", { allowLegacyPlaintext: true });
     expect(parseAttachmentMessage(reboundDbPlain)?.storageId).toBe(modernSidNoSid);
 
-    // 9x-ii (Round-30 Important): Same-session deleteContact during async disk-check (attachmentInfo) AND during async
-    // verifyPersistedTransferRec decrypt MUST NOT resurrect deleted parent row into UI or ACK!
+    // 9x-ii (Round-30/31 Important): Real relay delivery + RelayClient.prototype.ack verification!
+    // Same-session deleteContact during:
+    //   (A) async disk-check (attachmentInfo),
+    //   (B) async verifyPersistedTransferRec decrypt (live slot with !needsPersistPatch), and
+    //   (C) final await tauri.partialDelete(msgId)
+    // MUST NOT resurrect deleted parent row into UI and MUST NOT ACK the relay queue_id!
+    const connectFreshRelay31 = async (url: string, tag: string) => {
+      act(() => store.connectRelay(url));
+      const ws = FakeRelaySocket.last!;
+      await act(async () => {
+        ws.emit({
+          type: "hello",
+          server_name: `Relay${tag}`,
+          nonce: `nr31_${tag}`,
+          blob_bypass: { enabled: true, max_bytes: 64 * 1024 * 1024, max_total_bytes: 2 * 1024 * 1024 * 1024, ttl_secs: 604800 },
+        });
+        await waitFor(() =>
+          expect(ws.sent.some((f) => f.type === "auth" || f.type === "register" || f.type === "resume")).toBe(true),
+        );
+        ws.emit({
+          type: "auth_ok",
+          token: `tok_r31_${tag}`,
+          queued: 0,
+          blob_bypass_enabled: true,
+          blob_max_bytes: 64 * 1024 * 1024,
+          device_sync_enabled: true,
+          device_count: 2,
+        });
+      });
+      await waitFor(() => expect(store.relayStatus).toBe("online"));
+      return ws;
+    };
+    const ws31 = await connectFreshRelay31("wss://relay-r31.example", "31A");
+    const ackedIds31 = () => ack27Spy.mock.calls.flatMap(([ids]) => (Array.isArray(ids) ? ids : []));
+
+    // Sub-case A: Same-session deleteContact during async attachmentInfo on real relay delivery
     const peerDel30A = await pgp.generateIdentity({ name: "PeerDel30A", email: "del30a@example.org", passphrase: pass });
     const peerDel30AFpr = normalizeFpr(peerDel30A.fingerprint);
     let conDel30A!: Awaited<ReturnType<typeof store.addContactFromKey>>;
@@ -11676,7 +11710,7 @@ describe("Package B1 & B3 — StoreProvider E2E blob bypass, fallback & ServerMo
       peerDel30A.privateKey,
       pass,
     );
-    const blocksDelA = splitMessage(ctDelA, { msgId: msgIdDelA }).map((b) => b.text).join("\n\n");
+    const blocksDelA = splitMessage(ctDelA, { msgId: msgIdDelA }).map((b) => b.text);
     const origAttInfo30 = tauri.attachmentInfo;
     let releaseDelADisk!: () => void;
     let delADiskPaused = false;
@@ -11690,17 +11724,18 @@ describe("Package B1 & B3 — StoreProvider E2E blob bypass, fallback & ServerMo
       }
       return r;
     });
-    const delAPromise = store.receivePaste(blocksDelA, conDel30A.id);
+    const toastsBeforeDelA = store.toasts.length;
+    act(() => {
+      ws31.emit({ type: "message", from: peerDel30AFpr, msg_id: msgIdDelA, blocks: blocksDelA, queue_id: 9801, queued_at: Date.now() });
+    });
     await waitFor(() => expect(delADiskPaused).toBe(true));
     await act(async () => {
       await store.deleteContact(conDel30A.id);
     });
     releaseDelADisk();
-    const delARep = await act(async () => delAPromise);
+    await waitFor(() => expect(store.toasts.length).toBeGreaterThan(toastsBeforeDelA));
     pauseDelADiskSpy.mockRestore();
-    expect(delARep.errors.length).toBeGreaterThan(0);
-    expect(delARep.duplicates).toBe(0);
-    expect(delARep.completedFile).toBeFalsy();
+    expect(ackedIds31()).not.toContain(9801);
     expect(store.messages[String(conDel30A.id)] ?? []).toHaveLength(0);
 
     // Sub-case B: Same-session deleteContact during verifyPersistedTransferRec decrypt while live slot exists with !needsPersistPatch
@@ -11735,10 +11770,12 @@ describe("Package B1 & B3 — StoreProvider E2E blob bypass, fallback & ServerMo
       peerDel30B.privateKey,
       pass,
     );
-    const blocksDelB = splitMessage(ctDelB, { msgId: msgIdDelB }).map((b) => b.text).join("\n\n");
-    // Initial receive creates parent + live slot with exact msgId/msgKey/sourceRelayUrl=undefined -> subsequent paste has !needsPersistPatch!
-    const initDelBRep = await act(async () => store.receivePaste(blocksDelB, conDel30B.id));
-    expect(initDelBRep.errors).toHaveLength(0);
+    const blocksDelB = splitMessage(ctDelB, { msgId: msgIdDelB }).map((b) => b.text);
+    // Initial real relay receive creates parent + live slot with exact msgId/msgKey/sourceRelayUrl -> subsequent redelivery has !needsPersistPatch!
+    act(() => {
+      ws31.emit({ type: "message", from: peerDel30BFpr, msg_id: msgIdDelB, blocks: blocksDelB, queue_id: 98020, queued_at: Date.now() });
+    });
+    await waitFor(() => expect(ackedIds31()).toContain(98020));
     const delBPersistedPayload = mock.db.fileTransfers.get(sidDelB)!.payload;
     const origDec30 = pqSession.decryptLocalStringWithSession;
     let releaseDelBDec!: () => void;
@@ -11753,17 +11790,327 @@ describe("Package B1 & B3 — StoreProvider E2E blob bypass, fallback & ServerMo
       }
       return r;
     });
-    const delBPromise = store.receivePaste(blocksDelB, conDel30B.id);
+    const toastsBeforeDelB = store.toasts.length;
+    act(() => {
+      ws31.emit({ type: "message", from: peerDel30BFpr, msg_id: msgIdDelB, blocks: blocksDelB, queue_id: 9802, queued_at: Date.now() });
+    });
     await waitFor(() => expect(delBDecPaused).toBe(true));
     await act(async () => {
       await store.deleteContact(conDel30B.id);
     });
     releaseDelBDec();
-    const delBRep = await act(async () => delBPromise);
+    await waitFor(() => expect(store.toasts.length).toBeGreaterThan(toastsBeforeDelB));
     pauseDelBDecSpy.mockRestore();
-    expect(delBRep.errors.length).toBeGreaterThan(0);
-    expect(delBRep.duplicates).toBe(0);
+    expect(ackedIds31()).not.toContain(9802);
     expect(store.messages[String(conDel30B.id)] ?? []).toHaveLength(0);
+
+    // Sub-case C (Round-31 Important): Same-session deleteContact during final await tauri.partialDelete(msgId) MUST NOT ACK!
+    const peerDel30C = await pgp.generateIdentity({ name: "PeerDel30C", email: "del30c@example.org", passphrase: pass });
+    const peerDel30CFpr = normalizeFpr(peerDel30C.fingerprint);
+    let conDel30C!: Awaited<ReturnType<typeof store.addContactFromKey>>;
+    await act(async () => {
+      conDel30C = await store.addContactFromKey(peerDel30C.publicKey, "PeerDel30C");
+    });
+    const dmRoomDel30C = `relay-dm:${[myFpr, peerDel30CFpr].sort().join(":")}`;
+    const fidDelC = "30303030303030303030303030300004";
+    const keyDelC = generateFileKey();
+    const plainDelC = new Uint8Array(1024).fill(0xe4);
+    const shaDelC = sha256BytesHex(plainDelC);
+    const sidDelC = deriveLocalStorageId(peerDel30CFpr, fidDelC, { conversationKey: `c:${conDel30C.id}`, manifestSha256: shaDelC });
+    const manDelC = {
+      kind: "pigeon-file-manifest" as const,
+      v: 1 as const,
+      fileId: fidDelC,
+      name: "r31-del-partial.bin",
+      mime: "application/octet-stream",
+      size: plainDelC.byteLength,
+      chunkSize: 1024,
+      totalChunks: 1,
+      sha256: shaDelC,
+      fileKeyB64: b64(keyDelC),
+    };
+    const encDelC0 = await pqSession.encryptLocalAttachmentChunkWithSession(null, sidDelC, 0, plainDelC, 1);
+    await tauri.attachmentPutChunk(sidDelC, 0, b64(encDelC0));
+    await tauri.attachmentAssemble(sidDelC, 1);
+    await tauri.attachmentMarkVerified(sidDelC, { format: "pga2", plainSize: plainDelC.byteLength, sha256: shaDelC, totalChunks: 1 });
+    const msgIdDelC = randomMsgId();
+    const rowIdDelC = rowIdDelA + 1;
+    mock.db.messages.push({
+      id: rowIdDelC,
+      contactId: conDel30C.id,
+      groupId: null,
+      direction: "in",
+      body: await pqSession.encryptLocalStringWithSession(
+        null,
+        encodeAttachmentMessage({
+          fileId: fidDelC,
+          storageId: sidDelC,
+          name: manDelC.name,
+          mime: manDelC.mime,
+          size: manDelC.size,
+          sha256: shaDelC,
+          totalChunks: 1,
+        }),
+        "msg",
+      ),
+      msgId: msgIdDelC,
+      blocks: [],
+      signatureOk: true,
+      status: "local",
+      senderFpr: peerDel30CFpr,
+      channel: "relay",
+      createdAt: Date.now() - 1000,
+    });
+    const ctDelC = await pgp.encryptAndSignWithKey(
+      pgp.encodePgpContext({ text: JSON.stringify(manDelC), from: peerDel30CFpr, roomId: dmRoomDel30C, msgId: msgIdDelC, recipients: [myFpr], ts: Date.now() }),
+      store.identity!.publicKey,
+      peerDel30C.privateKey,
+      pass,
+    );
+    const blocksDelC = splitMessage(ctDelC, { msgId: msgIdDelC }).map((b) => b.text);
+    const origPartialDel31 = tauri.partialDelete;
+    let releaseDelCPartial!: () => void;
+    let delCPartialPaused = false;
+    const pauseDelCPartialSpy = vi.spyOn(tauri, "partialDelete").mockImplementation(async (mid, ep, tok) => {
+      const r = await origPartialDel31(mid, ep, tok);
+      if (mid === msgIdDelC && !delCPartialPaused) {
+        delCPartialPaused = true;
+        await new Promise<void>((resolve) => {
+          releaseDelCPartial = resolve;
+        });
+      }
+      return r;
+    });
+    const toastsBeforeDelC = store.toasts.length;
+    act(() => {
+      ws31.emit({ type: "message", from: peerDel30CFpr, msg_id: msgIdDelC, blocks: blocksDelC, queue_id: 9803, queued_at: Date.now() });
+    });
+    await waitFor(() => expect(delCPartialPaused).toBe(true));
+    await act(async () => {
+      await store.deleteContact(conDel30C.id);
+    });
+    releaseDelCPartial();
+    await waitFor(() => expect(store.toasts.length).toBeGreaterThan(toastsBeforeDelC));
+    pauseDelCPartialSpy.mockRestore();
+    expect(ackedIds31()).not.toContain(9803);
+    expect(store.messages[String(conDel30C.id)] ?? []).toHaveLength(0);
+
+    // 9y-i (Round-31 Critical & Important):
+    //   (A) Pending-deletion modern slot MUST be blocked on ultra-legacy (!storageId) cross-slot rebind even though
+    //       raw fileId is live-referenced (NO messageUpdateBody, NO OOO retirement, NO ACK)!
+    //   (B) Stale refresh() snapshot MUST NOT overwrite durable cross-slot messageUpdateBody rebind (refreshStateVersionRef)!
+    const fidPend31 = "31313131313131313131313131310001";
+    const keyPend31 = generateFileKey();
+    const plainPend31 = new Uint8Array(2048).fill(0xf1);
+    const shaPend31 = sha256BytesHex(plainPend31);
+    const modernSidPend31 = deriveLocalStorageId(peer27Fpr, fidPend31, {
+      conversationKey: `c:${con27.id}`,
+      manifestSha256: shaPend31,
+    });
+    const manPend31 = {
+      kind: "pigeon-file-manifest" as const,
+      v: 1 as const,
+      fileId: fidPend31,
+      name: "r31-pending-modern.bin",
+      mime: "application/octet-stream",
+      size: plainPend31.byteLength,
+      chunkSize: 1024,
+      totalChunks: 2,
+      sha256: shaPend31,
+      fileKeyB64: b64(keyPend31),
+    };
+    const encPend0 = await pqSession.encryptLocalAttachmentChunkWithSession(null, modernSidPend31, 0, plainPend31.slice(0, 1024), 2);
+    const encPend1 = await pqSession.encryptLocalAttachmentChunkWithSession(null, modernSidPend31, 1, plainPend31.slice(1024, 2048), 2);
+    await tauri.attachmentPutChunk(modernSidPend31, 0, b64(encPend0));
+    await tauri.attachmentPutChunk(modernSidPend31, 1, b64(encPend1));
+    await tauri.attachmentAssemble(modernSidPend31, 2);
+    await tauri.attachmentMarkVerified(modernSidPend31, { format: "pga2", plainSize: plainPend31.byteLength, sha256: shaPend31, totalChunks: 2 });
+    const msgIdPend31 = randomMsgId();
+    const rowIdPend31 = rowIdDelC + 1;
+    mock.db.messages.push({
+      id: rowIdPend31,
+      contactId: con27.id,
+      groupId: null,
+      direction: "in",
+      body: await pqSession.encryptLocalStringWithSession(
+        null,
+        encodeAttachmentMessage({
+          fileId: fidPend31,
+          name: manPend31.name,
+          mime: manPend31.mime,
+          size: manPend31.size,
+          sha256: shaPend31,
+          totalChunks: 2,
+        }),
+        "msg",
+      ),
+      msgId: msgIdPend31,
+      blocks: [],
+      signatureOk: true,
+      status: "local",
+      senderFpr: peer27Fpr,
+      channel: "relay",
+      createdAt: Date.now() - 1000,
+    });
+    const chunkPend0 = encryptFileChunk({
+      fileKey: keyPend31,
+      fileId: fidPend31,
+      idx: 0,
+      totalChunks: 2,
+      fileSha256: shaPend31,
+      plaintext: plainPend31.slice(0, 1024),
+    });
+    const oooPendBlocks = await sealDmFrame27(
+      {
+        kind: "pigeon-file-chunk",
+        v: 1,
+        fileId: fidPend31,
+        idx: 0,
+        totalChunks: 2,
+        nonceB64: chunkPend0.nonceB64,
+        ctB64: chunkPend0.ctB64,
+      },
+      randomMsgId(),
+    );
+    const oooPendRep = await act(async () => store.receivePaste(oooPendBlocks.join("\n\n"), con27.id));
+    expect(oooPendRep.errors).toHaveLength(0);
+    const oooPendKey = deriveLocalStorageId(peer27Fpr, fidPend31, { conversationKey: `c:${con27.id}` });
+    expect([...mock.db.fileTransfers.keys()].some((k) => k.startsWith(`ooo_${oooPendKey}:`))).toBe(true);
+
+    // Seed modernSidPend31 in pendingAttachmentDeletionsEnc and keep attachmentDelete failing on unlock so it stays queued in pendingAttachmentDeletionsRef!
+    const pendEnc31 = await pqSession.encryptLocalStringWithSession(
+      null,
+      JSON.stringify([modernSidPend31]),
+      "pending-att-deletions",
+    );
+    await tauri.settingsSet("pendingAttachmentDeletionsEnc", pendEnc31);
+    const origAttDel31 = tauri.attachmentDelete;
+    const blockPendAttDelSpy = vi.spyOn(tauri, "attachmentDelete").mockImplementation(async (sid, ep, tok) => {
+      if (sid === modernSidPend31) {
+        throw new Error("simulated transient busy on pending modern slot delete");
+      }
+      return origAttDel31(sid, ep, tok);
+    });
+    act(() => store.lock());
+    await waitFor(() => expect(store.unlocked).toBe(false));
+    await act(async () => {
+      await store.unlock(pass);
+    });
+    await waitFor(() => expect(store.unlocked).toBe(true));
+    const ws31b = await connectFreshRelay31("wss://relay-r31b.example", "31B");
+
+    // Verify ultra-legacy parent is live in UI (so liveRef contains fidPend31 ONLY, NOT modernSidPend31!)
+    const uiPendBefore = (store.messages[String(con27.id)] ?? []).find((m) => m.id === rowIdPend31);
+    expect(uiPendBefore).toBeTruthy();
+    expect(parseAttachmentMessage(uiPendBefore!.body)?.storageId).toBeUndefined();
+
+    const blocksPend31 = await sealDmFrame27(manPend31, msgIdPend31);
+    const rebindSpy31 = vi.spyOn(tauri, "messageUpdateBody");
+    const toastsBeforePend31 = store.toasts.length;
+    act(() => {
+      ws31b.emit({ type: "message", from: peer27Fpr, msg_id: msgIdPend31, blocks: blocksPend31, queue_id: 9804, queued_at: Date.now() });
+    });
+    await waitFor(() => expect(store.toasts.length).toBeGreaterThan(toastsBeforePend31));
+    expect(rebindSpy31.mock.calls.filter(([id]) => id === rowIdPend31)).toHaveLength(0);
+    expect(ackedIds31()).not.toContain(9804);
+    expect([...mock.db.fileTransfers.keys()].some((k) => k.startsWith(`ooo_${oooPendKey}:`))).toBe(true);
+    const uiPendAfter = (store.messages[String(con27.id)] ?? []).find((m) => m.id === rowIdPend31);
+    expect(parseAttachmentMessage(uiPendAfter!.body)?.storageId).toBeUndefined();
+    rebindSpy31.mockRestore();
+    blockPendAttDelSpy.mockRestore();
+
+    // 9y-i (B): Stale refresh() snapshot captured BEFORE durable cross-slot rebind MUST NOT overwrite the rebound storageId!
+    const fidRefr31 = "31313131313131313131313131310002";
+    const keyRefr31 = generateFileKey();
+    const plainRefr31 = new Uint8Array(1024).fill(0xf2);
+    const shaRefr31 = sha256BytesHex(plainRefr31);
+    const modernSidRefr31 = deriveLocalStorageId(peer27Fpr, fidRefr31, {
+      conversationKey: `c:${con27.id}`,
+      manifestSha256: shaRefr31,
+    });
+    const manRefr31 = {
+      kind: "pigeon-file-manifest" as const,
+      v: 1 as const,
+      fileId: fidRefr31,
+      name: "r31-rebind-refresh-ver.bin",
+      mime: "application/octet-stream",
+      size: plainRefr31.byteLength,
+      chunkSize: 1024,
+      totalChunks: 1,
+      sha256: shaRefr31,
+      fileKeyB64: b64(keyRefr31),
+    };
+    const encRefr0 = await pqSession.encryptLocalAttachmentChunkWithSession(null, modernSidRefr31, 0, plainRefr31, 1);
+    await tauri.attachmentPutChunk(modernSidRefr31, 0, b64(encRefr0));
+    await tauri.attachmentAssemble(modernSidRefr31, 1);
+    await tauri.attachmentMarkVerified(modernSidRefr31, { format: "pga2", plainSize: plainRefr31.byteLength, sha256: shaRefr31, totalChunks: 1 });
+    const msgIdRefr31 = randomMsgId();
+    const rowIdRefr31 = rowIdPend31 + 1;
+    mock.db.messages.push({
+      id: rowIdRefr31,
+      contactId: con27.id,
+      groupId: null,
+      direction: "in",
+      body: await pqSession.encryptLocalStringWithSession(
+        null,
+        encodeAttachmentMessage({
+          fileId: fidRefr31,
+          name: manRefr31.name,
+          mime: manRefr31.mime,
+          size: manRefr31.size,
+          sha256: shaRefr31,
+          totalChunks: 1,
+        }),
+        "msg",
+      ),
+      msgId: msgIdRefr31,
+      blocks: [],
+      signatureOk: true,
+      status: "local",
+      senderFpr: peer27Fpr,
+      channel: "relay",
+      createdAt: Date.now() - 1000,
+    });
+    await act(async () => {
+      await store.refresh();
+    });
+    expect(parseAttachmentMessage((store.messages[String(con27.id)] ?? []).find((m) => m.id === rowIdRefr31)!.body)?.storageId).toBeUndefined();
+
+    const origMsgList31 = tauri.messagesList;
+    let releaseStaleRefresh31!: () => void;
+    let staleRefreshPaused31 = false;
+    const pauseStaleRefreshSpy = vi.spyOn(tauri, "messagesList").mockImplementation(async (cid) => {
+      const rows = await origMsgList31(cid);
+      if (cid === con27.id && !staleRefreshPaused31) {
+        staleRefreshPaused31 = true;
+        await new Promise<void>((resolve) => {
+          releaseStaleRefresh31 = resolve;
+        });
+      }
+      return rows;
+    });
+    const staleRefreshPromise = store.refresh();
+    await waitFor(() => expect(staleRefreshPaused31).toBe(true));
+
+    const blocksRefr31 = await sealDmFrame27(manRefr31, msgIdRefr31);
+    act(() => {
+      ws31b.emit({ type: "message", from: peer27Fpr, msg_id: msgIdRefr31, blocks: blocksRefr31, queue_id: 9805, queued_at: Date.now() });
+    });
+    await waitFor(() => expect(ackedIds31()).toContain(9805));
+    expect(
+      parseAttachmentMessage((store.messages[String(con27.id)] ?? []).find((m) => m.id === rowIdRefr31)!.body)?.storageId,
+    ).toBe(modernSidRefr31);
+
+    releaseStaleRefresh31();
+    await act(async () => {
+      await staleRefreshPromise;
+    });
+    pauseStaleRefreshSpy.mockRestore();
+    // Stale refresh() snapshot MUST have been dropped via refreshStateVersionRef, keeping modernSidRefr31 intact!
+    expect(
+      parseAttachmentMessage((store.messages[String(con27.id)] ?? []).find((m) => m.id === rowIdRefr31)!.body)?.storageId,
+    ).toBe(modernSidRefr31);
+
     ack27Spy.mockRestore();
-  }, 60000);
+  }, 90000);
 });
