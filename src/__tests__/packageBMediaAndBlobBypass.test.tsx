@@ -11305,6 +11305,208 @@ describe("Package B1 & B3 — StoreProvider E2E blob bypass, fallback & ServerMo
     expect(String(mixedErr)).toMatch(/单个文件/);
     expect(mock.db.messages.some((m) => m.msgId === msgIdMixB)).toBe(false);
     expect(mock.db.fileTransfers.has(sidMixB)).toBe(false);
+
+    // 9w-i (Round-29 Critical 1A #1): Modern slot already completed on disk MUST NOT mark a legacy parent row completed,
+    // bypass legacy-slot key conflict checks, or retire legacy OOO chunks!
+    const fidDoneOther = "29292929292929292929292929290001";
+    const keyDoneOtherLeg1 = generateFileKey();
+    const keyDoneOtherLeg2 = generateFileKey();
+    const plainDoneOther = new Uint8Array(2048).fill(0xd1);
+    const shaDoneOther = sha256BytesHex(plainDoneOther);
+    const legacySidDoneOther = deriveLocalStorageId(peer27Fpr, fidDoneOther);
+    const modernSidDoneOther = deriveLocalStorageId(peer27Fpr, fidDoneOther, {
+      conversationKey: `c:${con27.id}`,
+      manifestSha256: shaDoneOther,
+    });
+    const manDoneOther1 = {
+      kind: "pigeon-file-manifest" as const,
+      v: 1 as const,
+      fileId: fidDoneOther,
+      name: "r29-other-slot-done.bin",
+      mime: "application/octet-stream",
+      size: plainDoneOther.byteLength,
+      chunkSize: 1024,
+      totalChunks: 2,
+      sha256: shaDoneOther,
+      fileKeyB64: b64(keyDoneOtherLeg1),
+    };
+    const manDoneOther2 = { ...manDoneOther1, fileKeyB64: b64(keyDoneOtherLeg2) };
+    // Mark MODERN slot as already verified on disk, while LEGACY slot is missing/incomplete!
+    const encModDone0 = await pqSession.encryptLocalAttachmentChunkWithSession(null, modernSidDoneOther, 0, plainDoneOther.slice(0, 1024), 2);
+    const encModDone1 = await pqSession.encryptLocalAttachmentChunkWithSession(null, modernSidDoneOther, 1, plainDoneOther.slice(1024, 2048), 2);
+    await tauri.attachmentPutChunk(modernSidDoneOther, 0, b64(encModDone0));
+    await tauri.attachmentPutChunk(modernSidDoneOther, 1, b64(encModDone1));
+    await tauri.attachmentAssemble(modernSidDoneOther, 2);
+    await tauri.attachmentMarkVerified(modernSidDoneOther, { format: "pga2", plainSize: plainDoneOther.byteLength, sha256: shaDoneOther, totalChunks: 2 });
+    const msgIdDoneOther = randomMsgId();
+    const rowIdDoneOther = Math.max(340_000, ...mock.db.messages.map((m) => m.id)) + 1;
+    mock.db.messages.push({
+      id: rowIdDoneOther,
+      contactId: con27.id,
+      groupId: null,
+      direction: "in",
+      body: await pqSession.encryptLocalStringWithSession(
+        null,
+        encodeAttachmentMessage({
+          fileId: fidDoneOther,
+          storageId: legacySidDoneOther,
+          name: manDoneOther1.name,
+          mime: manDoneOther1.mime,
+          size: manDoneOther1.size,
+          sha256: shaDoneOther,
+          totalChunks: 2,
+        }),
+        "msg",
+      ),
+      msgId: msgIdDoneOther,
+      blocks: [],
+      signatureOk: true,
+      status: "local",
+      senderFpr: peer27Fpr,
+      channel: "relay",
+      createdAt: Date.now() - 1000,
+    });
+    // Buffer OOO chunk 0 for KEY_1 before manifest redelivery
+    const chunkDoneOther0 = encryptFileChunk({
+      fileKey: keyDoneOtherLeg1,
+      fileId: fidDoneOther,
+      idx: 0,
+      totalChunks: 2,
+      fileSha256: shaDoneOther,
+      plaintext: plainDoneOther.slice(0, 1024),
+    });
+    const oooDoneOtherBlocks = await sealDmFrame27(
+      {
+        kind: "pigeon-file-chunk",
+        v: 1,
+        fileId: fidDoneOther,
+        idx: 0,
+        totalChunks: 2,
+        nonceB64: chunkDoneOther0.nonceB64,
+        ctB64: chunkDoneOther0.ctB64,
+      },
+      randomMsgId(),
+    );
+    const oooDoneOtherRep = await act(async () => store.receivePaste(oooDoneOtherBlocks.join("\n\n"), con27.id));
+    expect(oooDoneOtherRep.errors).toHaveLength(0);
+    // Redeliver legacy manifest (KEY_1): MUST NOT return completedFile due to modernSidDoneOther; MUST restore legacySidDoneOther & drain chunk 0!
+    const blocksDoneOther1 = await sealDmFrame27(manDoneOther1, msgIdDoneOther);
+    const doneOtherRep1 = await act(async () => store.receivePaste(blocksDoneOther1.join("\n\n"), con27.id));
+    expect(doneOtherRep1.errors).toHaveLength(0);
+    expect(doneOtherRep1.completedFile).toBeFalsy();
+    expect(mock.db.attVerified.has(legacySidDoneOther)).toBe(false);
+    expect(mock.db.attChunks.has(`${legacySidDoneOther}:0`)).toBe(true);
+    expect(mock.db.fileTransfers.has(legacySidDoneOther)).toBe(true);
+    // Redelivering conflicting KEY_2 for the same legacy parent MUST STILL fail with conflict even though modernSidDoneOther is verified!
+    const blocksDoneOther2 = await sealDmFrame27(manDoneOther2, msgIdDoneOther);
+    const doneOtherRep2 = await act(async () => store.receivePaste(blocksDoneOther2.join("\n\n"), con27.id));
+    expect(doneOtherRep2.errors.length).toBeGreaterThan(0);
+    expect(doneOtherRep2.errors[0]).toMatch(/冲突/);
+
+    // 9w-ii (Round-29 Critical 1A #2): msgId=0 checkpoint with chunk 0 + sourceRelayUrl fails decrypt during unlock (not in incomingFilesRef) ->
+    // subsequent incomplete offline import MUST inherit persisted receivedIndices=[0], sourceRelayUrl, and hasExternalProgress=true,
+    // preserving chunk 0, DB parent row, and checkpoint!
+    const fidUnloaded = "29292929292929292929292929290002";
+    const keyUnloaded = generateFileKey();
+    const plainUnloaded = new Uint8Array(2048).fill(0xd2);
+    const shaUnloaded = sha256BytesHex(plainUnloaded);
+    const sidUnloaded = deriveLocalStorageId(peer27Fpr, fidUnloaded, {
+      conversationKey: `c:${con27.id}`,
+      manifestSha256: shaUnloaded,
+    });
+    const manUnloaded = {
+      kind: "pigeon-file-manifest" as const,
+      v: 1 as const,
+      fileId: fidUnloaded,
+      name: "r29-unloaded-msgid0.bin",
+      mime: "application/octet-stream",
+      size: plainUnloaded.byteLength,
+      chunkSize: 1024,
+      totalChunks: 2,
+      sha256: shaUnloaded,
+      fileKeyB64: b64(keyUnloaded),
+    };
+    const encDiskUnl0 = await pqSession.encryptLocalAttachmentChunkWithSession(null, sidUnloaded, 0, plainUnloaded.slice(0, 1024), 2);
+    await tauri.attachmentPutChunk(sidUnloaded, 0, b64(encDiskUnl0));
+    const unloadedPayloadEnc = await pqSession.encryptLocalStringWithSession(
+      null,
+      JSON.stringify({
+        manifest: manUnloaded,
+        receivedIndices: [0],
+        consumedOooStorageIds: [],
+        seenChunkKeys: [],
+        msgId: 0,
+        msgKey: String(con27.id),
+        sourceRelayUrl: "wss://orig-r29.example",
+      }),
+      "file-transfer",
+    );
+    await tauri.fileTransferUpsert({
+      storageId: sidUnloaded,
+      fileId: fidUnloaded,
+      senderFpr: peer27Fpr,
+      direction: "in",
+      contactId: con27.id,
+      groupId: null,
+      status: "receiving",
+      verified: false,
+      payload: unloadedPayloadEnc,
+      updatedAt: Date.now(),
+    });
+    // Fail decrypting unloadedPayloadEnc during unlock so prepareUnlockedWorkspace does NOT load sidUnloaded into incomingFilesRef!
+    const origDecSingle29 = pqSession.decryptLocalStringWithSession;
+    const failUnlockFt29 = vi.spyOn(pqSession, "decryptLocalStringWithSession").mockImplementation(async (h, stored, scope, opts) => {
+      if (stored === unloadedPayloadEnc && scope === "file-transfer") {
+        throw new Error("transient file-transfer decrypt error at unlock");
+      }
+      return origDecSingle29(h, stored, scope, opts);
+    });
+    act(() => store.lock());
+    await waitFor(() => expect(store.unlocked).toBe(false));
+    await act(async () => {
+      await store.unlock(pass);
+    });
+    await waitFor(() => expect(store.unlocked).toBe(true));
+    failUnlockFt29.mockRestore();
+    // Confirm sidUnloaded was NOT loaded into UI/incomingFilesRef at unlock:
+    expect(store.fileTransfers[sidUnloaded]).toBeUndefined();
+
+    // Now run incomplete offline import (manifest + chunk 0, missing chunk 1) ->
+    // Branch 4 MUST inherit persisted receivedIndices=[0], sourceRelayUrl, and hasExternalProgress=true ->
+    // rollback MUST preserve parent message, chunk 0, AND persisted checkpoint!
+    const msgIdUnloaded = randomMsgId();
+    const blocksUnloaded = await sealDmFrame27(manUnloaded, msgIdUnloaded);
+    const chunkUnl0 = encryptFileChunk({
+      fileKey: keyUnloaded,
+      fileId: fidUnloaded,
+      idx: 0,
+      totalChunks: 2,
+      fileSha256: shaUnloaded,
+      plaintext: plainUnloaded.slice(0, 1024),
+    });
+    const pf1Unloaded =
+      formatOfflineStreamHeader(blocksUnloaded) +
+      formatOfflineStreamChunk({ idx: 0, nonceB64: chunkUnl0.nonceB64, ctB64: chunkUnl0.ctB64 });
+    let unlImpErr: unknown = null;
+    await act(async () => {
+      try {
+        await store.importOfflineEncryptedFile(pf1Unloaded, con27.id);
+      } catch (e) {
+        unlImpErr = e;
+      }
+    });
+    expect(String(unlImpErr)).toMatch(/不完整/);
+    expect(mock.db.messages.some((m) => m.msgId === msgIdUnloaded)).toBe(true);
+    expect(mock.db.attChunks.has(`${sidUnloaded}:0`)).toBe(true);
+    expect(mock.db.fileTransfers.has(sidUnloaded)).toBe(true);
+    const inheritedRecUnl = JSON.parse(
+      await pqSession.decryptLocalStringWithSession(null, mock.db.fileTransfers.get(sidUnloaded)!.payload, "file-transfer", {
+        allowLegacyPlaintext: true,
+      }),
+    ) as { receivedIndices: number[]; sourceRelayUrl?: string; msgId: number };
+    expect(inheritedRecUnl.receivedIndices).toEqual([0]);
+    expect(inheritedRecUnl.sourceRelayUrl).toBe("wss://orig-r29.example");
+    expect(inheritedRecUnl.msgId).toBeGreaterThan(0);
     ack27Spy.mockRestore();
   }, 60000);
 });

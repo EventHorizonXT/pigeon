@@ -8154,7 +8154,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                 }
 
                 if (matchedState) {
-                  if (matchedState.senderFpr !== senderNorm) {
+                  if (normalizeFpr(matchedState.senderFpr) !== senderNorm) {
                     throw new Error("文件分片发送者与清单发送者不一致，已拒绝");
                   }
                   if (
@@ -8635,44 +8635,69 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                     return { matched: true, data: parsedPrev };
                   };
 
-                  // Branch 1: 锁内核验磁盘匹配终态（含 plainSize/sha256 或实算完整性）并保证 DB/UI 父消息存在
-                  const existingCompletedNow = await isDiskCompletedForManifest(storageId);
-                  const legacyCompletedNow =
-                    !existingCompletedNow && legacyStorageId !== storageId
-                      ? await isDiskCompletedForManifest(legacyStorageId)
-                      : false;
-                  if (!isCallSessionActive()) {
-                    throw new Error("会话在锁内检查附件终态期间已锁定");
-                  }
-                  if (existingCompletedNow || legacyCompletedNow) {
-                    const completedSid = existingCompletedNow ? storageId : legacyStorageId;
-                    await ensureParentMessageLocked(completedSid);
-                    return { kind: "completed" };
-                  }
-
-                  // 辅助函数：统一在双槽锁内补绑活跃槽位（msgId / msgKey / sourceRelayUrl / 脏检查点）并先落盘后发布，供 Branch 2 与 !insertedNewMsg 共用
+                  // 辅助函数：统一在双槽锁内补绑活跃槽位（msgId / msgKey / sourceRelayUrl / 脏检查点 / 磁盘补齐索引）并先落盘后发布
                   const rebindLiveSlotLocked = async (
                     liveSlot: IncomingFileEntry,
                     parentRow: Message,
+                    diskData?: ParsedTransferData | null,
                   ): Promise<ManifestLockResult> => {
                     upsertMessageInState(key, parentRow);
                     undecryptedMessageIdsRef.current.delete(parentRow.id);
+                    const mergedIndices = new Set<number>(liveSlot.receivedIndices);
+                    const mergedConsumedOoo = new Set<string>(liveSlot.consumedOooStorageIds);
+                    const mergedSeenChunkKeys = new Set<string>(liveSlot.seenChunkKeys);
+                    let diskHadNewProgress = false;
+                    if (diskData) {
+                      if (Array.isArray(diskData.receivedIndices)) {
+                        for (const idx of diskData.receivedIndices) {
+                          if (!mergedIndices.has(idx)) {
+                            mergedIndices.add(idx);
+                            diskHadNewProgress = true;
+                          }
+                        }
+                      }
+                      if (Array.isArray(diskData.consumedOooStorageIds)) {
+                        for (const cid of diskData.consumedOooStorageIds) {
+                          if (typeof cid === "string" && cid && !mergedConsumedOoo.has(cid)) {
+                            mergedConsumedOoo.add(cid);
+                            diskHadNewProgress = true;
+                          }
+                        }
+                      }
+                      if (Array.isArray(diskData.seenChunkKeys)) {
+                        for (const ck of diskData.seenChunkKeys) {
+                          if (typeof ck === "string" && ck && !mergedSeenChunkKeys.has(ck)) {
+                            mergedSeenChunkKeys.add(ck);
+                            diskHadNewProgress = true;
+                          }
+                        }
+                      }
+                    }
+                    const diskRelayUrl =
+                      typeof diskData?.sourceRelayUrl === "string" && diskData.sourceRelayUrl
+                        ? diskData.sourceRelayUrl
+                        : undefined;
                     const nextSourceRelayUrl =
                       (opts.sourceRelayUrl
                         ? normalizeRelayUrl(opts.sourceRelayUrl, { allowInsecure: true })
                         : undefined) ??
                       liveSlot.sourceRelayUrl ??
+                      diskRelayUrl ??
                       (opts.channel === "relay" && relayUrlRef.current
                         ? normalizeRelayUrl(relayUrlRef.current, { allowInsecure: true })
                         : undefined);
                     const needsPersistPatch =
                       Boolean(liveSlot.needsJournalPersist) ||
+                      diskHadNewProgress ||
                       liveSlot.msgId !== parentRow.id ||
                       liveSlot.msgKey !== key ||
                       Boolean(nextSourceRelayUrl && liveSlot.sourceRelayUrl !== nextSourceRelayUrl);
                     if (needsPersistPatch) {
                       const candidatePatched: IncomingFileEntry = {
                         ...liveSlot,
+                        receivedIndices: mergedIndices,
+                        consumedOooStorageIds: mergedConsumedOoo,
+                        seenChunkKeys: mergedSeenChunkKeys,
                         msgId: parentRow.id,
                         msgKey: key,
                         ...(nextSourceRelayUrl ? { sourceRelayUrl: nextSourceRelayUrl } : {}),
@@ -8686,19 +8711,26 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                         throw new Error("会话在补全文件消息编号期间已锁定");
                       }
                       // Round-26 Critical 1: 仅在检查点成功落盘后才发布到内存对象，杜绝落盘失败后下次重投跳过补写直接 ACK！
+                      for (const idx of mergedIndices) liveSlot.receivedIndices.add(idx);
+                      for (const cid of mergedConsumedOoo) liveSlot.consumedOooStorageIds.add(cid);
+                      for (const ck of mergedSeenChunkKeys) liveSlot.seenChunkKeys.add(ck);
                       liveSlot.msgId = parentRow.id;
                       liveSlot.msgKey = key;
                       if (nextSourceRelayUrl) liveSlot.sourceRelayUrl = nextSourceRelayUrl;
                       liveSlot.needsJournalPersist = false;
                     }
-                    // Round-25 Critical 2: 网络重复清单接管离线先建槽时立即在槽锁内标记非独占外部进度！
-                    if (isExternalManifest) {
+                    // Round-25/29 Critical 2: 网络重复清单接管或已继承磁盘进度时在槽锁内标记非独占外部进度！
+                    if (
+                      isExternalManifest ||
+                      liveSlot.receivedIndices.size > 0 ||
+                      liveSlot.consumedOooStorageIds.size > 0
+                    ) {
                       liveSlot.hasExternalProgress = true;
                     }
                     return { kind: "existing", state: liveSlot, storageId: liveSlot.storageId };
                   };
 
-                  // 辅助函数：将已存在的 DB 父消息与对应目标槽（新旧槽同等核验归属、完整清单与 fileKeyB64）无损恢复为 existing 状态
+                  // 辅助函数：将已存在的 DB 父消息与对应目标槽（新旧槽同等核验内存 + 磁盘归属、完整清单与 fileKeyB64，且仅按父行绑定槽验完成）无损恢复为 existing/completed 状态
                   const restoreExistingInLock = async (
                     decryptedRow: Message,
                     parsedExistingAtt: NonNullable<ReturnType<typeof parseAttachmentMessage>>,
@@ -8717,6 +8749,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                     if (tombstonedStorageIdsRef.current.has(targetSlot)) {
                       throw new Error("目标文件槽位已取消，暂缓恢复");
                     }
+                    // Round-29 Critical 1A: 仅按父行真实绑定的 targetSlot 验磁盘终态，绝不因另一槽（如现代槽）已完成而跳过旧槽恢复或误清旧清单 OOO 并 ACK！
                     const doneNow = await isDiskCompletedForManifest(targetSlot);
                     // Round-25 Important (C2): 异步查盘返回后必须先复验原会话再写入 UI！
                     if (!isCallSessionActive()) {
@@ -8727,12 +8760,10 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                       undecryptedMessageIdsRef.current.delete(decryptedRow.id);
                       return { kind: "completed" };
                     }
+                    // Round-29 Critical 1A: 无论目标槽是否已在内存，均统一核验内存记录与磁盘持久化 file_transfers 记录，严禁跳过磁盘冲突校验！
                     const rawInMemTarget = incomingFilesRef.current.get(targetSlot);
-                    if (rawInMemTarget) {
-                      if (!matchesManifestSlot(rawInMemTarget)) {
-                        throw new Error("目标文件槽位与当前清单密钥或归属冲突，已拒绝覆盖并暂缓确认");
-                      }
-                      return await rebindLiveSlotLocked(rawInMemTarget, decryptedRow);
+                    if (rawInMemTarget && !matchesManifestSlot(rawInMemTarget)) {
+                      throw new Error("目标文件槽位与当前清单密钥或归属冲突，已拒绝覆盖并暂缓确认");
                     }
                     const persisted = await tauri.fileTransferList();
                     if (!isCallSessionActive()) {
@@ -8744,6 +8775,20 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                       isManifestOwnerDeletedOrBlocked()
                     ) {
                       throw new Error("待删队列尚未就绪或目标会话正在删除，暂缓恢复文件传输检查点");
+                    }
+                    const recAtTarget = persisted.find(
+                      (r) => r.storageId === targetSlot && r.direction === "in" && !r.verified,
+                    );
+                    let verifiedDiskData: ParsedTransferData | null = null;
+                    if (recAtTarget) {
+                      const check = await verifyPersistedTransferRec(recAtTarget);
+                      if (!check.matched) {
+                        throw new Error("目标文件槽位持久化检查点与当前清单密钥或归属冲突，已拒绝覆盖并暂缓确认");
+                      }
+                      verifiedDiskData = check.data;
+                    }
+                    if (rawInMemTarget) {
+                      return await rebindLiveSlotLocked(rawInMemTarget, decryptedRow, verifiedDiskData);
                     }
                     const matchedOrphan =
                       orphanSlot && orphanSlot.storageId === targetSlot && matchesManifestSlot(orphanSlot)
@@ -8757,30 +8802,22 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                       matchedOrphan ? matchedOrphan.seenChunkKeys : [],
                     );
                     let restoredSourceRelayUrl: string | undefined = matchedOrphan?.sourceRelayUrl;
-                    const recAtTarget = persisted.find(
-                      (r) => r.storageId === targetSlot && r.direction === "in" && !r.verified,
-                    );
-                    if (recAtTarget) {
-                      const check = await verifyPersistedTransferRec(recAtTarget);
-                      if (!check.matched) {
-                        throw new Error("目标文件槽位持久化检查点与当前清单密钥或归属冲突，已拒绝覆盖并暂缓确认");
+                    if (verifiedDiskData) {
+                      if (Array.isArray(verifiedDiskData.receivedIndices)) {
+                        for (const idx of verifiedDiskData.receivedIndices) restoredIndices.add(idx);
                       }
-                      const prevData = check.data;
-                      if (Array.isArray(prevData?.receivedIndices)) {
-                        for (const idx of prevData.receivedIndices) restoredIndices.add(idx);
-                      }
-                      if (Array.isArray(prevData?.consumedOooStorageIds)) {
-                        for (const cid of prevData.consumedOooStorageIds) {
+                      if (Array.isArray(verifiedDiskData.consumedOooStorageIds)) {
+                        for (const cid of verifiedDiskData.consumedOooStorageIds) {
                           if (typeof cid === "string" && cid) restoredConsumedOoo.add(cid);
                         }
                       }
-                      if (Array.isArray(prevData?.seenChunkKeys)) {
-                        for (const ck of prevData.seenChunkKeys) {
+                      if (Array.isArray(verifiedDiskData.seenChunkKeys)) {
+                        for (const ck of verifiedDiskData.seenChunkKeys) {
                           if (typeof ck === "string" && ck) restoredSeenChunkKeys.add(ck);
                         }
                       }
-                      if (typeof prevData?.sourceRelayUrl === "string" && prevData.sourceRelayUrl) {
-                        restoredSourceRelayUrl = prevData.sourceRelayUrl;
+                      if (typeof verifiedDiskData.sourceRelayUrl === "string" && verifiedDiskData.sourceRelayUrl) {
+                        restoredSourceRelayUrl = verifiedDiskData.sourceRelayUrl;
                       }
                     }
                     // Round-27 Critical 2: 写检查点前在双槽锁内再次核验父行仍在 DB，杜绝任何竞态恢复已删父行
@@ -8849,10 +8886,9 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                     return { kind: "existing", state: resumedState, storageId: targetSlot };
                   };
 
-                  // Branch 2 & 3: 先核验 DB 父消息是否存在；
-                  // - 若父行已存在：先读回父行确定其真实绑定的 storageId（现代槽或历史旧槽），仅在该目标槽内做活跃补绑或检查点恢复，
-                  //   绝不把不同密钥的现代槽错绑到旧父行，也不用来件密钥覆盖已有不同密钥检查点！
-                  // - 若父行不存在：进入 Branch 4（建父行前同样核验目标槽无内存/磁盘异密钥冲突）。
+                  // Branch 1 & 2 & 3 (Round-29 Critical 1A):
+                  // 必须先核验 DB 是否已有父消息，再按父行真实绑定的 targetSlot 验完成或恢复（绝不凭另一槽完成跳过目标槽冲突核验）；
+                  // 仅当 DB 尚无父消息时才检查磁盘已完成终态并补建父行（若并发 insertRes.inserted=false 同样回路由至父行绑定槽复验）！
                   const rawLiveModern = incomingFilesRef.current.get(storageId);
                   const rawLiveLegacy =
                     legacyStorageId !== storageId ? incomingFilesRef.current.get(legacyStorageId) : undefined;
@@ -8869,30 +8905,64 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                     return await restoreExistingInLock(decryptedParent, parsedParentAtt, orphanRecoveredSlot);
                   }
 
-                  // Branch 4: 全新清单（或解锁恢复的 msgId=0 无父槽）入库建父消息并绑定检查点
-                  const targetStorageId = orphanRecoveredSlot?.storageId ?? storageId;
+                  // 无 DB 父消息时的磁盘完成态检查：补建父行（若 messageAddIfAbsent 返回 inserted=false 则按已有父行绑定槽重新核验！）
+                  const existingCompletedNow = await isDiskCompletedForManifest(storageId);
+                  const legacyCompletedNow =
+                    !existingCompletedNow && legacyStorageId !== storageId
+                      ? await isDiskCompletedForManifest(legacyStorageId)
+                      : false;
+                  if (!isCallSessionActive()) {
+                    throw new Error("会话在锁内检查附件终态期间已锁定");
+                  }
+                  if (existingCompletedNow || legacyCompletedNow) {
+                    const completedSid = existingCompletedNow ? storageId : legacyStorageId;
+                    const ensuredParent = await ensureParentMessageLocked(completedSid);
+                    const ensuredAtt = parseAttachmentMessage(ensuredParent.body);
+                    if (ensuredAtt?.storageId && ensuredAtt.storageId !== completedSid) {
+                      return await restoreExistingInLock(ensuredParent, ensuredAtt, orphanRecoveredSlot);
+                    }
+                    return { kind: "completed" };
+                  }
+
+                  // Branch 4: 全新清单（或解锁恢复/未载入内存的 msgId=0 无父槽）入库建父消息并绑定检查点
+                  // Round-29 Critical 1A: 无论 orphanRecoveredSlot 是否已在内存，均统一核验目标槽内存与磁盘记录，
+                  // 并将匹配的磁盘检查点进度（receivedIndices/consumedOooStorageIds/seenChunkKeys/sourceRelayUrl）完整继承且标非独占！
+                  let targetStorageId = orphanRecoveredSlot?.storageId ?? storageId;
+                  const persistedBeforeNew = await tauri.fileTransferList();
+                  if (!isCallSessionActive()) {
+                    throw new Error("会话在核验新槽位冲突期间已锁定");
+                  }
+                  let existingRecAtNew = persistedBeforeNew.find(
+                    (r) => r.storageId === targetStorageId && r.direction === "in" && !r.verified,
+                  );
+                  let persistedDiskDataForNew: ParsedTransferData | null = null;
+                  if (existingRecAtNew) {
+                    const checkNew = await verifyPersistedTransferRec(existingRecAtNew);
+                    if (!checkNew.matched) {
+                      throw new Error("目标文件槽位持久化检查点与当前清单密钥或归属冲突，已拒绝覆盖并暂缓确认");
+                    }
+                    persistedDiskDataForNew = checkNew.data;
+                  } else if (!orphanRecoveredSlot && legacyStorageId !== storageId) {
+                    const legacyRecForNew = persistedBeforeNew.find(
+                      (r) => r.storageId === legacyStorageId && r.direction === "in" && !r.verified,
+                    );
+                    if (legacyRecForNew) {
+                      const checkLegacyNew = await verifyPersistedTransferRec(legacyRecForNew);
+                      if (checkLegacyNew.matched) {
+                        targetStorageId = legacyStorageId;
+                        existingRecAtNew = legacyRecForNew;
+                        persistedDiskDataForNew = checkLegacyNew.data;
+                      }
+                    }
+                  }
                   const rawInMemForNew = incomingFilesRef.current.get(targetStorageId);
                   if (rawInMemForNew && !matchesManifestSlot(rawInMemForNew)) {
                     throw new Error("目标文件槽位与当前清单密钥或归属冲突，已拒绝覆盖并暂缓确认");
                   }
-                  if (!orphanRecoveredSlot) {
-                    const persistedBeforeNew = await tauri.fileTransferList();
-                    if (!isCallSessionActive()) {
-                      throw new Error("会话在核验新槽位冲突期间已锁定");
-                    }
-                    const existingRecAtNew = persistedBeforeNew.find(
-                      (r) => r.storageId === targetStorageId && r.direction === "in" && !r.verified,
-                    );
-                    if (existingRecAtNew) {
-                      const checkNew = await verifyPersistedTransferRec(existingRecAtNew);
-                      if (!checkNew.matched) {
-                        throw new Error("目标文件槽位持久化检查点与当前清单密钥或归属冲突，已拒绝覆盖并暂缓确认");
-                      }
-                    }
-                  }
                   const canSafelyDeleteUnlinkedTransferLocked = async (): Promise<boolean> => {
                     if (
                       !isCallSessionActive() ||
+                      Boolean(persistedDiskDataForNew) ||
                       incomingFilesRef.current.has(targetStorageId) ||
                       collectLiveReferencedStorageIds().has(targetStorageId) ||
                       hasUndecryptedMessagesOutside() ||
@@ -8918,9 +8988,14 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                       !isEntryPreCommitted(fileCtrl.fileId)
                     );
                   };
+                  const diskRelayUrlForNew =
+                    typeof persistedDiskDataForNew?.sourceRelayUrl === "string" && persistedDiskDataForNew.sourceRelayUrl
+                      ? persistedDiskDataForNew.sourceRelayUrl
+                      : undefined;
                   const incomingSourceRelayUrl =
                     (opts.sourceRelayUrl ? normalizeRelayUrl(opts.sourceRelayUrl, { allowInsecure: true }) : undefined) ??
                     orphanRecoveredSlot?.sourceRelayUrl ??
+                    diskRelayUrlForNew ??
                     (opts.channel === "relay" && relayUrlRef.current
                       ? normalizeRelayUrl(relayUrlRef.current, { allowInsecure: true })
                       : undefined);
@@ -8931,12 +9006,26 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                   const inheritedSeenChunkKeys = new Set<string>(
                     orphanRecoveredSlot ? orphanRecoveredSlot.seenChunkKeys : [],
                   );
+                  if (persistedDiskDataForNew) {
+                    if (Array.isArray(persistedDiskDataForNew.receivedIndices)) {
+                      for (const idx of persistedDiskDataForNew.receivedIndices) inheritedIndices.add(idx);
+                    }
+                    if (Array.isArray(persistedDiskDataForNew.consumedOooStorageIds)) {
+                      for (const cid of persistedDiskDataForNew.consumedOooStorageIds) {
+                        if (typeof cid === "string" && cid) inheritedConsumedOoo.add(cid);
+                      }
+                    }
+                    if (Array.isArray(persistedDiskDataForNew.seenChunkKeys)) {
+                      for (const ck of persistedDiskDataForNew.seenChunkKeys) {
+                        if (typeof ck === "string" && ck) inheritedSeenChunkKeys.add(ck);
+                      }
+                    }
+                  }
                   const inheritedExternal = Boolean(
                     isExternalManifest ||
-                      (orphanRecoveredSlot &&
-                        (orphanRecoveredSlot.hasExternalProgress ||
-                          inheritedIndices.size > 0 ||
-                          inheritedConsumedOoo.size > 0)),
+                      orphanRecoveredSlot?.hasExternalProgress ||
+                      inheritedIndices.size > 0 ||
+                      inheritedConsumedOoo.size > 0,
                   );
                   const stateEntry: IncomingFileEntry = {
                     storageId: targetStorageId,
