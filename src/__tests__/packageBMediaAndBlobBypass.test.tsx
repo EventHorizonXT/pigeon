@@ -11507,6 +11507,263 @@ describe("Package B1 & B3 — StoreProvider E2E blob bypass, fallback & ServerMo
     expect(inheritedRecUnl.receivedIndices).toEqual([0]);
     expect(inheritedRecUnl.sourceRelayUrl).toBe("wss://orig-r29.example");
     expect(inheritedRecUnl.msgId).toBeGreaterThan(0);
+
+    // 9x-i (Round-30 Critical): Ultra-legacy parent row WITHOUT storageId (MessageBubble reads att.storageId ?? att.fileId):
+    // When modernSid is verified on disk while raw fileId slot is absent:
+    //   (A) If persistent rebind (messageUpdateBody) fails -> MUST defer WITHOUT returning completedFile or retiring OOO!
+    //   (B) Once messageUpdateBody succeeds -> DB & UI parent durably rebind to modernSid, THEN completedFile=true!
+    const fidNoSid = "30303030303030303030303030300001";
+    const keyNoSid = generateFileKey();
+    const plainNoSid = new Uint8Array(2048).fill(0xe1);
+    const shaNoSid = sha256BytesHex(plainNoSid);
+    const modernSidNoSid = deriveLocalStorageId(peer27Fpr, fidNoSid, {
+      conversationKey: `c:${con27.id}`,
+      manifestSha256: shaNoSid,
+    });
+    const manNoSid = {
+      kind: "pigeon-file-manifest" as const,
+      v: 1 as const,
+      fileId: fidNoSid,
+      name: "r30-no-storageid.bin",
+      mime: "application/octet-stream",
+      size: plainNoSid.byteLength,
+      chunkSize: 1024,
+      totalChunks: 2,
+      sha256: shaNoSid,
+      fileKeyB64: b64(keyNoSid),
+    };
+    const encNoSidMod0 = await pqSession.encryptLocalAttachmentChunkWithSession(null, modernSidNoSid, 0, plainNoSid.slice(0, 1024), 2);
+    const encNoSidMod1 = await pqSession.encryptLocalAttachmentChunkWithSession(null, modernSidNoSid, 1, plainNoSid.slice(1024, 2048), 2);
+    await tauri.attachmentPutChunk(modernSidNoSid, 0, b64(encNoSidMod0));
+    await tauri.attachmentPutChunk(modernSidNoSid, 1, b64(encNoSidMod1));
+    await tauri.attachmentAssemble(modernSidNoSid, 2);
+    await tauri.attachmentMarkVerified(modernSidNoSid, { format: "pga2", plainSize: plainNoSid.byteLength, sha256: shaNoSid, totalChunks: 2 });
+    const msgIdNoSid = randomMsgId();
+    const rowIdNoSid = Math.max(350_000, ...mock.db.messages.map((m) => m.id)) + 1;
+    // Ultra-legacy descriptor explicitly OMITTING storageId!
+    mock.db.messages.push({
+      id: rowIdNoSid,
+      contactId: con27.id,
+      groupId: null,
+      direction: "in",
+      body: await pqSession.encryptLocalStringWithSession(
+        null,
+        encodeAttachmentMessage({
+          fileId: fidNoSid,
+          name: manNoSid.name,
+          mime: manNoSid.mime,
+          size: manNoSid.size,
+          sha256: shaNoSid,
+          totalChunks: 2,
+        }),
+        "msg",
+      ),
+      msgId: msgIdNoSid,
+      blocks: [],
+      signatureOk: true,
+      status: "local",
+      senderFpr: peer27Fpr,
+      channel: "relay",
+      createdAt: Date.now() - 1000,
+    });
+    // Buffer OOO chunk 0 so we prove failed rebind does NOT retire it!
+    const chunkNoSid0 = encryptFileChunk({
+      fileKey: keyNoSid,
+      fileId: fidNoSid,
+      idx: 0,
+      totalChunks: 2,
+      fileSha256: shaNoSid,
+      plaintext: plainNoSid.slice(0, 1024),
+    });
+    const oooNoSidBlocks = await sealDmFrame27(
+      {
+        kind: "pigeon-file-chunk",
+        v: 1,
+        fileId: fidNoSid,
+        idx: 0,
+        totalChunks: 2,
+        nonceB64: chunkNoSid0.nonceB64,
+        ctB64: chunkNoSid0.ctB64,
+      },
+      randomMsgId(),
+    );
+    const oooNoSidRep = await act(async () => store.receivePaste(oooNoSidBlocks.join("\n\n"), con27.id));
+    expect(oooNoSidRep.errors).toHaveLength(0);
+    const oooNoSidKey = deriveLocalStorageId(peer27Fpr, fidNoSid, { conversationKey: `c:${con27.id}` });
+    expect([...mock.db.fileTransfers.keys()].some((k) => k.startsWith(`ooo_${oooNoSidKey}:`))).toBe(true);
+
+    const blocksNoSid = await sealDmFrame27(manNoSid, msgIdNoSid);
+    // (A) Fail messageUpdateBody once -> MUST defer WITHOUT completedFile and WITHOUT retiring OOO!
+    const failRebindBodySpy = vi.spyOn(tauri, "messageUpdateBody").mockRejectedValueOnce(new Error("sqlite busy on rebind body"));
+    const noSidFailRep = await act(async () => store.receivePaste(blocksNoSid.join("\n\n"), con27.id));
+    failRebindBodySpy.mockRestore();
+    expect(noSidFailRep.errors.length).toBeGreaterThan(0);
+    expect(noSidFailRep.completedFile).toBeFalsy();
+    expect([...mock.db.fileTransfers.keys()].some((k) => k.startsWith(`ooo_${oooNoSidKey}:`))).toBe(true);
+
+    // (B) Retry with messageUpdateBody working -> DB & UI parent durably rebind storageId -> modernSidNoSid, THEN completedFile=true!
+    const noSidOkRep = await act(async () => store.receivePaste(blocksNoSid.join("\n\n"), con27.id));
+    expect(noSidOkRep.errors).toHaveLength(0);
+    expect(noSidOkRep.completedFile).toBe(true);
+    const reboundUiNoSid = (store.messages[String(con27.id)] ?? []).find((m) => m.id === rowIdNoSid);
+    expect(reboundUiNoSid).toBeTruthy();
+    expect(parseAttachmentMessage(reboundUiNoSid!.body)?.storageId).toBe(modernSidNoSid);
+    const reboundDbNoSid = mock.db.messages.find((m) => m.id === rowIdNoSid)!;
+    const reboundDbPlain = await pqSession.decryptLocalStringWithSession(null, reboundDbNoSid.body, "msg", { allowLegacyPlaintext: true });
+    expect(parseAttachmentMessage(reboundDbPlain)?.storageId).toBe(modernSidNoSid);
+
+    // 9x-ii (Round-30 Important): Same-session deleteContact during async disk-check (attachmentInfo) AND during async
+    // verifyPersistedTransferRec decrypt MUST NOT resurrect deleted parent row into UI or ACK!
+    const peerDel30A = await pgp.generateIdentity({ name: "PeerDel30A", email: "del30a@example.org", passphrase: pass });
+    const peerDel30AFpr = normalizeFpr(peerDel30A.fingerprint);
+    let conDel30A!: Awaited<ReturnType<typeof store.addContactFromKey>>;
+    await act(async () => {
+      conDel30A = await store.addContactFromKey(peerDel30A.publicKey, "PeerDel30A");
+    });
+    const dmRoomDel30A = `relay-dm:${[myFpr, peerDel30AFpr].sort().join(":")}`;
+    const fidDelA = "30303030303030303030303030300002";
+    const keyDelA = generateFileKey();
+    const plainDelA = new Uint8Array(1024).fill(0xe2);
+    const shaDelA = sha256BytesHex(plainDelA);
+    const sidDelA = deriveLocalStorageId(peerDel30AFpr, fidDelA, { conversationKey: `c:${conDel30A.id}`, manifestSha256: shaDelA });
+    const manDelA = {
+      kind: "pigeon-file-manifest" as const,
+      v: 1 as const,
+      fileId: fidDelA,
+      name: "r30-del-disk.bin",
+      mime: "application/octet-stream",
+      size: plainDelA.byteLength,
+      chunkSize: 1024,
+      totalChunks: 1,
+      sha256: shaDelA,
+      fileKeyB64: b64(keyDelA),
+    };
+    const encDelA0 = await pqSession.encryptLocalAttachmentChunkWithSession(null, sidDelA, 0, plainDelA, 1);
+    await tauri.attachmentPutChunk(sidDelA, 0, b64(encDelA0));
+    await tauri.attachmentAssemble(sidDelA, 1);
+    await tauri.attachmentMarkVerified(sidDelA, { format: "pga2", plainSize: plainDelA.byteLength, sha256: shaDelA, totalChunks: 1 });
+    const msgIdDelA = randomMsgId();
+    const rowIdDelA = rowIdNoSid + 1;
+    mock.db.messages.push({
+      id: rowIdDelA,
+      contactId: conDel30A.id,
+      groupId: null,
+      direction: "in",
+      body: await pqSession.encryptLocalStringWithSession(
+        null,
+        encodeAttachmentMessage({
+          fileId: fidDelA,
+          storageId: sidDelA,
+          name: manDelA.name,
+          mime: manDelA.mime,
+          size: manDelA.size,
+          sha256: shaDelA,
+          totalChunks: 1,
+        }),
+        "msg",
+      ),
+      msgId: msgIdDelA,
+      blocks: [],
+      signatureOk: true,
+      status: "local",
+      senderFpr: peerDel30AFpr,
+      channel: "relay",
+      createdAt: Date.now() - 1000,
+    });
+    const ctDelA = await pgp.encryptAndSignWithKey(
+      pgp.encodePgpContext({ text: JSON.stringify(manDelA), from: peerDel30AFpr, roomId: dmRoomDel30A, msgId: msgIdDelA, recipients: [myFpr], ts: Date.now() }),
+      store.identity!.publicKey,
+      peerDel30A.privateKey,
+      pass,
+    );
+    const blocksDelA = splitMessage(ctDelA, { msgId: msgIdDelA }).map((b) => b.text).join("\n\n");
+    const origAttInfo30 = tauri.attachmentInfo;
+    let releaseDelADisk!: () => void;
+    let delADiskPaused = false;
+    const pauseDelADiskSpy = vi.spyOn(tauri, "attachmentInfo").mockImplementation(async (sid) => {
+      const r = await origAttInfo30(sid);
+      if (sid === sidDelA && !delADiskPaused) {
+        delADiskPaused = true;
+        await new Promise<void>((resolve) => {
+          releaseDelADisk = resolve;
+        });
+      }
+      return r;
+    });
+    const delAPromise = store.receivePaste(blocksDelA, conDel30A.id);
+    await waitFor(() => expect(delADiskPaused).toBe(true));
+    await act(async () => {
+      await store.deleteContact(conDel30A.id);
+    });
+    releaseDelADisk();
+    const delARep = await act(async () => delAPromise);
+    pauseDelADiskSpy.mockRestore();
+    expect(delARep.errors.length).toBeGreaterThan(0);
+    expect(delARep.duplicates).toBe(0);
+    expect(delARep.completedFile).toBeFalsy();
+    expect(store.messages[String(conDel30A.id)] ?? []).toHaveLength(0);
+
+    // Sub-case B: Same-session deleteContact during verifyPersistedTransferRec decrypt while live slot exists with !needsPersistPatch
+    const peerDel30B = await pgp.generateIdentity({ name: "PeerDel30B", email: "del30b@example.org", passphrase: pass });
+    const peerDel30BFpr = normalizeFpr(peerDel30B.fingerprint);
+    let conDel30B!: Awaited<ReturnType<typeof store.addContactFromKey>>;
+    await act(async () => {
+      conDel30B = await store.addContactFromKey(peerDel30B.publicKey, "PeerDel30B");
+    });
+    const dmRoomDel30B = `relay-dm:${[myFpr, peerDel30BFpr].sort().join(":")}`;
+    const fidDelB = "30303030303030303030303030300003";
+    const keyDelB = generateFileKey();
+    const plainDelB = new Uint8Array(2048).fill(0xe3);
+    const shaDelB = sha256BytesHex(plainDelB);
+    const sidDelB = deriveLocalStorageId(peerDel30BFpr, fidDelB, { conversationKey: `c:${conDel30B.id}`, manifestSha256: shaDelB });
+    const manDelB = {
+      kind: "pigeon-file-manifest" as const,
+      v: 1 as const,
+      fileId: fidDelB,
+      name: "r30-del-dec.bin",
+      mime: "application/octet-stream",
+      size: plainDelB.byteLength,
+      chunkSize: 1024,
+      totalChunks: 2,
+      sha256: shaDelB,
+      fileKeyB64: b64(keyDelB),
+    };
+    const msgIdDelB = randomMsgId();
+    const ctDelB = await pgp.encryptAndSignWithKey(
+      pgp.encodePgpContext({ text: JSON.stringify(manDelB), from: peerDel30BFpr, roomId: dmRoomDel30B, msgId: msgIdDelB, recipients: [myFpr], ts: Date.now() }),
+      store.identity!.publicKey,
+      peerDel30B.privateKey,
+      pass,
+    );
+    const blocksDelB = splitMessage(ctDelB, { msgId: msgIdDelB }).map((b) => b.text).join("\n\n");
+    // Initial receive creates parent + live slot with exact msgId/msgKey/sourceRelayUrl=undefined -> subsequent paste has !needsPersistPatch!
+    const initDelBRep = await act(async () => store.receivePaste(blocksDelB, conDel30B.id));
+    expect(initDelBRep.errors).toHaveLength(0);
+    const delBPersistedPayload = mock.db.fileTransfers.get(sidDelB)!.payload;
+    const origDec30 = pqSession.decryptLocalStringWithSession;
+    let releaseDelBDec!: () => void;
+    let delBDecPaused = false;
+    const pauseDelBDecSpy = vi.spyOn(pqSession, "decryptLocalStringWithSession").mockImplementation(async (h, stored, scope, opts) => {
+      const r = await origDec30(h, stored, scope, opts);
+      if (stored === delBPersistedPayload && scope === "file-transfer" && !delBDecPaused) {
+        delBDecPaused = true;
+        await new Promise<void>((resolve) => {
+          releaseDelBDec = resolve;
+        });
+      }
+      return r;
+    });
+    const delBPromise = store.receivePaste(blocksDelB, conDel30B.id);
+    await waitFor(() => expect(delBDecPaused).toBe(true));
+    await act(async () => {
+      await store.deleteContact(conDel30B.id);
+    });
+    releaseDelBDec();
+    const delBRep = await act(async () => delBPromise);
+    pauseDelBDecSpy.mockRestore();
+    expect(delBRep.errors.length).toBeGreaterThan(0);
+    expect(delBRep.duplicates).toBe(0);
+    expect(store.messages[String(conDel30B.id)] ?? []).toHaveLength(0);
     ack27Spy.mockRestore();
   }, 60000);
 });
