@@ -8117,17 +8117,16 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                   report.duplicates++;
                   continue;
                 }
-                // P1-10 & NEW5-P0-01 & Round-27 Critical 1A: 严格按发送者 + 同会话（群 ID 或私聊 contactId）+ fileId 收集候选清单，
-                // 再经 AEAD 认证精确匹配归属，绝不把异会话历史旧槽加入分片候选！
+                // P1-10 & NEW5-P0-01 & Round-27/28 Critical 1A & Important:
+                // 统一按发送者 + 同会话（群 ID 或私聊 contactId）+ fileId 过滤候选清单，供预 OOO 与 OOO 写后复扫共用！
                 const chunkContactId = !groupId ? (resolved.contact?.id ?? null) : null;
-                const candidates = [...incomingFilesRef.current.values()].filter(
-                  (st) =>
-                    normalizeFpr(st.senderFpr) === senderNorm &&
-                    st.manifest.fileId === fileCtrl.fileId &&
-                    (groupId
-                      ? st.groupId === groupId
-                      : st.groupId === null && st.contactId === chunkContactId),
-                );
+                const matchesChunkOwner = (st: IncomingFileEntry) =>
+                  normalizeFpr(st.senderFpr) === senderNorm &&
+                  st.manifest.fileId === fileCtrl.fileId &&
+                  (groupId
+                    ? st.groupId === groupId
+                    : st.groupId === null && st.contactId === chunkContactId);
+                const candidates = [...incomingFilesRef.current.values()].filter(matchesChunkOwner);
                 let matchedState: IncomingFileEntry | undefined;
                 for (const cand of candidates) {
                   if (
@@ -8281,13 +8280,11 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                           : "会话已锁定、传输已取消或目标正在删除，乱序分片写入已暂缓确认",
                       );
                     }
-                    // 并发竞态保护：若写入期间确属该分片的清单已经到达（经 AEAD 确认），直接移交并清理临时 OOO 行
+                    // 并发竞态保护：若写入期间确属该分片的清单已经到达（经同一归属判断 + AEAD 确认），直接移交并清理临时 OOO 行
                     let arrivedManifest: IncomingFileEntry | undefined;
                     for (const st of incomingFilesRef.current.values()) {
                       if (
-                        st.senderFpr !== senderNorm ||
-                        st.manifest.fileId !== fileCtrl.fileId ||
-                        (groupId ? st.groupId !== groupId : st.groupId !== null) ||
+                        !matchesChunkOwner(st) ||
                         st.manifest.totalChunks !== fileCtrl.totalChunks ||
                         fileCtrl.idx < 0 ||
                         fileCtrl.idx >= st.manifest.totalChunks
@@ -8396,8 +8393,8 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                 const startEpoch = callEpoch;
                 const wsEpoch = callWsEpoch;
                 const startDelGen = callStartDelGen;
-                // Round-26 Critical 1: 历史 legacyStorageId 仅按 (sender, fileId) 派生不含会话与清单摘要；
-                // 严禁把另一会话或另一清单摘要的活跃旧槽误判为当前清单的孤儿槽或锁键，必须严格匹配会话归属与完整清单字段！
+                // Round-26/28 Critical 1A: 现代槽与历史旧槽 ID 均不含 fileKeyB64；
+                // 对新旧槽统一核验同发送者、同会话（contactId/groupId）与完整清单字段（含 fileKeyB64），严禁错绑或覆盖异密钥槽位！
                 const matchesFullManifest = (m: FileManifestPayload | undefined | null): boolean =>
                   Boolean(
                     m &&
@@ -8407,7 +8404,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                       m.totalChunks === fileCtrl.totalChunks &&
                       m.fileKeyB64 === fileCtrl.fileKeyB64,
                   );
-                const matchesLegacySlot = (entry: IncomingFileEntry | undefined): entry is IncomingFileEntry =>
+                const matchesManifestSlot = (entry: IncomingFileEntry | undefined): entry is IncomingFileEntry =>
                   Boolean(
                     entry &&
                       normalizeFpr(entry.senderFpr) === senderNorm &&
@@ -8415,13 +8412,16 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                       entry.groupId === targetGroupId &&
                       matchesFullManifest(entry.manifest),
                   );
-                const legacyLiveCandidate =
-                  !incomingFilesRef.current.has(storageId) && legacyStorageId !== storageId
-                    ? incomingFilesRef.current.get(legacyStorageId)
-                    : undefined;
-                const lockStorageId = matchesLegacySlot(legacyLiveCandidate) ? legacyStorageId : storageId;
+                const matchesAttachmentDesc = (att: ReturnType<typeof parseAttachmentMessage>): boolean =>
+                  Boolean(
+                    att &&
+                      att.fileId === fileCtrl.fileId &&
+                      att.sha256.toLowerCase() === fileCtrl.sha256.toLowerCase() &&
+                      att.size === fileCtrl.size &&
+                      att.totalChunks === fileCtrl.totalChunks,
+                  );
 
-                // Round-22/23/25/27 Critical (I3, C1, C2):
+                // Round-22/23/25/27/28 Critical (I3, C1, C2):
                 // 使用 withFileSlotLocks([storageId, legacyStorageId]) 按字典序同时锁住现代槽与潜在历史旧槽，
                 // 彻底消除“旧槽回滚刚摘除内存槽、重投清单改锁现代槽并发读写同一父行/旧槽”的双锁竞态！
                 type ManifestLockResult =
@@ -8433,9 +8433,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                     throw new Error("会话已锁定，拒绝保存文件清单");
                   }
                   const isManifestOwnerDeletedOrBlocked = () =>
-                    tombstonedStorageIdsRef.current.has(lockStorageId) ||
                     tombstonedStorageIdsRef.current.has(storageId) ||
-                    isEntryPreCommitted(lockStorageId) ||
                     isEntryPreCommitted(storageId) ||
                     isEntryPreCommitted(legacyStorageId) ||
                     isEntryPreCommitted(fileCtrl.fileId) ||
@@ -8459,7 +8457,6 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                     throw new Error("待删队列尚未就绪或目标会话正在删除，暂缓处理文件传输检查点");
                   }
                   if (
-                    pendingAttachmentDeletionsRef.current.has(lockStorageId) ||
                     pendingAttachmentDeletionsRef.current.has(storageId) ||
                     pendingAttachmentDeletionsRef.current.has(legacyStorageId) ||
                     pendingAttachmentDeletionsRef.current.has(fileCtrl.fileId)
@@ -8467,12 +8464,10 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                     const liveRefNow = collectLiveReferencedStorageIds();
                     const isKnownLive =
                       !hasUndecryptedMessagesOutside() &&
-                      (liveRefNow.has(lockStorageId) ||
-                        liveRefNow.has(storageId) ||
+                      (liveRefNow.has(storageId) ||
                         liveRefNow.has(legacyStorageId) ||
                         liveRefNow.has(fileCtrl.fileId));
                     if (isKnownLive) {
-                      if (liveRefNow.has(lockStorageId)) pendingAttachmentDeletionsRef.current.delete(lockStorageId);
                       if (liveRefNow.has(storageId)) pendingAttachmentDeletionsRef.current.delete(storageId);
                       if (liveRefNow.has(legacyStorageId)) pendingAttachmentDeletionsRef.current.delete(legacyStorageId);
                       if (liveRefNow.has(fileCtrl.fileId)) pendingAttachmentDeletionsRef.current.delete(fileCtrl.fileId);
@@ -8481,47 +8476,51 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                     }
                   }
 
-                  // Round-25 Critical 1: 锁内核验/补建/补显父消息，确保所有终态与判重出口均有真实 DB 行与已解密 UI 行
+                  // Round-25/28 Critical 1: 锁内核验/读取/补建/补显父消息，确保所有终态与判重出口均有真实 DB 行、已解密 UI 行与一致的槽位归属
                   const matchesManifestParentMsg = (m: Message) =>
                     (m.msgId === effectiveMsgId || m.msgId === msgId) &&
                     (!targetGroupId || normalizeFpr(m.senderFpr) === senderNorm);
+                  const readAndVerifyExistingParentLocked = async (): Promise<{
+                    row: Message;
+                    att: NonNullable<ReturnType<typeof parseAttachmentMessage>>;
+                  }> => {
+                    const existingUi = (messagesRef.current[key] ?? []).find(matchesManifestParentMsg);
+                    if (existingUi && !isLocalEncryptedString(existingUi.body)) {
+                      const uiAtt = parseAttachmentMessage(existingUi.body);
+                      if (matchesAttachmentDesc(uiAtt)) {
+                        return { row: existingUi, att: uiAtt! };
+                      }
+                    }
+                    const dbMsgs = targetGroupId
+                      ? await tauri.messagesListByGroup(targetGroupId)
+                      : await tauri.messagesList(targetContactId);
+                    if (!isCallSessionActive()) {
+                      throw new Error("会话在回读文件父消息期间已锁定");
+                    }
+                    const found = dbMsgs.find(matchesManifestParentMsg);
+                    if (!found) {
+                      throw new Error("未能从本地消息表读回已落盘的文件消息，已暂缓确认待重试");
+                    }
+                    const plainBody = await pqSession.decryptLocalStringWithSession(null, found.body, "msg", {
+                      allowLegacyPlaintext: true,
+                    });
+                    if (!isCallSessionActive()) {
+                      throw new Error("会话在解密文件父消息期间已锁定");
+                    }
+                    const parsedAtt = parseAttachmentMessage(plainBody);
+                    if (isLocalEncryptedString(plainBody) || !matchesAttachmentDesc(parsedAtt)) {
+                      throw new Error("回读的文件消息正文校验失败或清单不匹配，已暂缓确认待重试");
+                    }
+                    const decryptedRow: Message = { ...found, body: plainBody };
+                    return { row: decryptedRow, att: parsedAtt! };
+                  };
                   const ensureParentMessageLocked = async (resolvedStorageId: string): Promise<Message> => {
                     const existsInDb = await tauri.messageExists(effectiveMsgId, senderNorm, targetGroupId);
                     if (!isCallSessionActive()) {
                       throw new Error("会话在核验文件父消息期间已锁定");
                     }
                     if (existsInDb) {
-                      const existingUi = (messagesRef.current[key] ?? []).find(matchesManifestParentMsg);
-                      if (
-                        existingUi &&
-                        !isLocalEncryptedString(existingUi.body) &&
-                        parseAttachmentMessage(existingUi.body)?.fileId === fileCtrl.fileId
-                      ) {
-                        return existingUi;
-                      }
-                      const dbMsgs = targetGroupId
-                        ? await tauri.messagesListByGroup(targetGroupId)
-                        : await tauri.messagesList(targetContactId);
-                      if (!isCallSessionActive()) {
-                        throw new Error("会话在回读文件父消息期间已锁定");
-                      }
-                      const found = dbMsgs.find(matchesManifestParentMsg);
-                      if (!found) {
-                        throw new Error("未能从本地消息表读回已落盘的文件消息，已暂缓确认待重试");
-                      }
-                      const plainBody = await pqSession.decryptLocalStringWithSession(null, found.body, "msg", {
-                        allowLegacyPlaintext: true,
-                      });
-                      if (!isCallSessionActive()) {
-                        throw new Error("会话在解密文件父消息期间已锁定");
-                      }
-                      if (
-                        isLocalEncryptedString(plainBody) ||
-                        parseAttachmentMessage(plainBody)?.fileId !== fileCtrl.fileId
-                      ) {
-                        throw new Error("回读的文件消息正文校验失败，已暂缓确认待重试");
-                      }
-                      const decryptedRow: Message = { ...found, body: plainBody };
+                      const { row: decryptedRow } = await readAndVerifyExistingParentLocked();
                       upsertMessageInState(key, decryptedRow);
                       undecryptedMessageIdsRef.current.delete(decryptedRow.id);
                       return decryptedRow;
@@ -8589,10 +8588,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                       if (!isCallSessionActive()) {
                         throw new Error("会话在解密已有文件父消息期间已锁定");
                       }
-                      if (
-                        isLocalEncryptedString(plainBody) ||
-                        parseAttachmentMessage(plainBody)?.fileId !== fileCtrl.fileId
-                      ) {
+                      if (isLocalEncryptedString(plainBody) || !matchesAttachmentDesc(parseAttachmentMessage(plainBody))) {
                         throw new Error("已有文件消息正文解密校验失败，已暂缓确认");
                       }
                       const decryptedRow: Message = { ...insertRes.message, body: plainBody };
@@ -8603,6 +8599,40 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                     const createdMsg: Message = { ...insertRes.message, body: descBody };
                     upsertMessageInState(key, createdMsg);
                     return createdMsg;
+                  };
+
+                  // Round-28 Critical 1A: 统一核验持久化 file_transfers 记录的归属与完整清单（含 fileKeyB64），新旧槽一律严格同等对待！
+                  type ParsedTransferData = {
+                    manifest?: FileManifestPayload;
+                    receivedIndices?: number[];
+                    consumedOooStorageIds?: string[];
+                    seenChunkKeys?: string[];
+                    sourceRelayUrl?: string;
+                  };
+                  const verifyPersistedTransferRec = async (
+                    rec: PersistedFileTransfer,
+                  ): Promise<{ matched: true; data: ParsedTransferData } | { matched: false }> => {
+                    if (
+                      normalizeFpr(rec.senderFpr) !== senderNorm ||
+                      rec.contactId !== targetContactId ||
+                      rec.groupId !== targetGroupId
+                    ) {
+                      return { matched: false };
+                    }
+                    const prevPlain = await pqSession.decryptLocalStringWithSession(
+                      null,
+                      rec.payload,
+                      "file-transfer",
+                      { allowLegacyPlaintext: true },
+                    );
+                    if (!isCallSessionActive()) {
+                      throw new Error("会话在解密已有检查点期间已锁定");
+                    }
+                    const parsedPrev = JSON.parse(prevPlain) as ParsedTransferData;
+                    if (!matchesFullManifest(parsedPrev?.manifest)) {
+                      return { matched: false };
+                    }
+                    return { matched: true, data: parsedPrev };
                   };
 
                   // Branch 1: 锁内核验磁盘匹配终态（含 plainSize/sha256 或实算完整性）并保证 DB/UI 父消息存在
@@ -8621,8 +8651,12 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                   }
 
                   // 辅助函数：统一在双槽锁内补绑活跃槽位（msgId / msgKey / sourceRelayUrl / 脏检查点）并先落盘后发布，供 Branch 2 与 !insertedNewMsg 共用
-                  const rebindLiveSlotLocked = async (liveSlot: IncomingFileEntry): Promise<ManifestLockResult> => {
-                    const parentRow = await ensureParentMessageLocked(liveSlot.storageId);
+                  const rebindLiveSlotLocked = async (
+                    liveSlot: IncomingFileEntry,
+                    parentRow: Message,
+                  ): Promise<ManifestLockResult> => {
+                    upsertMessageInState(key, parentRow);
+                    undecryptedMessageIdsRef.current.delete(parentRow.id);
                     const nextSourceRelayUrl =
                       (opts.sourceRelayUrl
                         ? normalizeRelayUrl(opts.sourceRelayUrl, { allowInsecure: true })
@@ -8664,51 +8698,26 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                     return { kind: "existing", state: liveSlot, storageId: liveSlot.storageId };
                   };
 
-                  // Branch 2: 锁内重查是否已有活跃槽位（legacyStorageId 必须严格匹配同会话及完整清单字段）；
-                  // - 若 DB 确有父消息：校验/补显 UI 明文，若活跃槽位 msgId <= 0/失配或存在未落盘脏检查点，
-                  //   必须先落盘成功再发布到内存对象（防止写失败后重投跳过补写直接 ACK），
-                  //   且非离线网络重复清单必标 hasExternalProgress = true（阻断离线缺片回滚误删）！
-                  // - 若 DB 无父消息（如上次写完 msgId=0 后中断于解锁恢复）：保留其已收分片进度并进入 Branch 4 补建父消息！
-                  const liveByModern = incomingFilesRef.current.get(storageId);
-                  const liveByLegacy =
-                    !liveByModern && legacyStorageId !== storageId
-                      ? incomingFilesRef.current.get(legacyStorageId)
-                      : undefined;
-                  const liveExisting = liveByModern ?? (matchesLegacySlot(liveByLegacy) ? liveByLegacy : undefined);
-                  let orphanRecoveredSlot: IncomingFileEntry | null = null;
-                  let checkedExistsInDb: boolean | null = null;
-                  if (liveExisting) {
-                    const existsInDb = await tauri.messageExists(effectiveMsgId, senderNorm, targetGroupId);
-                    checkedExistsInDb = existsInDb;
-                    if (!isCallSessionActive()) {
-                      throw new Error("会话在锁内核验父消息归属期间已锁定");
-                    }
-                    if (existsInDb) {
-                      return await rebindLiveSlotLocked(liveExisting);
-                    }
-                    orphanRecoveredSlot = liveExisting;
-                  }
-
-                  // 辅助函数：将已存在的 DB 父消息与持久化检查点无损恢复为 existing 状态（绝不覆写已 ACK 进度或上报 manifestAdded）
-                  const restoreExistingInLock = async (existingRow: Message): Promise<ManifestLockResult> => {
-                    const plainBody = await pqSession.decryptLocalStringWithSession(null, existingRow.body, "msg", {
-                      allowLegacyPlaintext: true,
-                    });
-                    if (!isCallSessionActive()) {
-                      throw new Error("会话在恢复已有文件消息期间已锁定");
-                    }
-                    const parsedExistingAtt = parseAttachmentMessage(plainBody);
+                  // 辅助函数：将已存在的 DB 父消息与对应目标槽（新旧槽同等核验归属、完整清单与 fileKeyB64）无损恢复为 existing 状态
+                  const restoreExistingInLock = async (
+                    decryptedRow: Message,
+                    parsedExistingAtt: NonNullable<ReturnType<typeof parseAttachmentMessage>>,
+                    orphanSlot: IncomingFileEntry | null,
+                  ): Promise<ManifestLockResult> => {
+                    const parentWantsLegacy =
+                      parsedExistingAtt.storageId === legacyStorageId && legacyStorageId !== storageId;
+                    const targetSlot = parentWantsLegacy ? legacyStorageId : storageId;
                     if (
-                      isLocalEncryptedString(plainBody) ||
-                      !parsedExistingAtt ||
-                      parsedExistingAtt.fileId !== fileCtrl.fileId
+                      parsedExistingAtt.storageId &&
+                      parsedExistingAtt.storageId !== storageId &&
+                      parsedExistingAtt.storageId !== legacyStorageId
                     ) {
-                      throw new Error("已有文件消息正文解密校验失败，已暂缓确认");
+                      throw new Error("已有文件父消息绑定槽位与当前清单不匹配，已拒绝覆盖并暂缓确认");
                     }
-                    const decryptedRow: Message = { ...existingRow, body: plainBody };
-                    const doneNow =
-                      (await isDiskCompletedForManifest(storageId)) ||
-                      (legacyStorageId !== storageId && (await isDiskCompletedForManifest(legacyStorageId)));
+                    if (tombstonedStorageIdsRef.current.has(targetSlot)) {
+                      throw new Error("目标文件槽位已取消，暂缓恢复");
+                    }
+                    const doneNow = await isDiskCompletedForManifest(targetSlot);
                     // Round-25 Important (C2): 异步查盘返回后必须先复验原会话再写入 UI！
                     if (!isCallSessionActive()) {
                       throw new Error("会话在复查附件终态期间已锁定");
@@ -8717,6 +8726,13 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                       upsertMessageInState(key, decryptedRow);
                       undecryptedMessageIdsRef.current.delete(decryptedRow.id);
                       return { kind: "completed" };
+                    }
+                    const rawInMemTarget = incomingFilesRef.current.get(targetSlot);
+                    if (rawInMemTarget) {
+                      if (!matchesManifestSlot(rawInMemTarget)) {
+                        throw new Error("目标文件槽位与当前清单密钥或归属冲突，已拒绝覆盖并暂缓确认");
+                      }
+                      return await rebindLiveSlotLocked(rawInMemTarget, decryptedRow);
                     }
                     const persisted = await tauri.fileTransferList();
                     if (!isCallSessionActive()) {
@@ -8729,86 +8745,44 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                     ) {
                       throw new Error("待删队列尚未就绪或目标会话正在删除，暂缓恢复文件传输检查点");
                     }
-                    const restoredIndices = new Set<number>(orphanRecoveredSlot ? orphanRecoveredSlot.receivedIndices : []);
+                    const matchedOrphan =
+                      orphanSlot && orphanSlot.storageId === targetSlot && matchesManifestSlot(orphanSlot)
+                        ? orphanSlot
+                        : null;
+                    const restoredIndices = new Set<number>(matchedOrphan ? matchedOrphan.receivedIndices : []);
                     const restoredConsumedOoo = new Set<string>(
-                      orphanRecoveredSlot ? orphanRecoveredSlot.consumedOooStorageIds : [],
+                      matchedOrphan ? matchedOrphan.consumedOooStorageIds : [],
                     );
                     const restoredSeenChunkKeys = new Set<string>(
-                      orphanRecoveredSlot ? orphanRecoveredSlot.seenChunkKeys : [],
+                      matchedOrphan ? matchedOrphan.seenChunkKeys : [],
                     );
-                    let restoredSourceRelayUrl: string | undefined = orphanRecoveredSlot?.sourceRelayUrl;
-                    const prevRecModern = persisted.find(
-                      (r) => r.storageId === storageId && r.direction === "in" && !r.verified,
+                    let restoredSourceRelayUrl: string | undefined = matchedOrphan?.sourceRelayUrl;
+                    const recAtTarget = persisted.find(
+                      (r) => r.storageId === targetSlot && r.direction === "in" && !r.verified,
                     );
-                    const anyLegacyRec =
-                      legacyStorageId !== storageId
-                        ? persisted.find(
-                            (r) => r.storageId === legacyStorageId && r.direction === "in" && !r.verified,
-                          )
-                        : undefined;
-                    const activeLegacyInMem =
-                      legacyStorageId !== storageId ? incomingFilesRef.current.get(legacyStorageId) : undefined;
-                    let legacySlotConflict = Boolean(activeLegacyInMem && !matchesLegacySlot(activeLegacyInMem));
-                    const prevRecLegacy =
-                      !prevRecModern &&
-                      anyLegacyRec &&
-                      normalizeFpr(anyLegacyRec.senderFpr) === senderNorm &&
-                      anyLegacyRec.contactId === targetContactId &&
-                      anyLegacyRec.groupId === targetGroupId
-                        ? anyLegacyRec
-                        : undefined;
-                    if (anyLegacyRec && !prevRecLegacy && !prevRecModern) {
-                      legacySlotConflict = true;
-                    }
-                    let matchedPrevRec = prevRecModern;
-                    let matchedPrevData: {
-                      manifest?: FileManifestPayload;
-                      receivedIndices?: number[];
-                      consumedOooStorageIds?: string[];
-                      seenChunkKeys?: string[];
-                      sourceRelayUrl?: string;
-                    } | null = null;
-                    const candidatePrevRec = prevRecModern ?? prevRecLegacy;
-                    if (candidatePrevRec) {
-                      const prevPlain = await pqSession.decryptLocalStringWithSession(
-                        null,
-                        candidatePrevRec.payload,
-                        "file-transfer",
-                        { allowLegacyPlaintext: true },
-                      );
-                      if (!isCallSessionActive()) {
-                        throw new Error("会话在解密已有检查点期间已锁定");
+                    if (recAtTarget) {
+                      const check = await verifyPersistedTransferRec(recAtTarget);
+                      if (!check.matched) {
+                        throw new Error("目标文件槽位持久化检查点与当前清单密钥或归属冲突，已拒绝覆盖并暂缓确认");
                       }
-                      const parsedPrev = JSON.parse(prevPlain) as {
-                        manifest?: FileManifestPayload;
-                        receivedIndices?: number[];
-                        consumedOooStorageIds?: string[];
-                        seenChunkKeys?: string[];
-                        sourceRelayUrl?: string;
-                      };
-                      // Round-26/27 Critical 1A: 历史 legacy 检查点必须通过完整清单核验（含 fileKeyB64）后才可复用；
-                      // 若存在同 legacyStorageId 但不同归属/清单/密钥的记录，标记 legacySlotConflict 并禁止描述符兜底覆写该旧槽！
-                      if (candidatePrevRec === prevRecModern || matchesFullManifest(parsedPrev?.manifest)) {
-                        matchedPrevRec = candidatePrevRec;
-                        matchedPrevData = parsedPrev;
-                      } else {
-                        legacySlotConflict = true;
+                      const prevData = check.data;
+                      if (Array.isArray(prevData?.receivedIndices)) {
+                        for (const idx of prevData.receivedIndices) restoredIndices.add(idx);
+                      }
+                      if (Array.isArray(prevData?.consumedOooStorageIds)) {
+                        for (const cid of prevData.consumedOooStorageIds) {
+                          if (typeof cid === "string" && cid) restoredConsumedOoo.add(cid);
+                        }
+                      }
+                      if (Array.isArray(prevData?.seenChunkKeys)) {
+                        for (const ck of prevData.seenChunkKeys) {
+                          if (typeof ck === "string" && ck) restoredSeenChunkKeys.add(ck);
+                        }
+                      }
+                      if (typeof prevData?.sourceRelayUrl === "string" && prevData.sourceRelayUrl) {
+                        restoredSourceRelayUrl = prevData.sourceRelayUrl;
                       }
                     }
-                    const parsedAttMatchesLegacy =
-                      !legacySlotConflict &&
-                      parsedExistingAtt.storageId === legacyStorageId &&
-                      legacyStorageId !== storageId &&
-                      parsedExistingAtt.sha256.toLowerCase() === fileCtrl.sha256.toLowerCase() &&
-                      parsedExistingAtt.size === fileCtrl.size &&
-                      parsedExistingAtt.totalChunks === fileCtrl.totalChunks;
-                    if (legacySlotConflict && parsedExistingAtt.storageId === legacyStorageId && !prevRecModern) {
-                      throw new Error("历史文件槽位与当前清单密钥或归属冲突，已拒绝覆盖并暂缓确认");
-                    }
-                    const restoredStorageId =
-                      orphanRecoveredSlot?.storageId ??
-                      matchedPrevRec?.storageId ??
-                      (parsedAttMatchesLegacy ? legacyStorageId : storageId);
                     // Round-27 Critical 2: 写检查点前在双槽锁内再次核验父行仍在 DB，杜绝任何竞态恢复已删父行
                     const parentStillInDb = await tauri.messageExists(effectiveMsgId, senderNorm, targetGroupId);
                     if (!isCallSessionActive()) {
@@ -8816,24 +8790,6 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                     }
                     if (!parentStillInDb) {
                       throw new Error("目标文件父消息已不存在，暂缓恢复待重试");
-                    }
-                    if (matchedPrevData) {
-                      if (Array.isArray(matchedPrevData?.receivedIndices)) {
-                        for (const idx of matchedPrevData.receivedIndices) restoredIndices.add(idx);
-                      }
-                      if (Array.isArray(matchedPrevData?.consumedOooStorageIds)) {
-                        for (const cid of matchedPrevData.consumedOooStorageIds) {
-                          if (typeof cid === "string" && cid) restoredConsumedOoo.add(cid);
-                        }
-                      }
-                      if (Array.isArray(matchedPrevData?.seenChunkKeys)) {
-                        for (const ck of matchedPrevData.seenChunkKeys) {
-                          if (typeof ck === "string" && ck) restoredSeenChunkKeys.add(ck);
-                        }
-                      }
-                      if (typeof matchedPrevData?.sourceRelayUrl === "string" && matchedPrevData.sourceRelayUrl) {
-                        restoredSourceRelayUrl = matchedPrevData.sourceRelayUrl;
-                      }
                     }
                     const resolvedSourceRelayUrl =
                       (opts.sourceRelayUrl ? normalizeRelayUrl(opts.sourceRelayUrl, { allowInsecure: true }) : undefined) ??
@@ -8843,12 +8799,12 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                         : undefined);
                     const hasExternal = Boolean(
                       isExternalManifest ||
-                        orphanRecoveredSlot?.hasExternalProgress ||
+                        matchedOrphan?.hasExternalProgress ||
                         restoredIndices.size > 0 ||
                         restoredConsumedOoo.size > 0,
                     );
                     const resumedState: IncomingFileEntry = {
-                      storageId: restoredStorageId,
+                      storageId: targetSlot,
                       manifest: fileCtrl,
                       senderFpr: senderNorm,
                       receivedIndices: restoredIndices,
@@ -8873,11 +8829,11 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                     }
                     upsertMessageInState(key, decryptedRow);
                     undecryptedMessageIdsRef.current.delete(decryptedRow.id);
-                    incomingFilesRef.current.set(restoredStorageId, resumedState);
-                    updateFileTransfer(restoredStorageId, {
+                    incomingFilesRef.current.set(targetSlot, resumedState);
+                    updateFileTransfer(targetSlot, {
                       initial: {
                         fileId: fileCtrl.fileId,
-                        storageId: restoredStorageId,
+                        storageId: targetSlot,
                         name: fileCtrl.name,
                         mime: fileCtrl.mime,
                         size: fileCtrl.size,
@@ -8890,33 +8846,50 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                         error: null,
                       },
                     });
-                    return { kind: "existing", state: resumedState, storageId: restoredStorageId };
+                    return { kind: "existing", state: resumedState, storageId: targetSlot };
                   };
 
-                  // Branch 3: 锁内重查 DB 父消息是否存在（防止锁外检查期间先到者已插入或并发离线回滚刚删除）
-                  const existsNowInDb =
-                    checkedExistsInDb !== null
-                      ? checkedExistsInDb
-                      : await tauri.messageExists(effectiveMsgId, senderNorm, targetGroupId);
+                  // Branch 2 & 3: 先核验 DB 父消息是否存在；
+                  // - 若父行已存在：先读回父行确定其真实绑定的 storageId（现代槽或历史旧槽），仅在该目标槽内做活跃补绑或检查点恢复，
+                  //   绝不把不同密钥的现代槽错绑到旧父行，也不用来件密钥覆盖已有不同密钥检查点！
+                  // - 若父行不存在：进入 Branch 4（建父行前同样核验目标槽无内存/磁盘异密钥冲突）。
+                  const rawLiveModern = incomingFilesRef.current.get(storageId);
+                  const rawLiveLegacy =
+                    legacyStorageId !== storageId ? incomingFilesRef.current.get(legacyStorageId) : undefined;
+                  const liveByModern = rawLiveModern && matchesManifestSlot(rawLiveModern) ? rawLiveModern : undefined;
+                  const liveByLegacy = rawLiveLegacy && matchesManifestSlot(rawLiveLegacy) ? rawLiveLegacy : undefined;
+                  const orphanRecoveredSlot = liveByModern ?? liveByLegacy ?? null;
+
+                  const existsNowInDb = await tauri.messageExists(effectiveMsgId, senderNorm, targetGroupId);
                   if (!isCallSessionActive()) {
                     throw new Error("会话在锁内复查父消息期间已锁定");
                   }
                   if (existsNowInDb) {
-                    const dbMsgs = targetGroupId
-                      ? await tauri.messagesListByGroup(targetGroupId)
-                      : await tauri.messagesList(targetContactId);
-                    if (!isCallSessionActive()) {
-                      throw new Error("会话在读取已有父消息期间已锁定");
-                    }
-                    const foundRow = dbMsgs.find(matchesManifestParentMsg);
-                    if (!foundRow) {
-                      throw new Error("未能从本地消息表读回已落盘的文件消息，已暂缓确认待重试");
-                    }
-                    return await restoreExistingInLock(foundRow);
+                    const { row: decryptedParent, att: parsedParentAtt } = await readAndVerifyExistingParentLocked();
+                    return await restoreExistingInLock(decryptedParent, parsedParentAtt, orphanRecoveredSlot);
                   }
 
                   // Branch 4: 全新清单（或解锁恢复的 msgId=0 无父槽）入库建父消息并绑定检查点
                   const targetStorageId = orphanRecoveredSlot?.storageId ?? storageId;
+                  const rawInMemForNew = incomingFilesRef.current.get(targetStorageId);
+                  if (rawInMemForNew && !matchesManifestSlot(rawInMemForNew)) {
+                    throw new Error("目标文件槽位与当前清单密钥或归属冲突，已拒绝覆盖并暂缓确认");
+                  }
+                  if (!orphanRecoveredSlot) {
+                    const persistedBeforeNew = await tauri.fileTransferList();
+                    if (!isCallSessionActive()) {
+                      throw new Error("会话在核验新槽位冲突期间已锁定");
+                    }
+                    const existingRecAtNew = persistedBeforeNew.find(
+                      (r) => r.storageId === targetStorageId && r.direction === "in" && !r.verified,
+                    );
+                    if (existingRecAtNew) {
+                      const checkNew = await verifyPersistedTransferRec(existingRecAtNew);
+                      if (!checkNew.matched) {
+                        throw new Error("目标文件槽位持久化检查点与当前清单密钥或归属冲突，已拒绝覆盖并暂缓确认");
+                      }
+                    }
+                  }
                   const canSafelyDeleteUnlinkedTransferLocked = async (): Promise<boolean> => {
                     if (
                       !isCallSessionActive() ||
@@ -9063,14 +9036,24 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                     await rollbackInsertedManifestMsg();
                     throw new Error("会话在写入文件消息期间已锁定或已删除，中止提交与 ACK");
                   }
-                  // Round-23/25/26/27 Critical (I3, C1, C2) & Important: 若 messageAddIfAbsent 返回 inserted=false，说明父消息已由其他路径落盘，
-                  // 绝不作为新创建实例返回 manifestAdded，统一复用 rebindLiveSlotLocked（含 sourceRelayUrl 与脏检查点先落盘后发布）或恢复既有状态！
+                  // Round-23/25/26/27/28 Critical (I3, C1, C2) & Important: 若 messageAddIfAbsent 返回 inserted=false，说明父消息已由其他路径落盘，
+                  // 绝不作为新创建实例返回 manifestAdded，严格解密核验父消息绑定槽位后交由 restoreExistingInLock 统一补绑或恢复！
                   if (!insertedNewMsg) {
-                    const liveNowAfterInsert = incomingFilesRef.current.get(targetStorageId);
-                    if (liveNowAfterInsert) {
-                      return await rebindLiveSlotLocked(liveNowAfterInsert);
+                    const plainSaved = await pqSession.decryptLocalStringWithSession(null, savedMsg.body, "msg", {
+                      allowLegacyPlaintext: true,
+                    });
+                    if (!isCallSessionActive()) {
+                      throw new Error("会话在核验已有文件父消息期间已锁定");
                     }
-                    return await restoreExistingInLock(savedMsg);
+                    const parsedSavedAtt = parseAttachmentMessage(plainSaved);
+                    if (isLocalEncryptedString(plainSaved) || !matchesAttachmentDesc(parsedSavedAtt)) {
+                      throw new Error("已有文件消息正文解密校验失败或清单不匹配，已暂缓确认");
+                    }
+                    return await restoreExistingInLock(
+                      { ...savedMsg, body: plainSaved },
+                      parsedSavedAtt!,
+                      orphanRecoveredSlot,
+                    );
                   }
                   const msg = { ...savedMsg, body: descBody };
                   stateEntry.msgId = msg.id;
