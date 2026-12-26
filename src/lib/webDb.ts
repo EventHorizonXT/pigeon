@@ -1254,7 +1254,7 @@ export async function webDbInvoke<T>(cmd: string, args: Record<string, unknown> 
           }
         const prevEpoch = await reqPromise<string | undefined>(metaStore.get(WORKSPACE_EPOCH_META_KEY));
         if (expectedEpoch && expectedEpoch !== "__EMPTY__" && (prevEpoch ?? "") !== expectedEpoch) {
-          throw new WorkspaceEpochMismatchError("工作区代次已变更，替换工作区提交已中止");
+          throw new WorkspaceEpochMismatchError("[WORKSPACE_EPOCH_MISMATCH] 工作区代次已变更，替换工作区提交已中止");
         }
         const nextEpoch = nextEpochToken(prevEpoch);
         await reqPromise(metaStore.put(id, "identity"));
@@ -1674,18 +1674,52 @@ export async function webDbInvoke<T>(cmd: string, args: Record<string, unknown> 
       const expectedEpoch = typeof args.expectedEpoch === "string" ? args.expectedEpoch : undefined;
       const expectedSessionToken =
         typeof args.expectedSessionToken === "number" ? args.expectedSessionToken : undefined;
+      const hasOnlyIfEmpty =
+        args.onlyIfEmptyCreatedAt !== undefined ||
+        args.onlyIfEmptyCreator !== undefined ||
+        args.onlyIfEmptyMaxMembers !== undefined;
+      const expCreatedAt = typeof args.onlyIfEmptyCreatedAt === "number" ? args.onlyIfEmptyCreatedAt : null;
+      const expCreator = typeof args.onlyIfEmptyCreator === "string" ? args.onlyIfEmptyCreator.trim().toLowerCase() : null;
+      const expMaxMembers = typeof args.onlyIfEmptyMaxMembers === "number" ? args.onlyIfEmptyMaxMembers : null;
       assertActiveWriteSession(expectedSessionToken);
       await runTx([STORE_META, STORE_GROUPS, STORE_MESSAGES], "readwrite", async (tx) => {
         const metaStore = tx.objectStore(STORE_META);
         await assertExpectedEpoch(metaStore, expectedEpoch);
         assertSessionOrAbort(tx, expectedSessionToken);
+        const groupStore = tx.objectStore(STORE_GROUPS);
+        const msgStore = tx.objectStore(STORE_MESSAGES);
+        if (hasOnlyIfEmpty) {
+          if (expCreatedAt === null || !expCreator || expMaxMembers === null) {
+            return;
+          }
+          const existing = await reqPromise<Group | undefined>(groupStore.get(id));
+          assertSessionOrAbort(tx, expectedSessionToken);
+          if (!existing) return;
+          const members = Array.isArray(existing.members) ? existing.members : [];
+          const creatorMatches = (existing.creator ?? "").trim().toLowerCase() === expCreator;
+          const membersMatch =
+            members.length <= expMaxMembers &&
+            members.every((m) => (m ?? "").trim().toLowerCase() === expCreator);
+          if (existing.createdAt !== expCreatedAt || !creatorMatches || !membersMatch) {
+            return;
+          }
+          const all = await reqPromise<Message[]>(msgStore.getAll());
+          assertSessionOrAbort(tx, expectedSessionToken);
+          if (all.some((m) => m.groupId === id)) {
+            return;
+          }
+          if (tombstoneEntry && typeof tombstoneEntry.key === "string" && tombstoneEntry.key) {
+            await reqPromise(metaStore.put(tombstoneEntry.value, `setting:${tombstoneEntry.key}`));
+          }
+          await reqPromise(groupStore.delete(id));
+          return;
+        }
         if (tombstoneEntry && typeof tombstoneEntry.key === "string" && tombstoneEntry.key) {
           await reqPromise(metaStore.put(tombstoneEntry.value, `setting:${tombstoneEntry.key}`));
         }
-        const msgStore = tx.objectStore(STORE_MESSAGES);
         const all = await reqPromise<Message[]>(msgStore.getAll());
         assertSessionOrAbort(tx, expectedSessionToken);
-        await reqPromise(tx.objectStore(STORE_GROUPS).delete(id));
+        await reqPromise(groupStore.delete(id));
         for (const m of all) {
           if (m.groupId === id) {
             assertSessionOrAbort(tx, expectedSessionToken);
@@ -1819,7 +1853,7 @@ export async function webDbInvoke<T>(cmd: string, args: Record<string, unknown> 
         if (expectedEpoch === "__EMPTY__") {
           const existing = await reqPromise<Identity | undefined>(tx.objectStore(STORE_META).get("identity"));
           if (existing) {
-            throw new WorkspaceEpochMismatchError("身份状态已在其他会话中发生变更，已中止空工作区清理重试");
+            throw new WorkspaceEpochMismatchError("[WORKSPACE_EPOCH_MISMATCH] 身份状态已在其他会话中发生变更，已中止空工作区清理重试");
           }
         } else if (expectedEpoch !== undefined && expectedEpoch !== "") {
           await assertExpectedEpoch(tx.objectStore(STORE_META), expectedEpoch);

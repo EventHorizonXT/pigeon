@@ -292,12 +292,20 @@ export const tauri = {
     expectedEpoch?: string,
     expectedSessionToken?: number,
     tombstoneEntry?: SettingEntry | null,
+    onlyIfEmpty?: { expectedCreatedAt: number; expectedCreator: string; maxMembers: number } | null,
   ) =>
     call<void>("group_delete", {
       id,
       ...(tombstoneEntry ? { tombstoneEntry } : {}),
       ...(expectedEpoch !== undefined ? { expectedEpoch } : {}),
       ...(expectedSessionToken !== undefined ? { expectedSessionToken } : {}),
+      ...(onlyIfEmpty
+        ? {
+            onlyIfEmptyCreatedAt: onlyIfEmpty.expectedCreatedAt,
+            onlyIfEmptyCreator: onlyIfEmpty.expectedCreator,
+            onlyIfEmptyMaxMembers: onlyIfEmpty.maxMembers,
+          }
+        : {}),
     }),
 
   partialList: () => call<PartialMessage[]>("partial_list"),

@@ -692,7 +692,7 @@ fn check_expected_epoch_in_tx(
         if !exp.is_empty() {
             let gate = db::identity_gate_status(conn)?;
             if !gate.exists || gate.workspace_epoch != exp {
-                return Err("身份状态已在其他会话中发生变更，本次写入已中止".into());
+                return Err("[WORKSPACE_EPOCH_MISMATCH] 身份状态已在其他会话中发生变更，本次写入已中止".into());
             }
         }
     }
@@ -1186,6 +1186,9 @@ fn group_delete(
     expected_epoch: Option<String>,
     renderer_id: Option<String>,
     lock_gen: Option<u64>,
+    only_if_empty_created_at: Option<i64>,
+    only_if_empty_creator: Option<String>,
+    only_if_empty_max_members: Option<u32>,
 ) -> Result<(), String> {
     with_conn(&vault, |c| {
         check_optional_native_session_guard(
@@ -1194,7 +1197,16 @@ fn group_delete(
             renderer_id.as_deref(),
             lock_gen,
         )?;
-        db::group_delete_guarded(c, &id, expected_epoch.as_deref(), tombstone_entry.as_ref())
+        db::group_delete_guarded_with_opts(
+            c,
+            &id,
+            expected_epoch.as_deref(),
+            tombstone_entry.as_ref(),
+            only_if_empty_created_at,
+            only_if_empty_creator.as_deref(),
+            only_if_empty_max_members,
+        )
+        .map(|_| ())
     })
 }
 

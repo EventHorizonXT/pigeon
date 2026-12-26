@@ -2118,15 +2118,82 @@ pub fn group_delete(conn: &Connection, id: &str) -> Result<(), String> {
     group_delete_guarded(conn, id, None, None)
 }
 
+#[cfg(test)]
 pub fn group_delete_guarded(
     conn: &Connection,
     id: &str,
     expected_epoch: Option<&str>,
     tombstone_entry: Option<&SettingEntry>,
 ) -> Result<(), String> {
+    group_delete_guarded_with_opts(conn, id, expected_epoch, tombstone_entry, None, None, None)
+        .map(|_| ())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn group_delete_guarded_with_opts(
+    conn: &Connection,
+    id: &str,
+    expected_epoch: Option<&str>,
+    tombstone_entry: Option<&SettingEntry>,
+    only_if_empty_created_at: Option<i64>,
+    only_if_empty_creator: Option<&str>,
+    only_if_empty_max_members: Option<u32>,
+) -> Result<bool, String> {
     conn.execute_batch("BEGIN IMMEDIATE;").map_err(|e| e.to_string())?;
-    let res = (|| -> Result<(), String> {
+    let res = (|| -> Result<bool, String> {
         let _ = check_expected_epoch(conn, expected_epoch)?;
+        let conditional = only_if_empty_created_at.is_some()
+            || only_if_empty_creator.is_some()
+            || only_if_empty_max_members.is_some();
+        if conditional {
+            let (Some(exp_created_at), Some(exp_creator), Some(exp_max_members)) = (
+                only_if_empty_created_at,
+                only_if_empty_creator,
+                only_if_empty_max_members,
+            ) else {
+                // 参数不完整时保守拒绝删除
+                return Ok(false);
+            };
+            let existing: Option<(String, String, i64)> = conn
+                .query_row(
+                    "SELECT creator, members, created_at FROM groups WHERE id = ?1",
+                    params![id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()
+                .map_err(|e| e.to_string())?;
+            let Some((creator, members_json, created_at)) = existing else {
+                return Ok(false);
+            };
+            let Ok(members) = serde_json::from_str::<Vec<String>>(&members_json) else {
+                return Ok(false);
+            };
+            let exp_creator_norm = exp_creator.trim().to_ascii_lowercase();
+            let creator_matches = creator.trim().to_ascii_lowercase() == exp_creator_norm;
+            let members_match = members.len() <= exp_max_members as usize
+                && members
+                    .iter()
+                    .all(|m| m.trim().to_ascii_lowercase() == exp_creator_norm);
+            if created_at != exp_created_at || !creator_matches || !members_match {
+                return Ok(false);
+            }
+            let msg_count: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM messages WHERE group_id = ?1",
+                    params![id],
+                    |r| r.get(0),
+                )
+                .map_err(|e| e.to_string())?;
+            if msg_count > 0 {
+                return Ok(false);
+            }
+            if let Some(entry) = tombstone_entry {
+                settings_set(conn, &entry.key, &entry.value)?;
+            }
+            conn.execute("DELETE FROM groups WHERE id = ?1", params![id])
+                .map_err(|e| e.to_string())?;
+            return Ok(true);
+        }
         if let Some(entry) = tombstone_entry {
             settings_set(conn, &entry.key, &entry.value)?;
         }
@@ -2134,12 +2201,12 @@ pub fn group_delete_guarded(
             .map_err(|e| e.to_string())?;
         conn.execute("DELETE FROM groups WHERE id = ?1", params![id])
             .map_err(|e| e.to_string())?;
-        Ok(())
+        Ok(true)
     })();
     match res {
-        Ok(()) => {
+        Ok(deleted) => {
             conn.execute_batch("COMMIT;").map_err(|e| e.to_string())?;
-            Ok(())
+            Ok(deleted)
         }
         Err(e) => {
             let _ = conn.execute_batch("ROLLBACK;");
@@ -3388,7 +3455,7 @@ pub fn check_shred_expected_epoch(
                 .query_row("SELECT COUNT(*) FROM identity", [], |r| r.get(0))
                 .map_err(|e| e.to_string())?;
             if count > 0 {
-                return Err("身份状态已在其他会话中发生变更，已中止空工作区清理重试".into());
+                return Err("[WORKSPACE_EPOCH_MISMATCH] 身份状态已在其他会话中发生变更，已中止空工作区清理重试".into());
             }
         } else if !exp.is_empty() {
             let _ = check_expected_epoch(conn, Some(exp))?;
@@ -5165,5 +5232,127 @@ mod tests {
         )
         .unwrap();
         assert!(inserted.inserted);
+    }
+
+    #[test]
+    fn group_delete_guarded_only_if_empty_preserves_group_with_message_or_changed_members() {
+        let conn = memory_db();
+        settings_set(&conn, WORKSPACE_EPOCH_KEY, "ep-grp-1").unwrap();
+        let owner = "aa".repeat(20);
+        let peer = "bb".repeat(20);
+        group_upsert_guarded(
+            &conn,
+            &Group {
+                id: "grp_atomic".into(),
+                name: "Atomic".into(),
+                creator: owner.clone(),
+                members: vec![owner.clone()],
+                membership_unverified: false,
+                created_at: 1000,
+            },
+            Some("ep-grp-1"),
+        )
+        .unwrap();
+
+        // Wrong created_at -> no-op
+        assert!(!group_delete_guarded_with_opts(
+            &conn,
+            "grp_atomic",
+            Some("ep-grp-1"),
+            None,
+            Some(999),
+            Some(&owner),
+            Some(1),
+        )
+        .unwrap());
+        assert!(group_get(&conn, "grp_atomic").unwrap().is_some());
+
+        // Insert a message into the group -> atomic conditional delete MUST NOT cascade-delete group or message!
+        let ins = message_add_if_absent_guarded_with_opts(
+            &conn,
+            &Message {
+                id: 0,
+                contact_id: None,
+                group_id: Some("grp_atomic".into()),
+                direction: "in".into(),
+                body: "hello".into(),
+                msg_id: "m_grp_atomic_1".into(),
+                blocks: vec![],
+                signature_ok: true,
+                status: "local".into(),
+                sender_fpr: Some(peer.clone()),
+                channel: Some("room".into()),
+                created_at: 1001,
+            },
+            Some("ep-grp-1"),
+            true,
+        )
+        .unwrap();
+        assert!(ins.inserted);
+        assert!(!group_delete_guarded_with_opts(
+            &conn,
+            "grp_atomic",
+            Some("ep-grp-1"),
+            None,
+            Some(1000),
+            Some(&owner),
+            Some(1),
+        )
+        .unwrap());
+        assert!(group_get(&conn, "grp_atomic").unwrap().is_some());
+        assert_eq!(messages_list_by_group(&conn, "grp_atomic").unwrap().len(), 1);
+
+        // Delete message, add second member -> atomic conditional delete MUST NOT delete group!
+        message_delete_guarded(&conn, ins.message.id, Some("ep-grp-1")).unwrap();
+        group_upsert_guarded(
+            &conn,
+            &Group {
+                id: "grp_atomic".into(),
+                name: "Atomic".into(),
+                creator: owner.clone(),
+                members: vec![owner.clone(), peer],
+                membership_unverified: false,
+                created_at: 1000,
+            },
+            Some("ep-grp-1"),
+        )
+        .unwrap();
+        assert!(!group_delete_guarded_with_opts(
+            &conn,
+            "grp_atomic",
+            Some("ep-grp-1"),
+            None,
+            Some(1000),
+            Some(&owner),
+            Some(1),
+        )
+        .unwrap());
+        assert!(group_get(&conn, "grp_atomic").unwrap().is_some());
+
+        // Exact empty single-member match -> atomic conditional delete succeeds!
+        group_upsert_guarded(
+            &conn,
+            &Group {
+                id: "grp_atomic".into(),
+                name: "Atomic".into(),
+                creator: owner.clone(),
+                members: vec![owner.clone()],
+                membership_unverified: false,
+                created_at: 1000,
+            },
+            Some("ep-grp-1"),
+        )
+        .unwrap();
+        assert!(group_delete_guarded_with_opts(
+            &conn,
+            "grp_atomic",
+            Some("ep-grp-1"),
+            None,
+            Some(1000),
+            Some(&owner),
+            Some(1),
+        )
+        .unwrap());
+        assert!(group_get(&conn, "grp_atomic").unwrap().is_none());
     }
 }

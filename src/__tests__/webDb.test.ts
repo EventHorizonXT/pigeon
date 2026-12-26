@@ -639,5 +639,101 @@ describe("Web/PWA IndexedDB 持久化存储（P0-1 & P1-13）", () => {
         requireOwnerExists: true,
       }),
     ).rejects.toThrow(/目标联系人已不存在/);
+
+    // Round-22 Critical 1: atomic conditional group_delete (onlyIfEmpty*) preserves group if a message exists or members changed, and deletes exact empty match!
+    const creatorFpr = "aa".repeat(20);
+    await webDbInvoke("group_upsert", {
+      group: {
+        id: "g_web_cond",
+        name: "CondGrp",
+        creator: creatorFpr,
+        members: [creatorFpr],
+        membershipUnverified: false,
+        createdAt: 2000,
+      },
+      expectedEpoch: created.workspaceEpoch,
+      expectedSessionToken: tok,
+    });
+    const insertedCondMsg = await webDbInvoke<{ message: { id: number }; inserted: boolean }>("message_add_if_absent", {
+      message: {
+        contactId: null,
+        groupId: "g_web_cond",
+        direction: "in",
+        body: "concurrent-msg",
+        msgId: "M_COND_WEB_1",
+        blocks: [],
+        signatureOk: true,
+        status: "local",
+        senderFpr: "bb".repeat(20),
+        channel: "room",
+        createdAt: 2001,
+      },
+      expectedEpoch: created.workspaceEpoch,
+      expectedSessionToken: tok,
+      requireOwnerExists: true,
+    });
+    expect(insertedCondMsg.inserted).toBe(true);
+    // Group has a message -> conditional delete MUST be a no-op (neither group nor message deleted!)
+    await webDbInvoke("group_delete", {
+      id: "g_web_cond",
+      expectedEpoch: created.workspaceEpoch,
+      expectedSessionToken: tok,
+      onlyIfEmptyCreatedAt: 2000,
+      onlyIfEmptyCreator: creatorFpr,
+      onlyIfEmptyMaxMembers: 1,
+    });
+    expect((await webDbInvoke<Array<{ id: string }>>("groups_list")).some((g) => g.id === "g_web_cond")).toBe(true);
+    expect((await webDbInvoke<Array<{ id: number }>>("messages_list_by_group", { groupId: "g_web_cond" })).length).toBe(1);
+
+    // Delete message, add second member -> conditional delete MUST still preserve group!
+    await webDbInvoke("message_delete", {
+      id: insertedCondMsg.message.id,
+      expectedEpoch: created.workspaceEpoch,
+      expectedSessionToken: tok,
+    });
+    await webDbInvoke("group_upsert", {
+      group: {
+        id: "g_web_cond",
+        name: "CondGrp",
+        creator: creatorFpr,
+        members: [creatorFpr, "bb".repeat(20)],
+        membershipUnverified: false,
+        createdAt: 2000,
+      },
+      expectedEpoch: created.workspaceEpoch,
+      expectedSessionToken: tok,
+    });
+    await webDbInvoke("group_delete", {
+      id: "g_web_cond",
+      expectedEpoch: created.workspaceEpoch,
+      expectedSessionToken: tok,
+      onlyIfEmptyCreatedAt: 2000,
+      onlyIfEmptyCreator: creatorFpr,
+      onlyIfEmptyMaxMembers: 1,
+    });
+    expect((await webDbInvoke<Array<{ id: string }>>("groups_list")).some((g) => g.id === "g_web_cond")).toBe(true);
+
+    // Restore single-member empty group -> exact conditional delete removes it!
+    await webDbInvoke("group_upsert", {
+      group: {
+        id: "g_web_cond",
+        name: "CondGrp",
+        creator: creatorFpr,
+        members: [creatorFpr],
+        membershipUnverified: false,
+        createdAt: 2000,
+      },
+      expectedEpoch: created.workspaceEpoch,
+      expectedSessionToken: tok,
+    });
+    await webDbInvoke("group_delete", {
+      id: "g_web_cond",
+      expectedEpoch: created.workspaceEpoch,
+      expectedSessionToken: tok,
+      onlyIfEmptyCreatedAt: 2000,
+      onlyIfEmptyCreator: creatorFpr,
+      onlyIfEmptyMaxMembers: 1,
+    });
+    expect((await webDbInvoke<Array<{ id: string }>>("groups_list")).some((g) => g.id === "g_web_cond")).toBe(false);
   });
 });

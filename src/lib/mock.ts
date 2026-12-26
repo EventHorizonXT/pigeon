@@ -494,10 +494,40 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
       if (expectedEpoch && expectedEpoch !== curEpoch) {
         throw new Error("[WORKSPACE_EPOCH_MISMATCH] 工作区代次已变更，写入已拒绝");
       }
+      const id = String(args.id ?? "");
+      const hasOnlyIfEmpty =
+        args.onlyIfEmptyCreatedAt !== undefined ||
+        args.onlyIfEmptyCreator !== undefined ||
+        args.onlyIfEmptyMaxMembers !== undefined;
+      if (hasOnlyIfEmpty) {
+        const expCreatedAt = typeof args.onlyIfEmptyCreatedAt === "number" ? args.onlyIfEmptyCreatedAt : null;
+        const expCreator = typeof args.onlyIfEmptyCreator === "string" ? args.onlyIfEmptyCreator.trim().toLowerCase() : null;
+        const expMaxMembers = typeof args.onlyIfEmptyMaxMembers === "number" ? args.onlyIfEmptyMaxMembers : null;
+        if (expCreatedAt === null || !expCreator || expMaxMembers === null) {
+          return delay(null as unknown as T);
+        }
+        const existing = s.groups.find((g) => g.id === id);
+        if (!existing) return delay(null as unknown as T);
+        const members = Array.isArray(existing.members) ? existing.members : [];
+        const creatorMatches = (existing.creator ?? "").trim().toLowerCase() === expCreator;
+        const membersMatch =
+          members.length <= expMaxMembers &&
+          members.every((m) => (m ?? "").trim().toLowerCase() === expCreator);
+        if (existing.createdAt !== expCreatedAt || !creatorMatches || !membersMatch) {
+          return delay(null as unknown as T);
+        }
+        if (s.messages.some((m) => m.groupId === id)) {
+          return delay(null as unknown as T);
+        }
+        const tombstoneEntry = (args.tombstoneEntry as SettingEntry | null | undefined) ?? null;
+        if (tombstoneEntry?.key) s.settings.set(tombstoneEntry.key, tombstoneEntry.value);
+        s.groups = s.groups.filter((g) => g.id !== id);
+        return delay(null as unknown as T);
+      }
       const tombstoneEntry = (args.tombstoneEntry as SettingEntry | null | undefined) ?? null;
       if (tombstoneEntry?.key) s.settings.set(tombstoneEntry.key, tombstoneEntry.value);
-      s.groups = s.groups.filter((g) => g.id !== args.id);
-      s.messages = s.messages.filter((m) => m.groupId !== args.id);
+      s.groups = s.groups.filter((g) => g.id !== id);
+      s.messages = s.messages.filter((m) => m.groupId !== id);
       return delay(null as unknown as T);
     }
     case "message_exists_by_msg_id":

@@ -638,7 +638,7 @@ export function createMockTauriDb(): {
     const exp = typeof expected === "string" ? expected.trim() : "";
     if (exp === "__EMPTY__") {
       if (db.identity !== null) {
-        throw new Error("身份状态已在其他会话中发生变更，已中止空工作区清理重试");
+        throw new Error("[WORKSPACE_EPOCH_MISMATCH] 身份状态已在其他会话中发生变更，已中止空工作区清理重试");
       }
       return;
     }
@@ -975,7 +975,7 @@ export function createMockTauriDb(): {
         }
         const expectedEpoch = typeof args.expectedEpoch === "string" ? args.expectedEpoch : undefined;
         if (expectedEpoch && expectedEpoch !== "__EMPTY__" && db.workspaceEpoch !== expectedEpoch) {
-          throw new Error("工作区代次已变更，替换工作区提交已中止");
+          throw new Error("[WORKSPACE_EPOCH_MISMATCH] 工作区代次已变更，替换工作区提交已中止");
         }
         const rid = typeof args.rendererId === "string" ? args.rendererId : undefined;
         const lockGen = typeof args.lockGen === "number" ? args.lockGen : undefined;
@@ -1257,12 +1257,44 @@ export function createMockTauriDb(): {
         }
         assertActiveWriteSession(typeof args.expectedSessionToken === "number" ? args.expectedSessionToken : undefined);
         ensureEpochMatches(args.expectedEpoch, false);
+        const id = String(args.id ?? "");
+        const hasOnlyIfEmpty =
+          args.onlyIfEmptyCreatedAt !== undefined ||
+          args.onlyIfEmptyCreator !== undefined ||
+          args.onlyIfEmptyMaxMembers !== undefined;
+        if (hasOnlyIfEmpty) {
+          const expCreatedAt = typeof args.onlyIfEmptyCreatedAt === "number" ? args.onlyIfEmptyCreatedAt : null;
+          const expCreator = typeof args.onlyIfEmptyCreator === "string" ? args.onlyIfEmptyCreator.trim().toLowerCase() : null;
+          const expMaxMembers = typeof args.onlyIfEmptyMaxMembers === "number" ? args.onlyIfEmptyMaxMembers : null;
+          if (expCreatedAt === null || !expCreator || expMaxMembers === null) {
+            return null;
+          }
+          const existing = db.groups.find((x) => x.id === id);
+          if (!existing) return null;
+          const members = Array.isArray(existing.members) ? existing.members : [];
+          const creatorMatches = (existing.creator ?? "").trim().toLowerCase() === expCreator;
+          const membersMatch =
+            members.length <= expMaxMembers &&
+            members.every((m) => (m ?? "").trim().toLowerCase() === expCreator);
+          if (existing.createdAt !== expCreatedAt || !creatorMatches || !membersMatch) {
+            return null;
+          }
+          if (db.messages.some((m) => m.groupId === id)) {
+            return null;
+          }
+          const tombstoneEntry = (args.tombstoneEntry as { key: string; value: string } | null | undefined) ?? null;
+          if (tombstoneEntry && typeof tombstoneEntry.key === "string" && tombstoneEntry.key) {
+            db.settings.set(tombstoneEntry.key, tombstoneEntry.value);
+          }
+          db.groups = db.groups.filter((x) => x.id !== id);
+          return null;
+        }
         const tombstoneEntry = (args.tombstoneEntry as { key: string; value: string } | null | undefined) ?? null;
         if (tombstoneEntry && typeof tombstoneEntry.key === "string" && tombstoneEntry.key) {
           db.settings.set(tombstoneEntry.key, tombstoneEntry.value);
         }
-        db.groups = db.groups.filter((x) => x.id !== args.id);
-        db.messages = db.messages.filter((m) => m.groupId !== args.id);
+        db.groups = db.groups.filter((x) => x.id !== id);
+        db.messages = db.messages.filter((m) => m.groupId !== id);
         return null;
       }
       case "partial_list":
