@@ -238,11 +238,17 @@ export const tauri = {
       ...(expectedEpoch !== undefined ? { expectedEpoch } : {}),
       ...(expectedSessionToken !== undefined ? { expectedSessionToken } : {}),
     }),
-  messageAddIfAbsent: (message: Omit<Message, "id">, expectedEpoch?: string, expectedSessionToken?: number) =>
+  messageAddIfAbsent: (
+    message: Omit<Message, "id">,
+    expectedEpoch?: string,
+    expectedSessionToken?: number,
+    opts?: { requireOwnerExists?: boolean },
+  ) =>
     call<MessageInsertResult>("message_add_if_absent", {
       message: { id: 0, channel: null, ...message },
       ...(expectedEpoch !== undefined ? { expectedEpoch } : {}),
       ...(expectedSessionToken !== undefined ? { expectedSessionToken } : {}),
+      ...(opts?.requireOwnerExists ? { requireOwnerExists: true } : {}),
     }),
   messageSetStatus: (
     id: number,

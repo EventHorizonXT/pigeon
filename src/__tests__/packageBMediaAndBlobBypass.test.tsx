@@ -6878,9 +6878,11 @@ describe("Package B1 & B3 — StoreProvider E2E blob bypass, fallback & ServerMo
     let staleRefreshPromise: Promise<void> | null = null;
     let releaseStaleRefresh!: () => void;
     let staleRefreshPaused = false;
+    let rolledBackImpMsgId: number | null = null;
     const origPartList20 = tauri.partialList;
     const origMsgDel20 = tauri.messageDelete;
     const pauseMsgDel20Spy = vi.spyOn(tauri, "messageDelete").mockImplementationOnce(async (id, ep, tok) => {
+      rolledBackImpMsgId = id;
       let signalPaused!: () => void;
       const pausedReady = new Promise<void>((resolve) => {
         signalPaused = resolve;
@@ -6908,14 +6910,17 @@ describe("Package B1 & B3 — StoreProvider E2E blob bypass, fallback & ServerMo
     });
     expect(String(impErr)).toMatch(/仅收到 1 \/ 2 片/);
     expect(pauseMsgDel20Spy).toHaveBeenCalledTimes(1);
+    expect(rolledBackImpMsgId).not.toBeNull();
     pauseMsgDel20Spy.mockRestore();
     expect(staleRefreshPaused).toBe(true);
     releaseStaleRefresh();
     await act(async () => {
       await staleRefreshPromise;
     });
-    expect(mock.db.messages.some((m) => m.contactId === con20.id && m.body.includes(impFid))).toBe(false);
-    expect((store.messages[String(con20.id)] ?? []).some((m) => m.body.includes(impFid))).toBe(false);
+    // Round-21 Minor: 校验真实数据库消息 ID 已删除（而非在加密密文 body 中搜索明文）
+    expect(mock.db.messages.some((m) => m.id === rolledBackImpMsgId)).toBe(false);
+    expect(mock.db.messages.filter((m) => m.contactId === con20.id)).toHaveLength(0);
+    expect((store.messages[String(con20.id)] ?? []).some((m) => m.id === rolledBackImpMsgId)).toBe(false);
 
     // 9n-ii (Important C2): retryMessage MUST persist recycle WAL BEFORE messageDelete!
     //   1) If settingsSet("pendingAttachmentDeletionsEnc") fails -> messageDelete MUST NOT be called, old msg & slot preserved!
@@ -7133,7 +7138,8 @@ describe("Package B1 & B3 — StoreProvider E2E blob bypass, fallback & ServerMo
     releaseOooPreDec();
     const gapOooRep = await act(async () => gapOooPromise);
     expect(gapOooRep.errors.length).toBeGreaterThan(0);
-    expect([...mock.db.fileTransfers.keys()].some((k) => k.includes(oooGapFid))).toBe(false);
+    // Round-21 Minor: 按真实持久化传输记录的 fileId 校验零残余（而非在哈希派生键名中搜素）
+    expect([...mock.db.fileTransfers.values()].some((r) => r.fileId === oooGapFid)).toBe(false);
     releaseCommitFlush();
     await act(async () => {
       await con20cDelPromise;
@@ -7341,5 +7347,567 @@ describe("Package B1 & B3 — StoreProvider E2E blob bypass, fallback & ServerMo
     expect(ackUnlockSpy.mock.calls.some(([ids]) => Array.isArray(ids) && ids.includes(9205))).toBe(true);
     ackUnlockSpy.mockRestore();
     void ws20;
+  }, 60000);
+
+  it("Round-21 regressions (Critical 1..3 + Important 1..4): DB-verified group rollback preserves existing messages, slot-locked import rollback preserves verified copy, retryMessage cross-session guard + shared-slot concurrent WAL, manifest delete-window orphan guard, completion-evidence checkpoint retention & volatile-buffer no-ACK", async () => {
+    vi.stubGlobal(
+      "WebSocket",
+      class extends FakeRelaySocket {
+        constructor(url: string) {
+          super(url);
+          queueMicrotask(() => this.onopen?.());
+        }
+      },
+    );
+    const roomUrl21 = "https://room-r21-existing.example";
+    const roomGroupId21 = stableGroupIdForRoomUrl(roomUrl21);
+    const mockRoomFetch21: typeof fetch = async (input) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.endsWith("/api/join-status")) {
+        return new Response(
+          JSON.stringify({ ok: true, status: "approved", fingerprint: "self", room_name: "R21 Existing Room" }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { "content-type": "application/json" } });
+    };
+    let store!: ReturnType<typeof useStore>;
+    function Harness() {
+      store = useStore();
+      return null;
+    }
+    render(
+      <StoreProvider allowInsecureRoomUrls roomFetch={mockRoomFetch21}>
+        <Harness />
+      </StoreProvider>,
+    );
+    await waitFor(() => expect(store.ready).toBe(true));
+    const pass = "Round21-Strong-Pass!2026";
+    await act(async () => {
+      await store.createIdentity({ name: "OwnerR21", email: "owner21@example.org", passphrase: pass, curve: "curve25519" });
+      await store.setSetting("useRelayBlobBypass", false);
+    });
+    const myFpr = normalizeFpr(store.identity!.fingerprint);
+    const keyLookupMap = new Map<string, string>();
+    const connectRelaySession = async (
+      wsUrl: string,
+      token: string,
+      opts?: { device_sync_enabled?: boolean; device_count?: number },
+    ) => {
+      act(() => store.connectRelay(wsUrl));
+      const ws = FakeRelaySocket.last!;
+      const origSend = ws.send.bind(ws);
+      ws.send = (data: string) => {
+        origSend(data);
+        const frame = JSON.parse(data) as Record<string, unknown>;
+        if (frame.type === "key_lookup") {
+          const fpr = String(frame.fingerprint ?? "").toLowerCase();
+          ws.emit({ type: "key", fingerprint: frame.fingerprint, public_key: keyLookupMap.get(fpr) ?? "", bundle: null });
+        } else if (frame.type === "send") {
+          ws.emit({ type: "sent_ack", msg_id: frame.msg_id, to: frame.to, queued: false });
+        } else if (frame.type === "sync_send" && typeof frame.msg_id === "string") {
+          ws.emit({ type: "sync_ack", msg_id: frame.msg_id, delivered: 1, queued: 0 });
+        }
+      };
+      let bundle!: BundleV2;
+      await act(async () => {
+        ws.emit({
+          type: "hello",
+          server_name: "RelayR21",
+          nonce: `nr21_${token}`,
+          blob_bypass: { enabled: true, max_bytes: 64 * 1024 * 1024, max_total_bytes: 2 * 1024 * 1024 * 1024, ttl_secs: 604800 },
+        });
+        await waitFor(() =>
+          expect(ws.sent.some((f) => f.type === "auth" || f.type === "register" || f.type === "resume")).toBe(true),
+        );
+        const authFrame = ws.sent.find((f) => f.type === "auth" || f.type === "register" || f.type === "resume")!;
+        if (typeof authFrame.bundle === "string") {
+          bundle = JSON.parse(authFrame.bundle) as BundleV2;
+        }
+        ws.emit({
+          type: "auth_ok",
+          token,
+          queued: 0,
+          blob_bypass_enabled: true,
+          blob_max_bytes: 64 * 1024 * 1024,
+          ...(opts?.device_sync_enabled ? { device_sync_enabled: true, device_count: opts.device_count ?? 2 } : {}),
+        });
+      });
+      await waitFor(() => expect(store.relayStatus).toBe("online"));
+      return { ws, bundle };
+    };
+
+    // 9o-i (Critical 1): Existing DB group missing from stale in-memory groupsRef MUST NOT be cascade-deleted on rollback!
+    const epPending21 = {
+      id: "ep_r21_pending",
+      url: roomUrl21,
+      secret: "sec21",
+      mode: "group" as const,
+      name: "R21 Room",
+      transport: "http" as const,
+      contactId: null,
+      groupId: null,
+      expectedPeerFpr: null,
+      approvalStatus: "pending" as const,
+      approvalReason: null,
+      pendingToken: "ptok_r21",
+      pendingNote: null,
+      revision: 1,
+      wasApproved: false,
+      createdAt: Date.now(),
+    };
+    mock.db.settings.set(
+      "roomEndpoints",
+      await pqSession.encryptLocalStringWithSession(null, JSON.stringify([epPending21]), "endpoints"),
+    );
+    act(() => store.lock());
+    await waitFor(() => expect(store.unlocked).toBe(false));
+    await act(async () => {
+      await store.unlock(pass);
+    });
+    await waitFor(() => expect(store.roomEndpoints.some((e) => e.id === epPending21.id)).toBe(true));
+    // Insert existing group & message directly into DB while in-memory store.groups does NOT yet contain roomGroupId21!
+    mock.db.groups.push({
+      id: roomGroupId21,
+      name: "PreExistingDBGroup",
+      creator: myFpr,
+      members: [myFpr, "bb".repeat(20)],
+      membershipUnverified: false,
+      createdAt: Date.now() - 10_000,
+    });
+    const keepGrpMsgEnc = await pqSession.encryptLocalStringWithSession(null, "keep-existing-group-history", "msg");
+    mock.db.messages.push({
+      id: Math.max(100_000, ...mock.db.messages.map((m) => m.id)) + 1,
+      contactId: null,
+      groupId: roomGroupId21,
+      direction: "out",
+      body: keepGrpMsgEnc,
+      msgId: "r21_existing_grp_msg",
+      blocks: [],
+      signatureOk: true,
+      status: "sent",
+      senderFpr: myFpr,
+      channel: "room",
+      createdAt: Date.now() - 5_000,
+    });
+    expect(store.groups.some((g) => g.id === roomGroupId21)).toBe(false);
+    // Force messagesListByGroup to throw inside checkRoomApprovalStatus so rollbackGroup runs!
+    const failGrpMsgsSpy = vi.spyOn(tauri, "messagesListByGroup").mockRejectedValueOnce(new Error("transient read err"));
+    const grpDelSpy21 = vi.spyOn(tauri, "groupDelete");
+    let approvalErr21: unknown = null;
+    await act(async () => {
+      try {
+        await store.checkRoomApprovalStatus(epPending21.id);
+      } catch (e) {
+        approvalErr21 = e;
+      }
+    });
+    expect(String(approvalErr21)).toMatch(/transient read err/);
+    failGrpMsgsSpy.mockRestore();
+    expect(grpDelSpy21).not.toHaveBeenCalled();
+    grpDelSpy21.mockRestore();
+    expect(mock.db.groups.find((g) => g.id === roomGroupId21)?.name).toBe("PreExistingDBGroup");
+    expect(mock.db.groups.find((g) => g.id === roomGroupId21)?.members).toContain("bb".repeat(20));
+    expect(mock.db.messages.some((m) => m.msgId === "r21_existing_grp_msg")).toBe(true);
+
+    // 9o-ii (Critical 2): Old incomplete offline import rollback under withFileSlotLock MUST NOT delete a concurrently verified attachment!
+    const peer21 = await pgp.generateIdentity({ name: "PeerR21", email: "peer21@example.org", passphrase: pass });
+    const peer21Fpr = normalizeFpr(peer21.fingerprint);
+    keyLookupMap.set(peer21Fpr, peer21.publicKey);
+    let con21!: Awaited<ReturnType<typeof store.addContactFromKey>>;
+    await act(async () => {
+      con21 = await store.addContactFromKey(peer21.publicKey, "PeerR21");
+    });
+    const imp21Fid = "21212121212121212121212121210001";
+    const imp21Key = generateFileKey();
+    const imp21Plain = new Uint8Array(2048).fill(0x61);
+    const imp21Sha = sha256BytesHex(imp21Plain);
+    const imp21Manifest = {
+      kind: "pigeon-file-manifest" as const,
+      v: 1 as const,
+      fileId: imp21Fid,
+      name: "race-complete-r21.bin",
+      mime: "application/octet-stream",
+      size: imp21Plain.byteLength,
+      chunkSize: 1024,
+      totalChunks: 2,
+      sha256: imp21Sha,
+      fileKeyB64: b64(imp21Key),
+    };
+    const imp21Cipher = await pgp.encryptAndSignWithKey(
+      JSON.stringify(imp21Manifest),
+      store.identity!.publicKey,
+      peer21.privateKey,
+      pass,
+    );
+    const imp21Blocks = splitMessage(imp21Cipher, { msgId: randomMsgId() }).map((b) => b.text);
+    const imp21Chunk0 = encryptFileChunk({
+      fileKey: imp21Key,
+      fileId: imp21Fid,
+      idx: 0,
+      totalChunks: 2,
+      fileSha256: imp21Sha,
+      plaintext: imp21Plain.slice(0, 1024),
+    });
+    const incomplete21Pf1 =
+      formatOfflineStreamHeader(imp21Blocks) +
+      formatOfflineStreamChunk({ idx: 0, nonceB64: imp21Chunk0.nonceB64, ctB64: imp21Chunk0.ctB64 });
+    const imp21Sid = deriveLocalStorageId(peer21Fpr, imp21Fid, {
+      conversationKey: `c:${con21.id}`,
+      manifestSha256: imp21Sha,
+    });
+    // Simulate concurrent transfer completing & verifying imp21Sid right before post-loop attachmentInfo check!
+    const origAttInfo21 = tauri.attachmentInfo;
+    let simulatedConcurrentVerify = false;
+    const simCompleteSpy = vi.spyOn(tauri, "attachmentInfo").mockImplementation(async (sid) => {
+      if (sid === imp21Sid && !simulatedConcurrentVerify && mock.db.attChunks.has(`${imp21Sid}:0`)) {
+        simulatedConcurrentVerify = true;
+        const encC1 = await pqSession.encryptLocalAttachmentChunkWithSession(null, imp21Sid, 1, imp21Plain.slice(1024), 2);
+        await tauri.attachmentPutChunk(imp21Sid, 1, b64(encC1));
+        await tauri.attachmentAssemble(imp21Sid, 2);
+        await tauri.attachmentMarkVerified(imp21Sid, {
+          format: "pga2",
+          plainSize: imp21Plain.byteLength,
+          sha256: imp21Sha,
+          totalChunks: 2,
+        });
+      }
+      return origAttInfo21(sid);
+    });
+    const attDelImpSpy = vi.spyOn(tauri, "attachmentDelete");
+    const msgDelImpSpy = vi.spyOn(tauri, "messageDelete");
+    await act(async () => {
+      await store.importOfflineEncryptedFile(incomplete21Pf1, con21.id);
+    });
+    simCompleteSpy.mockRestore();
+    expect(simulatedConcurrentVerify).toBe(true);
+    expect(attDelImpSpy).not.toHaveBeenCalledWith(imp21Sid, expect.anything(), expect.anything());
+    expect(msgDelImpSpy).not.toHaveBeenCalled();
+    attDelImpSpy.mockRestore();
+    msgDelImpSpy.mockRestore();
+    expect((await tauri.attachmentInfo(imp21Sid)).verified).toBe(true);
+
+    // 9o-iii (Critical 3 + Important 1):
+    //   Part 1: retryMessage paused in attachmentInfo across lock/re-unlock MUST reject with 0 manifest send frames!
+    const { ws: ws21, bundle: bundle21 } = await connectRelaySession("wss://relay-r21.example", "tok_r21", {
+      device_sync_enabled: true,
+      device_count: 2,
+    });
+    const sendR21 = await act(async () =>
+      store.sendFile(
+        { contact: con21 },
+        { name: "r21-retry-guard.bin", type: "application/octet-stream", data: new Uint8Array(256).fill(0x5a) },
+      ),
+    );
+    const sidR21 = sendR21.storageId!;
+    const msgR21 = (store.messages[String(con21.id)] ?? []).find((m) => m.body.includes(sidR21))!;
+    mock.db.messages.find((m) => m.id === msgR21.id)!.status = "failed";
+    await act(async () => {
+      await store.refresh();
+    });
+    const failedR21 = (store.messages[String(con21.id)] ?? []).find((m) => m.id === msgR21.id)!;
+
+    let releaseRetryInfo!: () => void;
+    let retryInfoPaused = false;
+    const pauseRetryInfoSpy = vi.spyOn(tauri, "attachmentInfo").mockImplementationOnce(async (sid) => {
+      if (sid === sidR21) {
+        retryInfoPaused = true;
+        await new Promise<void>((resolve) => {
+          releaseRetryInfo = resolve;
+        });
+      }
+      return origAttInfo21(sid);
+    });
+    const staleRetryPromise = store.retryMessage(failedR21);
+    await waitFor(() => expect(retryInfoPaused).toBe(true));
+    act(() => store.lock());
+    await waitFor(() => expect(store.unlocked).toBe(false));
+    await act(async () => {
+      await store.unlock(pass);
+    });
+    await waitFor(() => expect(store.unlocked).toBe(true));
+    const { ws: ws21After } = await connectRelaySession("wss://relay-r21.example", "tok_r21_after", {
+      device_sync_enabled: true,
+      device_count: 2,
+    });
+    ws21After.sent.length = 0;
+    releaseRetryInfo();
+    await expect(staleRetryPromise).rejects.toThrow(/会话已锁定|已切换|取消/);
+    pauseRetryInfoSpy.mockRestore();
+    expect(ws21After.sent.filter((f) => f.type === "send")).toHaveLength(0);
+
+    //   Part 2 (Important 1): Shared slot last TWO failed messages retried concurrently -> BOTH write per-message WAL before delete;
+    //                        locking right after second messageDelete still cleans shared slot on unlock!
+    const sharedCopyEnc = await pqSession.encryptLocalStringWithSession(null, failedR21.body, "msg");
+    const sharedCopyRow = await tauri.messageAdd({
+      contactId: con21.id,
+      groupId: null,
+      direction: "out",
+      body: sharedCopyEnc,
+      msgId: "r21_shared_second_ref",
+      blocks: [],
+      signatureOk: true,
+      status: "failed",
+      senderFpr: myFpr,
+      channel: "relay",
+      createdAt: Date.now() + 1,
+    });
+    await act(async () => {
+      await store.refresh();
+    });
+    const refMsg1 = (store.messages[String(con21.id)] ?? []).find((m) => m.id === failedR21.id)!;
+    const refMsg2 = (store.messages[String(con21.id)] ?? []).find((m) => m.id === sharedCopyRow.id)!;
+    const origMsgDel21 = tauri.messageDelete;
+    let deletedBothCount = 0;
+    const lockOnSecondDelSpy = vi.spyOn(tauri, "messageDelete").mockImplementation(async (id, ep, tok) => {
+      const r = await origMsgDel21(id, ep, tok);
+      if (id === refMsg1.id || id === refMsg2.id) {
+        deletedBothCount += 1;
+        if (deletedBothCount === 2) {
+          act(() => store.lock());
+        }
+      }
+      return r;
+    });
+    await act(async () => {
+      await Promise.all([store.retryMessage(refMsg1), store.retryMessage(refMsg2)]);
+    });
+    lockOnSecondDelSpy.mockRestore();
+    expect(deletedBothCount).toBe(2);
+    await waitFor(() => expect(store.unlocked).toBe(false));
+    await act(async () => {
+      await store.unlock(pass);
+    });
+    await waitFor(() => expect(store.unlocked).toBe(true));
+    await waitFor(async () => expect((await tauri.attachmentInfo(sidR21)).exists).toBe(false), { timeout: 5000 });
+
+    // 9o-iv (Important 2): Deleting contact while incoming file manifest pauses in encryptMessageBody MUST NOT leave orphan message!
+    const peer21Orph = await pgp.generateIdentity({ name: "PeerOrph21", email: "orph21@example.org", passphrase: pass });
+    const peer21OrphFpr = normalizeFpr(peer21Orph.fingerprint);
+    let conOrph21!: Awaited<ReturnType<typeof store.addContactFromKey>>;
+    await act(async () => {
+      conOrph21 = await store.addContactFromKey(peer21Orph.publicKey, "PeerOrph21");
+    });
+    const orphFid = "21212121212121212121212121210002";
+    const orphManifest = {
+      kind: "pigeon-file-manifest" as const,
+      v: 1 as const,
+      fileId: orphFid,
+      name: "orphan-r21.bin",
+      mime: "application/octet-stream",
+      size: 1024,
+      chunkSize: 1024,
+      totalChunks: 1,
+      sha256: "c".repeat(64),
+      fileKeyB64: b64(generateFileKey()),
+    };
+    const orphCipher = await pgp.encryptAndSignWithKey(
+      JSON.stringify(orphManifest),
+      store.identity!.publicKey,
+      peer21Orph.privateKey,
+      pass,
+    );
+    const orphBlocks = splitMessage(orphCipher, { msgId: randomMsgId() }).map((b) => b.text).join("\n\n");
+    const origEncLocal21 = pqSession.encryptLocalStringWithSession;
+    let releaseOrphEnc!: () => void;
+    let orphEncPaused = false;
+    const pauseOrphEncSpy = vi.spyOn(pqSession, "encryptLocalStringWithSession").mockImplementation(async (h, plain, scope) => {
+      if (scope === "msg" && plain.includes(orphFid) && !orphEncPaused) {
+        orphEncPaused = true;
+        await new Promise<void>((resolve) => {
+          releaseOrphEnc = resolve;
+        });
+      }
+      return origEncLocal21(h, plain, scope);
+    });
+    const orphPastePromise = store.receivePaste(orphBlocks, conOrph21.id);
+    await waitFor(() => expect(orphEncPaused).toBe(true));
+    pauseOrphEncSpy.mockRestore();
+    await act(async () => {
+      await store.deleteContact(conOrph21.id);
+    });
+    releaseOrphEnc();
+    const orphRep = await act(async () => orphPastePromise);
+    expect(orphRep.errors.length).toBeGreaterThan(0);
+    expect(mock.db.messages.some((m) => m.contactId === conOrph21.id)).toBe(false);
+
+    // 9o-v (Important 3 & 4):
+    //   1) Failed completed_chunk_keys_v1 write keeps sync-receiving checkpoint and skips ACK; subsequent retry succeeds and ACKs!
+    //   2) Duplicate pre-manifest sync-img chunk in volatile RAM MUST NOT ACK!
+    const { ws: ws21Sync } = await connectRelaySession("wss://relay-r21.example", "tok_r21_sync", {
+      device_sync_enabled: true,
+      device_count: 2,
+    });
+    const evFailSid = "21212121212121212121212121210003";
+    const evFailKey = generateFileKey();
+    const evFailPlain = new Uint8Array(64).fill(0x88);
+    const evFailSha = sha256BytesHex(evFailPlain);
+    const evFailChunk = encryptFileChunk({
+      fileKey: evFailKey,
+      fileId: evFailSid,
+      idx: 0,
+      totalChunks: 1,
+      fileSha256: evFailSha,
+      plaintext: evFailPlain,
+    });
+    await tauri.fileTransferUpsert({
+      storageId: evFailSid,
+      fileId: evFailSid,
+      senderFpr: myFpr,
+      direction: "out",
+      contactId: con21.id,
+      groupId: null,
+      status: "sync-receiving",
+      verified: false,
+      payload: await pqSession.encryptLocalStringWithSession(
+        null,
+        JSON.stringify({
+          kind: "sync-image",
+          originDeviceId: "dev_r21_evfail",
+          fileId: evFailSid,
+          localStorageId: evFailSid,
+          fileKeyB64: b64(evFailKey),
+          meta: { fileId: evFailSid, name: "evfail.png", mime: "image/png", size: evFailPlain.byteLength, sha256: evFailSha, totalChunks: 1 },
+          receivedChunks: [],
+          peerFpr: peer21Fpr,
+        }),
+        "file-transfer",
+      ),
+      updatedAt: Date.now(),
+    });
+    const evFailPayload: SyncPayload = {
+      v: 1,
+      kind: "pigeon-sync-img-chunk",
+      originDeviceId: "dev_r21_evfail",
+      fileId: evFailSid,
+      storageKey: evFailSid,
+      idx: 0,
+      totalChunks: 1,
+      fileSha256: evFailSha,
+      nonceB64: evFailChunk.nonceB64,
+      ctB64: evFailChunk.ctB64,
+    };
+    const evFailMid = randomMsgId();
+    const evFailSeal = await pqSession.sealV2WithActive(
+      encodeSyncPayload(evFailPayload),
+      myFpr,
+      [{ fpr: myFpr, bundle: bundle21 }],
+      { bundle: bundle21, ctx: { roomId: selfSyncRoomId(myFpr), msgId: evFailMid, recipients: [myFpr] } },
+    );
+    const evFailBlocks = splitMessageForNetwork(sealToBytes(evFailSeal), DEFAULT_RELAY_BLOCK_LIMITS, {
+      preferredChunkSize: NET_FILE_BLOCK_SIZE,
+      msgId: evFailMid,
+    }).map((b) => b.text);
+    const origSetSet21 = tauri.settingsSet;
+    const failCompletedSetSpy = vi.spyOn(tauri, "settingsSet").mockImplementation(async (k, v, ep, tok) => {
+      if (k === "completed_chunk_keys_v1") throw new Error("io error persisting completed_chunk_keys_v1");
+      return origSetSet21(k, v, ep, tok);
+    });
+    const ackEvFailSpy = vi.spyOn(RelayClient.prototype, "ack");
+    const dispEvFailSpy = vi.spyOn(RelayClient.prototype, "dispatchSyncMessage");
+    act(() => {
+      ws21Sync.emit({
+        type: "sync_message",
+        from_device_id: "dev_r21_evfail",
+        msg_id: evFailMid,
+        blocks: evFailBlocks,
+        queue_id: 9211,
+      });
+    });
+    await waitFor(() => expect(dispEvFailSpy).toHaveBeenCalledTimes(1));
+    await act(async () => {
+      await dispEvFailSpy.mock.results[0].value;
+    });
+    failCompletedSetSpy.mockRestore();
+    // Evidence persist failed -> checkpoint MUST be preserved AND 9211 MUST NOT be ACKed!
+    expect(mock.db.fileTransfers.has(evFailSid)).toBe(true);
+    expect(ackEvFailSpy.mock.calls.some(([ids]) => Array.isArray(ids) && ids.includes(9211))).toBe(false);
+
+    // Retry delivery once settingsSet recovers -> persists evidence, deletes checkpoint, leaves zero orphan chunk residue, AND ACKs 9212!
+    // Also inject native Rust epoch error wording on first completed_chunk_keys_v1 write with real same-session epoch bump to verify Round-21 Important 4!
+    let injectedNativeEpochErr = false;
+    const nativeEpochRetrySpy = vi.spyOn(tauri, "settingsSet").mockImplementation(async (k, v, ep, tok) => {
+      if (k === "completed_chunk_keys_v1" && !injectedNativeEpochErr) {
+        injectedNativeEpochErr = true;
+        // Advance workspaceEpochRef within the same unlocked session via clearWipePassphrase so withSameSessionEpochRetry sees a newer epoch
+        await store.clearWipePassphrase(pass);
+        throw new Error("[WORKSPACE_EPOCH_MISMATCH] 身份状态已在其他会话中发生变更，本次写入已中止");
+      }
+      return origSetSet21(k, v, ep, tok);
+    });
+    act(() => {
+      ws21Sync.emit({
+        type: "sync_message",
+        from_device_id: "dev_r21_evfail",
+        msg_id: evFailMid,
+        blocks: evFailBlocks,
+        queue_id: 9212,
+      });
+    });
+    await waitFor(() => expect(dispEvFailSpy).toHaveBeenCalledTimes(2));
+    await act(async () => {
+      await dispEvFailSpy.mock.results[1].value;
+    });
+    nativeEpochRetrySpy.mockRestore();
+    expect(injectedNativeEpochErr).toBe(true);
+    expect(mock.db.fileTransfers.has(evFailSid)).toBe(false);
+    expect(mock.db.attChunks.has(`${evFailSid}:0`)).toBe(false);
+    expect(ackEvFailSpy.mock.calls.some(([ids]) => Array.isArray(ids) && ids.includes(9212))).toBe(true);
+
+    // Duplicate pre-manifest sync-img chunk in volatile RAM MUST NOT ACK either occurrence!
+    const preManSid = "21212121212121212121212121210004";
+    const preManPayload: SyncPayload = {
+      v: 1,
+      kind: "pigeon-sync-img-chunk",
+      originDeviceId: "dev_r21_preman",
+      fileId: preManSid,
+      storageKey: preManSid,
+      idx: 0,
+      totalChunks: 2,
+      fileSha256: "d".repeat(64),
+      nonceB64: b64(new Uint8Array(24).fill(2)),
+      ctB64: b64(new Uint8Array(32).fill(3)),
+    };
+    const preManMid = randomMsgId();
+    const preManSeal = await pqSession.sealV2WithActive(
+      encodeSyncPayload(preManPayload),
+      myFpr,
+      [{ fpr: myFpr, bundle: bundle21 }],
+      { bundle: bundle21, ctx: { roomId: selfSyncRoomId(myFpr), msgId: preManMid, recipients: [myFpr] } },
+    );
+    const preManBlocks = splitMessageForNetwork(sealToBytes(preManSeal), DEFAULT_RELAY_BLOCK_LIMITS, {
+      preferredChunkSize: NET_FILE_BLOCK_SIZE,
+      msgId: preManMid,
+    }).map((b) => b.text);
+    act(() => {
+      ws21Sync.emit({
+        type: "sync_message",
+        from_device_id: "dev_r21_preman",
+        msg_id: preManMid,
+        blocks: preManBlocks,
+        queue_id: 9213,
+      });
+    });
+    await waitFor(() => expect(dispEvFailSpy).toHaveBeenCalledTimes(3));
+    await act(async () => {
+      await dispEvFailSpy.mock.results[2].value;
+    });
+    act(() => {
+      ws21Sync.emit({
+        type: "sync_message",
+        from_device_id: "dev_r21_preman",
+        msg_id: preManMid,
+        blocks: preManBlocks,
+        queue_id: 9214,
+      });
+    });
+    await waitFor(() => expect(dispEvFailSpy).toHaveBeenCalledTimes(4));
+    await act(async () => {
+      await dispEvFailSpy.mock.results[3].value;
+    });
+    expect(ackEvFailSpy.mock.calls.some(([ids]) => Array.isArray(ids) && (ids.includes(9213) || ids.includes(9214)))).toBe(false);
+    dispEvFailSpy.mockRestore();
+    ackEvFailSpy.mockRestore();
+    void ws21;
   }, 60000);
 });

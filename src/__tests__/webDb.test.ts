@@ -597,5 +597,47 @@ describe("Web/PWA IndexedDB 持久化存储（P0-1 & P1-13）", () => {
     });
     expect(await webDbInvoke<string | null>("settings_get", { key: tomb.key })).toBe(tomb.value);
     expect((await webDbInvoke<Array<{ id: string }>>("groups_list")).some((g) => g.id === "g_web_atomic")).toBe(false);
+
+    // Round-21 Important: message_add_if_absent with requireOwnerExists rejects deleted group/contact atomically!
+    await expect(
+      webDbInvoke("message_add_if_absent", {
+        message: {
+          contactId: null,
+          groupId: "g_web_atomic",
+          direction: "in",
+          body: "orphan-group-msg",
+          msgId: "M_ORPHAN_G_WEB",
+          blocks: [],
+          signatureOk: true,
+          status: "local",
+          senderFpr: "aa".repeat(20),
+          channel: "relay",
+          createdAt: 105,
+        },
+        expectedEpoch: created.workspaceEpoch,
+        expectedSessionToken: tok,
+        requireOwnerExists: true,
+      }),
+    ).rejects.toThrow(/目标群组已不存在/);
+    await expect(
+      webDbInvoke("message_add_if_absent", {
+        message: {
+          contactId: 999_999,
+          groupId: null,
+          direction: "in",
+          body: "orphan-contact-msg",
+          msgId: "M_ORPHAN_C_WEB",
+          blocks: [],
+          signatureOk: true,
+          status: "local",
+          senderFpr: "bb".repeat(20),
+          channel: "relay",
+          createdAt: 106,
+        },
+        expectedEpoch: created.workspaceEpoch,
+        expectedSessionToken: tok,
+        requireOwnerExists: true,
+      }),
+    ).rejects.toThrow(/目标联系人已不存在/);
   });
 });

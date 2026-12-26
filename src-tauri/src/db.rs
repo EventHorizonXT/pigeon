@@ -1023,7 +1023,7 @@ fn check_expected_epoch(conn: &Connection, expected_epoch: Option<&str>) -> Resu
     let cur = read_workspace_epoch(conn)?;
     if let Some(exp) = expected_epoch {
         if !exp.is_empty() && cur != exp {
-            return Err("身份状态已在其他会话中发生变更，本次写入已中止".into());
+            return Err("[WORKSPACE_EPOCH_MISMATCH] 身份状态已在其他会话中发生变更，本次写入已中止".into());
         }
     }
     Ok(cur)
@@ -1180,7 +1180,7 @@ pub fn identity_update_guarded(
         let current_epoch = read_workspace_epoch(conn)?;
         // P0-02：强制要求非空且精确匹配持久代次，杜绝旧库空代次跳过检查
         if expected_epoch.is_empty() || current_epoch != expected_epoch {
-            return Err("身份状态已在其他会话中发生变更，本次写入已中止".into());
+            return Err("[WORKSPACE_EPOCH_MISMATCH] 身份状态已在其他会话中发生变更，本次写入已中止".into());
         }
         let prev_row: Option<(String, Option<String>)> = conn
             .query_row("SELECT fingerprint, pq_keys FROM identity WHERE id = 1", [], |r| {
@@ -1293,7 +1293,7 @@ pub fn commit_replacement_workspace_atomic(
         if let Some(exp) = expected_epoch.filter(|e| !e.is_empty() && *e != "__EMPTY__") {
             let cur_epoch = read_workspace_epoch(conn)?;
             if cur_epoch != exp {
-                return Err("工作区代次已变更，替换工作区提交已中止".into());
+                return Err("[WORKSPACE_EPOCH_MISMATCH] 工作区代次已变更，替换工作区提交已中止".into());
             }
         }
         conn.execute(
@@ -1518,7 +1518,7 @@ pub fn settings_batch_set_guarded(
         }
         let current_epoch = read_workspace_epoch(conn)?;
         if expected_epoch.is_empty() || current_epoch != expected_epoch {
-            return Err("身份状态已在其他会话中发生变更，本次写入已中止".into());
+            return Err("[WORKSPACE_EPOCH_MISMATCH] 身份状态已在其他会话中发生变更，本次写入已中止".into());
         }
         for entry in entries {
             settings_set(conn, &entry.key, &entry.value)?;
@@ -1811,17 +1811,53 @@ pub fn message_add_guarded(
     message_add_if_absent_guarded(conn, m, expected_epoch).map(|r| r.message)
 }
 
-/// P1-10 & P1-07: 持久化层原子去重写入（按会话 contact_id/group_id + direction + 非空 msg_id + 群聊入站 sender_fpr 去重）
 pub fn message_add_if_absent_guarded(
     conn: &Connection,
     m: &Message,
     expected_epoch: Option<&str>,
+) -> Result<MessageInsertResult, String> {
+    message_add_if_absent_guarded_with_opts(conn, m, expected_epoch, false)
+}
+
+/// P1-10, P1-07 & Round-21 Important: 持久化层原子去重写入（按会话 contact_id/group_id + direction + 非空 msg_id + 群聊入站 sender_fpr 去重），
+/// 当 require_owner_exists=true 时在同一 BEGIN IMMEDIATE 事务内强校验所属联系人/群组仍存在，杜绝删会话并发窗口插入孤儿消息。
+pub fn message_add_if_absent_guarded_with_opts(
+    conn: &Connection,
+    m: &Message,
+    expected_epoch: Option<&str>,
+    require_owner_exists: bool,
 ) -> Result<MessageInsertResult, String> {
     let blocks_json = serde_json::to_string(&m.blocks).map_err(|e| e.to_string())?;
     let trimmed_msg_id = m.msg_id.trim();
     conn.execute_batch("BEGIN IMMEDIATE;").map_err(|e| e.to_string())?;
     let res = (|| -> Result<MessageInsertResult, String> {
         let _ = check_expected_epoch(conn, expected_epoch)?;
+        if require_owner_exists {
+            if let Some(cid) = m.contact_id {
+                let exists: i64 = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM contacts WHERE id = ?1",
+                        params![cid],
+                        |r| r.get(0),
+                    )
+                    .map_err(|e| e.to_string())?;
+                if exists == 0 {
+                    return Err("目标联系人已不存在，已拒绝写入孤儿消息".into());
+                }
+            }
+            if let Some(ref gid) = m.group_id {
+                let exists: i64 = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM groups WHERE id = ?1",
+                        params![gid],
+                        |r| r.get(0),
+                    )
+                    .map_err(|e| e.to_string())?;
+                if exists == 0 {
+                    return Err("目标群组已不存在，已拒绝写入孤儿消息".into());
+                }
+            }
+        }
         if !trimmed_msg_id.is_empty() {
             let group_sender_key = if m.group_id.is_some() && m.direction == "in" {
                 m.sender_fpr
@@ -5024,5 +5060,110 @@ mod tests {
             settings_get(&conn, "pigeon_sync_img_tombstones_v1").unwrap().as_deref(),
             Some("enc:tomb-atomic")
         );
+    }
+
+    #[test]
+    fn message_add_if_absent_requires_live_owner_and_emits_unified_epoch_code() {
+        let conn = memory_db();
+        settings_set(&conn, "workspace_epoch_v1", "ep-owner-1").unwrap();
+        // Mismatched epoch error must carry unified [WORKSPACE_EPOCH_MISMATCH] tag
+        let epoch_err = message_add_if_absent_guarded_with_opts(
+            &conn,
+            &Message {
+                id: 0,
+                contact_id: None,
+                group_id: Some("missing_grp".into()),
+                direction: "in".into(),
+                body: "x".into(),
+                msg_id: "m_ep".into(),
+                blocks: vec![],
+                signature_ok: true,
+                status: "local".into(),
+                sender_fpr: Some("aa".into()),
+                channel: Some("relay".into()),
+                created_at: 100,
+            },
+            Some("wrong-ep"),
+            true,
+        )
+        .unwrap_err();
+        assert!(epoch_err.contains("WORKSPACE_EPOCH_MISMATCH"));
+
+        // Missing contact / group rejected when require_owner_exists=true
+        assert!(message_add_if_absent_guarded_with_opts(
+            &conn,
+            &Message {
+                id: 0,
+                contact_id: Some(999),
+                group_id: None,
+                direction: "in".into(),
+                body: "orphan".into(),
+                msg_id: "m_orphan_c".into(),
+                blocks: vec![],
+                signature_ok: true,
+                status: "local".into(),
+                sender_fpr: Some("aa".into()),
+                channel: Some("relay".into()),
+                created_at: 100,
+            },
+            Some("ep-owner-1"),
+            true,
+        )
+        .is_err());
+        assert!(message_add_if_absent_guarded_with_opts(
+            &conn,
+            &Message {
+                id: 0,
+                contact_id: None,
+                group_id: Some("missing_grp".into()),
+                direction: "in".into(),
+                body: "orphan".into(),
+                msg_id: "m_orphan_g".into(),
+                blocks: vec![],
+                signature_ok: true,
+                status: "local".into(),
+                sender_fpr: Some("aa".into()),
+                channel: Some("relay".into()),
+                created_at: 100,
+            },
+            Some("ep-owner-1"),
+            true,
+        )
+        .is_err());
+
+        // Inserting live contact/group succeeds with require_owner_exists=true
+        let c = contact_add(
+            &conn,
+            &Contact {
+                id: 0,
+                name: "Live".into(),
+                public_key: Some("pk".into()),
+                fingerprint: Some("cc".repeat(20)),
+                verified: false,
+                created_at: 100,
+            },
+        )
+        .unwrap();
+        let inserted = message_add_if_absent_guarded_with_opts(
+            &conn,
+            &Message {
+                id: 0,
+                contact_id: Some(c.id),
+                group_id: None,
+                direction: "in".into(),
+                body: "ok".into(),
+                msg_id: "m_live_c".into(),
+                blocks: vec![],
+                signature_ok: true,
+                status: "local".into(),
+                sender_fpr: Some("cc".repeat(20)),
+                channel: Some("relay".into()),
+                created_at: 101,
+            },
+            Some("ep-owner-1"),
+            true,
+        )
+        .unwrap();
+        assert!(inserted.inserted);
     }
 }

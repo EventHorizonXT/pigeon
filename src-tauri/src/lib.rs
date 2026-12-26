@@ -1067,6 +1067,7 @@ fn message_add(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 #[tauri::command]
 fn message_add_if_absent(
     vault: tauri::State<ActiveVault>,
@@ -1076,6 +1077,7 @@ fn message_add_if_absent(
     expected_epoch: Option<String>,
     renderer_id: Option<String>,
     lock_gen: Option<u64>,
+    require_owner_exists: Option<bool>,
 ) -> Result<db::MessageInsertResult, String> {
     with_conn(&vault, |c| {
         check_optional_native_session_guard(
@@ -1084,7 +1086,12 @@ fn message_add_if_absent(
             renderer_id.as_deref(),
             lock_gen,
         )?;
-        db::message_add_if_absent_guarded(c, &message, expected_epoch.as_deref())
+        db::message_add_if_absent_guarded_with_opts(
+            c,
+            &message,
+            expected_epoch.as_deref(),
+            require_owner_exists.unwrap_or(false),
+        )
     })
 }
 

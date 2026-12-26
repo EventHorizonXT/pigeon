@@ -425,6 +425,14 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
     case "message_add":
     case "message_add_if_absent": {
       const raw = args.message as unknown as Message;
+      if (args.requireOwnerExists === true) {
+        if (raw.contactId != null && !s.contacts.some((c) => c.id === raw.contactId)) {
+          throw new Error("目标联系人已不存在，已拒绝写入孤儿消息");
+        }
+        if (raw.groupId != null && !s.groups.some((g) => g.id === raw.groupId)) {
+          throw new Error("目标群组已不存在，已拒绝写入孤儿消息");
+        }
+      }
       const trimmedMsgId = typeof raw.msgId === "string" ? raw.msgId.trim() : "";
       const normChannel = raw.channel ?? null;
       if (trimmedMsgId) {
@@ -472,7 +480,7 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
       const expectedEpoch = typeof args.expectedEpoch === "string" ? args.expectedEpoch : undefined;
       const curEpoch = s.settings.get("workspace_epoch_v1") ?? "demo-1";
       if (expectedEpoch && expectedEpoch !== curEpoch) {
-        throw new Error("工作区代次已变更，写入已拒绝");
+        throw new Error("[WORKSPACE_EPOCH_MISMATCH] 工作区代次已变更，写入已拒绝");
       }
       const g: Group = { ...(args.group as unknown as Group), membershipUnverified: Boolean((args.group as Group)?.membershipUnverified) };
       const i = s.groups.findIndex((x) => x.id === g.id);
@@ -484,7 +492,7 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
       const expectedEpoch = typeof args.expectedEpoch === "string" ? args.expectedEpoch : undefined;
       const curEpoch = s.settings.get("workspace_epoch_v1") ?? "demo-1";
       if (expectedEpoch && expectedEpoch !== curEpoch) {
-        throw new Error("工作区代次已变更，写入已拒绝");
+        throw new Error("[WORKSPACE_EPOCH_MISMATCH] 工作区代次已变更，写入已拒绝");
       }
       const tombstoneEntry = (args.tombstoneEntry as SettingEntry | null | undefined) ?? null;
       if (tombstoneEntry?.key) s.settings.set(tombstoneEntry.key, tombstoneEntry.value);

@@ -646,7 +646,7 @@ export function createMockTauriDb(): {
       throw new Error("缺少有效的工作区代次（expectedEpoch）");
     }
     if (exp && exp !== db.workspaceEpoch) {
-      throw new Error("工作区代次已变化，已拒绝过期写入");
+      throw new Error("[WORKSPACE_EPOCH_MISMATCH] 工作区代次已变化，已拒绝过期写入");
     }
   };
 
@@ -1169,6 +1169,14 @@ export function createMockTauriDb(): {
         assertActiveWriteSession(typeof args.expectedSessionToken === "number" ? args.expectedSessionToken : undefined);
         ensureEpochMatches(args.expectedEpoch, false);
         const raw = args.message as Message;
+        if (args.requireOwnerExists === true) {
+          if (raw.contactId != null && !db.contacts.some((c) => c.id === raw.contactId)) {
+            throw new Error("目标联系人已不存在，已拒绝写入孤儿消息");
+          }
+          if (raw.groupId != null && !db.groups.some((g) => g.id === raw.groupId)) {
+            throw new Error("目标群组已不存在，已拒绝写入孤儿消息");
+          }
+        }
         const trimmedMsgId = typeof raw.msgId === "string" ? raw.msgId.trim() : "";
         const normChannel = raw.channel ?? null;
         if (trimmedMsgId) {

@@ -241,7 +241,7 @@ export class DatabaseUpgradeBlockedError extends Error {
 }
 
 export class WorkspaceEpochMismatchError extends Error {
-  constructor(message = "身份状态已在其他会话中发生变更，本次写入已中止") {
+  constructor(message = "[WORKSPACE_EPOCH_MISMATCH] 身份状态已在其他会话中发生变更，本次写入已中止") {
     super(message);
     this.name = "WorkspaceEpochMismatchError";
   }
@@ -1544,10 +1544,26 @@ export async function webDbInvoke<T>(cmd: string, args: Record<string, unknown> 
       const expectedEpoch = typeof args.expectedEpoch === "string" ? args.expectedEpoch : undefined;
       const expectedSessionToken =
         typeof args.expectedSessionToken === "number" ? args.expectedSessionToken : undefined;
+      const requireOwnerExists = args.requireOwnerExists === true;
       assertActiveWriteSession(expectedSessionToken);
-      const outcome = await runTx([STORE_META, STORE_MESSAGES], "readwrite", async (tx) => {
+      const txStores = requireOwnerExists
+        ? [STORE_META, STORE_CONTACTS, STORE_GROUPS, STORE_MESSAGES]
+        : [STORE_META, STORE_MESSAGES];
+      const outcome = await runTx(txStores, "readwrite", async (tx) => {
         await assertExpectedEpoch(tx.objectStore(STORE_META), expectedEpoch);
         assertSessionOrAbort(tx, expectedSessionToken);
+        if (requireOwnerExists) {
+          if (candidate.contactId !== null && candidate.contactId !== undefined) {
+            const cRow = await reqPromise<Contact | undefined>(tx.objectStore(STORE_CONTACTS).get(candidate.contactId));
+            assertSessionOrAbort(tx, expectedSessionToken);
+            if (!cRow) throw new Error("目标联系人已不存在，已拒绝写入孤儿消息");
+          }
+          if (candidate.groupId !== null && candidate.groupId !== undefined) {
+            const gRow = await reqPromise<Group | undefined>(tx.objectStore(STORE_GROUPS).get(candidate.groupId));
+            assertSessionOrAbort(tx, expectedSessionToken);
+            if (!gRow) throw new Error("目标群组已不存在，已拒绝写入孤儿消息");
+          }
+        }
         const store = tx.objectStore(STORE_MESSAGES);
         if (trimmedMsgId) {
           const all = await reqPromise<Message[]>(store.getAll());

@@ -926,7 +926,8 @@ describe("Multi-device Sync Phase A (RelayClient + StoreProvider + UI)", () => {
     await new Promise((r) => setTimeout(r, 40));
     expect(ws.sent.some((f) => f.type === "sync_send")).toBe(false);
 
-    // [P2-04] 重复 pre-manifest chunk 立即 ACK；attachmentPutChunk 写失败时不 ACK
+    // [P2-04 & Round-21 Important 3] 重复 pre-manifest chunk 在仅存内存、尚未持久化落盘前严禁提前 ACK；
+    // attachmentPutChunk 写失败时不 ACK 任一分片；恢复写入并终验落盘后正确 ACK
     const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 9, 8, 7, 6]);
     const fileSha = toHex(sha256(pngBytes));
     const fileId = generateFileId();
@@ -949,15 +950,19 @@ describe("Multi-device Sync Phase A (RelayClient + StoreProvider + UI)", () => {
       },
     });
     ws.drain();
+    const ackSpy = vi.spyOn(RelayClient.prototype, "ack");
+    const dispSyncSpy = vi.spyOn(RelayClient.prototype, "dispatchSyncMessage");
     act(() => {
       ws.emit({ type: "sync_message", from_device_id: "sibling_dev_002", msg_id: c0Frame.msgId, blocks: c0Frame.blocks, queue_id: 501 });
       ws.emit({ type: "sync_message", from_device_id: "sibling_dev_002", msg_id: c0Frame.msgId, blocks: c0Frame.blocks, queue_id: 502 });
     });
-    await waitFor(() => {
-      const acks = ws.sent.filter((f) => f.type === "ack").flatMap((f) => f.ids as number[]);
-      expect(acks).toContain(502);
-      expect(acks).not.toContain(501);
+    await waitFor(() => expect(dispSyncSpy).toHaveBeenCalledTimes(2));
+    await act(async () => {
+      await Promise.all(dispSyncSpy.mock.results.map((r) => r.value));
     });
+    const ackedBeforeManifest = ackSpy.mock.calls.flatMap(([ids]) => (Array.isArray(ids) ? ids : []));
+    expect(ackedBeforeManifest).not.toContain(501);
+    expect(ackedBeforeManifest).not.toContain(502);
 
     const origInvoke = mockDb.invoke;
     const putFailSpy = vi.spyOn(mockDb, "invoke").mockImplementation(async (cmd, args) => {
@@ -980,15 +985,35 @@ describe("Multi-device Sync Phase A (RelayClient + StoreProvider + UI)", () => {
         fileKeyB64: b64(fileKey),
       },
     });
+    ackSpy.mockClear();
     ws.drain();
     act(() => {
       ws.emit({ type: "sync_message", from_device_id: "sibling_dev_002", msg_id: attMeta.msgId, blocks: attMeta.blocks, queue_id: 503 });
     });
-    await new Promise((r) => setTimeout(r, 80));
-    const ackedAfterFail = ws.sent.filter((f) => f.type === "ack").flatMap((f) => f.ids as number[]);
+    await waitFor(() => expect(dispSyncSpy).toHaveBeenCalledTimes(3));
+    await act(async () => {
+      await dispSyncSpy.mock.results[2].value;
+    });
+    const ackedAfterFail = ackSpy.mock.calls.flatMap(([ids]) => (Array.isArray(ids) ? ids : []));
     expect(ackedAfterFail).toContain(503);
     expect(ackedAfterFail).not.toContain(501);
+    expect(ackedAfterFail).not.toContain(502);
     putFailSpy.mockRestore();
+
+    // 磁盘恢复后重投分片：落盘终验并持久化完成证据后方才 ACK
+    ackSpy.mockClear();
+    ws.drain();
+    act(() => {
+      ws.emit({ type: "sync_message", from_device_id: "sibling_dev_002", msg_id: c0Frame.msgId, blocks: c0Frame.blocks, queue_id: 504 });
+    });
+    await waitFor(() => expect(dispSyncSpy).toHaveBeenCalledTimes(4));
+    await act(async () => {
+      await dispSyncSpy.mock.results[3].value;
+    });
+    const ackedAfterRecover = ackSpy.mock.calls.flatMap(([ids]) => (Array.isArray(ids) ? ids : []));
+    expect(ackedAfterRecover).toContain(504);
+    dispSyncSpy.mockRestore();
+    ackSpy.mockRestore();
 
     // [P1-05a] 非 online 状态立即清空设备计数与列表
     act(() => {
