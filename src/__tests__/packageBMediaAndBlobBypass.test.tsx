@@ -2950,13 +2950,14 @@ describe("Package B1 & B3 — StoreProvider E2E blob bypass, fallback & ServerMo
         { name: "r10-bob-fill500.bin", type: "application/octet-stream", data: new Uint8Array(1024).fill(0xa2) },
       ),
     );
-    // Release Carol's paused attachmentAssemble -> MUST exit early WITHOUT evicting norm9g_sid_0 or writing Carol back!
+    // Release Carol's paused attachmentAssemble -> MUST exit early WITHOUT evicting norm9g_sid_0, writing Carol back, OR emitting misleading "已保留原消息与原副本" toast!
     releaseCarolAssemble();
     await act(async () => {
       await carolRetryPromise;
     });
     carolAssembleSpy.mockRestore();
     void origAssemble9g;
+    expect(store.toasts.some((t) => t.text.includes("已保留原消息与原副本"))).toBe(false);
 
     const rawAfter9g = mock.db.settings.get("pendingAttachmentDeliveriesEnc")!;
     const arrAfter9g = JSON.parse(
@@ -3059,17 +3060,23 @@ describe("Package B1 & B3 — StoreProvider E2E blob bypass, fallback & ServerMo
       "pendingAttachmentDeliveriesEnc",
       await pqSession.encryptLocalStringWithSession(null, JSON.stringify(newSessEntry), "pending-att-delivery"),
     );
-    // Re-unlock so new_sess_sid_same_cid hydrates into live pendingAttachmentDeliveryRef of the new session!
+    // Re-unlock so new_sess_sid_same_cid hydrates into live pendingAttachmentDeliveryRef of the new session,
+    // AND connect relay with multi-device sync enabled (device_count: 2) to verify stale deleteContact emits ZERO sync_send!
     act(() => store.lock());
     await waitFor(() => expect(store.unlocked).toBe(false));
     await act(async () => {
       await store.unlock(pass);
     });
     await waitFor(() => expect(store.unlocked).toBe(true));
+    const wsNewProfile = await connectRelaySession("wss://relay-r10-9g2.example", "tok_r10_newprof");
+    await act(async () => {
+      wsNewProfile.emit({ type: "device_sync_status", enabled: true, device_count: 2 });
+    });
+    const sentBeforeRelease = wsNewProfile.sent.length;
 
     const settingsSpyAfterSwitch = vi.spyOn(tauri, "settingsSet");
     settingsSpyAfterSwitch.mockClear();
-    // Release stale fileTransferList from old session -> MUST exit without touching new session's tracker or writing snapshot!
+    // Release stale fileTransferList from old session -> MUST exit without touching new session's tracker, writing snapshot, OR broadcasting stale sync_send!
     releaseStaleFtList();
     await deleteDavePromise;
     await new Promise((r) => setTimeout(r, 60));
@@ -3079,6 +3086,8 @@ describe("Package B1 & B3 — StoreProvider E2E blob bypass, fallback & ServerMo
       expect.anything(),
       expect.anything(),
     );
+    const emittedAfterRelease = wsNewProfile.sent.slice(sentBeforeRelease);
+    expect(emittedAfterRelease.some((f) => f.type === "sync_send")).toBe(false);
     const rawFinal9g2 = mock.db.settings.get("pendingAttachmentDeliveriesEnc")!;
     const arrFinal9g2 = JSON.parse(
       await pqSession.decryptLocalStringWithSession(null, rawFinal9g2, "pending-att-delivery", { allowLegacyPlaintext: false }),
@@ -3086,5 +3095,57 @@ describe("Package B1 & B3 — StoreProvider E2E blob bypass, fallback & ServerMo
     expect(arrFinal9g2.some((x) => x.sid === "new_sess_sid_same_cid")).toBe(true);
     settingsSpyAfterSwitch.mockRestore();
     pauseFtListSpy.mockRestore();
+
+    // 9g-iii. Round-11 Important 2: Outgoing attachment enqueued AFTER deleteContact captured snapMsgs
+    //         matches by scope in prunePendingAttachmentTrackersForCleanup and MUST have its physical disk slot deleted!
+    const erinKey = await pgp.generateIdentity({ name: "ErinR11", email: "er11@example.org", passphrase: pass });
+    keyLookupMap.set(erinKey.fingerprint.toLowerCase(), erinKey.publicKey);
+    let erinContact!: Awaited<ReturnType<typeof store.addContactFromKey>>;
+    await act(async () => {
+      erinContact = await store.addContactFromKey(erinKey.publicKey, "ErinR11");
+    });
+    await connectRelaySession("wss://relay-r11-9g3.example", "tok_r11_9g3", (ws, frame) => {
+      ws.emit({ type: "sent_ack", msg_id: frame.msg_id, to: frame.to, queued: true });
+    });
+    // Create an initial message for Erin so deleteContact captures snapMsgs with maxSnapTs
+    await act(async () => {
+      await store.sendFile(
+        { contact: erinContact },
+        { name: "r11-erin-init.bin", type: "application/octet-stream", data: new Uint8Array(1024).fill(0xb1) },
+      );
+    });
+    const erinInitTs = (store.messages[String(erinContact.id)] ?? [])[0]!.createdAt;
+
+    // Pause the FIRST fileTransferList() inside deleteContact (right AFTER snapMsgs is captured, BEFORE contactDeleteConditional)
+    let releaseErinCollect!: () => void;
+    let erinCollectPaused = false;
+    const pauseErinCollectSpy = vi.spyOn(tauri, "fileTransferList").mockImplementationOnce(async () => {
+      erinCollectPaused = true;
+      await new Promise<void>((resolve) => {
+        releaseErinCollect = resolve;
+      });
+      return origFtList();
+    });
+    const deleteErinPromise = store.deleteContact(erinContact.id);
+    await waitFor(() => expect(erinCollectPaused).toBe(true));
+
+    // Concurrently send a new attachment for Erin (with createdAt <= erinInitTs so contactDeleteConditional succeeds)
+    // -> NOT in snapMsgs, writes verified local copy on disk & registers in pendingAttachmentDeliveryRef!
+    const concurrentErinRes = await act(async () =>
+      store.sendFile(
+        { contact: erinContact },
+        { name: "r11-erin-concurrent.bin", type: "application/octet-stream", data: new Uint8Array(1024).fill(0xb2) },
+        { createdAt: erinInitTs - 1 },
+      ),
+    );
+    expect((await tauri.attachmentInfo(concurrentErinRes.storageId!)).exists).toBe(true);
+
+    // Release deleteContact -> scope match in prunePendingAttachmentTrackersForCleanup MUST physically shred concurrentErinRes.storageId!
+    releaseErinCollect();
+    await act(async () => {
+      await deleteErinPromise;
+    });
+    pauseErinCollectSpy.mockRestore();
+    expect((await tauri.attachmentInfo(concurrentErinRes.storageId!)).exists).toBe(false);
   }, 60000);
 });

@@ -2922,6 +2922,11 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
               (convScope?.groupId != null && pendRec.targetKey === convScope.groupId));
           const matchId = extraIds ? extraIds.has(pendSid) : attachmentIds.has(pendSid);
           if (matchId || matchScope) {
+            // Round-11 Important 2: 并发在 snapMsgs 之后入队的外发附件仅按范围命中时，同样加入物理删除集合，杜绝已验证副本残留磁盘
+            if (matchScope) {
+              attachmentIds.add(pendSid);
+              transferIds.add(pendSid);
+            }
             tombstonedStorageIdsRef.current.add(pendSid);
             const ctrl = fileAbortersRef.current.get(pendSid);
             if (ctrl) {
@@ -19115,6 +19120,8 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         contactFpr: targetFpr,
         skipTombstonePersist: true,
       }).catch(() => {});
+      // Round-11 Important 1: 异步清理返回后必须复核原会话，防止切档案后以新身份向新档案其他设备误广播旧删除事件
+      if (!isCallCurrent()) return;
       if (targetFpr && deleteTs !== null && deviceIdRef.current) {
         void emitSelfSyncPayload({
           v: 1,
@@ -21844,15 +21851,21 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
             if (!isFinalizeSessionAlive()) {
               return { fileId, storageId, localCopyReady: false };
             }
-            const localErrMsg =
-              localVerifyErr instanceof Error ? localVerifyErr.message : "本机新副本复核失败";
-            updateFileTransfer(storageId, {
-              completedChunks: totalChunks,
-              stage: "error",
-              status: "error",
-              error: `文件已发送至中继，但本机新副本复核失败（已保留原副本）：${localErrMsg}`,
-            });
-            toast("文件已发送至中继，但本机新副本保存复核失败，已保留原消息与原副本", "info");
+            // Round-11 Minor: 若联系人或父消息已删除/命中墓碑，不再误报「已保留原消息与原副本」提示
+            const parentAliveForNotice =
+              (messagesRef.current[msgKey] ?? []).some((x) => x.id === msg!.id) &&
+              !tombstonedStorageIdsRef.current.has(storageId);
+            if (parentAliveForNotice) {
+              const localErrMsg =
+                localVerifyErr instanceof Error ? localVerifyErr.message : "本机新副本复核失败";
+              updateFileTransfer(storageId, {
+                completedChunks: totalChunks,
+                stage: "error",
+                status: "error",
+                error: `文件已发送至中继，但本机新副本复核失败（已保留原副本）：${localErrMsg}`,
+              });
+              toast("文件已发送至中继，但本机新副本保存复核失败，已保留原消息与原副本", "info");
+            }
           }
         }
 
