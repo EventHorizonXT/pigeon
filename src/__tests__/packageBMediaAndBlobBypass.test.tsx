@@ -11724,7 +11724,6 @@ describe("Package B1 & B3 — StoreProvider E2E blob bypass, fallback & ServerMo
       }
       return r;
     });
-    const toastsBeforeDelA = store.toasts.length;
     act(() => {
       ws31.emit({ type: "message", from: peerDel30AFpr, msg_id: msgIdDelA, blocks: blocksDelA, queue_id: 9801, queued_at: Date.now() });
     });
@@ -11732,8 +11731,14 @@ describe("Package B1 & B3 — StoreProvider E2E blob bypass, fallback & ServerMo
     await act(async () => {
       await store.deleteContact(conDel30A.id);
     });
+    // Round-32 Minor: 在 deleteContact 自身 info toast 发出之后再采样基线，并显式等待 handleNetworkMessage 结束时写入的 error toast 完成信号！
+    const toastsAfterDelA = store.toasts.length;
     releaseDelADisk();
-    await waitFor(() => expect(store.toasts.length).toBeGreaterThan(toastsBeforeDelA));
+    await waitFor(() =>
+      expect(
+        store.toasts.slice(toastsAfterDelA).some((t) => t.kind === "error" && /删除|清理|取消|中止|暂缓/.test(t.text)),
+      ).toBe(true),
+    );
     pauseDelADiskSpy.mockRestore();
     expect(ackedIds31()).not.toContain(9801);
     expect(store.messages[String(conDel30A.id)] ?? []).toHaveLength(0);
@@ -11790,7 +11795,6 @@ describe("Package B1 & B3 — StoreProvider E2E blob bypass, fallback & ServerMo
       }
       return r;
     });
-    const toastsBeforeDelB = store.toasts.length;
     act(() => {
       ws31.emit({ type: "message", from: peerDel30BFpr, msg_id: msgIdDelB, blocks: blocksDelB, queue_id: 9802, queued_at: Date.now() });
     });
@@ -11798,8 +11802,14 @@ describe("Package B1 & B3 — StoreProvider E2E blob bypass, fallback & ServerMo
     await act(async () => {
       await store.deleteContact(conDel30B.id);
     });
+    // Round-32 Minor: 采样 deleteContact 之后的基线并显式等待 handleNetworkMessage 的 error toast 完成信号
+    const toastsAfterDelB = store.toasts.length;
     releaseDelBDec();
-    await waitFor(() => expect(store.toasts.length).toBeGreaterThan(toastsBeforeDelB));
+    await waitFor(() =>
+      expect(
+        store.toasts.slice(toastsAfterDelB).some((t) => t.kind === "error" && /删除|清理|取消|中止|暂缓/.test(t.text)),
+      ).toBe(true),
+    );
     pauseDelBDecSpy.mockRestore();
     expect(ackedIds31()).not.toContain(9802);
     expect(store.messages[String(conDel30B.id)] ?? []).toHaveLength(0);
@@ -11881,7 +11891,6 @@ describe("Package B1 & B3 — StoreProvider E2E blob bypass, fallback & ServerMo
       }
       return r;
     });
-    const toastsBeforeDelC = store.toasts.length;
     act(() => {
       ws31.emit({ type: "message", from: peerDel30CFpr, msg_id: msgIdDelC, blocks: blocksDelC, queue_id: 9803, queued_at: Date.now() });
     });
@@ -11889,8 +11898,14 @@ describe("Package B1 & B3 — StoreProvider E2E blob bypass, fallback & ServerMo
     await act(async () => {
       await store.deleteContact(conDel30C.id);
     });
+    // Round-32 Minor: 采样 deleteContact 之后的基线并显式等待 handleNetworkMessage 的 error toast 完成信号
+    const toastsAfterDelC = store.toasts.length;
     releaseDelCPartial();
-    await waitFor(() => expect(store.toasts.length).toBeGreaterThan(toastsBeforeDelC));
+    await waitFor(() =>
+      expect(
+        store.toasts.slice(toastsAfterDelC).some((t) => t.kind === "error" && /删除|清理|取消|中止|暂缓/.test(t.text)),
+      ).toBe(true),
+    );
     pauseDelCPartialSpy.mockRestore();
     expect(ackedIds31()).not.toContain(9803);
     expect(store.messages[String(conDel30C.id)] ?? []).toHaveLength(0);
@@ -12010,7 +12025,11 @@ describe("Package B1 & B3 — StoreProvider E2E blob bypass, fallback & ServerMo
     act(() => {
       ws31b.emit({ type: "message", from: peer27Fpr, msg_id: msgIdPend31, blocks: blocksPend31, queue_id: 9804, queued_at: Date.now() });
     });
-    await waitFor(() => expect(store.toasts.length).toBeGreaterThan(toastsBeforePend31));
+    await waitFor(() =>
+      expect(
+        store.toasts.slice(toastsBeforePend31).some((t) => t.kind === "error" && /清理|暂缓|中止/.test(t.text)),
+      ).toBe(true),
+    );
     expect(rebindSpy31.mock.calls.filter(([id]) => id === rowIdPend31)).toHaveLength(0);
     expect(ackedIds31()).not.toContain(9804);
     expect([...mock.db.fileTransfers.keys()].some((k) => k.startsWith(`ooo_${oooPendKey}:`))).toBe(true);
@@ -12110,6 +12129,563 @@ describe("Package B1 & B3 — StoreProvider E2E blob bypass, fallback & ServerMo
     expect(
       parseAttachmentMessage((store.messages[String(con27.id)] ?? []).find((m) => m.id === rowIdRefr31)!.body)?.storageId,
     ).toBe(modernSidRefr31);
+
+    // 9z-i (Round-32 Critical & Important):
+    //   (A) First-pass cleanup (deleteContact -> cleanupAttachmentsFromMessages) shares withFileSlotLock(sid) so
+    //       concurrent offline re-import MUST wait for deletion to finish instead of reading stale completed disk copy
+    //       and skipping all chunks!
+    //   (B) lock() swaps deletingSlotsInFlightRef Map instance so a stale finally from session 1 NEVER decrements
+    //       session 2's in-flight deletion guard on the same storageId!
+    const peerR32 = await pgp.generateIdentity({ name: "PeerR32", email: "peerr32@example.org", passphrase: pass });
+    const peerR32Fpr = normalizeFpr(peerR32.fingerprint);
+    let conR32!: Awaited<ReturnType<typeof store.addContactFromKey>>;
+    await act(async () => {
+      conR32 = await store.addContactFromKey(peerR32.publicKey, "PeerR32");
+    });
+    const dmRoomR32 = `relay-dm:${[myFpr, peerR32Fpr].sort().join(":")}`;
+    const fidR32 = "32323232323232323232323232320001";
+    const keyR32 = generateFileKey();
+    const plainR32 = new Uint8Array(1024).fill(0xd5);
+    const shaR32 = sha256BytesHex(plainR32);
+    const legacySidR32 = deriveLocalStorageId(peerR32Fpr, fidR32);
+    const manR32 = {
+      kind: "pigeon-file-manifest" as const,
+      v: 1 as const,
+      fileId: fidR32,
+      name: "r32-firstpass-lock.bin",
+      mime: "application/octet-stream",
+      size: plainR32.byteLength,
+      chunkSize: 1024,
+      totalChunks: 1,
+      sha256: shaR32,
+      fileKeyB64: b64(keyR32),
+    };
+    const encR32Legacy0 = await pqSession.encryptLocalAttachmentChunkWithSession(null, legacySidR32, 0, plainR32, 1);
+    await tauri.attachmentPutChunk(legacySidR32, 0, b64(encR32Legacy0));
+    await tauri.attachmentAssemble(legacySidR32, 1);
+    await tauri.attachmentMarkVerified(legacySidR32, { format: "pga2", plainSize: plainR32.byteLength, sha256: shaR32, totalChunks: 1 });
+    const msgIdR32Old = randomMsgId();
+    const rowIdR32Old = rowIdRefr31 + 1;
+    mock.db.messages.push({
+      id: rowIdR32Old,
+      contactId: conR32.id,
+      groupId: null,
+      direction: "in",
+      body: await pqSession.encryptLocalStringWithSession(
+        null,
+        encodeAttachmentMessage({
+          fileId: fidR32,
+          storageId: legacySidR32,
+          name: manR32.name,
+          mime: manR32.mime,
+          size: manR32.size,
+          sha256: shaR32,
+          totalChunks: 1,
+        }),
+        "msg",
+      ),
+      msgId: msgIdR32Old,
+      blocks: [],
+      signatureOk: true,
+      status: "local",
+      senderFpr: peerR32Fpr,
+      channel: "relay",
+      createdAt: Date.now() - 2000,
+    });
+    await act(async () => {
+      await store.refresh();
+    });
+    const origAttDel32 = tauri.attachmentDelete;
+    const origAttInfo32 = tauri.attachmentInfo;
+    let releaseFirstPassDel32!: () => void;
+    let firstPassDelPaused32 = false;
+    let firstPassDelFinished32 = false;
+    let infoReadBeforeDelFinished32 = false;
+    const pauseFirstPassDelSpy = vi.spyOn(tauri, "attachmentDelete").mockImplementation(async (sid, ep, tok) => {
+      if (sid === legacySidR32 && !firstPassDelPaused32) {
+        firstPassDelPaused32 = true;
+        await new Promise<void>((resolve) => {
+          releaseFirstPassDel32 = resolve;
+        });
+      }
+      const r = await origAttDel32(sid, ep, tok);
+      if (sid === legacySidR32) firstPassDelFinished32 = true;
+      return r;
+    });
+    const trackInfoOrderSpy = vi.spyOn(tauri, "attachmentInfo").mockImplementation(async (sid) => {
+      if (sid === legacySidR32 && firstPassDelPaused32 && !firstPassDelFinished32) {
+        infoReadBeforeDelFinished32 = true;
+      }
+      return origAttInfo32(sid);
+    });
+    const delR32Promise = store.deleteContact(conR32.id);
+    await waitFor(() => expect(firstPassDelPaused32).toBe(true));
+
+    // Re-add peerR32 while first-pass deletion of legacySidR32 is paused inside withFileSlotLock(legacySidR32),
+    // then start offline re-import of the same file (new msgId, full chunk 0)!
+    let conR32Readded!: Awaited<ReturnType<typeof store.addContactFromKey>>;
+    await act(async () => {
+      conR32Readded = await store.addContactFromKey(peerR32.publicKey, "PeerR32-Readded");
+    });
+    const modernSidR32 = deriveLocalStorageId(peerR32Fpr, fidR32, {
+      conversationKey: `c:${conR32Readded.id}`,
+      manifestSha256: shaR32,
+    });
+    const msgIdR32New = randomMsgId();
+    const ctR32New = await pgp.encryptAndSignWithKey(
+      pgp.encodePgpContext({ text: JSON.stringify(manR32), from: peerR32Fpr, roomId: dmRoomR32, msgId: msgIdR32New, recipients: [myFpr], ts: Date.now() }),
+      store.identity!.publicKey,
+      peerR32.privateKey,
+      pass,
+    );
+    const blocksR32New = splitMessage(ctR32New, { msgId: msgIdR32New }).map((b) => b.text);
+    const chunkR32_0 = encryptFileChunk({
+      fileKey: keyR32,
+      fileId: fidR32,
+      idx: 0,
+      totalChunks: 1,
+      fileSha256: shaR32,
+      plaintext: plainR32,
+    });
+    const pf1R32 =
+      formatOfflineStreamHeader(blocksR32New) +
+      formatOfflineStreamChunk({ idx: 0, nonceB64: chunkR32_0.nonceB64, ctB64: chunkR32_0.ctB64 });
+
+    const reimportR32Promise = store.importOfflineEncryptedFile(pf1R32, conR32Readded.id);
+    // Flush microtasks while first-pass deletion still holds withFileSlotLock(legacySidR32):
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(infoReadBeforeDelFinished32).toBe(false);
+
+    releaseFirstPassDel32();
+    await act(async () => {
+      await delR32Promise;
+      await reimportR32Promise;
+    });
+    pauseFirstPassDelSpy.mockRestore();
+    trackInfoOrderSpy.mockRestore();
+    // Offline re-import MUST have waited for deletion, NOT adopted the deleted legacySidR32, and freshly verified modernSidR32!
+    expect(infoReadBeforeDelFinished32).toBe(false);
+    expect(mock.db.attMeta.has(legacySidR32)).toBe(false);
+    expect((await tauri.attachmentInfo(modernSidR32)).verified).toBe(true);
+    const importedRowR32 = (store.messages[String(conR32Readded.id)] ?? []).find((m) => m.msgId === msgIdR32New);
+    expect(importedRowR32).toBeTruthy();
+    expect(parseAttachmentMessage(importedRowR32!.body)?.storageId).toBe(modernSidR32);
+
+    // 9z-i (B): Cross-session deletingSlotsInFlightRef isolation:
+    // Old session's dangling finally MUST NOT decrement new session's deletingSlotsInFlightRef count on the same storageId!
+    const peerIsoA = await pgp.generateIdentity({ name: "PeerIso32A", email: "iso32a@example.org", passphrase: pass });
+    const peerIsoAFpr = normalizeFpr(peerIsoA.fingerprint);
+    let conIsoA!: Awaited<ReturnType<typeof store.addContactFromKey>>;
+    await act(async () => {
+      conIsoA = await store.addContactFromKey(peerIsoA.publicKey, "PeerIso32A");
+    });
+    const fidIso32 = "32323232323232323232323232320002";
+    const keyIso32 = generateFileKey();
+    const plainIso32 = new Uint8Array(1024).fill(0xd6);
+    const shaIso32 = sha256BytesHex(plainIso32);
+    const sharedSidIso32 = deriveLocalStorageId(peer27Fpr, fidIso32, {
+      conversationKey: `c:${con27.id}`,
+      manifestSha256: shaIso32,
+    });
+    const manIso32 = {
+      kind: "pigeon-file-manifest" as const,
+      v: 1 as const,
+      fileId: fidIso32,
+      name: "r32-session-iso.bin",
+      mime: "application/octet-stream",
+      size: plainIso32.byteLength,
+      chunkSize: 1024,
+      totalChunks: 1,
+      sha256: shaIso32,
+      fileKeyB64: b64(keyIso32),
+    };
+    const encIso0 = await pqSession.encryptLocalAttachmentChunkWithSession(null, sharedSidIso32, 0, plainIso32, 1);
+    await tauri.attachmentPutChunk(sharedSidIso32, 0, b64(encIso0));
+    await tauri.attachmentAssemble(sharedSidIso32, 1);
+    await tauri.attachmentMarkVerified(sharedSidIso32, { format: "pga2", plainSize: plainIso32.byteLength, sha256: shaIso32, totalChunks: 1 });
+    const rowIdIsoS1 = rowIdR32Old + 1;
+    mock.db.messages.push({
+      id: rowIdIsoS1,
+      contactId: conIsoA.id,
+      groupId: null,
+      direction: "in",
+      body: await pqSession.encryptLocalStringWithSession(
+        null,
+        encodeAttachmentMessage({
+          fileId: fidIso32,
+          storageId: sharedSidIso32,
+          name: manIso32.name,
+          mime: manIso32.mime,
+          size: manIso32.size,
+          sha256: shaIso32,
+          totalChunks: 1,
+        }),
+        "msg",
+      ),
+      msgId: randomMsgId(),
+      blocks: [],
+      signatureOk: true,
+      status: "local",
+      senderFpr: peerIsoAFpr,
+      channel: "relay",
+      createdAt: Date.now() - 2000,
+    });
+    await act(async () => {
+      await store.refresh();
+    });
+    let releaseIsoS1Del!: () => void;
+    let isoS1DelPaused = false;
+    let releaseIsoS2Del!: () => void;
+    let isoS2DelPaused = false;
+    let isoDelCallCount = 0;
+    const pauseIsoDelSpy = vi.spyOn(tauri, "attachmentDelete").mockImplementation(async (sid, ep, tok) => {
+      if (sid === sharedSidIso32) {
+        isoDelCallCount += 1;
+        if (isoDelCallCount === 1) {
+          isoS1DelPaused = true;
+          await new Promise<void>((resolve) => {
+            releaseIsoS1Del = resolve;
+          });
+          // Throw so session 1's stale call doesn't actually delete session 2's mock disk entry (real backend blocks via writeToken/epoch)
+          throw new Error("stale session 1 write rejected");
+        }
+        if (isoDelCallCount === 2) {
+          isoS2DelPaused = true;
+          await new Promise<void>((resolve) => {
+            releaseIsoS2Del = resolve;
+          });
+        }
+      }
+      return origAttDel32(sid, ep, tok);
+    });
+    const isoS1DelPromise = store.deleteContact(conIsoA.id).catch(() => {});
+    await waitFor(() => expect(isoS1DelPaused).toBe(true));
+
+    // Lock & unlock into session 2 while session 1's attachmentDelete(sharedSidIso32) is still suspended!
+    // Note: on unlock, prepareUnlockedWorkspace sees sharedSidIso32 in pendingAttachmentDeletionsEnc and tries deleting it
+    // (which will pause as call #2 on session 2's NEW deletingSlotsInFlightRef map!).
+    // Seed an ultra-legacy parent in con27 (no storageId) so we can verify session 2's deletingSlotsInFlightRef stays active!
+    const msgIdIsoLegacy = randomMsgId();
+    const rowIdIsoLegacy = rowIdIsoS1 + 1;
+    mock.db.messages.push({
+      id: rowIdIsoLegacy,
+      contactId: con27.id,
+      groupId: null,
+      direction: "in",
+      body: await pqSession.encryptLocalStringWithSession(
+        null,
+        encodeAttachmentMessage({
+          fileId: fidIso32,
+          name: manIso32.name,
+          mime: manIso32.mime,
+          size: manIso32.size,
+          sha256: shaIso32,
+          totalChunks: 1,
+        }),
+        "msg",
+      ),
+      msgId: msgIdIsoLegacy,
+      blocks: [],
+      signatureOk: true,
+      status: "local",
+      senderFpr: peer27Fpr,
+      channel: "relay",
+      createdAt: Date.now() - 1000,
+    });
+    act(() => store.lock());
+    await waitFor(() => expect(store.unlocked).toBe(false));
+    const unlockS2Promise = store.unlock(pass);
+    await waitFor(() => expect(isoS2DelPaused).toBe(true));
+    // Release session 1's stale deletion -> its finally MUST only decrement session 1's discarded Map, NOT session 2's Map!
+    releaseIsoS1Del();
+    await act(async () => {
+      await isoS1DelPromise;
+    });
+    // Now release session 2's unlock deletion so unlock finishes cleanly!
+    releaseIsoS2Del();
+    await act(async () => {
+      await unlockS2Promise;
+    });
+    await waitFor(() => expect(store.unlocked).toBe(true));
+    pauseIsoDelSpy.mockRestore();
+    // Session 2's unlock cleanup deleted sharedSidIso32 cleanly (not broken by session 1's stale finally)!
+    expect(mock.db.attMeta.has(sharedSidIso32)).toBe(false);
+
+    // Verify in-session isolation directly with a live session-2 in-flight deletion while stale session-1 finally fires:
+    // Start session-2 deletion (paused), start lock/unlock (session 3), start session-3 deletion (paused), release session-2 finally,
+    // and assert manifest for sharedSidIso32 in session 3 is STILL blocked by session 3's deletingSlotsInFlightRef!
+    const peerIsoB = await pgp.generateIdentity({ name: "PeerIso32B", email: "iso32b@example.org", passphrase: pass });
+    const peerIsoBFpr = normalizeFpr(peerIsoB.fingerprint);
+    let conIsoB!: Awaited<ReturnType<typeof store.addContactFromKey>>;
+    await act(async () => {
+      conIsoB = await store.addContactFromKey(peerIsoB.publicKey, "PeerIso32B");
+    });
+    const peerIsoC = await pgp.generateIdentity({ name: "PeerIso32C", email: "iso32c@example.org", passphrase: pass });
+    const peerIsoCFpr = normalizeFpr(peerIsoC.fingerprint);
+    let conIsoC!: Awaited<ReturnType<typeof store.addContactFromKey>>;
+    await act(async () => {
+      conIsoC = await store.addContactFromKey(peerIsoC.publicKey, "PeerIso32C");
+    });
+    const fidIso32B = "32323232323232323232323232320003";
+    const keyIso32B = generateFileKey();
+    const plainIso32B = new Uint8Array(1024).fill(0xd7);
+    const shaIso32B = sha256BytesHex(plainIso32B);
+    const sidIso32B = deriveLocalStorageId(peer27Fpr, fidIso32B, {
+      conversationKey: `c:${con27.id}`,
+      manifestSha256: shaIso32B,
+    });
+    const encIsoB0 = await pqSession.encryptLocalAttachmentChunkWithSession(null, sidIso32B, 0, plainIso32B, 1);
+    await tauri.attachmentPutChunk(sidIso32B, 0, b64(encIsoB0));
+    await tauri.attachmentAssemble(sidIso32B, 1);
+    await tauri.attachmentMarkVerified(sidIso32B, { format: "pga2", plainSize: plainIso32B.byteLength, sha256: shaIso32B, totalChunks: 1 });
+    // Reference sidIso32B in conIsoB AND conIsoC (so after deleting conIsoB, conIsoC still prevents immediate deletion until conIsoC is deleted in session 3? Better: delete conIsoB in S2 paused, then in S3 add & delete conIsoC paused on tombstone-failed path so pendingAttachmentDeletionsRef doesn't mask deletingSlotsInFlightRef!)
+    const rowIdIsoB = rowIdIsoLegacy + 1;
+    mock.db.messages.push({
+      id: rowIdIsoB,
+      contactId: conIsoB.id,
+      groupId: null,
+      direction: "in",
+      body: await pqSession.encryptLocalStringWithSession(
+        null,
+        encodeAttachmentMessage({
+          fileId: fidIso32B,
+          storageId: sidIso32B,
+          name: "r32-iso-b.bin",
+          mime: "application/octet-stream",
+          size: plainIso32B.byteLength,
+          sha256: shaIso32B,
+          totalChunks: 1,
+        }),
+        "msg",
+      ),
+      msgId: randomMsgId(),
+      blocks: [],
+      signatureOk: true,
+      status: "local",
+      senderFpr: peerIsoBFpr,
+      channel: "relay",
+      createdAt: Date.now() - 2000,
+    });
+    await act(async () => {
+      await store.refresh();
+    });
+    let releaseIsoB1!: () => void;
+    let isoB1Paused = false;
+    let releaseIsoB2!: () => void;
+    let isoB2Paused = false;
+    let isoBCall = 0;
+    const pauseIsoBSpy = vi.spyOn(tauri, "attachmentDelete").mockImplementation(async (sid, ep, tok) => {
+      if (sid === sidIso32B) {
+        isoBCall += 1;
+        if (isoBCall === 1) {
+          isoB1Paused = true;
+          await new Promise<void>((resolve) => {
+            releaseIsoB1 = resolve;
+          });
+          throw new Error("stale session 2 write rejected");
+        }
+        if (isoBCall === 2) {
+          isoB2Paused = true;
+          await new Promise<void>((resolve) => {
+            releaseIsoB2 = resolve;
+          });
+        }
+      }
+      return origAttDel32(sid, ep, tok);
+    });
+    const delIsoBPromise = store.deleteContact(conIsoB.id).catch(() => {});
+    await waitFor(() => expect(isoB1Paused).toBe(true));
+    // Re-add message referencing sidIso32B in conIsoC so unlock keeps sidIso32B alive in session 3!
+    mock.db.messages.push({
+      id: rowIdIsoB + 1,
+      contactId: conIsoC.id,
+      groupId: null,
+      direction: "in",
+      body: await pqSession.encryptLocalStringWithSession(
+        null,
+        encodeAttachmentMessage({
+          fileId: fidIso32B,
+          storageId: sidIso32B,
+          name: "r32-iso-b.bin",
+          mime: "application/octet-stream",
+          size: plainIso32B.byteLength,
+          sha256: shaIso32B,
+          totalChunks: 1,
+        }),
+        "msg",
+      ),
+      msgId: randomMsgId(),
+      blocks: [],
+      signatureOk: true,
+      status: "local",
+      senderFpr: peerIsoCFpr,
+      channel: "relay",
+      createdAt: Date.now() - 1000,
+    });
+    act(() => store.lock());
+    await waitFor(() => expect(store.unlocked).toBe(false));
+    await act(async () => {
+      await store.unlock(pass);
+    });
+    await waitFor(() => expect(store.unlocked).toBe(true));
+    // Now delete conIsoC in session 3 -> enters session 3's withFileSlotLock & deletingSlotsInFlightRef and pauses as call #2!
+    const delIsoCPromise = store.deleteContact(conIsoC.id);
+    await waitFor(() => expect(isoB2Paused).toBe(true));
+    // Release stale session 2's finally while session 3's deletion is active!
+    releaseIsoB1();
+    await act(async () => {
+      await delIsoBPromise;
+    });
+    // While session 3's deletion is STILL paused AFTER stale session 2's finally completed, start an offline import for sidIso32B:
+    // Session 3's isolated slot lock & deletingSlotsInFlightRef MUST still hold (must NOT read attachmentInfo before session 3 finishes deleting)!
+    const manIso32B = {
+      kind: "pigeon-file-manifest" as const,
+      v: 1 as const,
+      fileId: fidIso32B,
+      name: "r32-iso-b.bin",
+      mime: "application/octet-stream",
+      size: plainIso32B.byteLength,
+      chunkSize: 1024,
+      totalChunks: 1,
+      sha256: shaIso32B,
+      fileKeyB64: b64(keyIso32B),
+    };
+    const msgIdIso32BNew = randomMsgId();
+    const blocksIso32BNew = await sealDmFrame27(manIso32B, msgIdIso32BNew);
+    const chunkIso32B_0 = encryptFileChunk({
+      fileKey: keyIso32B,
+      fileId: fidIso32B,
+      idx: 0,
+      totalChunks: 1,
+      fileSha256: shaIso32B,
+      plaintext: plainIso32B,
+    });
+    const pf1Iso32B =
+      formatOfflineStreamHeader(blocksIso32BNew) +
+      formatOfflineStreamChunk({ idx: 0, nonceB64: chunkIso32B_0.nonceB64, ctB64: chunkIso32B_0.ctB64 });
+    let isoB2Finished = false;
+    let infoReadWhileS3DelPaused = false;
+    const trackIsoBInfoSpy = vi.spyOn(tauri, "attachmentInfo").mockImplementation(async (sid) => {
+      if (sid === sidIso32B && !isoB2Finished) {
+        infoReadWhileS3DelPaused = true;
+      }
+      return origAttInfo32(sid);
+    });
+    const reimportIsoBPromise = store.importOfflineEncryptedFile(pf1Iso32B, con27.id);
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(infoReadWhileS3DelPaused).toBe(false);
+    // Release session 3's deletion and confirm it deletes the old copy BEFORE reimport runs and verifies a fresh copy!
+    isoB2Finished = true;
+    releaseIsoB2();
+    await act(async () => {
+      await delIsoCPromise;
+      await reimportIsoBPromise;
+    });
+    pauseIsoBSpy.mockRestore();
+    trackIsoBInfoSpy.mockRestore();
+    expect(infoReadWhileS3DelPaused).toBe(false);
+    expect((await tauri.attachmentInfo(sidIso32B)).verified).toBe(true);
+    expect((store.messages[String(con27.id)] ?? []).some((m) => m.msgId === msgIdIso32BNew)).toBe(true);
+
+    // 9z-i (C) (Round-32 Important): retryMessage old-slot attachmentDelete MUST pass beforeAttempt guard to
+    // withSameSessionEpochRetry so if the old slot becomes live-referenced before an epoch-mismatch retry,
+    // the destructive second attachmentDelete attempt is aborted and the verified copy is preserved!
+    const ws32c = await connectFreshRelay31("wss://relay-r32c.example", "32C");
+    const origSend32c = ws32c.send.bind(ws32c);
+    ws32c.send = (raw: string) => {
+      origSend32c(raw);
+      try {
+        const frame = JSON.parse(raw) as { type?: string; msg_id?: string; to?: string };
+        if (frame.type === "send" && frame.msg_id) {
+          queueMicrotask(() => ws32c.emit({ type: "sent_ack", msg_id: frame.msg_id, to: frame.to, queued: true }));
+        }
+      } catch {
+        // ignore
+      }
+    };
+    const fidRetry32 = "32323232323232323232323232320004";
+    const plainRetry32 = new Uint8Array(1024).fill(0xd8);
+    const shaRetry32 = sha256BytesHex(plainRetry32);
+    const oldSidRetry32 = deriveLocalStorageId(myFpr, fidRetry32, {
+      conversationKey: `c:${con27.id}`,
+      manifestSha256: shaRetry32,
+    });
+    const encRetry0 = await pqSession.encryptLocalAttachmentChunkWithSession(null, oldSidRetry32, 0, plainRetry32, 1);
+    await tauri.attachmentPutChunk(oldSidRetry32, 0, b64(encRetry0));
+    await tauri.attachmentAssemble(oldSidRetry32, 1);
+    await tauri.attachmentMarkVerified(oldSidRetry32, { format: "pga2", plainSize: plainRetry32.byteLength, sha256: shaRetry32, totalChunks: 1 });
+    const rowIdRetryFailed = rowIdIsoB + 10;
+    const retryFailedPlainBody = encodeAttachmentMessage({
+      fileId: fidRetry32,
+      storageId: oldSidRetry32,
+      name: "r32-retry-guard.bin",
+      mime: "application/octet-stream",
+      size: plainRetry32.byteLength,
+      sha256: shaRetry32,
+      totalChunks: 1,
+    });
+    mock.db.messages.push({
+      id: rowIdRetryFailed,
+      contactId: con27.id,
+      groupId: null,
+      direction: "out",
+      body: await pqSession.encryptLocalStringWithSession(null, retryFailedPlainBody, "msg"),
+      msgId: randomMsgId(),
+      blocks: [],
+      signatureOk: true,
+      status: "failed",
+      senderFpr: myFpr,
+      channel: "relay",
+      createdAt: Date.now() - 2000,
+    });
+    await act(async () => {
+      await store.refresh();
+    });
+    const failedMsgRetry32 = (store.messages[String(con27.id)] ?? []).find((m) => m.id === rowIdRetryFailed)!;
+    expect(failedMsgRetry32).toBeTruthy();
+
+    let retryAttDelCalls = 0;
+    const epochBeforeRetry32 = mock.db.workspaceEpoch;
+    const retryEpochGuardSpy = vi.spyOn(tauri, "attachmentDelete").mockImplementation(async (sid, ep, tok) => {
+      if (sid === oldSidRetry32) {
+        retryAttDelCalls += 1;
+        if (retryAttDelCalls === 1) {
+          // Trigger REAL same-session workspaceEpoch advance via clearWipePassphrase AND add a live reference to oldSidRetry32 before epoch retry!
+          await store.clearWipePassphrase(pass);
+          mock.db.messages.push({
+            id: rowIdRetryFailed + 1,
+            contactId: con27.id,
+            groupId: null,
+            direction: "out",
+            body: await pqSession.encryptLocalStringWithSession(null, retryFailedPlainBody, "msg"),
+            msgId: randomMsgId(),
+            blocks: [],
+            signatureOk: true,
+            status: "sent",
+            senderFpr: myFpr,
+            channel: "relay",
+            createdAt: Date.now(),
+          });
+          await store.refresh();
+          throw new Error("WORKSPACE_EPOCH_MISMATCH: simulated epoch bump before retry");
+        }
+      }
+      return origAttDel32(sid, ep, tok);
+    });
+    await act(async () => {
+      await store.retryMessage(failedMsgRetry32);
+    });
+    retryEpochGuardSpy.mockRestore();
+    expect(mock.db.workspaceEpoch).not.toBe(epochBeforeRetry32);
+    // beforeAttempt MUST have aborted the epoch retry so attachmentDelete was called ONLY once and oldSidRetry32 survived!
+    expect(retryAttDelCalls).toBe(1);
+    expect((await tauri.attachmentInfo(oldSidRetry32)).verified).toBe(true);
 
     ack27Spy.mockRestore();
   }, 90000);

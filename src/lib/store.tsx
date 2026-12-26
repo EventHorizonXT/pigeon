@@ -1402,21 +1402,37 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
   const syncImgTombstoneWriteChainRef = useRef<Promise<unknown>>(Promise.resolve());
   /** 按 storageId 串行化入站分片落盘与最终校验，杜绝同槽并发分片乱序覆盖进度与 ready 状态（P0-10） */
   const fileSlotQueueRef = useRef<Map<string, Promise<unknown>>>(new Map());
-  /** Round-31 Critical: 正在执行物理删除（attachmentDelete / deleteSlotAndTransferBoth）的槽位引用计数，防止跨槽改绑撞上在途物理删盘 */
+  /** Round-31/32 Critical & Important: 正在执行物理删除的槽位引用计数与单调物理删除代次（lock() 时整体替换 Map 实例以按会话彻底隔离，防止旧 finally 扣减新会话同槽计数） */
   const deletingSlotsInFlightRef = useRef<Map<string, number>>(new Map());
+  const slotPhysicalDeleteGenRef = useRef<Map<string, number>>(new Map());
+  const withDeletingSlotInFlight = useCallback(async <T,>(sid: string, fn: () => Promise<T>): Promise<T> => {
+    const inflightMap = deletingSlotsInFlightRef.current;
+    const genMap = slotPhysicalDeleteGenRef.current;
+    inflightMap.set(sid, (inflightMap.get(sid) ?? 0) + 1);
+    genMap.set(sid, (genMap.get(sid) ?? 0) + 1);
+    try {
+      return await fn();
+    } finally {
+      genMap.set(sid, (genMap.get(sid) ?? 0) + 1);
+      const next = (inflightMap.get(sid) ?? 1) - 1;
+      if (next <= 0) inflightMap.delete(sid);
+      else inflightMap.set(sid, next);
+    }
+  }, []);
   const withFileSlotLock = useCallback(async <T,>(storageId: string, fn: () => Promise<T>): Promise<T> => {
-    const prev = fileSlotQueueRef.current.get(storageId) ?? Promise.resolve();
+    const queueMap = fileSlotQueueRef.current;
+    const prev = queueMap.get(storageId) ?? Promise.resolve();
     const run = prev.catch(() => undefined).then(fn);
     const tail = run.then(
       () => undefined,
       () => undefined,
     );
-    fileSlotQueueRef.current.set(storageId, tail);
+    queueMap.set(storageId, tail);
     try {
       return await run;
     } finally {
-      if (fileSlotQueueRef.current.get(storageId) === tail) {
-        fileSlotQueueRef.current.delete(storageId);
+      if (queueMap.get(storageId) === tail) {
+        queueMap.delete(storageId);
       }
     }
   }, []);
@@ -1830,20 +1846,15 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
     return /^[0-9a-f]{16,64}$/i.test(id) || /^ooo_\S{4,256}$/.test(id);
   }, []);
 
-  /** Round-13/14/31 Important 3 & 4 & Critical: 严格要求 attachmentDelete 与 fileTransferDelete 两类清理均成功；严禁吞掉含 unknown/未知 等任意真实删除异常，并在途登记 deletingSlotsInFlightRef */
+  /** Round-13/14/31/32 Important 3 & 4 & Critical: 严格要求 attachmentDelete 与 fileTransferDelete 两类清理均成功；严禁吞掉含 unknown/未知 等任意真实删除异常，并在按会话隔离的 deletingSlotsInFlightRef 与 slotPhysicalDeleteGenRef 保护下执行 */
   const deleteSlotAndTransferBoth = useCallback(
     async (sid: string, wsEpoch?: string, writeToken?: number): Promise<void> => {
-      deletingSlotsInFlightRef.current.set(sid, (deletingSlotsInFlightRef.current.get(sid) ?? 0) + 1);
-      try {
+      await withDeletingSlotInFlight(sid, async () => {
         await tauri.attachmentDelete(sid, wsEpoch, writeToken);
         await tauri.fileTransferDelete(sid, wsEpoch, writeToken);
-      } finally {
-        const next = (deletingSlotsInFlightRef.current.get(sid) ?? 1) - 1;
-        if (next <= 0) deletingSlotsInFlightRef.current.delete(sid);
-        else deletingSlotsInFlightRef.current.set(sid, next);
-      }
+      });
     },
-    [],
+    [withDeletingSlotInFlight],
   );
 
   /** Round-15 Important 4: 统一执行待删条目清理——ooo_ 仅删 file_transfers 检查点，普通槽位要求删盘与删检查点均成功 */
@@ -4322,81 +4333,169 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         }
       }
       if (!isCleanupSessionAlive()) return;
-      // Round-13/14/15 Critical + Important 3 & 4: 每次物理删盘与删检查点前逐项实时复核所有权与引用完整性，
-      // 普通槽位要求 attachmentDelete + fileTransferDelete 均成功出队，ooo_ 仅删检查点失败保留持久化重试！
+      // Round-13/14/15/32 Critical + Important 3 & 4: 首次物理删盘与删检查点统一通过 withFileSlotLock(sid) 串行化，
+      // 空闲槽就地串行执行、已被在途清单占用的槽则立即递增物理删除代次并排队在锁释放后执行（既杜绝无锁并发读盘假完成，也避免与锁内删除调用死锁）！
       let completedAnyPhysicalDelete = false;
       let failedAnyPhysicalDelete = false;
       let enqueuedLateRetry = false;
       const handledTransferIds = new Set<string>();
+      const executeSerializedAttachmentCleanup = async (sid: string, deferredBg: boolean): Promise<void> => {
+        await withFileSlotLock(sid, async () => {
+          if (!isCleanupSessionAlive()) return;
+          if (collectLiveReferencedStorageIds().has(sid)) {
+            if (pendingAttachmentDeletionsRef.current.delete(sid)) {
+              if (deferredBg) {
+                await persistPendingAttachmentDeletions({
+                  startEpoch: cleanupStartEpoch,
+                  wsEpoch: cleanupWsEpoch,
+                  writeToken: cleanupWriteToken,
+                }).catch(() => {});
+              } else {
+                completedAnyPhysicalDelete = true;
+              }
+            }
+            return;
+          }
+          // Round-14 Critical: 若其他存活会话仍有解码失败的消息，引用索引不完整，暂停物理删盘与删检查点（保留待删队列待下次干净解锁处置）
+          if (hasUndecryptedMessagesOutside()) return;
+          if (isEntryPreCommitted(sid)) return;
+          const curEp =
+            resolveSameSessionWsEpoch(cleanupStartEpoch, cleanupWriteToken, cleanupWsEpoch) || undefined;
+          // R3-P2-01: 若墓碑尚未持久落盘，必须保留对应同步传输检查点以便重试或后续恢复，
+          // 同时移出待删队列避免后台重试/解锁在无墓碑情况下误删 file_transfers 检查点！
+          if (tombstonePersistFailed && syncImgTombstoneKeys.has(sid)) {
+            const removedPending = pendingAttachmentDeletionsRef.current.delete(sid);
+            if (removedPending && !deferredBg) completedAnyPhysicalDelete = true;
+            try {
+              await withDeletingSlotInFlight(sid, () =>
+                tauri.attachmentDelete(sid, curEp, effectiveCleanupWriteToken),
+              );
+            } catch (e) {
+              if (!deferredBg) errs.push(e instanceof Error ? e.message : String(e));
+            }
+            if (deferredBg && removedPending && isCleanupSessionAlive()) {
+              await persistPendingAttachmentDeletions({
+                startEpoch: cleanupStartEpoch,
+                wsEpoch: cleanupWsEpoch,
+                writeToken: cleanupWriteToken,
+              }).catch(() => {});
+            }
+            return;
+          }
+          try {
+            await deleteSlotAndTransferBoth(sid, curEp, effectiveCleanupWriteToken);
+            if (!isCleanupSessionAlive()) return;
+            if (pendingAttachmentDeletionsRef.current.delete(sid)) {
+              if (deferredBg) {
+                const persistedBg = await persistPendingAttachmentDeletions({
+                  startEpoch: cleanupStartEpoch,
+                  wsEpoch: cleanupWsEpoch,
+                  writeToken: cleanupWriteToken,
+                });
+                if (!persistedBg && isCleanupSessionAlive()) {
+                  pendingAttachmentDeletionsRetryCountRef.current = 0;
+                  schedulePendingAttachmentDeletionsRetry({
+                    startEpoch: cleanupStartEpoch,
+                    wsEpoch: cleanupWsEpoch,
+                    writeToken: cleanupWriteToken,
+                  });
+                }
+              } else {
+                completedAnyPhysicalDelete = true;
+              }
+            }
+          } catch (e) {
+            if (deferredBg) {
+              if (isCleanupSessionAlive()) {
+                pendingAttachmentDeletionsRetryCountRef.current = 0;
+                schedulePendingAttachmentDeletionsRetry({
+                  startEpoch: cleanupStartEpoch,
+                  wsEpoch: cleanupWsEpoch,
+                  writeToken: cleanupWriteToken,
+                });
+              }
+            } else {
+              failedAnyPhysicalDelete = true;
+              errs.push(e instanceof Error ? e.message : String(e));
+            }
+          }
+        });
+      };
       for (const sid of attachmentIds) {
         if (!/^[0-9a-f]{16,64}$/i.test(sid)) continue;
         if (!isCleanupSessionAlive()) return;
-        if (collectLiveReferencedStorageIds().has(sid)) {
-          if (pendingAttachmentDeletionsRef.current.delete(sid)) {
-            completedAnyPhysicalDelete = true;
-          }
-          handledTransferIds.add(sid);
-          continue;
-        }
-        // Round-14 Critical: 若其他存活会话仍有解码失败的消息，引用索引不完整，暂停物理删盘与删检查点（保留待删队列待下次干净解锁处置）
-        if (hasUndecryptedMessagesOutside()) {
-          handledTransferIds.add(sid);
-          continue;
-        }
-        // R3-P2-01: 若墓碑尚未持久落盘，必须保留对应同步传输检查点以便重试或后续恢复，
-        // 同时移出待删队列避免后台重试/解锁在无墓碑情况下误删 file_transfers 检查点！
-        if (tombstonePersistFailed && syncImgTombstoneKeys.has(sid)) {
-          if (pendingAttachmentDeletionsRef.current.delete(sid)) {
-            completedAnyPhysicalDelete = true;
-          }
-          deletingSlotsInFlightRef.current.set(sid, (deletingSlotsInFlightRef.current.get(sid) ?? 0) + 1);
-          try {
-            await tauri.attachmentDelete(sid, effectiveCleanupWsEpoch, effectiveCleanupWriteToken);
-          } catch (e) {
-            errs.push(e instanceof Error ? e.message : String(e));
-          } finally {
-            const next = (deletingSlotsInFlightRef.current.get(sid) ?? 1) - 1;
-            if (next <= 0) deletingSlotsInFlightRef.current.delete(sid);
-            else deletingSlotsInFlightRef.current.set(sid, next);
-          }
-          handledTransferIds.add(sid);
-          continue;
-        }
         // 无论本次两类删除是否成功，均标为已由本循环接管（失败者已在 pendingAttachmentDeletionsRef 等待退避重试），避免下方 transferIds 循环重复消费同一次删除
         handledTransferIds.add(sid);
-        try {
-          await deleteSlotAndTransferBoth(sid, effectiveCleanupWsEpoch, effectiveCleanupWriteToken);
-          if (!isCleanupSessionAlive()) return;
-          if (pendingAttachmentDeletionsRef.current.delete(sid)) {
-            completedAnyPhysicalDelete = true;
-          }
-        } catch (e) {
-          failedAnyPhysicalDelete = true;
-          errs.push(e instanceof Error ? e.message : String(e));
+        if (fileSlotQueueRef.current.has(sid)) {
+          // 槽锁正被在途清单/分片持有：立即递增物理删除代次以阻断旧读盘假完成，并排队在锁释放后独占删盘，避免同会话 deleteContact 与锁内等待死锁
+          const curGenMap = slotPhysicalDeleteGenRef.current;
+          curGenMap.set(sid, (curGenMap.get(sid) ?? 0) + 1);
+          void executeSerializedAttachmentCleanup(sid, true);
+        } else {
+          await executeSerializedAttachmentCleanup(sid, false);
         }
       }
       if (!isCleanupSessionAlive()) return;
+      const executeSerializedTransferCleanup = async (tid: string, deferredBg: boolean): Promise<void> => {
+        const runDelete = async () => {
+          if (!isCleanupSessionAlive()) return;
+          if (!tid.startsWith("ooo_") && collectLiveReferencedStorageIds().has(tid)) return;
+          if (hasUndecryptedMessagesOutside()) return;
+          if (isEntryPreCommitted(tid)) return;
+          // R3-P2-01: 若墓碑尚未持久落盘，保留对应同步传输检查点以便重试或后续恢复，绝不静默丢弃
+          if (tombstonePersistFailed && syncImgTombstoneKeys.has(tid)) return;
+          const curEp =
+            resolveSameSessionWsEpoch(cleanupStartEpoch, cleanupWriteToken, cleanupWsEpoch) || undefined;
+          try {
+            await tauri.fileTransferDelete(tid, curEp, effectiveCleanupWriteToken);
+            if (!isCleanupSessionAlive()) return;
+            if (pendingAttachmentDeletionsRef.current.delete(tid)) {
+              if (deferredBg) {
+                await persistPendingAttachmentDeletions({
+                  startEpoch: cleanupStartEpoch,
+                  wsEpoch: cleanupWsEpoch,
+                  writeToken: cleanupWriteToken,
+                }).catch(() => {});
+              } else {
+                completedAnyPhysicalDelete = true;
+              }
+            }
+          } catch (e) {
+            if (deferredBg) {
+              if (isCleanupSessionAlive()) {
+                pendingAttachmentDeletionsRetryCountRef.current = 0;
+                schedulePendingAttachmentDeletionsRetry({
+                  startEpoch: cleanupStartEpoch,
+                  wsEpoch: cleanupWsEpoch,
+                  writeToken: cleanupWriteToken,
+                });
+              }
+            } else {
+              failedAnyPhysicalDelete = true;
+              if (tid.startsWith("ooo_") && !pendingAttachmentDeletionsRef.current.has(tid)) {
+                pendingAttachmentDeletionsRef.current.add(tid);
+                enqueuedLateRetry = true;
+              }
+              errs.push(e instanceof Error ? e.message : String(e));
+            }
+          }
+        };
+        if (tid.startsWith("ooo_")) {
+          await runDelete();
+        } else {
+          await withFileSlotLock(tid, runDelete);
+        }
+      };
       for (const tid of transferIds) {
         if (handledTransferIds.has(tid)) continue;
         if (!isValidPendingDeletionEntry(tid)) continue;
         if (!isCleanupSessionAlive()) return;
-        if (!tid.startsWith("ooo_") && collectLiveReferencedStorageIds().has(tid)) continue;
-        if (hasUndecryptedMessagesOutside()) continue;
-        // R3-P2-01: 若墓碑尚未持久落盘，保留对应同步传输检查点以便重试或后续恢复，绝不静默丢弃
-        if (tombstonePersistFailed && syncImgTombstoneKeys.has(tid)) continue;
-        try {
-          await tauri.fileTransferDelete(tid, effectiveCleanupWsEpoch, effectiveCleanupWriteToken);
-          if (!isCleanupSessionAlive()) return;
-          if (pendingAttachmentDeletionsRef.current.delete(tid)) {
-            completedAnyPhysicalDelete = true;
-          }
-        } catch (e) {
-          failedAnyPhysicalDelete = true;
-          if (tid.startsWith("ooo_") && !pendingAttachmentDeletionsRef.current.has(tid)) {
-            pendingAttachmentDeletionsRef.current.add(tid);
-            enqueuedLateRetry = true;
-          }
-          errs.push(e instanceof Error ? e.message : String(e));
+        if (!tid.startsWith("ooo_") && fileSlotQueueRef.current.has(tid)) {
+          const curGenMap = slotPhysicalDeleteGenRef.current;
+          curGenMap.set(tid, (curGenMap.get(tid) ?? 0) + 1);
+          void executeSerializedTransferCleanup(tid, true);
+        } else {
+          await executeSerializedTransferCleanup(tid, false);
         }
       }
       if (!isCleanupSessionAlive()) return;
@@ -4430,6 +4529,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       collectLiveReferencedStorageIds,
       deleteSlotAndTransferBoth,
       hasUndecryptedMessagesOutside,
+      isEntryPreCommitted,
       isTombstoneKeyShared,
       isValidPendingDeletionEntry,
       persistPendingAttachmentDeletions,
@@ -4438,6 +4538,8 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       resolveSameSessionWsEpoch,
       schedulePendingAttachmentDeletionsRetry,
       toast,
+      withDeletingSlotInFlight,
+      withFileSlotLock,
     ],
   );
 
@@ -8378,12 +8480,6 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                   manifestSha256: fileCtrl.sha256,
                 });
                 const legacyStorageId = deriveLocalStorageId(senderNorm, fileCtrl.fileId);
-                // P1-12: 用户主动发起离线重新导入时，解除此前同槽的取消 tombstone，允许无需锁屏即可立即重导
-                if (opts.allowInspectDuplicateManifest) {
-                  tombstonedStorageIdsRef.current.delete(storageId);
-                  tombstonedStorageIdsRef.current.delete(legacyStorageId);
-                  tombstonedStorageIdsRef.current.delete(fileCtrl.fileId);
-                }
                 // P1-08 & Round-23 Critical (I3) / Important (I4):
                 // 统一复用完整终态核验（严禁吞掉真实 attachmentInfo I/O 异常；必须校验 plainSize 与 sha256 或实算整件完整性）
                 const isDiskCompletedForManifest = async (sid: string): Promise<boolean> => {
@@ -8464,9 +8560,30 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                   }) ||
                   (targetContactId !== null && !contactsRef.current.some((c) => c.id === targetContactId)) ||
                   (targetGroupId !== null && !groupsRef.current.some((g) => g.id === targetGroupId));
-                // Round-31 Critical: 按实际目标槽逐槽排除在途物理删盘（deletingSlotsInFlightRef）、预提交 WAL（isEntryPreCommitted）
-                // 与待删队列（pendingAttachmentDeletionsRef），严禁因 fileId 仍被旧父行引用就放行已入待删队列的现代槽 storageId！
+                // Round-31/32 Critical: 按实际目标槽逐槽排除在途物理删盘（deletingSlotsInFlightRef）、单调物理删除代次变更（slotPhysicalDeleteGenRef）、
+                // 预提交 WAL（isEntryPreCommitted）与待删队列（pendingAttachmentDeletionsRef），严禁因 fileId 仍被旧父行引用就放行已入待删队列的现代槽 storageId，
+                // 也严禁在首次回收删除前后按过时读盘结果误判 completedFile！
+                let slotDelGenBaseline: Map<string, number> | null = null;
+                const isSlotDelGenUnchanged = (slotId: string): boolean => {
+                  if (!slotDelGenBaseline) return true;
+                  const baseGen = slotDelGenBaseline.get(slotId) ?? 0;
+                  return (slotPhysicalDeleteGenRef.current.get(slotId) ?? 0) === baseGen;
+                };
+                const isSlotEligibleForLegacyDiskAdopt = (slotId: string): boolean => {
+                  if (!isSlotDelGenUnchanged(slotId)) return false;
+                  if (tombstonedStorageIdsRef.current.has(slotId)) return false;
+                  if (deletingSlotsInFlightRef.current.has(slotId)) return false;
+                  if (isEntryPreCommitted(slotId)) return false;
+                  if (pendingAttachmentDeletionsRef.current.has(slotId)) {
+                    const liveRefNow = collectLiveReferencedStorageIds();
+                    if (hasUndecryptedMessagesOutside() || !liveRefNow.has(slotId)) return false;
+                  }
+                  return true;
+                };
                 const ensureSlotNotPendingDeletion = (slotId: string) => {
+                  if (!isSlotDelGenUnchanged(slotId)) {
+                    throw new Error("目标文件槽位在本轮清单处理期间发生物理清理，已中止并暂缓确认");
+                  }
                   if (deletingSlotsInFlightRef.current.has(slotId)) {
                     throw new Error("目标文件槽位正在执行物理清理，暂缓处理文件传输检查点");
                   }
@@ -8509,6 +8626,24 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                 const lockResult = await withFileSlotLocks(
                   [storageId, legacyStorageId, fileCtrl.fileId],
                   async (): Promise<ManifestLockResult> => {
+                    // P1-12 & Round-32 Critical: 在槽锁内记录三槽物理删除代次基线；离线重导仅对无在途删盘/WAL/待删的干净槽位解除 tombstone，
+                    // 严禁在首次回收尚未结束或待删队列仍含该槽时提前清墓碑导致过时读盘假完成！
+                    slotDelGenBaseline = new Map<string, number>([
+                      [storageId, slotPhysicalDeleteGenRef.current.get(storageId) ?? 0],
+                      [legacyStorageId, slotPhysicalDeleteGenRef.current.get(legacyStorageId) ?? 0],
+                      [fileCtrl.fileId, slotPhysicalDeleteGenRef.current.get(fileCtrl.fileId) ?? 0],
+                    ]);
+                    if (opts.allowInspectDuplicateManifest) {
+                      for (const cand of [storageId, legacyStorageId, fileCtrl.fileId]) {
+                        if (
+                          !deletingSlotsInFlightRef.current.has(cand) &&
+                          !isEntryPreCommitted(cand) &&
+                          !pendingAttachmentDeletionsRef.current.has(cand)
+                        ) {
+                          tombstonedStorageIdsRef.current.delete(cand);
+                        }
+                      }
+                    }
                     ensureManifestCommitStillAllowed();
 
                   // Round-25/28 Critical 1: 锁内核验/读取/补建/补显父消息，确保所有终态与判重出口均有真实 DB 行、已解密 UI 行与一致的槽位归属
@@ -8600,6 +8735,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                     }
                     if (
                       isManifestOwnerDeletedOrBlocked() ||
+                      !isSlotDelGenUnchanged(resolvedStorageId) ||
                       tombstonedStorageIdsRef.current.has(resolvedStorageId) ||
                       deletingSlotsInFlightRef.current.has(resolvedStorageId) ||
                       isEntryPreCommitted(resolvedStorageId) ||
@@ -8855,6 +8991,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                             !pendingAttachmentDeletionsIncompleteRef.current &&
                             pendingAttachmentDeletionsUnloadedChunkKeysRef.current.size === 0 &&
                             !isManifestOwnerDeletedOrBlocked() &&
+                            isSlotDelGenUnchanged(storageId) &&
                             !tombstonedStorageIdsRef.current.has(storageId) &&
                             !deletingSlotsInFlightRef.current.has(storageId) &&
                             !isEntryPreCommitted(storageId) &&
@@ -9020,12 +9157,19 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                     return await restoreExistingInLock(decryptedParent, parsedParentAtt, orphanRecoveredSlot);
                   }
 
-                  // 无 DB 父消息时的磁盘完成态检查：补建父行（若 messageAddIfAbsent 返回 inserted=false 则按已有父行实际槽 storageId ?? fileId 重新核验！）
+                  // 无 DB 父消息时的磁盘完成态检查：每个候选槽读盘前后均严查待删、在途删盘与物理删除代次，杜绝首次回收竞态造成假完成并跳过分片！
+                  ensureManifestCommitStillAllowed(storageId);
                   const existingCompletedNow = await isDiskCompletedForManifest(storageId);
-                  const legacyCompletedNow =
-                    !existingCompletedNow && legacyStorageId !== storageId
-                      ? await isDiskCompletedForManifest(legacyStorageId)
-                      : false;
+                  ensureManifestCommitStillAllowed(storageId);
+                  let legacyCompletedNow = false;
+                  if (
+                    !existingCompletedNow &&
+                    legacyStorageId !== storageId &&
+                    isSlotEligibleForLegacyDiskAdopt(legacyStorageId)
+                  ) {
+                    legacyCompletedNow = await isDiskCompletedForManifest(legacyStorageId);
+                    ensureManifestCommitStillAllowed(legacyStorageId);
+                  }
                   ensureManifestCommitStillAllowed();
                   if (existingCompletedNow || legacyCompletedNow) {
                     const completedSid = existingCompletedNow ? storageId : legacyStorageId;
@@ -13326,8 +13470,9 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       tombstonedStorageIdsRef.current.clear();
       setPersistedSyncImgTombstonesMap(new Map());
       setContactSyncClockMap(new Map());
-      fileSlotQueueRef.current.clear();
-      deletingSlotsInFlightRef.current.clear();
+      fileSlotQueueRef.current = new Map();
+      deletingSlotsInFlightRef.current = new Map();
+      slotPhysicalDeleteGenRef.current = new Map();
       deletedConvEventsRef.current = [];
       incomingFilesRef.current.clear();
       autoResumedBypassKeysRef.current.clear();
@@ -23912,28 +24057,28 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
             if (!promotedOk) {
               schedulePendingAttachmentDeletionsRetry(retryGuard);
             }
-            // Round-19/20/31 Critical 2: 在槽锁与 deletingSlotsInFlightRef 保护下仅当无未解密存活消息、未处 WAL 预写且无其他会话引用时方可直接删盘；否则保留在已持久化待删队列待干净解密后核对回收
+            // Round-19/20/31/32 Critical 2 & Important: 在槽锁与按会话隔离的 withDeletingSlotInFlight 保护下执行删盘，
+            // 并向 withSameSessionEpochRetry 传入逐次守卫（每次重试前复核会话、未解密标记、WAL 预提交与活引用）！
             if (!hasUndecryptedMessagesOutside() && !collectLiveReferencedStorageIds().has(sid)) {
               try {
                 await withFileSlotLock(sid, async () => {
-                  if (
-                    !isRetrySessionAlive() ||
-                    hasUndecryptedMessagesOutside() ||
-                    isEntryPreCommitted(sid) ||
-                    collectLiveReferencedStorageIds().has(sid)
-                  ) {
+                  const canPhysicallyDeleteOldSlot = () =>
+                    isRetrySessionAlive() &&
+                    !hasUndecryptedMessagesOutside() &&
+                    !isEntryPreCommitted(sid) &&
+                    !collectLiveReferencedStorageIds().has(sid);
+                  if (!canPhysicallyDeleteOldSlot()) {
                     return;
                   }
-                  deletingSlotsInFlightRef.current.set(sid, (deletingSlotsInFlightRef.current.get(sid) ?? 0) + 1);
-                  try {
-                    await withSameSessionEpochRetry(retryStartEpoch, retryWriteToken, retryWsEpoch, (ep) =>
-                      tauri.attachmentDelete(sid, ep || undefined, retryWriteToken ?? undefined),
-                    );
-                  } finally {
-                    const next = (deletingSlotsInFlightRef.current.get(sid) ?? 1) - 1;
-                    if (next <= 0) deletingSlotsInFlightRef.current.delete(sid);
-                    else deletingSlotsInFlightRef.current.set(sid, next);
-                  }
+                  await withDeletingSlotInFlight(sid, () =>
+                    withSameSessionEpochRetry(
+                      retryStartEpoch,
+                      retryWriteToken,
+                      retryWsEpoch,
+                      (ep) => tauri.attachmentDelete(sid, ep || undefined, retryWriteToken ?? undefined),
+                      canPhysicallyDeleteOldSlot,
+                    ),
+                  );
                   if (isRetrySessionAlive()) {
                     pendingAttachmentDeletionsRef.current.delete(sid);
                     await persistPendingAttachmentDeletions(retryGuard).catch(() => {});
@@ -24168,6 +24313,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       setMessageStatusLocal,
       settlePendingAck,
       toast,
+      withDeletingSlotInFlight,
       withFileSlotLock,
       withSameSessionEpochRetry,
     ],
@@ -26137,15 +26283,17 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
           }
           let attachmentDeleteAttempted = false;
           try {
-            await withSameSessionEpochRetry(
-              startEpoch,
-              writeToken,
-              wsEpoch,
-              (ep) => {
-                attachmentDeleteAttempted = true;
-                return tauri.attachmentDelete(st.storageId, ep || undefined, writeToken ?? undefined);
-              },
-              () => checkStillSafeUnverifiedBeforeAttempt(true),
+            await withDeletingSlotInFlight(st.storageId, () =>
+              withSameSessionEpochRetry(
+                startEpoch,
+                writeToken,
+                wsEpoch,
+                (ep) => {
+                  attachmentDeleteAttempted = true;
+                  return tauri.attachmentDelete(st.storageId, ep || undefined, writeToken ?? undefined);
+                },
+                () => checkStillSafeUnverifiedBeforeAttempt(true),
+              ),
             );
           } catch {
             if (concurrentlyVerifiedDuringRetry) {
@@ -26234,8 +26382,22 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
               if (report.manifestAdded) {
                 const st = incomingFilesRef.current.get(report.manifestAdded.storageId) ?? null;
                 if (!st) {
-                  const diskSnap = await tauri.attachmentInfo(report.manifestAdded.storageId).catch(() => null);
-                  if (diskSnap?.exists && diskSnap.verified === true) {
+                  const sidAdded = report.manifestAdded.storageId;
+                  const slotSafeForDone =
+                    !tombstonedStorageIdsRef.current.has(sidAdded) &&
+                    !deletingSlotsInFlightRef.current.has(sidAdded) &&
+                    !pendingAttachmentDeletionsRef.current.has(sidAdded) &&
+                    !isEntryPreCommitted(sidAdded);
+                  const diskSnap = slotSafeForDone ? await tauri.attachmentInfo(sidAdded).catch(() => null) : null;
+                  if (
+                    slotSafeForDone &&
+                    diskSnap?.exists &&
+                    diskSnap.verified === true &&
+                    !tombstonedStorageIdsRef.current.has(sidAdded) &&
+                    !deletingSlotsInFlightRef.current.has(sidAdded) &&
+                    !pendingAttachmentDeletionsRef.current.has(sidAdded) &&
+                    !isEntryPreCommitted(sidAdded)
+                  ) {
                     alreadyCompleted = true;
                     return;
                   }
@@ -26252,8 +26414,22 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                 // P1-08: 命中已有消息但磁盘附件未验证完成 -> 续导补齐缺片并校验，绝不误报“此前已完成”
                 const st = incomingFilesRef.current.get(report.duplicateManifest.storageId) ?? null;
                 if (!st) {
-                  const diskSnap = await tauri.attachmentInfo(report.duplicateManifest.storageId).catch(() => null);
-                  if (diskSnap?.exists && diskSnap.verified === true) {
+                  const sidDup = report.duplicateManifest.storageId;
+                  const slotSafeForDone =
+                    !tombstonedStorageIdsRef.current.has(sidDup) &&
+                    !deletingSlotsInFlightRef.current.has(sidDup) &&
+                    !pendingAttachmentDeletionsRef.current.has(sidDup) &&
+                    !isEntryPreCommitted(sidDup);
+                  const diskSnap = slotSafeForDone ? await tauri.attachmentInfo(sidDup).catch(() => null) : null;
+                  if (
+                    slotSafeForDone &&
+                    diskSnap?.exists &&
+                    diskSnap.verified === true &&
+                    !tombstonedStorageIdsRef.current.has(sidDup) &&
+                    !deletingSlotsInFlightRef.current.has(sidDup) &&
+                    !pendingAttachmentDeletionsRef.current.has(sidDup) &&
+                    !isEntryPreCommitted(sidDup)
+                  ) {
                     alreadyCompleted = true;
                     return;
                   }
@@ -26406,6 +26582,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       toast,
       unlocked,
       updateFileTransfer,
+      withDeletingSlotInFlight,
       withFileSlotLock,
       withSameSessionEpochRetry,
     ],
