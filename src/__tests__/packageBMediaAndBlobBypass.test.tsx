@@ -2024,6 +2024,7 @@ describe("Package B1 & B3 — StoreProvider E2E blob bypass, fallback & ServerMo
       wsUrl: string,
       token: string,
       onSend?: (ws: FakeRelaySocket, frame: Record<string, unknown>) => void,
+      extraAuthOk?: Record<string, unknown>,
     ) => {
       act(() => store.connectRelay(wsUrl));
       const ws = FakeRelaySocket.last!;
@@ -2052,6 +2053,7 @@ describe("Package B1 & B3 — StoreProvider E2E blob bypass, fallback & ServerMo
           queued: 0,
           blob_bypass_enabled: true,
           blob_max_bytes: 64 * 1024 * 1024,
+          ...(extraAuthOk ?? {}),
         });
       });
       await waitFor(() => expect(store.relayStatus).toBe("online"));
@@ -2958,6 +2960,8 @@ describe("Package B1 & B3 — StoreProvider E2E blob bypass, fallback & ServerMo
     carolAssembleSpy.mockRestore();
     void origAssemble9g;
     expect(store.toasts.some((t) => t.text.includes("已保留原消息与原副本"))).toBe(false);
+    // Round-12 Minor 2: Deleted parent MUST NOT leave an orphaned "sending" transfer card in fileTransfers!
+    expect(Object.values(store.fileTransfers).some((t) => t.name === "r10-carol-stream.bin" && t.status === "sending")).toBe(false);
 
     const rawAfter9g = mock.db.settings.get("pendingAttachmentDeliveriesEnc")!;
     const arrAfter9g = JSON.parse(
@@ -3061,16 +3065,25 @@ describe("Package B1 & B3 — StoreProvider E2E blob bypass, fallback & ServerMo
       await pqSession.encryptLocalStringWithSession(null, JSON.stringify(newSessEntry), "pending-att-delivery"),
     );
     // Re-unlock so new_sess_sid_same_cid hydrates into live pendingAttachmentDeliveryRef of the new session,
-    // AND connect relay with multi-device sync enabled (device_count: 2) to verify stale deleteContact emits ZERO sync_send!
+    // AND connect relay with REAL auth_ok device_sync_enabled + device_count so multi-device sync is genuinely active!
     act(() => store.lock());
     await waitFor(() => expect(store.unlocked).toBe(false));
     await act(async () => {
       await store.unlock(pass);
     });
     await waitFor(() => expect(store.unlocked).toBe(true));
-    const wsNewProfile = await connectRelaySession("wss://relay-r10-9g2.example", "tok_r10_newprof");
-    await act(async () => {
-      wsNewProfile.emit({ type: "device_sync_status", enabled: true, device_count: 2 });
+    // Round-12 Important 2: Dave's verified disk slot interrupted by lock mid-deleteContact MUST have been shredded on unlock via pendingAttachmentDeletionsEnc!
+    expect((await tauri.attachmentInfo(resDave.storageId!)).exists).toBe(false);
+
+    const wsNewProfile = await connectRelaySession(
+      "wss://relay-r10-9g2.example",
+      "tok_r10_newprof",
+      undefined,
+      { device_sync_enabled: true, device_count: 2 },
+    );
+    await waitFor(() => {
+      expect(store.relayDeviceSyncEnabled).toBe(true);
+      expect(store.relayDeviceCount).toBe(2);
     });
     const sentBeforeRelease = wsNewProfile.sent.length;
 
@@ -3096,15 +3109,19 @@ describe("Package B1 & B3 — StoreProvider E2E blob bypass, fallback & ServerMo
     settingsSpyAfterSwitch.mockRestore();
     pauseFtListSpy.mockRestore();
 
-    // 9g-iii. Round-11 Important 2: Outgoing attachment enqueued AFTER deleteContact captured snapMsgs
-    //         matches by scope in prunePendingAttachmentTrackersForCleanup and MUST have its physical disk slot deleted!
+    // 9g-iii. Round-11/12 Important 1 & 2: Outgoing attachment enqueued AFTER deleteContact captured snapMsgs
+    //         AND even after receiving ALL delivered (clearing its tracker!) MUST STILL be physically shredded via live+snap merge!
     const erinKey = await pgp.generateIdentity({ name: "ErinR11", email: "er11@example.org", passphrase: pass });
-    keyLookupMap.set(erinKey.fingerprint.toLowerCase(), erinKey.publicKey);
+    const erinFpr = erinKey.fingerprint.toLowerCase();
+    keyLookupMap.set(erinFpr, erinKey.publicKey);
     let erinContact!: Awaited<ReturnType<typeof store.addContactFromKey>>;
     await act(async () => {
       erinContact = await store.addContactFromKey(erinKey.publicKey, "ErinR11");
     });
-    await connectRelaySession("wss://relay-r11-9g3.example", "tok_r11_9g3", (ws, frame) => {
+    const erinConcurrentMsgIds: string[] = [];
+    let captureErinConcurrent = false;
+    const wsErin = await connectRelaySession("wss://relay-r11-9g3.example", "tok_r11_9g3", (ws, frame) => {
+      if (captureErinConcurrent) erinConcurrentMsgIds.push(String(frame.msg_id));
       ws.emit({ type: "sent_ack", msg_id: frame.msg_id, to: frame.to, queued: true });
     });
     // Create an initial message for Erin so deleteContact captures snapMsgs with maxSnapTs
@@ -3129,8 +3146,8 @@ describe("Package B1 & B3 — StoreProvider E2E blob bypass, fallback & ServerMo
     const deleteErinPromise = store.deleteContact(erinContact.id);
     await waitFor(() => expect(erinCollectPaused).toBe(true));
 
-    // Concurrently send a new attachment for Erin (with createdAt <= erinInitTs so contactDeleteConditional succeeds)
-    // -> NOT in snapMsgs, writes verified local copy on disk & registers in pendingAttachmentDeliveryRef!
+    // Concurrently send a new attachment for Erin (NOT in snapMsgs), AND deliver ALL its packets so its tracker is cleared BEFORE deleteContact resumes!
+    captureErinConcurrent = true;
     const concurrentErinRes = await act(async () =>
       store.sendFile(
         { contact: erinContact },
@@ -3138,9 +3155,19 @@ describe("Package B1 & B3 — StoreProvider E2E blob bypass, fallback & ServerMo
         { createdAt: erinInitTs - 1 },
       ),
     );
+    captureErinConcurrent = false;
+    expect(erinConcurrentMsgIds).toHaveLength(2);
+    await act(async () => {
+      wsErin.emit({ type: "delivered", msg_id: erinConcurrentMsgIds[0], to: erinFpr });
+      wsErin.emit({ type: "delivered", msg_id: erinConcurrentMsgIds[1], to: erinFpr });
+    });
+    await waitFor(() => {
+      const m = (store.messages[String(erinContact.id)] ?? []).find((x) => x.body.includes("r11-erin-concurrent.bin"));
+      expect(m?.status).toBe("sent");
+    });
     expect((await tauri.attachmentInfo(concurrentErinRes.storageId!)).exists).toBe(true);
 
-    // Release deleteContact -> scope match in prunePendingAttachmentTrackersForCleanup MUST physically shred concurrentErinRes.storageId!
+    // Release deleteContact -> merging live messages with snapMsgs MUST physically shred concurrentErinRes.storageId even though its tracker was already cleared!
     releaseErinCollect();
     await act(async () => {
       await deleteErinPromise;

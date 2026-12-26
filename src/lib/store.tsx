@@ -769,6 +769,8 @@ const PREKEY_GRACE_DAYS_SETTING = "prekeyGraceDays";
 const PAD_SEALED_MESSAGES_SETTING = "padSealedMessages";
 const PREKEY_LAST_ROTATED_SETTING = "pigeon_prekey_last_rotated_at_v1";
 const PENDING_ATTACHMENT_DELIVERIES_SETTING = "pendingAttachmentDeliveriesEnc";
+const PENDING_ATTACHMENT_DELETIONS_SETTING = "pendingAttachmentDeletionsEnc";
+const MAX_PENDING_ATTACHMENT_DELETIONS = 2000;
 function roomEndpointVersionKey(ep: RoomEndpoint | undefined | null): string | null {
   return ep ? `${ep.url}|${ep.secret}|${ep.revision ?? 0}` : null;
 }
@@ -1485,7 +1487,112 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
   const pendingAttachmentDeferredRetryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pendingAttachmentDeferredRetryCountRef = useRef<number>(0);
   const pendingAttachmentFallbackWriteChainRef = useRef<Map<string, Promise<void>>>(new Map());
+  /** Round-12 Important 2: 持久化待完成物理删除的已校验附件槽位集合（锁屏中断清理或单次删盘失败后于原档案下次解锁自动补删） */
+  const pendingAttachmentDeletionsRef = useRef<Set<string>>(new Set());
+  const pendingAttachmentDeletionsChainRef = useRef<Promise<void>>(Promise.resolve());
+  const pendingAttachmentDeletionsRetryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pendingAttachmentDeletionsRetryCountRef = useRef<number>(0);
   const flushDeferredQueuedAttachmentStatusesRef = useRef<(() => void) | null>(null);
+
+  const persistPendingAttachmentDeletions = useCallback(
+    (opts: { startEpoch: number; wsEpoch: string; writeToken: number | null }): Promise<boolean> => {
+      const isValid = () =>
+        unlockedRef.current &&
+        pqSession.isPqUnlocked() &&
+        pqMetaRef.current !== null &&
+        sessionEpochRef.current === opts.startEpoch &&
+        activeWriteTokenRef.current === opts.writeToken;
+      if (!isValid()) return Promise.resolve(false);
+      let ok = false;
+      const next = pendingAttachmentDeletionsChainRef.current
+        .catch(() => {})
+        .then(async () => {
+          if (!isValid()) return;
+          const items = [...pendingAttachmentDeletionsRef.current]
+            .filter((sid) => /^[0-9a-f]{16,64}$/i.test(sid))
+            .slice(-MAX_PENDING_ATTACHMENT_DELETIONS);
+          try {
+            const enc = await pqSession.encryptLocalStringWithSession(
+              null,
+              JSON.stringify(items),
+              "pending-att-deletions",
+            );
+            if (!isValid()) return;
+            await withSameSessionEpochRetry(opts.startEpoch, opts.writeToken, opts.wsEpoch, (ep) =>
+              tauri.settingsSet(PENDING_ATTACHMENT_DELETIONS_SETTING, enc, ep, opts.writeToken ?? undefined),
+            );
+            if (!isValid()) return;
+            ok = true;
+          } catch {
+            ok = false;
+          }
+        });
+      pendingAttachmentDeletionsChainRef.current = next;
+      return next.then(() => ok);
+    },
+    [withSameSessionEpochRetry],
+  );
+
+  const schedulePendingAttachmentDeletionsRetry = useCallback(
+    (opts: { startEpoch: number; wsEpoch: string; writeToken: number | null }) => {
+      if (pendingAttachmentDeletionsRef.current.size === 0) return;
+      if (pendingAttachmentDeletionsRetryTimerRef.current) return;
+      const isValid = () =>
+        unlockedRef.current &&
+        sessionEpochRef.current === opts.startEpoch &&
+        activeWriteTokenRef.current === opts.writeToken;
+      if (!isValid()) return;
+      const backoffs = [300, 1000, 3000, 5000] as const;
+      const delay = backoffs[Math.min(pendingAttachmentDeletionsRetryCountRef.current, backoffs.length - 1)];
+      pendingAttachmentDeletionsRetryCountRef.current += 1;
+      pendingAttachmentDeletionsRetryTimerRef.current = setTimeout(() => {
+        pendingAttachmentDeletionsRetryTimerRef.current = null;
+        if (!isValid() || pendingAttachmentDeletionsRef.current.size === 0) return;
+        void (async () => {
+          const referencedNow = new Set<string>();
+          for (const list of Object.values(messagesRef.current)) {
+            for (const m of list) {
+              const att = parseAttachmentMessage(m.body);
+              if (att) {
+                referencedNow.add(att.storageId ?? att.fileId);
+                referencedNow.add(att.fileId);
+              }
+            }
+          }
+          let changed = false;
+          let hadErr = false;
+          const curEp = resolveSameSessionWsEpoch(opts.startEpoch, opts.writeToken, opts.wsEpoch) || undefined;
+          for (const sid of [...pendingAttachmentDeletionsRef.current]) {
+            if (!isValid()) return;
+            if (referencedNow.has(sid)) {
+              pendingAttachmentDeletionsRef.current.delete(sid);
+              changed = true;
+              continue;
+            }
+            try {
+              await tauri.attachmentDelete(sid, curEp, opts.writeToken ?? undefined);
+              if (!isValid()) return;
+              await tauri.fileTransferDelete(sid, curEp, opts.writeToken ?? undefined).catch(() => {});
+              if (!isValid()) return;
+              pendingAttachmentDeletionsRef.current.delete(sid);
+              changed = true;
+            } catch {
+              hadErr = true;
+            }
+          }
+          if (!isValid()) return;
+          if (changed) {
+            pendingAttachmentDeletionsRetryCountRef.current = 0;
+            void persistPendingAttachmentDeletions(opts);
+          }
+          if (hadErr && pendingAttachmentDeletionsRef.current.size > 0) {
+            schedulePendingAttachmentDeletionsRetry(opts);
+          }
+        })();
+      }, delay);
+    },
+    [persistPendingAttachmentDeletions, resolveSameSessionWsEpoch],
+  );
   const persistPendingAttachmentDeliveries = useCallback(
     (opts?: { startEpoch?: number; wsEpoch?: string; writeToken?: number | null }): Promise<boolean> => {
       const startEpoch = opts?.startEpoch ?? sessionEpochRef.current;
@@ -2952,6 +3059,57 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         }
       };
       prunePendingAttachmentTrackersForCleanup();
+      // Round-12 Minor 2: 同步移除已删除会话/附件的传输卡片状态，杜绝残留 sending 卡片
+      if (attachmentIds.size > 0 || transferIds.size > 0 || convScope?.contactId != null || convScope?.groupId != null) {
+        setFileTransfers((prev) => {
+          let changed = false;
+          const next = { ...prev };
+          for (const [k, item] of Object.entries(prev)) {
+            const matchScope =
+              (convScope?.contactId != null && item.contactId === convScope.contactId) ||
+              (convScope?.groupId != null && item.groupId === convScope.groupId);
+            if (attachmentIds.has(k) || transferIds.has(k) || attachmentIds.has(item.fileId) || matchScope) {
+              delete next[k];
+              changed = true;
+            }
+          }
+          return changed ? next : prev;
+        });
+      }
+      // Round-12 Important 2: 首个 await 之前先将未被引用的待删物理槽位持久化至本档案 pendingAttachmentDeletionsEnc，
+      // 确保锁屏中断清理或单次 attachmentDelete 失败后于原档案下次解锁自动补删已验证副本
+      const enqueuePendingPhysicalDeletions = (candidates: Iterable<string>): boolean => {
+        if (!isCleanupSessionAlive()) return false;
+        const referencedElsewhere = new Set<string>();
+        for (const list of Object.values(messagesRef.current)) {
+          for (const m of list) {
+            const att = parseAttachmentMessage(m.body);
+            if (att) {
+              referencedElsewhere.add(att.storageId ?? att.fileId);
+              referencedElsewhere.add(att.fileId);
+            }
+          }
+        }
+        let added = false;
+        for (const sid of candidates) {
+          if (!/^[0-9a-f]{16,64}$/i.test(sid)) continue;
+          if (referencedElsewhere.has(sid)) continue;
+          if (!pendingAttachmentDeletionsRef.current.has(sid)) {
+            pendingAttachmentDeletionsRef.current.add(sid);
+            added = true;
+          }
+        }
+        return added;
+      };
+      const queuedInitialDeletions = enqueuePendingPhysicalDeletions(attachmentIds);
+      if (queuedInitialDeletions) {
+        await persistPendingAttachmentDeletions({
+          startEpoch: cleanupStartEpoch,
+          wsEpoch: cleanupWsEpoch,
+          writeToken: cleanupWriteToken,
+        });
+        if (!isCleanupSessionAlive()) return;
+      }
       // 同时中止该会话内仍在进行的收发传输，并标记 tombstone 阻断晚到分片重建残片（P1-07）
       for (const [sid, st] of incomingFilesRef.current.entries()) {
         const matchContact = convScope?.contactId != null && st.contactId === convScope.contactId;
@@ -3085,6 +3243,14 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       }
       // 仅对原会话仍存活时由 fileTransferList 补充发现的 storageId 补做一次精确清理（显式绑定原代次与令牌）
       prunePendingAttachmentTrackersForCleanup(attachmentIds);
+      if (enqueuePendingPhysicalDeletions(attachmentIds)) {
+        await persistPendingAttachmentDeletions({
+          startEpoch: cleanupStartEpoch,
+          wsEpoch: cleanupWsEpoch,
+          writeToken: cleanupWriteToken,
+        });
+        if (!isCleanupSessionAlive()) return;
+      }
       const effectiveCleanupWsEpoch =
         resolveSameSessionWsEpoch(cleanupStartEpoch, cleanupWriteToken, cleanupWsEpoch) || undefined;
       const effectiveCleanupWriteToken = cleanupWriteToken ?? undefined;
@@ -3099,14 +3265,37 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         }
       }
       if (!isCleanupSessionAlive()) return;
+      let completedAnyPhysicalDelete = false;
+      let failedAnyPhysicalDelete = false;
       for (const sid of attachmentIds) {
         if (!/^[0-9a-f]{16,64}$/.test(sid)) continue;
         if (!isCleanupSessionAlive()) return;
         try {
           await tauri.attachmentDelete(sid, effectiveCleanupWsEpoch, effectiveCleanupWriteToken);
+          if (!isCleanupSessionAlive()) return;
+          if (pendingAttachmentDeletionsRef.current.delete(sid)) {
+            completedAnyPhysicalDelete = true;
+          }
         } catch (e) {
+          failedAnyPhysicalDelete = true;
           errs.push(e instanceof Error ? e.message : String(e));
         }
+      }
+      if (!isCleanupSessionAlive()) return;
+      if (completedAnyPhysicalDelete) {
+        await persistPendingAttachmentDeletions({
+          startEpoch: cleanupStartEpoch,
+          wsEpoch: cleanupWsEpoch,
+          writeToken: cleanupWriteToken,
+        });
+        if (!isCleanupSessionAlive()) return;
+      }
+      if (failedAnyPhysicalDelete && pendingAttachmentDeletionsRef.current.size > 0) {
+        schedulePendingAttachmentDeletionsRetry({
+          startEpoch: cleanupStartEpoch,
+          wsEpoch: cleanupWsEpoch,
+          writeToken: cleanupWriteToken,
+        });
       }
       for (const tid of transferIds) {
         if (!/^[0-9a-f]{16,64}$/.test(tid) && !tid.startsWith("ooo_")) continue;
@@ -3124,7 +3313,14 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         toast(`部分附件清理失败，将在下次重启后重试：${errs[0]}`, "error");
       }
     },
-    [persistPendingAttachmentDeliveries, persistSyncImgTombstones, resolveSameSessionWsEpoch, toast],
+    [
+      persistPendingAttachmentDeletions,
+      persistPendingAttachmentDeliveries,
+      persistSyncImgTombstones,
+      resolveSameSessionWsEpoch,
+      schedulePendingAttachmentDeletionsRetry,
+      toast,
+    ],
   );
 
   /** R7-P2-01: 在 withSyncImgTombstoneWriteLock 下串行提交群聊同步图片墓碑、删除群记录并同步移除 groupsRef，彻底闭合群删与在途同步图片清单的竞态 */
@@ -3204,6 +3400,12 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         if (!retryNeeded) break;
       }
       if (!deleted || !isGuardActive()) return { deleted: false, snapMsgs };
+      // Round-12 Important 1: 移除群聊内存消息前合并实时消息与旧快照，避免并发已送达附件（追踪器已清）遗漏物理删除
+      const liveGroupMsgs = messagesRef.current[groupId] ?? [];
+      const mergedGroupMsgMap = new Map<number, Message>();
+      for (const m of snapMsgs) mergedGroupMsgMap.set(m.id, m);
+      for (const m of liveGroupMsgs) mergedGroupMsgMap.set(m.id, m);
+      const mergedGroupMsgs = [...mergedGroupMsgMap.values()];
       const { [groupId]: _removedRef, ...restRef } = messagesRef.current;
       messagesRef.current = restRef;
       setMessages((m) => {
@@ -3211,8 +3413,8 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         return rest;
       });
       pruneConversationReadWatermark(`group:${groupId}`);
-      await cleanupAttachmentsFromMessages(snapMsgs, { groupId, skipTombstonePersist: true }).catch(() => {});
-      return { deleted: true, snapMsgs };
+      await cleanupAttachmentsFromMessages(mergedGroupMsgs, { groupId, skipTombstonePersist: true }).catch(() => {});
+      return { deleted: true, snapMsgs: mergedGroupMsgs };
     },
     [
       buildEncryptedSyncImgTombstonesEntry,
@@ -10502,6 +10704,12 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       pendingAttachmentDeferredFlushingRef.current.clear();
       pendingAttachmentFallbackWriteChainRef.current.clear();
       pendingAttachmentDeferredQueuedRef.current.clear();
+      if (pendingAttachmentDeletionsRetryTimerRef.current) {
+        clearTimeout(pendingAttachmentDeletionsRetryTimerRef.current);
+        pendingAttachmentDeletionsRetryTimerRef.current = null;
+      }
+      pendingAttachmentDeletionsRetryCountRef.current = 0;
+      pendingAttachmentDeletionsRef.current.clear();
       void clearPendingAttachmentDelivery();
       setRelayQueueStats(null);
       setRelayQueueStatsUpdatedAt(null);
@@ -14754,6 +14962,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         prekeyLastRotatedRaw,
         pushWebhookEncRaw,
         pendingAttachmentDeliveriesRaw,
+        pendingAttachmentDeletionsRaw,
       ] = await Promise.all([
         tauri.settingsGet("blockSize"),
         tauri.settingsGet("autoLockMins"),
@@ -14791,6 +15000,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         tauri.settingsGet(PREKEY_LAST_ROTATED_SETTING),
         tauri.settingsGet(PUSH_WEBHOOK_SETTING),
         tauri.settingsGet(PENDING_ATTACHMENT_DELIVERIES_SETTING),
+        tauri.settingsGet(PENDING_ATTACHMENT_DELETIONS_SETTING),
       ]);
       ensureStillActive();
       const loadedDeviceId = isValidDeviceId(savedDeviceIdRaw) ? savedDeviceIdRaw : generateDeviceId();
@@ -16115,6 +16325,48 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       }
       ensureStillActive();
 
+      // Round-12 Important 2: 解锁时补删本档案上一次因锁屏中断或写盘失败而遗留的已验证待删附件槽位（跳过仍被任意活消息引用的槽位）
+      const nextPendingAttachmentDeletions = new Set<string>();
+      let needsPendingAttachmentDeletionsPersist = false;
+      if (pendingAttachmentDeletionsRaw) {
+        try {
+          const plainDels = await pqSession.decryptLocalStringWithSession(
+            pqHandle,
+            pendingAttachmentDeletionsRaw,
+            "pending-att-deletions",
+            { allowLegacyPlaintext: false },
+          );
+          ensureStillActive();
+          const parsedDels = JSON.parse(plainDels) as unknown;
+          if (Array.isArray(parsedDels)) {
+            for (const item of parsedDels) {
+              if (typeof item !== "string" || !/^[0-9a-f]{16,64}$/i.test(item)) {
+                needsPendingAttachmentDeletionsPersist = true;
+                continue;
+              }
+              if (referencedStorageIds.has(item)) {
+                needsPendingAttachmentDeletionsPersist = true;
+                continue;
+              }
+              ensureStillActive();
+              try {
+                await tauri.attachmentDelete(item, wsEpoch || undefined, activeWriteTokenRef.current ?? undefined);
+                ensureStillActive();
+                await tauri.fileTransferDelete(item, wsEpoch || undefined, activeWriteTokenRef.current ?? undefined).catch(() => {});
+                ensureStillActive();
+                needsPendingAttachmentDeletionsPersist = true;
+              } catch (err) {
+                if (err instanceof UnlockCancelledError) throw err;
+                nextPendingAttachmentDeletions.add(item);
+              }
+            }
+          }
+        } catch (err) {
+          if (err instanceof UnlockCancelledError) throw err;
+        }
+      }
+      ensureStillActive();
+
       if (transferListTrusted) {
         ensureStillActive();
         await tauri.attachmentCleanupUnverified([...keepStorageIds], wsEpoch || undefined).catch(() => {});
@@ -16123,6 +16375,8 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
 
       return {
         nextSettings,
+        nextPendingAttachmentDeletions,
+        needsPendingAttachmentDeletionsPersist,
         deviceId: loadedDeviceId,
         deviceName: loadedDeviceName,
         savedRelayUrl: nextRelay,
@@ -16411,6 +16665,13 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       if (prep.needsPendingAttachmentCleanup) {
         void persistPendingAttachmentDeliveries({ startEpoch, wsEpoch, writeToken });
       }
+      pendingAttachmentDeletionsRef.current = new Set(prep.nextPendingAttachmentDeletions);
+      if (prep.needsPendingAttachmentDeletionsPersist) {
+        void persistPendingAttachmentDeletions({ startEpoch, wsEpoch, writeToken });
+      }
+      if (prep.nextPendingAttachmentDeletions.size > 0) {
+        schedulePendingAttachmentDeletionsRetry({ startEpoch, wsEpoch, writeToken });
+      }
       setFileTransfers(prep.restoredTransfers);
       for (const imgKey of prep.readySyncImagesToFinalize) {
         const st = prep.nextIncomingSyncImages.get(imgKey);
@@ -16517,9 +16778,11 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       drainBufferedOooForKey,
       finalizeIncomingTransfer,
       isSyncImageOwnerAlive,
+      persistPendingAttachmentDeletions,
       persistPendingAttachmentDeliveries,
       persistReadWatermarksNow,
       scheduleDeferredAttachmentStatusRetry,
+      schedulePendingAttachmentDeletionsRetry,
       toast,
       updateFileTransfer,
       verifyAssembledFileIntegrity,
@@ -19106,6 +19369,12 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       if (!isCallCurrent()) return;
       contactsRef.current = contactsRef.current.filter((x) => x.id !== id);
       setContacts(contactsRef.current);
+      // Round-12 Important 1: 移除会话内存消息前合并实时消息与旧快照，确保快照后并发发送且已收齐回执（追踪器已清）的附件也能进入物理清理
+      const liveContactMsgs = messagesRef.current[String(id)] ?? [];
+      const mergedContactMsgMap = new Map<number, Message>();
+      for (const m of snapMsgs) mergedContactMsgMap.set(m.id, m);
+      for (const m of liveContactMsgs) mergedContactMsgMap.set(m.id, m);
+      const mergedContactMsgs = [...mergedContactMsgMap.values()];
       const { [String(id)]: _removedRef, ...restRef } = messagesRef.current;
       messagesRef.current = restRef;
       setMessages((m) => {
@@ -19115,7 +19384,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       pruneConversationReadWatermark(`chat:${id}`);
       setView((v) => (v && v.type === "chat" && v.contactId === id ? null : v));
       // P1-06 & P1-15 & R3-P2-01 & R5-P2-01: 联系人删除、时钟墓碑与同步图片墓碑均已同事务原子落盘，随后清理磁盘附件与传输检查点
-      await cleanupAttachmentsFromMessages(snapMsgs, {
+      await cleanupAttachmentsFromMessages(mergedContactMsgs, {
         contactId: id,
         contactFpr: targetFpr,
         skipTombstonePersist: true,
@@ -21851,7 +22120,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
             if (!isFinalizeSessionAlive()) {
               return { fileId, storageId, localCopyReady: false };
             }
-            // Round-11 Minor: 若联系人或父消息已删除/命中墓碑，不再误报「已保留原消息与原副本」提示
+            // Round-11/12 Minor: 若联系人或父消息已删除/命中墓碑，移除残留传输卡片且不再误报「已保留原消息与原副本」提示
             const parentAliveForNotice =
               (messagesRef.current[msgKey] ?? []).some((x) => x.id === msg!.id) &&
               !tombstonedStorageIdsRef.current.has(storageId);
@@ -21865,6 +22134,13 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                 error: `文件已发送至中继，但本机新副本复核失败（已保留原副本）：${localErrMsg}`,
               });
               toast("文件已发送至中继，但本机新副本保存复核失败，已保留原消息与原副本", "info");
+            } else {
+              setFileTransfers((prev) => {
+                if (!(storageId in prev)) return prev;
+                const next = { ...prev };
+                delete next[storageId];
+                return next;
+              });
             }
           }
         }
@@ -21873,10 +22149,16 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
           if (!isFinalizeSessionAlive()) {
             return { fileId, storageId, localCopyReady: false };
           }
-          // Round-10 Important 1: 进入落定阶段前先检查父消息仍存活且未命中删除墓碑；
-          // 若流式终验期间联系人/群聊已被删除，立即清理自身残余追踪器并早退，严禁进入首次登记淘汰其他有效路由！
+          // Round-10 Important 1 & Round-12 Minor 2: 进入落定阶段前先检查父消息仍存活且未命中删除墓碑；
+          // 若流式终验期间联系人/群聊已被删除，立即清理自身残余追踪器与传输卡片并早退，严禁进入首次登记淘汰其他有效路由！
           const curLiveMsgAtEntry = (messagesRef.current[msgKey] ?? []).find((x) => x.id === msg!.id);
           if (!curLiveMsgAtEntry || tombstonedStorageIdsRef.current.has(storageId)) {
+            setFileTransfers((prev) => {
+              if (!(storageId in prev)) return prev;
+              const next = { ...prev };
+              delete next[storageId];
+              return next;
+            });
             const liveOrphan = pendingAttachmentDeliveryRef.current.get(storageId);
             if (liveOrphan && liveOrphan.msgRecordId === msg!.id) {
               await clearPendingAttachmentDelivery(storageId, {
