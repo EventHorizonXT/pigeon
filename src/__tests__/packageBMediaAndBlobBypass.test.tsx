@@ -12687,6 +12687,90 @@ describe("Package B1 & B3 — StoreProvider E2E blob bypass, fallback & ServerMo
     expect(retryAttDelCalls).toBe(1);
     expect((await tauri.attachmentInfo(oldSidRetry32)).verified).toBe(true);
 
+    // 9z-ii (Round-33 Critical): importOfflineEncryptedFile final & post-error verified-disk checks MUST run inside
+    // withFileSlotLock with slotPhysicalDeleteGenRef + live-owner guards so a stale {exists:true, verified:true}
+    // attachmentInfo snapshot NEVER reports success when deleteContact runs concurrently!
+    const peerR33 = await pgp.generateIdentity({ name: "PeerR33", email: "peerr33@example.org", passphrase: pass });
+    const peerR33Fpr = normalizeFpr(peerR33.fingerprint);
+    let conR33!: Awaited<ReturnType<typeof store.addContactFromKey>>;
+    await act(async () => {
+      conR33 = await store.addContactFromKey(peerR33.publicKey, "PeerR33");
+    });
+    const dmRoomR33 = `relay-dm:${[myFpr, peerR33Fpr].sort().join(":")}`;
+    const fidR33 = "33333333333333333333333333330001";
+    const keyR33 = generateFileKey();
+    const plainR33 = new Uint8Array(1024).fill(0xc9);
+    const shaR33 = sha256BytesHex(plainR33);
+    const sidR33 = deriveLocalStorageId(peerR33Fpr, fidR33, {
+      conversationKey: `c:${conR33.id}`,
+      manifestSha256: shaR33,
+    });
+    const manR33 = {
+      kind: "pigeon-file-manifest" as const,
+      v: 1 as const,
+      fileId: fidR33,
+      name: "r33-final-delgen.bin",
+      mime: "application/octet-stream",
+      size: plainR33.byteLength,
+      chunkSize: 1024,
+      totalChunks: 1,
+      sha256: shaR33,
+      fileKeyB64: b64(keyR33),
+    };
+    const msgIdR33 = randomMsgId();
+    const ctR33 = await pgp.encryptAndSignWithKey(
+      pgp.encodePgpContext({ text: JSON.stringify(manR33), from: peerR33Fpr, roomId: dmRoomR33, msgId: msgIdR33, recipients: [myFpr], ts: Date.now() }),
+      store.identity!.publicKey,
+      peerR33.privateKey,
+      pass,
+    );
+    const blocksR33 = splitMessage(ctR33, { msgId: msgIdR33 }).map((b) => b.text);
+    const chunkR33_0 = encryptFileChunk({
+      fileKey: keyR33,
+      fileId: fidR33,
+      idx: 0,
+      totalChunks: 1,
+      fileSha256: shaR33,
+      plaintext: plainR33,
+    });
+    const pf1R33 =
+      formatOfflineStreamHeader(blocksR33) +
+      formatOfflineStreamChunk({ idx: 0, nonceB64: chunkR33_0.nonceB64, ctB64: chunkR33_0.ctB64 });
+
+    let releaseFinalInfo33!: () => void;
+    let finalInfoPaused33 = false;
+    const pauseFinalInfo33Spy = vi.spyOn(tauri, "attachmentInfo").mockImplementation(async (sid) => {
+      const snap = await origAttInfo32(sid);
+      // Pause specifically on the post-finalization verified attachmentInfo inside isSlotVerifiedCompletedLocked!
+      if (sid === sidR33 && snap.exists && snap.verified === true && !finalInfoPaused33) {
+        finalInfoPaused33 = true;
+        await new Promise<void>((resolve) => {
+          releaseFinalInfo33 = resolve;
+        });
+      }
+      return snap;
+    });
+    const r33ImportPromise = store.importOfflineEncryptedFile(pf1R33, conR33.id).then(
+      () => null,
+      (e) => e,
+    );
+    await waitFor(() => expect(finalInfoPaused33).toBe(true));
+    // Delete conR33 while final isSlotVerifiedCompletedLocked holds withFileSlotLock(sidR33) ->
+    // bumps slotPhysicalDeleteGenRef, deletes contact/parent, and queues serialized cleanup!
+    await act(async () => {
+      await store.deleteContact(conR33.id);
+    });
+    const toastsAfterDelR33 = store.toasts.length;
+    releaseFinalInfo33();
+    const r33ImportErr = await act(async () => r33ImportPromise);
+    pauseFinalInfo33Spy.mockRestore();
+    // Stale {exists:true, verified:true} snapshot MUST be rejected (NO success toast)!
+    expect(r33ImportErr).toBeTruthy();
+    expect(String(r33ImportErr)).toMatch(/已删除|正在清理|已中止/);
+    expect(store.toasts.slice(toastsAfterDelR33).some((t) => t.kind === "success")).toBe(false);
+    // And the queued serialized deletion MUST finish deleting sidR33 after the slot lock is released!
+    await waitFor(() => expect(mock.db.attMeta.has(sidR33)).toBe(false));
+
     ack27Spy.mockRestore();
   }, 90000);
 });

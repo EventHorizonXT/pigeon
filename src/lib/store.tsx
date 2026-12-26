@@ -313,7 +313,16 @@ export interface ReceiveReport {
   /** 离线/网络清单在磁盘上已完整验证存在（区分已完成文件与一般重复消息，P1-08） */
   completedFile?: boolean;
   /** 离线导入精准匹配到的清单信息（不再按总片数猜测，P1-08） */
-  manifestAdded?: { fileId: string; storageId: string; senderFpr: string; name: string; totalChunks: number };
+  manifestAdded?: {
+    fileId: string;
+    storageId: string;
+    senderFpr: string;
+    name: string;
+    totalChunks: number;
+    manifest?: FileManifestPayload;
+    contactId?: number | null;
+    groupId?: string | null;
+  };
   /** 离线重导命中已有消息时返回清单上下文，供导入器核对磁盘 verified 状态决定是否续导（P1-08） */
   duplicateManifest?: {
     fileId: string;
@@ -9586,6 +9595,9 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                     senderFpr: senderNorm,
                     name: fileCtrl.name,
                     totalChunks: fileCtrl.totalChunks,
+                    manifest: fileCtrl,
+                    contactId: targetContactId,
+                    groupId: targetGroupId,
                   };
                 }
 
@@ -26142,10 +26154,69 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       let newlyAddedMsg: { id: number; key: string } | null = null;
       let resumingExistingIncomplete = false;
       let receivedChunkCount = 0;
+      const importStartDelGen = convDeleteGenRef.current;
       const isImportSessionAlive = () =>
         sessionEpochRef.current === startEpoch &&
         activeWriteTokenRef.current === writeToken &&
         unlockedRef.current;
+      // Round-33 Critical: 统一在 withFileSlotLock(sid) 内核验槽位终验态，
+      // 读盘前后均采样并复核 slotPhysicalDeleteGenRef、deletingSlotsInFlightRef、pendingAttachmentDeletionsRef、
+      // tombstonedStorageIdsRef、WAL 预提交与活引用，彻底杜绝无槽回退/异常后/终验读盘凭过时快照误报 completedFile 或成功！
+      const isSlotVerifiedCompletedLocked = async (
+        sid: string,
+        verifyOpts?: {
+          manifest?: FileManifestPayload;
+          ownerScope?: { contactId?: number | null; senderFpr?: string | null; groupId?: string | null };
+          requireLiveRef?: boolean;
+        },
+      ): Promise<{ verified: boolean; diskExists: boolean; blocked: boolean }> => {
+        return await withFileSlotLock(sid, async () => {
+          const isSlotStillSafe = () =>
+            isImportSessionAlive() &&
+            !tombstonedStorageIdsRef.current.has(sid) &&
+            !deletingSlotsInFlightRef.current.has(sid) &&
+            !pendingAttachmentDeletionsRef.current.has(sid) &&
+            !isEntryPreCommitted(sid) &&
+            !(verifyOpts?.ownerScope && isConversationPreCommitted(verifyOpts.ownerScope)) &&
+            !(
+              verifyOpts?.ownerScope &&
+              wasConvDeletedSince(importStartDelGen, {
+                contactId: verifyOpts.ownerScope.contactId ?? null,
+                senderFpr: verifyOpts.ownerScope.senderFpr ?? "",
+                groupId: verifyOpts.ownerScope.groupId ?? null,
+              })
+            ) &&
+            (!verifyOpts?.requireLiveRef || collectLiveReferencedStorageIds().has(sid));
+          if (!isSlotStillSafe()) {
+            return { verified: false, diskExists: false, blocked: true };
+          }
+          const delGenBefore = slotPhysicalDeleteGenRef.current.get(sid) ?? 0;
+          const diskSnap = await tauri.attachmentInfo(sid).catch(() => null);
+          if (!isSlotStillSafe() || (slotPhysicalDeleteGenRef.current.get(sid) ?? 0) !== delGenBefore) {
+            return { verified: false, diskExists: false, blocked: true };
+          }
+          if (!diskSnap?.exists || diskSnap.verified !== true) {
+            return { verified: false, diskExists: Boolean(diskSnap?.exists), blocked: false };
+          }
+          if (verifyOpts?.manifest) {
+            const m = verifyOpts.manifest;
+            if (diskSnap.plainSize != null && diskSnap.sha256) {
+              if (diskSnap.plainSize !== m.size || diskSnap.sha256.toLowerCase() !== m.sha256.toLowerCase()) {
+                return { verified: false, diskExists: true, blocked: false };
+              }
+            } else {
+              const okInt = await verifyAssembledFileIntegrity(sid, m.size, m.sha256, m.totalChunks).catch(() => false);
+              if (!isSlotStillSafe() || (slotPhysicalDeleteGenRef.current.get(sid) ?? 0) !== delGenBefore) {
+                return { verified: false, diskExists: false, blocked: true };
+              }
+              if (!okInt) {
+                return { verified: false, diskExists: true, blocked: false };
+              }
+            }
+          }
+          return { verified: true, diskExists: true, blocked: false };
+        });
+      };
       // Round-20/21/22 Critical 2 & Important 2: 在按槽串行锁 withFileSlotLock(st.storageId) 内回滚离线导入，
       // 先读取磁盘终验态，再于 await 之后实时核验槽位归属、共享引用、解密完整性与 WAL 预提交状态，
       // 严禁在校验共享引用与 WAL 之前提前删除 file_transfers 检查点或误删并发已验证副本！
@@ -26154,10 +26225,18 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       ): Promise<{ rolledBack: boolean; completedConcurrently: boolean }> => {
         return withFileSlotLock(st.storageId, async () => {
           if (!isImportSessionAlive()) return { rolledBack: false, completedConcurrently: false };
+          const rbDelGenBefore = slotPhysicalDeleteGenRef.current.get(st.storageId) ?? 0;
           const diskInfo = await tauri.attachmentInfo(st.storageId).catch(() => null);
           if (!isImportSessionAlive() || !diskInfo) return { rolledBack: false, completedConcurrently: false };
-          const alreadyVerifiedOnDisk = Boolean(diskInfo.exists && diskInfo.verified === true);
-          if (alreadyVerifiedOnDisk || st.completed) {
+          const isRbSlotCleanForVerified = () =>
+            (slotPhysicalDeleteGenRef.current.get(st.storageId) ?? 0) === rbDelGenBefore &&
+            !tombstonedStorageIdsRef.current.has(st.storageId) &&
+            !deletingSlotsInFlightRef.current.has(st.storageId) &&
+            !pendingAttachmentDeletionsRef.current.has(st.storageId) &&
+            !isEntryPreCommitted(st.storageId);
+          const rbSlotClean = isRbSlotCleanForVerified();
+          const alreadyVerifiedOnDisk = Boolean(rbSlotClean && diskInfo.exists && diskInfo.verified === true);
+          if (alreadyVerifiedOnDisk || (rbSlotClean && st.completed)) {
             return { rolledBack: false, completedConcurrently: true };
           }
           const liveEntry = incomingFilesRef.current.get(st.storageId);
@@ -26197,7 +26276,14 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
             const snap = await tauri.attachmentInfo(st.storageId).catch(() => null);
             if (!isImportSessionAlive() || !snap) return false;
             if (snap.exists && snap.verified === true) {
-              concurrentlyVerifiedDuringRetry = true;
+              if (
+                !tombstonedStorageIdsRef.current.has(st.storageId) &&
+                !deletingSlotsInFlightRef.current.has(st.storageId) &&
+                !pendingAttachmentDeletionsRef.current.has(st.storageId) &&
+                !isEntryPreCommitted(st.storageId)
+              ) {
+                concurrentlyVerifiedDuringRetry = true;
+              }
               return false;
             }
             if (st.completed || isCleanupBlockedNow()) return false;
@@ -26275,7 +26361,11 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
             return { rolledBack: false, completedConcurrently: false };
           }
           if ((diskInfo2.exists && diskInfo2.verified === true) || st.completed) {
-            return { rolledBack: false, completedConcurrently: true };
+            if (isRbSlotCleanForVerified()) {
+              return { rolledBack: false, completedConcurrently: true };
+            }
+            await restoreResumableCheckpointLocked(false);
+            return { rolledBack: false, completedConcurrently: false };
           }
           if (isCleanupBlockedNow() || incomingFilesRef.current.get(st.storageId) !== undefined) {
             await restoreResumableCheckpointLocked(false);
@@ -26283,17 +26373,17 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
           }
           let attachmentDeleteAttempted = false;
           try {
-            await withDeletingSlotInFlight(st.storageId, () =>
-              withSameSessionEpochRetry(
-                startEpoch,
-                writeToken,
-                wsEpoch,
-                (ep) => {
-                  attachmentDeleteAttempted = true;
-                  return tauri.attachmentDelete(st.storageId, ep || undefined, writeToken ?? undefined);
-                },
-                () => checkStillSafeUnverifiedBeforeAttempt(true),
-              ),
+            await withSameSessionEpochRetry(
+              startEpoch,
+              writeToken,
+              wsEpoch,
+              (ep) => {
+                attachmentDeleteAttempted = true;
+                return withDeletingSlotInFlight(st.storageId, () =>
+                  tauri.attachmentDelete(st.storageId, ep || undefined, writeToken ?? undefined),
+                );
+              },
+              () => checkStillSafeUnverifiedBeforeAttempt(true),
             );
           } catch {
             if (concurrentlyVerifiedDuringRetry) {
@@ -26383,21 +26473,16 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                 const st = incomingFilesRef.current.get(report.manifestAdded.storageId) ?? null;
                 if (!st) {
                   const sidAdded = report.manifestAdded.storageId;
-                  const slotSafeForDone =
-                    !tombstonedStorageIdsRef.current.has(sidAdded) &&
-                    !deletingSlotsInFlightRef.current.has(sidAdded) &&
-                    !pendingAttachmentDeletionsRef.current.has(sidAdded) &&
-                    !isEntryPreCommitted(sidAdded);
-                  const diskSnap = slotSafeForDone ? await tauri.attachmentInfo(sidAdded).catch(() => null) : null;
-                  if (
-                    slotSafeForDone &&
-                    diskSnap?.exists &&
-                    diskSnap.verified === true &&
-                    !tombstonedStorageIdsRef.current.has(sidAdded) &&
-                    !deletingSlotsInFlightRef.current.has(sidAdded) &&
-                    !pendingAttachmentDeletionsRef.current.has(sidAdded) &&
-                    !isEntryPreCommitted(sidAdded)
-                  ) {
+                  const fallbackAdded = await isSlotVerifiedCompletedLocked(sidAdded, {
+                    manifest: report.manifestAdded.manifest,
+                    ownerScope: {
+                      contactId: report.manifestAdded.contactId,
+                      senderFpr: report.manifestAdded.senderFpr,
+                      groupId: report.manifestAdded.groupId,
+                    },
+                    requireLiveRef: true,
+                  });
+                  if (fallbackAdded.verified) {
                     alreadyCompleted = true;
                     return;
                   }
@@ -26415,21 +26500,16 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                 const st = incomingFilesRef.current.get(report.duplicateManifest.storageId) ?? null;
                 if (!st) {
                   const sidDup = report.duplicateManifest.storageId;
-                  const slotSafeForDone =
-                    !tombstonedStorageIdsRef.current.has(sidDup) &&
-                    !deletingSlotsInFlightRef.current.has(sidDup) &&
-                    !pendingAttachmentDeletionsRef.current.has(sidDup) &&
-                    !isEntryPreCommitted(sidDup);
-                  const diskSnap = slotSafeForDone ? await tauri.attachmentInfo(sidDup).catch(() => null) : null;
-                  if (
-                    slotSafeForDone &&
-                    diskSnap?.exists &&
-                    diskSnap.verified === true &&
-                    !tombstonedStorageIdsRef.current.has(sidDup) &&
-                    !deletingSlotsInFlightRef.current.has(sidDup) &&
-                    !pendingAttachmentDeletionsRef.current.has(sidDup) &&
-                    !isEntryPreCommitted(sidDup)
-                  ) {
+                  const fallbackDup = await isSlotVerifiedCompletedLocked(sidDup, {
+                    manifest: report.duplicateManifest.manifest,
+                    ownerScope: {
+                      contactId: report.duplicateManifest.contactId,
+                      senderFpr: report.duplicateManifest.senderFpr,
+                      groupId: report.duplicateManifest.groupId,
+                    },
+                    requireLiveRef: true,
+                  });
+                  if (fallbackDup.verified) {
                     alreadyCompleted = true;
                     return;
                   }
@@ -26488,9 +26568,17 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
             rb = await rollbackIncompleteImport(st);
           }
           if (isImportSessionAlive() && !rb.completedConcurrently) {
+            const errCheck = await isSlotVerifiedCompletedLocked(st.storageId, {
+              manifest: st.manifest,
+              ownerScope: {
+                contactId: st.contactId,
+                senderFpr: st.senderFpr,
+                groupId: st.groupId,
+              },
+              requireLiveRef: true,
+            });
             const liveAfterErr = incomingFilesRef.current.get(st.storageId);
-            const diskAfterErr = await tauri.attachmentInfo(st.storageId).catch(() => null);
-            const verifiedNow = Boolean(diskAfterErr?.exists && diskAfterErr.verified === true);
+            const verifiedNow = errCheck.verified;
             const hasExternalAfterErr = Boolean(st.hasExternalProgress || st.consumedOooStorageIds.size > 0);
             if (
               isImportSessionAlive() &&
@@ -26503,10 +26591,17 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                 status: wasUserCancelled ? "cancelled" : "error",
                 error: displayErr,
               });
-              // P1-12: 用户取消离线导入并完成回滚清理后，立即解除同槽 tombstone，支持无需锁屏直接重导同一文件
+              // P1-12 & Round-33: 用户取消离线导入并完成回滚清理后，仅对无在途/待删/WAL 预写的干净槽位解除 tombstone
               if (wasUserCancelled && rb.rolledBack) {
-                tombstonedStorageIdsRef.current.delete(st.storageId);
-                tombstonedStorageIdsRef.current.delete(st.manifest.fileId);
+                for (const cand of [st.storageId, st.manifest.fileId]) {
+                  if (
+                    !deletingSlotsInFlightRef.current.has(cand) &&
+                    !isEntryPreCommitted(cand) &&
+                    !pendingAttachmentDeletionsRef.current.has(cand)
+                  ) {
+                    tombstonedStorageIdsRef.current.delete(cand);
+                  }
+                }
               }
             }
           }
@@ -26537,40 +26632,56 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       }
 
       const st = targetState as IncomingFileEntry;
-      const info = await tauri.attachmentInfo(st.storageId);
-      // Round-21 Critical 2: 若并发传输已将该槽位终验落盘（info.exists && info.verified === true），
-      // 绝不因本次离线流缺片回滚或覆盖已完成副本！
-      if (info.exists && info.verified === true) {
+      const finalOwnerScope = {
+        contactId: st.contactId,
+        senderFpr: st.senderFpr,
+        groupId: st.groupId,
+      };
+      const finalCheck = await isSlotVerifiedCompletedLocked(st.storageId, {
+        manifest: st.manifest,
+        ownerScope: finalOwnerScope,
+        requireLiveRef: true,
+      });
+      if (finalCheck.blocked) {
+        throw new Error("目标文件槽位已删除或正在清理，导入已中止");
+      }
+      // Round-21/33 Critical: 仅当在槽锁与物理删除代次守卫下确认磁盘终验一致且活引用存在，才报成功！
+      if (finalCheck.verified) {
         if (isImportSessionAlive()) toast(`已解密并验证文件「${st.manifest.name}」`, "success");
         return;
       }
-      if (receivedChunkCount < st.manifest.totalChunks || !info.exists || info.verified === false) {
-        let rb = { rolledBack: false, completedConcurrently: false };
-        if (!resumingExistingIncomplete && isImportSessionAlive()) {
-          rb = await rollbackIncompleteImport(st);
-        }
-        if (rb.completedConcurrently) {
+      let rb = { rolledBack: false, completedConcurrently: false };
+      if (!resumingExistingIncomplete && isImportSessionAlive()) {
+        rb = await rollbackIncompleteImport(st);
+      }
+      if (rb.completedConcurrently) {
+        const postRbCheck = await isSlotVerifiedCompletedLocked(st.storageId, {
+          manifest: st.manifest,
+          ownerScope: finalOwnerScope,
+          requireLiveRef: true,
+        });
+        if (postRbCheck.verified) {
           if (isImportSessionAlive()) toast(`已解密并验证文件「${st.manifest.name}」`, "success");
           return;
         }
-        if (isImportSessionAlive()) {
-          const liveAfterPost = incomingFilesRef.current.get(st.storageId);
-          const hasExternalAfterPost = Boolean(st.hasExternalProgress || st.consumedOooStorageIds.size > 0);
-          if (!hasExternalAfterPost && (liveAfterPost === undefined || liveAfterPost === st)) {
-            updateFileTransfer(st.storageId, {
-              stage: "error",
-              status: "error",
-              error: `加密文件不完整（仅收到 ${receivedChunkCount}/${st.manifest.totalChunks} 片）`,
-            });
-          }
-        }
-        throw new Error(`加密文件不完整（仅收到 ${receivedChunkCount} / ${st.manifest.totalChunks} 片），导入已中止`);
+        throw new Error("目标文件槽位已删除或终验状态已失效，导入已中止");
       }
-
-      if (isImportSessionAlive()) toast(`已解密并验证文件「${st.manifest.name}」`, "success");
+      if (isImportSessionAlive()) {
+        const liveAfterPost = incomingFilesRef.current.get(st.storageId);
+        const hasExternalAfterPost = Boolean(st.hasExternalProgress || st.consumedOooStorageIds.size > 0);
+        if (!hasExternalAfterPost && (liveAfterPost === undefined || liveAfterPost === st)) {
+          updateFileTransfer(st.storageId, {
+            stage: "error",
+            status: "error",
+            error: `加密文件不完整（仅收到 ${receivedChunkCount}/${st.manifest.totalChunks} 片）`,
+          });
+        }
+      }
+      throw new Error(`加密文件不完整（仅收到 ${receivedChunkCount} / ${st.manifest.totalChunks} 片），导入已中止`);
     },
     [
       beginActiveFileTransfer,
+      collectLiveReferencedStorageIds,
       endActiveFileTransfer,
       hasUndecryptedMessagesOutside,
       isConversationPreCommitted,
@@ -26582,6 +26693,8 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       toast,
       unlocked,
       updateFileTransfer,
+      verifyAssembledFileIntegrity,
+      wasConvDeletedSince,
       withDeletingSlotInFlight,
       withFileSlotLock,
       withSameSessionEpochRetry,
