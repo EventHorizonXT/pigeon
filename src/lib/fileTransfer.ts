@@ -42,6 +42,8 @@ export interface AttachmentDescriptor {
   deliveryKind?: "native" | "fsa" | "blob-download";
   /** 由其他同身份设备同步过来的附件占位描述符（本机尚未缓存原件时展示占位卡片） */
   syncedFromOtherDevice?: boolean;
+  /** Round-20 Important (I6): 同步出站附件来源设备 ID，用于完成索引失效时的严格同源核验，防止跨设备误 ACK */
+  syncOriginDeviceId?: string;
   /** M-1: 外发附件在已创建气泡后被用户主动取消（持久化标记，避免锁屏重登后显示必然失败的重试按钮） */
   cancelled?: boolean;
   /** I-6: 仅当 pendingAttachmentDeliveriesEnc 落盘失败时写入的兜底剩余未送达子包 ID（解锁时与主追踪器取单调交集对账，防旧快照复活已消费回执） */
@@ -376,6 +378,9 @@ export function parseAttachmentMessage(body: string): AttachmentDescriptor | nul
       ...(typeof parsed.caption === "string" && parsed.caption.trim() ? { caption: parsed.caption.trim() } : {}),
       ...(deliveryKind ? { deliveryKind } : {}),
       ...(parsed.syncedFromOtherDevice === true ? { syncedFromOtherDevice: true } : {}),
+      ...(typeof parsed.syncOriginDeviceId === "string" && parsed.syncOriginDeviceId.trim()
+        ? { syncOriginDeviceId: parsed.syncOriginDeviceId.trim() }
+        : {}),
       ...(parsed.cancelled === true ? { cancelled: true } : {}),
       ...(pendingReceiptIds !== undefined ? { pendingReceiptIds } : {}),
     };

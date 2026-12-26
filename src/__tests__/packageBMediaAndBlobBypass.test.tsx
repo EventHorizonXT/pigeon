@@ -18,12 +18,15 @@ import {
   encryptFileChunkRaw,
   decryptFileChunkRaw,
   encodeAttachmentMessage,
+  formatOfflineStreamChunk,
+  formatOfflineStreamHeader,
   generateFileId,
   generateFileKey,
   FILE_CHUNK_SIZE,
   NET_FILE_BLOCK_SIZE,
   parseAttachmentMessage,
 } from "../lib/fileTransfer";
+import { stableGroupIdForRoomUrl } from "../lib/roomInvite";
 import { tauri } from "../lib/db";
 import { b64, normalizeFpr, type BundleV2 } from "../lib/bundle";
 import { DEFAULT_RELAY_BLOCK_LIMITS, randomMsgId, splitMessage, splitMessageForNetwork } from "../lib/envelope";
@@ -5360,7 +5363,7 @@ describe("Package B1 & B3 — StoreProvider E2E blob bypass, fallback & ServerMo
       preferredChunkSize: NET_FILE_BLOCK_SIZE,
       msgId: preChunkMsgId,
     }).map((b) => b.text);
-    const openSealSpy = vi.spyOn(pqSession, "openSealV2WithActive");
+    const dispatchSpy16 = vi.spyOn(RelayClient.prototype, "dispatchSyncMessage");
     const relayAckSpy16 = vi.spyOn(RelayClient.prototype, "ack");
     act(() => {
       wsSync16.emit({
@@ -5371,9 +5374,11 @@ describe("Package B1 & B3 — StoreProvider E2E blob bypass, fallback & ServerMo
         queue_id: 9162,
       });
     });
-    await waitFor(() => expect(openSealSpy).toHaveBeenCalled());
-    await new Promise((r) => setTimeout(r, 15));
-    openSealSpy.mockRestore();
+    await waitFor(() => expect(dispatchSpy16).toHaveBeenCalledTimes(1));
+    await act(async () => {
+      await dispatchSpy16.mock.results[0].value;
+    });
+    dispatchSpy16.mockRestore();
     const acked9162ViaClient = relayAckSpy16.mock.calls.some(([ids]) => Array.isArray(ids) && ids.includes(9162));
     relayAckSpy16.mockRestore();
     expect(acked9162ViaClient).toBe(false);
@@ -5778,6 +5783,36 @@ describe("Package B1 & B3 — StoreProvider E2E blob bypass, fallback & ServerMo
       fileSha256: finSha,
       plaintext: finPlain,
     });
+    // Round-20 Minor + Important (I6): 建立真实带 syncOriginDeviceId 的父同步附件消息，
+    // 兼顾验证 completed_chunk_keys_v1 命中与索引失效后父消息严格同源兜底！
+    const finParentDesc = encodeAttachmentMessage({
+      fileId: finSid,
+      storageId: finSid,
+      name: "fin.png",
+      mime: "image/png",
+      size: finPlain.byteLength,
+      sha256: finSha,
+      totalChunks: 1,
+      syncedFromOtherDevice: true,
+      syncOriginDeviceId: "sib_dev_r17_fin",
+    });
+    const finParentEnc = await pqSession.encryptLocalStringWithSession(null, finParentDesc, "msg");
+    await tauri.messageAdd({
+      contactId: conB.id,
+      groupId: null,
+      direction: "out",
+      body: finParentEnc,
+      msgId: "r17_fin_parent_msg",
+      blocks: [],
+      signatureOk: true,
+      status: "sent",
+      senderFpr: myFpr,
+      channel: "relay",
+      createdAt: Date.now(),
+    });
+    await act(async () => {
+      await store.refresh();
+    });
     await tauri.fileTransferUpsert({
       storageId: finSid,
       fileId: finSid,
@@ -5835,6 +5870,7 @@ describe("Package B1 & B3 — StoreProvider E2E blob bypass, fallback & ServerMo
       preferredChunkSize: NET_FILE_BLOCK_SIZE,
       msgId: finMsgId,
     }).map((b) => b.text);
+    const dispatchSpy17 = vi.spyOn(RelayClient.prototype, "dispatchSyncMessage");
     const relayAckSpy17 = vi.spyOn(RelayClient.prototype, "ack");
     act(() => {
       wsR17Ack.emit({
@@ -5845,8 +5881,12 @@ describe("Package B1 & B3 — StoreProvider E2E blob bypass, fallback & ServerMo
         queue_id: 9179,
       });
     });
-    await waitFor(() => expect(droppedDuringFtDel).toBe(true));
-    await new Promise((r) => setTimeout(r, 20));
+    await waitFor(() => expect(dispatchSpy17).toHaveBeenCalledTimes(1));
+    await act(async () => {
+      await dispatchSpy17.mock.results[0].value;
+    });
+    dispatchSpy17.mockRestore();
+    expect(droppedDuringFtDel).toBe(true);
     dropWsOnFtDelSpy.mockRestore();
     void wsR17;
     void bundleR17;
@@ -5856,7 +5896,7 @@ describe("Package B1 & B3 — StoreProvider E2E blob bypass, fallback & ServerMo
     expect(wsR17Ack.sent.some((f) => f.type === "ack" && Array.isArray(f.ids) && (f.ids as number[]).includes(9179))).toBe(false);
     expect((await tauri.attachmentInfo(finSid)).verified).toBe(true);
 
-    // Round-18/19 Important 5 & 6 + Minor: Even after lock/unlock + reconnect on a fresh relay socket,
+    // Round-18/19/20 Important 5 & 6 + Minor: Even after lock/unlock + reconnect on a fresh relay socket,
     // re-delivering the exact same final chunk from the SAME originDeviceId with exact totalChunks MUST find
     // verified completion evidence and immediately call RelayClient.ack([9180]), whereas a spoofed origin MUST NOT ACK!
     act(() => store.lock());
@@ -5870,7 +5910,7 @@ describe("Package B1 & B3 — StoreProvider E2E blob bypass, fallback & ServerMo
       device_count: 2,
     });
     const relayAckSpy17Replay = vi.spyOn(RelayClient.prototype, "ack");
-    // Spoofed originDeviceId MUST NOT match completion evidence and MUST NOT ACK!
+    // Spoofed originDeviceId MUST NOT match completion evidence OR parent message fallback and MUST NOT ACK!
     const spoofedPayload: SyncPayload = { ...finChunkPayload, originDeviceId: "spoofed_other_dev" };
     const spoofedMid = randomMsgId();
     const spoofedSeal = await pqSession.sealV2WithActive(
@@ -5883,7 +5923,7 @@ describe("Package B1 & B3 — StoreProvider E2E blob bypass, fallback & ServerMo
       preferredChunkSize: NET_FILE_BLOCK_SIZE,
       msgId: spoofedMid,
     }).map((b) => b.text);
-    const openSpoofSpy = vi.spyOn(pqSession, "openSealV2WithActive");
+    const dispatchSpoofSpy = vi.spyOn(RelayClient.prototype, "dispatchSyncMessage");
     act(() => {
       wsR17Ack2.emit({
         type: "sync_message",
@@ -5893,13 +5933,46 @@ describe("Package B1 & B3 — StoreProvider E2E blob bypass, fallback & ServerMo
         queue_id: 9181,
       });
     });
-    await waitFor(() => expect(openSpoofSpy).toHaveBeenCalled());
-    await new Promise((r) => setTimeout(r, 15));
-    openSpoofSpy.mockRestore();
+    await waitFor(() => expect(dispatchSpoofSpy).toHaveBeenCalledTimes(1));
+    await act(async () => {
+      await dispatchSpoofSpy.mock.results[0].value;
+    });
+    dispatchSpoofSpy.mockRestore();
     expect(relayAckSpy17Replay.mock.calls.some(([ids]) => Array.isArray(ids) && ids.includes(9181))).toBe(false);
 
+    // Even when completed_chunk_keys_v1 is evicted/cleared, parent-message fallback MUST still reject spoofed origin
+    // and accept matching syncOriginDeviceId!
+    mock.db.settings.delete("completed_chunk_keys_v1");
+    act(() => store.lock());
+    await waitFor(() => expect(store.unlocked).toBe(false));
+    await act(async () => {
+      await store.unlock(pass);
+    });
+    await waitFor(() => expect(store.unlocked).toBe(true));
+    const { ws: wsR17Ack3 } = await connectRelaySession("wss://relay-r17-ack.example", "tok_r17_ack_3", {
+      device_sync_enabled: true,
+      device_count: 2,
+    });
+    const dispatchFallbackSpoofSpy = vi.spyOn(RelayClient.prototype, "dispatchSyncMessage");
     act(() => {
-      wsR17Ack2.emit({
+      wsR17Ack3.emit({
+        type: "sync_message",
+        from_device_id: "spoofed_other_dev",
+        msg_id: spoofedMid,
+        blocks: spoofedBlocks,
+        queue_id: 9182,
+      });
+    });
+    await waitFor(() => expect(dispatchFallbackSpoofSpy).toHaveBeenCalledTimes(1));
+    await act(async () => {
+      await dispatchFallbackSpoofSpy.mock.results[0].value;
+    });
+    dispatchFallbackSpoofSpy.mockRestore();
+    expect(relayAckSpy17Replay.mock.calls.some(([ids]) => Array.isArray(ids) && ids.includes(9182))).toBe(false);
+
+    const dispatchValidFallbackSpy = vi.spyOn(RelayClient.prototype, "dispatchSyncMessage");
+    act(() => {
+      wsR17Ack3.emit({
         type: "sync_message",
         from_device_id: "sib_dev_r17_fin",
         msg_id: finMsgId,
@@ -5907,9 +5980,45 @@ describe("Package B1 & B3 — StoreProvider E2E blob bypass, fallback & ServerMo
         queue_id: 9180,
       });
     });
-    await waitFor(() =>
-      expect(relayAckSpy17Replay.mock.calls.some(([ids]) => Array.isArray(ids) && ids.includes(9180))).toBe(true),
-    );
+    await waitFor(() => expect(dispatchValidFallbackSpy).toHaveBeenCalledTimes(1));
+    await act(async () => {
+      await dispatchValidFallbackSpy.mock.results[0].value;
+    });
+    dispatchValidFallbackSpy.mockRestore();
+    expect(relayAckSpy17Replay.mock.calls.some(([ids]) => Array.isArray(ids) && ids.includes(9180))).toBe(true);
+
+    // An originless legacy parent message (syncedFromOtherDevice: true WITHOUT syncOriginDeviceId) MUST NOT ACK!
+    const originlessDesc = encodeAttachmentMessage({
+      fileId: finSid,
+      storageId: finSid,
+      name: "fin.png",
+      mime: "image/png",
+      size: finPlain.byteLength,
+      sha256: finSha,
+      totalChunks: 1,
+      syncedFromOtherDevice: true,
+    });
+    const parentRow17 = mock.db.messages.find((m) => m.msgId === "r17_fin_parent_msg")!;
+    parentRow17.body = await pqSession.encryptLocalStringWithSession(null, originlessDesc, "msg");
+    await act(async () => {
+      await store.refresh();
+    });
+    const dispatchOriginlessSpy = vi.spyOn(RelayClient.prototype, "dispatchSyncMessage");
+    act(() => {
+      wsR17Ack3.emit({
+        type: "sync_message",
+        from_device_id: "sib_dev_r17_fin",
+        msg_id: finMsgId,
+        blocks: finBlocks,
+        queue_id: 9183,
+      });
+    });
+    await waitFor(() => expect(dispatchOriginlessSpy).toHaveBeenCalledTimes(1));
+    await act(async () => {
+      await dispatchOriginlessSpy.mock.results[0].value;
+    });
+    dispatchOriginlessSpy.mockRestore();
+    expect(relayAckSpy17Replay.mock.calls.some(([ids]) => Array.isArray(ids) && ids.includes(9183))).toBe(false);
     relayAckSpy17Replay.mockRestore();
   }, 60000);
 
@@ -6352,6 +6461,7 @@ describe("Package B1 & B3 — StoreProvider E2E blob bypass, fallback & ServerMo
       msgId: syncOutMsgId,
     }).map((b) => b.text);
     const failFtListSync18Spy = vi.spyOn(tauri, "fileTransferList").mockRejectedValueOnce(new Error("sqlite busy"));
+    const dispatchSpy18 = vi.spyOn(RelayClient.prototype, "dispatchSyncMessage");
     const relayAckSpy18 = vi.spyOn(RelayClient.prototype, "ack");
     act(() => {
       wsSync18.emit({
@@ -6362,8 +6472,12 @@ describe("Package B1 & B3 — StoreProvider E2E blob bypass, fallback & ServerMo
         queue_id: 9185,
       });
     });
-    await waitFor(() => expect(failFtListSync18Spy).toHaveBeenCalledTimes(1));
-    await new Promise((r) => setTimeout(r, 20));
+    await waitFor(() => expect(dispatchSpy18).toHaveBeenCalledTimes(1));
+    await act(async () => {
+      await dispatchSpy18.mock.results[0].value;
+    });
+    dispatchSpy18.mockRestore();
+    expect(failFtListSync18Spy).toHaveBeenCalledTimes(1);
     failFtListSync18Spy.mockRestore();
     const acked9185 = relayAckSpy18.mock.calls.some(([ids]) => Array.isArray(ids) && ids.includes(9185));
     relayAckSpy18.mockRestore();
@@ -6542,5 +6656,690 @@ describe("Package B1 & B3 — StoreProvider E2E blob bypass, fallback & ServerMo
     expect((await tauri.attachmentInfo(oldSharedSid19)).exists).toBe(true);
     failUndecQBatch.mockRestore();
     failUndecQSingle.mockRestore();
+  }, 60000);
+
+  it("Round-20 regressions (Critical I1 + Important C2/I4/I6): session-bound room/import rollbacks, retryMessage WAL pre-commit before messageDelete, deletingConversationOwnersRef isolation & atomic delete-event handoff, serialized completed_chunk_keys_v1 & unlock sync-img completion evidence", async () => {
+    vi.stubGlobal(
+      "WebSocket",
+      class extends FakeRelaySocket {
+        constructor(url: string) {
+          super(url);
+          queueMicrotask(() => this.onopen?.());
+        }
+      },
+    );
+    const roomUrl20 = "https://room-r20-guard.example";
+    const roomGroupId20 = stableGroupIdForRoomUrl(roomUrl20);
+    const mockRoomFetch: typeof fetch = async (input) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.endsWith("/api/join-status")) {
+        return new Response(
+          JSON.stringify({ ok: true, status: "approved", fingerprint: "self", room_name: "R20 Approved Room" }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { "content-type": "application/json" } });
+    };
+    let store!: ReturnType<typeof useStore>;
+    function Harness() {
+      store = useStore();
+      return null;
+    }
+    render(
+      <StoreProvider allowInsecureRoomUrls roomFetch={mockRoomFetch}>
+        <Harness />
+      </StoreProvider>,
+    );
+    await waitFor(() => expect(store.ready).toBe(true));
+    const pass = "Round20-Strong-Pass!2026";
+    await act(async () => {
+      await store.createIdentity({ name: "OwnerR20", email: "owner20@example.org", passphrase: pass, curve: "curve25519" });
+      await store.setSetting("useRelayBlobBypass", false);
+    });
+    const myFpr = normalizeFpr(store.identity!.fingerprint);
+    const keyLookupMap = new Map<string, string>();
+    const connectRelaySession = async (
+      wsUrl: string,
+      token: string,
+      opts?: { device_sync_enabled?: boolean; device_count?: number },
+    ) => {
+      act(() => store.connectRelay(wsUrl));
+      const ws = FakeRelaySocket.last!;
+      const origSend = ws.send.bind(ws);
+      ws.send = (data: string) => {
+        origSend(data);
+        const frame = JSON.parse(data) as Record<string, unknown>;
+        if (frame.type === "key_lookup") {
+          const fpr = String(frame.fingerprint ?? "").toLowerCase();
+          ws.emit({ type: "key", fingerprint: frame.fingerprint, public_key: keyLookupMap.get(fpr) ?? "", bundle: null });
+        } else if (frame.type === "send") {
+          ws.emit({ type: "sent_ack", msg_id: frame.msg_id, to: frame.to, queued: false });
+        } else if (frame.type === "sync_send" && typeof frame.msg_id === "string") {
+          ws.emit({ type: "sync_ack", msg_id: frame.msg_id, delivered: 1, queued: 0 });
+        }
+      };
+      let bundle!: BundleV2;
+      await act(async () => {
+        ws.emit({
+          type: "hello",
+          server_name: "RelayR20",
+          nonce: `nr20_${token}`,
+          blob_bypass: { enabled: true, max_bytes: 64 * 1024 * 1024, max_total_bytes: 2 * 1024 * 1024 * 1024, ttl_secs: 604800 },
+        });
+        await waitFor(() =>
+          expect(ws.sent.some((f) => f.type === "auth" || f.type === "register" || f.type === "resume")).toBe(true),
+        );
+        const authFrame = ws.sent.find((f) => f.type === "auth" || f.type === "register" || f.type === "resume")!;
+        if (typeof authFrame.bundle === "string") {
+          bundle = JSON.parse(authFrame.bundle) as BundleV2;
+        }
+        ws.emit({
+          type: "auth_ok",
+          token,
+          queued: 0,
+          blob_bypass_enabled: true,
+          blob_max_bytes: 64 * 1024 * 1024,
+          ...(opts?.device_sync_enabled ? { device_sync_enabled: true, device_count: opts.device_count ?? 2 } : {}),
+        });
+      });
+      await waitFor(() => expect(store.relayStatus).toBe("online"));
+      return { ws, bundle };
+    };
+
+    // 9n-i (Critical I1 + Important I1):
+    //   Part 1: checkRoomApprovalStatus pauses right after tauri.groupUpsert creates roomGroupId20;
+    //           session locks & unlocks (new write token/epoch, simulating profile switch with same roomGroupId20 & a real message);
+    //           releasing the old approval poll MUST NOT call tauri.groupDelete and MUST preserve the group & its messages!
+    const epPending20 = {
+      id: "ep_r20_pending",
+      url: roomUrl20,
+      secret: "sec20",
+      mode: "group" as const,
+      name: "R20 Room",
+      transport: "http" as const,
+      contactId: null,
+      groupId: null,
+      expectedPeerFpr: null,
+      approvalStatus: "pending" as const,
+      approvalReason: null,
+      pendingToken: "ptok_r20",
+      pendingNote: null,
+      revision: 1,
+      wasApproved: false,
+      createdAt: Date.now(),
+    };
+    mock.db.settings.set(
+      "roomEndpoints",
+      await pqSession.encryptLocalStringWithSession(null, JSON.stringify([epPending20]), "endpoints"),
+    );
+    act(() => store.lock());
+    await waitFor(() => expect(store.unlocked).toBe(false));
+    await act(async () => {
+      await store.unlock(pass);
+    });
+    await waitFor(() => expect(store.roomEndpoints.some((e) => e.id === epPending20.id)).toBe(true));
+
+    const origListByGroup20 = tauri.messagesListByGroup;
+    let releaseApprovalList!: () => void;
+    let approvalListPaused = false;
+    const pauseApprovalListSpy = vi.spyOn(tauri, "messagesListByGroup").mockImplementationOnce(async (gid) => {
+      if (gid === roomGroupId20) {
+        approvalListPaused = true;
+        await new Promise<void>((resolve) => {
+          releaseApprovalList = resolve;
+        });
+      }
+      return origListByGroup20(gid);
+    });
+    const approvalPromise = store.checkRoomApprovalStatus(epPending20.id);
+    await waitFor(() => expect(approvalListPaused).toBe(true));
+    // Lock & re-unlock (invalidating old sessionEpoch & writeToken) and seed a live message in roomGroupId20
+    act(() => store.lock());
+    await waitFor(() => expect(store.unlocked).toBe(false));
+    await act(async () => {
+      await store.unlock(pass);
+    });
+    await waitFor(() => expect(store.unlocked).toBe(true));
+    await tauri.groupUpsert({
+      id: roomGroupId20,
+      name: "New Profile Same URL Group",
+      creator: myFpr,
+      members: [myFpr],
+      createdAt: Date.now(),
+    });
+    const survivingGrpMsgEnc = await pqSession.encryptLocalStringWithSession(null, "must-not-delete-me", "msg");
+    await tauri.messageAdd({
+      contactId: null,
+      groupId: roomGroupId20,
+      direction: "out",
+      body: survivingGrpMsgEnc,
+      msgId: "r20_surviving_grp_msg",
+      blocks: [],
+      signatureOk: true,
+      status: "sent",
+      senderFpr: myFpr,
+      channel: "room",
+      createdAt: Date.now(),
+    });
+    const grpDelSpy20 = vi.spyOn(tauri, "groupDelete");
+    releaseApprovalList();
+    const approvalRes = await act(async () => approvalPromise);
+    pauseApprovalListSpy.mockRestore();
+    expect(approvalRes).toBe("pending");
+    expect(grpDelSpy20).not.toHaveBeenCalled();
+    grpDelSpy20.mockRestore();
+    expect(mock.db.groups.some((g) => g.id === roomGroupId20)).toBe(true);
+    expect(mock.db.messages.some((m) => m.msgId === "r20_surviving_grp_msg")).toBe(true);
+
+    //   Part 2: importOfflineEncryptedFile incomplete rollback (0/2 chunks) bumps refreshStateVersionRef,
+    //           removes rolled-back message from DB and store.messages, and discards stale in-flight refresh()!
+    const peer20 = await pgp.generateIdentity({ name: "PeerR20", email: "peer20@example.org", passphrase: pass });
+    const peer20Fpr = normalizeFpr(peer20.fingerprint);
+    keyLookupMap.set(peer20Fpr, peer20.publicKey);
+    let con20!: Awaited<ReturnType<typeof store.addContactFromKey>>;
+    await act(async () => {
+      con20 = await store.addContactFromKey(peer20.publicKey, "PeerR20");
+    });
+    const impFid = "20202020202020202020202020200001";
+    const impFileKey = generateFileKey();
+    const impFullPlain = new Uint8Array(2048).fill(0x41);
+    const impSha = sha256BytesHex(impFullPlain);
+    const impManifest = {
+      kind: "pigeon-file-manifest" as const,
+      v: 1 as const,
+      fileId: impFid,
+      name: "incomplete-r20.bin",
+      mime: "application/octet-stream",
+      size: impFullPlain.byteLength,
+      chunkSize: 1024,
+      totalChunks: 2,
+      sha256: impSha,
+      fileKeyB64: b64(impFileKey),
+    };
+    const impManifestCipher = await pgp.encryptAndSignWithKey(
+      JSON.stringify(impManifest),
+      store.identity!.publicKey,
+      peer20.privateKey,
+      pass,
+    );
+    const impManifestBlocks = splitMessage(impManifestCipher, { msgId: randomMsgId() }).map((b) => b.text);
+    const impChunk0 = encryptFileChunk({
+      fileKey: impFileKey,
+      fileId: impFid,
+      idx: 0,
+      totalChunks: 2,
+      fileSha256: impSha,
+      plaintext: impFullPlain.slice(0, 1024),
+    });
+    // Header + only 1 of 2 chunks -> hits post-loop incomplete rollback branch!
+    const incompletePf1 =
+      formatOfflineStreamHeader(impManifestBlocks) +
+      formatOfflineStreamChunk({ idx: 0, nonceB64: impChunk0.nonceB64, ctB64: impChunk0.ctB64 });
+    let staleRefreshPromise: Promise<void> | null = null;
+    let releaseStaleRefresh!: () => void;
+    let staleRefreshPaused = false;
+    const origPartList20 = tauri.partialList;
+    const origMsgDel20 = tauri.messageDelete;
+    const pauseMsgDel20Spy = vi.spyOn(tauri, "messageDelete").mockImplementationOnce(async (id, ep, tok) => {
+      let signalPaused!: () => void;
+      const pausedReady = new Promise<void>((resolve) => {
+        signalPaused = resolve;
+      });
+      const pauseRefreshSpy = vi.spyOn(tauri, "partialList").mockImplementationOnce(async () => {
+        staleRefreshPaused = true;
+        signalPaused();
+        await new Promise<void>((resolve) => {
+          releaseStaleRefresh = resolve;
+        });
+        return origPartList20();
+      });
+      staleRefreshPromise = store.refresh();
+      await pausedReady;
+      pauseRefreshSpy.mockRestore();
+      return origMsgDel20(id, ep, tok);
+    });
+    let impErr: unknown = null;
+    await act(async () => {
+      try {
+        await store.importOfflineEncryptedFile(incompletePf1, con20.id);
+      } catch (e) {
+        impErr = e;
+      }
+    });
+    expect(String(impErr)).toMatch(/仅收到 1 \/ 2 片/);
+    expect(pauseMsgDel20Spy).toHaveBeenCalledTimes(1);
+    pauseMsgDel20Spy.mockRestore();
+    expect(staleRefreshPaused).toBe(true);
+    releaseStaleRefresh();
+    await act(async () => {
+      await staleRefreshPromise;
+    });
+    expect(mock.db.messages.some((m) => m.contactId === con20.id && m.body.includes(impFid))).toBe(false);
+    expect((store.messages[String(con20.id)] ?? []).some((m) => m.body.includes(impFid))).toBe(false);
+
+    // 9n-ii (Important C2): retryMessage MUST persist recycle WAL BEFORE messageDelete!
+    //   1) If settingsSet("pendingAttachmentDeletionsEnc") fails -> messageDelete MUST NOT be called, old msg & slot preserved!
+    //   2) If WAL + messageDelete succeed and session locks immediately -> unlock promotes wal:m:<id>:t<ts>:<sid> and cleans old slot!
+    const { ws: ws20, bundle: bundle20 } = await connectRelaySession("wss://relay-r20.example", "tok_r20", {
+      device_sync_enabled: true,
+      device_count: 2,
+    });
+    const sendRetryRes20 = await act(async () =>
+      store.sendFile(
+        { contact: con20 },
+        { name: "retry-wal-r20.bin", type: "application/octet-stream", data: new Uint8Array(256).fill(0x33) },
+      ),
+    );
+    const oldSid20 = sendRetryRes20.storageId!;
+    const oldMsg20 = (store.messages[String(con20.id)] ?? []).find((m) => m.body.includes(oldSid20))!;
+    mock.db.messages.find((m) => m.id === oldMsg20.id)!.status = "failed";
+    await act(async () => {
+      await store.refresh();
+    });
+    const failedMsg20 = (store.messages[String(con20.id)] ?? []).find((m) => m.id === oldMsg20.id)!;
+
+    const origSetSet20 = tauri.settingsSet;
+    const failWalSetSpy = vi.spyOn(tauri, "settingsSet").mockImplementation(async (k, v, ep, tok) => {
+      if (k === "pendingAttachmentDeletionsEnc") throw new Error("disk full on WAL");
+      return origSetSet20(k, v, ep, tok);
+    });
+    const msgDelSpy20 = vi.spyOn(tauri, "messageDelete");
+    await act(async () => {
+      await store.retryMessage(failedMsg20);
+    });
+    failWalSetSpy.mockRestore();
+    expect(msgDelSpy20).not.toHaveBeenCalledWith(failedMsg20.id, expect.anything(), expect.anything());
+    msgDelSpy20.mockRestore();
+    expect(mock.db.messages.some((m) => m.id === failedMsg20.id)).toBe(true);
+    expect((await tauri.attachmentInfo(oldSid20)).exists).toBe(true);
+
+    // Part 2 of 9n-ii: WAL persists, messageDelete runs, then lock immediately before post-delete cleanup -> unlock cleans oldSid20!
+    const origMsgDel20b = tauri.messageDelete;
+    let lockedAfterMsgDel = false;
+    const lockAfterMsgDelSpy = vi.spyOn(tauri, "messageDelete").mockImplementationOnce(async (id, ep, tok) => {
+      const r = await origMsgDel20b(id, ep, tok);
+      if (id === failedMsg20.id) {
+        lockedAfterMsgDel = true;
+        act(() => store.lock());
+      }
+      return r;
+    });
+    await act(async () => {
+      await store.retryMessage(failedMsg20);
+    });
+    lockAfterMsgDelSpy.mockRestore();
+    expect(lockedAfterMsgDel).toBe(true);
+    await waitFor(() => expect(store.unlocked).toBe(false));
+    expect(mock.db.messages.some((m) => m.id === failedMsg20.id)).toBe(false);
+    await act(async () => {
+      await store.unlock(pass);
+    });
+    await waitFor(() => expect(store.unlocked).toBe(true));
+    await waitFor(async () => expect((await tauri.attachmentInfo(oldSid20)).exists).toBe(false), { timeout: 5000 });
+
+    // 9n-iii (Important I4):
+    //   1) Stale preCommit.rollback() from invalidated session MUST NOT decrement new session's deletingConversationOwnersRef!
+    //   2) During preCommit.commit() (while WAL flush pauses BEFORE cleanupAttachmentsFromMessages),
+    //      deletedConvEventsRef is ALREADY synchronously registered so an in-flight OOO is blocked & rolled back!
+    const peer20b = await pgp.generateIdentity({ name: "PeerR20B", email: "peer20b@example.org", passphrase: pass });
+    const peer20bFpr = normalizeFpr(peer20b.fingerprint);
+    keyLookupMap.set(peer20bFpr, peer20b.publicKey);
+    let con20b!: Awaited<ReturnType<typeof store.addContactFromKey>>;
+    await act(async () => {
+      con20b = await store.addContactFromKey(peer20b.publicKey, "PeerR20B");
+    });
+    let releaseOldDel!: () => void;
+    let oldDelPaused = false;
+    const pauseOldDelSpy = vi.spyOn(tauri, "contactDeleteGuarded").mockImplementationOnce(async () => {
+      oldDelPaused = true;
+      await new Promise<void>((resolve) => {
+        releaseOldDel = resolve;
+      });
+      throw new Error("old session delete failed");
+    });
+    const oldDelPromise = store.deleteContact(con20b.id).catch(() => {});
+    await waitFor(() => expect(oldDelPaused).toBe(true));
+    act(() => store.lock());
+    await waitFor(() => expect(store.unlocked).toBe(false));
+    await act(async () => {
+      await store.unlock(pass);
+    });
+    await waitFor(() => expect(store.unlocked).toBe(true));
+    let releaseNewDel!: () => void;
+    let newDelPaused = false;
+    const pauseNewDelSpy = vi.spyOn(tauri, "contactDeleteGuarded").mockImplementationOnce(async () => {
+      newDelPaused = true;
+      await new Promise<void>((resolve) => {
+        releaseNewDel = resolve;
+      });
+      throw new Error("new session rollback");
+    });
+    const newDelPromise = store.deleteContact(con20b.id).catch(() => {});
+    await waitFor(() => expect(newDelPaused).toBe(true));
+    releaseOldDel();
+    await oldDelPromise;
+    pauseOldDelSpy.mockRestore();
+    const oooGuardFid = "20202020202020202020202020200002";
+    const oooGuardChunk = {
+      v: 1 as const,
+      kind: "pigeon-file-chunk" as const,
+      fileId: oooGuardFid,
+      idx: 0,
+      totalChunks: 2,
+      nonceB64: b64(new Uint8Array(24).fill(9)),
+      ctB64: b64(new Uint8Array(32).fill(4)),
+    };
+    const oooGuardCipher = await pgp.encryptAndSignWithKey(
+      JSON.stringify(oooGuardChunk),
+      store.identity!.publicKey,
+      peer20b.privateKey,
+      pass,
+    );
+    const oooGuardBlocks = splitMessage(oooGuardCipher, { msgId: randomMsgId() }).map((b) => b.text).join("\n\n");
+    const blockedWhileNewDel = await act(async () => store.receivePaste(oooGuardBlocks, con20b.id));
+    expect(blockedWhileNewDel.errors.length).toBeGreaterThan(0);
+    expect(blockedWhileNewDel.addedCount).toBe(0);
+    releaseNewDel();
+    await newDelPromise;
+    pauseNewDelSpy.mockRestore();
+
+    // Part 2 of 9n-iii: Start OOO paused right after messageExists, then commit deleteContact while commit() pauses in WAL flush ->
+    //                   releasing OOO MUST still see deletedConvEventsRef / deletingConversationOwnersRef and NEVER persist!
+    const peer20c = await pgp.generateIdentity({ name: "PeerR20C", email: "peer20c@example.org", passphrase: pass });
+    const peer20cFpr = normalizeFpr(peer20c.fingerprint);
+    keyLookupMap.set(peer20cFpr, peer20c.publicKey);
+    let con20c!: Awaited<ReturnType<typeof store.addContactFromKey>>;
+    await act(async () => {
+      con20c = await store.addContactFromKey(peer20c.publicKey, "PeerR20C");
+    });
+    const oooGapFid = "20202020202020202020202020200003";
+    const oooGapChunk = {
+      v: 1 as const,
+      kind: "pigeon-file-chunk" as const,
+      fileId: oooGapFid,
+      idx: 0,
+      totalChunks: 2,
+      nonceB64: b64(new Uint8Array(24).fill(3)),
+      ctB64: b64(new Uint8Array(32).fill(5)),
+    };
+    const oooGapCipher = await pgp.encryptAndSignWithKey(
+      JSON.stringify(oooGapChunk),
+      store.identity!.publicKey,
+      peer20c.privateKey,
+      pass,
+    );
+    const oooGapBlocks = splitMessage(oooGapCipher, { msgId: randomMsgId() }).map((b) => b.text).join("\n\n");
+    // Give con20c a dummy attachment message so preCommit.commit() actually flushes pendingAttachmentDeletionsEnc
+    const dummyAttEnc = await pqSession.encryptLocalStringWithSession(
+      null,
+      encodeAttachmentMessage({
+        fileId: "20202020202020202020202020200099",
+        storageId: "20202020202020202020202020200099",
+        name: "d.bin",
+        mime: "application/octet-stream",
+        size: 16,
+        sha256: "b".repeat(64),
+        totalChunks: 1,
+      }),
+      "msg",
+    );
+    await tauri.messageAdd({
+      contactId: con20c.id,
+      groupId: null,
+      direction: "out",
+      body: dummyAttEnc,
+      msgId: "r20_con20c_att_msg",
+      blocks: [],
+      signatureOk: true,
+      status: "sent",
+      senderFpr: myFpr,
+      channel: "relay",
+      createdAt: Date.now(),
+    });
+    await act(async () => {
+      await store.refresh();
+    });
+    const origMsgExists20 = tauri.messageExists;
+    let releaseOooPreDec!: () => void;
+    let oooPreDecPaused = false;
+    const pauseOooMsgExistsSpy = vi.spyOn(tauri, "messageExists").mockImplementationOnce(async (mid, sf, gid) => {
+      oooPreDecPaused = true;
+      await new Promise<void>((resolve) => {
+        releaseOooPreDec = resolve;
+      });
+      return origMsgExists20(mid, sf, gid);
+    });
+    const gapOooPromise = store.receivePaste(oooGapBlocks, con20c.id);
+    await waitFor(() => expect(oooPreDecPaused).toBe(true));
+    pauseOooMsgExistsSpy.mockRestore();
+    let walWriteCount = 0;
+    let releaseCommitFlush!: () => void;
+    let commitFlushPaused = false;
+    const origSetSet20c = tauri.settingsSet;
+    const pauseCommitFlushSpy = vi.spyOn(tauri, "settingsSet").mockImplementation(async (k, v, ep, tok) => {
+      if (k === "pendingAttachmentDeletionsEnc") {
+        walWriteCount += 1;
+        if (walWriteCount === 2) {
+          commitFlushPaused = true;
+          await new Promise<void>((resolve) => {
+            releaseCommitFlush = resolve;
+          });
+        }
+      }
+      return origSetSet20c(k, v, ep, tok);
+    });
+    const con20cDelPromise = store.deleteContact(con20c.id);
+    await waitFor(() => expect(commitFlushPaused).toBe(true));
+    releaseOooPreDec();
+    const gapOooRep = await act(async () => gapOooPromise);
+    expect(gapOooRep.errors.length).toBeGreaterThan(0);
+    expect([...mock.db.fileTransfers.keys()].some((k) => k.includes(oooGapFid))).toBe(false);
+    releaseCommitFlush();
+    await act(async () => {
+      await con20cDelPromise;
+    });
+    pauseCommitFlushSpy.mockRestore();
+
+    // 9n-iv (Important I6):
+    //   1) Concurrent COMPLETED_CHUNK_KEYS_SETTING encryptions serialize cleanly (no out-of-order overwrite)
+    //   2) Unlock sync-image finalization persists syncimg:<origin>:<fileId>:<sid>:<sha>:<total> so reconnect replay ACKs!
+    const { ws: ws20b } = await connectRelaySession("wss://relay-r20.example", "tok_r20_b", {
+      device_sync_enabled: true,
+      device_count: 2,
+    });
+    const mkSyncImg = async (sid: string, originDev: string, byteVal: number) => {
+      const fk = generateFileKey();
+      const plain = new Uint8Array(48).fill(byteVal);
+      const sha = sha256BytesHex(plain);
+      const encChunk = encryptFileChunk({ fileKey: fk, fileId: sid, idx: 0, totalChunks: 1, fileSha256: sha, plaintext: plain });
+      await tauri.fileTransferUpsert({
+        storageId: sid,
+        fileId: sid,
+        senderFpr: myFpr,
+        direction: "out",
+        contactId: con20b.id,
+        groupId: null,
+        status: "sync-receiving",
+        verified: false,
+        payload: await pqSession.encryptLocalStringWithSession(
+          null,
+          JSON.stringify({
+            kind: "sync-image",
+            originDeviceId: originDev,
+            fileId: sid,
+            localStorageId: sid,
+            fileKeyB64: b64(fk),
+            meta: { fileId: sid, name: `${sid}.png`, mime: "image/png", size: plain.byteLength, sha256: sha, totalChunks: 1 },
+            receivedChunks: [],
+            peerFpr: peer20bFpr,
+          }),
+          "file-transfer",
+        ),
+        updatedAt: Date.now(),
+      });
+      const payload: SyncPayload = {
+        v: 1,
+        kind: "pigeon-sync-img-chunk",
+        originDeviceId: originDev,
+        fileId: sid,
+        storageKey: sid,
+        idx: 0,
+        totalChunks: 1,
+        fileSha256: sha,
+        nonceB64: encChunk.nonceB64,
+        ctB64: encChunk.ctB64,
+      };
+      const mid = randomMsgId();
+      const seal = await pqSession.sealV2WithActive(
+        encodeSyncPayload(payload),
+        myFpr,
+        [{ fpr: myFpr, bundle: bundle20 }],
+        { bundle: bundle20, ctx: { roomId: selfSyncRoomId(myFpr), msgId: mid, recipients: [myFpr] } },
+      );
+      const blocks = splitMessageForNetwork(sealToBytes(seal), DEFAULT_RELAY_BLOCK_LIMITS, {
+        preferredChunkSize: NET_FILE_BLOCK_SIZE,
+        msgId: mid,
+      }).map((b) => b.text);
+      return { fk, plain, sha, payload, mid, blocks };
+    };
+    const imgA = await mkSyncImg("202020202020202020202020202000aa", "dev_r20_a", 0x11);
+    const imgB = await mkSyncImg("202020202020202020202020202000bb", "dev_r20_b", 0x22);
+    const origEncLocal20 = pqSession.encryptLocalStringWithSession;
+    let releaseFirstCompletedEnc!: () => void;
+    let firstCompletedEncPaused = false;
+    const pauseCompletedEncSpy = vi
+      .spyOn(pqSession, "encryptLocalStringWithSession")
+      .mockImplementation(async (h, plain, scope) => {
+        if (scope === "completed-chunks" && !firstCompletedEncPaused) {
+          firstCompletedEncPaused = true;
+          await new Promise<void>((resolve) => {
+            releaseFirstCompletedEnc = resolve;
+          });
+        }
+        return origEncLocal20(h, plain, scope);
+      });
+    const dispBothSpy = vi.spyOn(RelayClient.prototype, "dispatchSyncMessage");
+    act(() => {
+      ws20b.emit({ type: "sync_message", from_device_id: "dev_r20_a", msg_id: imgA.mid, blocks: imgA.blocks, queue_id: 9201 });
+      ws20b.emit({ type: "sync_message", from_device_id: "dev_r20_b", msg_id: imgB.mid, blocks: imgB.blocks, queue_id: 9202 });
+    });
+    await waitFor(() => expect(firstCompletedEncPaused).toBe(true));
+    await waitFor(() => expect(dispBothSpy).toHaveBeenCalledTimes(2));
+    releaseFirstCompletedEnc();
+    await act(async () => {
+      await Promise.all(dispBothSpy.mock.results.map((r) => r.value));
+    });
+    dispBothSpy.mockRestore();
+    pauseCompletedEncSpy.mockRestore();
+    const rawCompleted20 = mock.db.settings.get("completed_chunk_keys_v1");
+    expect(rawCompleted20).toBeTruthy();
+    const decCompleted20 = JSON.parse(
+      await pqSession.decryptLocalStringWithSession(null, rawCompleted20!, "completed-chunks", { allowLegacyPlaintext: false }),
+    ) as string[];
+    expect(decCompleted20).toContain(`syncimg:dev_r20_a:202020202020202020202020202000aa:202020202020202020202020202000aa:${imgA.sha}:1`);
+    expect(decCompleted20).toContain(`syncimg:dev_r20_b:202020202020202020202020202000bb:202020202020202020202020202000bb:${imgB.sha}:1`);
+
+    // Unlock sync-image finalization persistence check: seed a ready-to-assemble sync-receiving image on disk, lock & unlock!
+    const unlockSid = "202020202020202020202020202000cc";
+    const unlockKey = generateFileKey();
+    const unlockPlain = new Uint8Array(64).fill(0x77);
+    const unlockSha = sha256BytesHex(unlockPlain);
+    const encLocalChunk0 = await pqSession.encryptLocalAttachmentChunkWithSession(null, unlockSid, 0, unlockPlain, 1);
+    await tauri.attachmentPutChunk(unlockSid, 0, b64(encLocalChunk0));
+    await tauri.fileTransferUpsert({
+      storageId: unlockSid,
+      fileId: unlockSid,
+      senderFpr: myFpr,
+      direction: "out",
+      contactId: con20b.id,
+      groupId: null,
+      status: "sync-receiving",
+      verified: false,
+      payload: await pqSession.encryptLocalStringWithSession(
+        null,
+        JSON.stringify({
+          kind: "sync-image",
+          originDeviceId: "dev_r20_unlock",
+          fileId: unlockSid,
+          localStorageId: unlockSid,
+          fileKeyB64: b64(unlockKey),
+          meta: { fileId: unlockSid, name: "unlock-fin.png", mime: "image/png", size: unlockPlain.byteLength, sha256: unlockSha, totalChunks: 1 },
+          receivedChunks: [0],
+          peerFpr: peer20bFpr,
+        }),
+        "file-transfer",
+      ),
+      updatedAt: Date.now(),
+    });
+    act(() => store.lock());
+    await waitFor(() => expect(store.unlocked).toBe(false));
+    await act(async () => {
+      await store.unlock(pass);
+    });
+    await waitFor(() => expect(store.unlocked).toBe(true));
+    await waitFor(async () => expect((await tauri.attachmentInfo(unlockSid)).verified).toBe(true), { timeout: 5000 });
+    await waitFor(() => expect(mock.db.fileTransfers.has(unlockSid)).toBe(false), { timeout: 5000 });
+    const rawCompletedUnlock = mock.db.settings.get("completed_chunk_keys_v1");
+    expect(rawCompletedUnlock).toBeTruthy();
+    const decCompletedUnlock = JSON.parse(
+      await pqSession.decryptLocalStringWithSession(null, rawCompletedUnlock!, "completed-chunks", { allowLegacyPlaintext: false }),
+    ) as string[];
+    expect(decCompletedUnlock).toContain(`syncimg:dev_r20_unlock:${unlockSid}:${unlockSid}:${unlockSha}:1`);
+
+    // Reconnect and replay the final chunk for unlockSid -> MUST immediately ACK via RelayClient.ack([9205])!
+    const { ws: ws20c } = await connectRelaySession("wss://relay-r20.example", "tok_r20_c", {
+      device_sync_enabled: true,
+      device_count: 2,
+    });
+    const unlockEncChunk = encryptFileChunk({
+      fileKey: unlockKey,
+      fileId: unlockSid,
+      idx: 0,
+      totalChunks: 1,
+      fileSha256: unlockSha,
+      plaintext: unlockPlain,
+    });
+    const unlockReplayPayload: SyncPayload = {
+      v: 1,
+      kind: "pigeon-sync-img-chunk",
+      originDeviceId: "dev_r20_unlock",
+      fileId: unlockSid,
+      storageKey: unlockSid,
+      idx: 0,
+      totalChunks: 1,
+      fileSha256: unlockSha,
+      nonceB64: unlockEncChunk.nonceB64,
+      ctB64: unlockEncChunk.ctB64,
+    };
+    const unlockReplayMid = randomMsgId();
+    const unlockReplaySeal = await pqSession.sealV2WithActive(
+      encodeSyncPayload(unlockReplayPayload),
+      myFpr,
+      [{ fpr: myFpr, bundle: bundle20 }],
+      { bundle: bundle20, ctx: { roomId: selfSyncRoomId(myFpr), msgId: unlockReplayMid, recipients: [myFpr] } },
+    );
+    const unlockReplayBlocks = splitMessageForNetwork(sealToBytes(unlockReplaySeal), DEFAULT_RELAY_BLOCK_LIMITS, {
+      preferredChunkSize: NET_FILE_BLOCK_SIZE,
+      msgId: unlockReplayMid,
+    }).map((b) => b.text);
+    const ackUnlockSpy = vi.spyOn(RelayClient.prototype, "ack");
+    const dispUnlockSpy = vi.spyOn(RelayClient.prototype, "dispatchSyncMessage");
+    act(() => {
+      ws20c.emit({
+        type: "sync_message",
+        from_device_id: "dev_r20_unlock",
+        msg_id: unlockReplayMid,
+        blocks: unlockReplayBlocks,
+        queue_id: 9205,
+      });
+    });
+    await waitFor(() => expect(dispUnlockSpy).toHaveBeenCalledTimes(1));
+    await act(async () => {
+      await dispUnlockSpy.mock.results[0].value;
+    });
+    dispUnlockSpy.mockRestore();
+    expect(ackUnlockSpy.mock.calls.some(([ids]) => Array.isArray(ids) && ids.includes(9205))).toBe(true);
+    ackUnlockSpy.mockRestore();
+    void ws20;
   }, 60000);
 });

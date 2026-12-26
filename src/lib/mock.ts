@@ -469,6 +469,11 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
     case "groups_list":
       return delay(s.groups.map((g) => ({ ...g, membershipUnverified: Boolean(g.membershipUnverified) })) as unknown as T);
     case "group_upsert": {
+      const expectedEpoch = typeof args.expectedEpoch === "string" ? args.expectedEpoch : undefined;
+      const curEpoch = s.settings.get("workspace_epoch_v1") ?? "demo-1";
+      if (expectedEpoch && expectedEpoch !== curEpoch) {
+        throw new Error("工作区代次已变更，写入已拒绝");
+      }
       const g: Group = { ...(args.group as unknown as Group), membershipUnverified: Boolean((args.group as Group)?.membershipUnverified) };
       const i = s.groups.findIndex((x) => x.id === g.id);
       if (i >= 0) s.groups[i] = { ...g };

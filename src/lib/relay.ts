@@ -205,7 +205,7 @@ export interface RelayHandlers {
   onPushWakeupState?: (info: { supported: boolean; enabled: boolean; kind?: PushWebhookKind }) => void;
   onBlobBypassState?: (info: RelayBlobBypassInfo) => void;
   onQueueStats?: (stats: RelayQueueStats) => void;
-  onSyncMessage?: (fromDeviceId: string, msgId: string, blocks: string[], queueId?: number) => void;
+  onSyncMessage?: (fromDeviceId: string, msgId: string, blocks: string[], queueId?: number) => void | Promise<void>;
   onSyncAck?: (msgId: string, delivered: number, queued: number) => void;
 }
 
@@ -1038,7 +1038,7 @@ export class RelayClient {
           : [];
         const rawQueueId = frame["queue_id"];
         const queueId = typeof rawQueueId === "number" && Number.isInteger(rawQueueId) ? rawQueueId : undefined;
-        this.handlers.onSyncMessage?.(fromDeviceId, msgId, blocks, queueId);
+        void this.dispatchSyncMessage(fromDeviceId, msgId, blocks, queueId);
         break;
       }
       case "sync_ack": {
@@ -1528,6 +1528,12 @@ export class RelayClient {
     const batch = [...this.pendingAckIds];
     this.pendingAckIds.clear();
     return this.sendRaw({ type: "ack", ids: batch });
+  }
+
+  /** 派发多端同步帧并返回其异步处理完成 Promise（零业务副作用，同时便于确定性等待处理收束） */
+  dispatchSyncMessage(fromDeviceId: string, msgId: string, blocks: string[], queueId?: number): Promise<void> {
+    const res = this.handlers.onSyncMessage?.(fromDeviceId, msgId, blocks, queueId);
+    return Promise.resolve(res).then(() => undefined);
   }
 
   /** 批量合并显式确认离线/在线队列消息已持久化落库（P0-11, NEW-P1-01） */
