@@ -3732,7 +3732,7 @@ dependencies = [
 
 [[package]]
 name = "pigeon"
-version = "26.12.27-fix2"
+version = "26.12.27-fix3"
 dependencies = [
  "jni",
  "keyring",

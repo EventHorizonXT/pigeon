@@ -1,7 +1,7 @@
 {
   "name": "pigeon",
   "private": true,
-  "version": "26.12.27-fix2",
+  "version": "26.12.27-fix3",
   "type": "module",
   "scripts": {
     "dev": "vite",
