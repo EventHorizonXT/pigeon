@@ -15,14 +15,18 @@ import { isAnimatedWebpOrApngBytes, maybeCompressImageFile } from "../lib/imageC
 import {
   encryptFileChunkRaw,
   decryptFileChunkRaw,
+  encodeAttachmentMessage,
   generateFileId,
   generateFileKey,
   FILE_CHUNK_SIZE,
+  NET_FILE_BLOCK_SIZE,
   parseAttachmentMessage,
 } from "../lib/fileTransfer";
 import { tauri } from "../lib/db";
-import { b64 } from "../lib/bundle";
-import { splitMessage } from "../lib/envelope";
+import { b64, normalizeFpr, type BundleV2 } from "../lib/bundle";
+import { DEFAULT_RELAY_BLOCK_LIMITS, randomMsgId, splitMessage, splitMessageForNetwork } from "../lib/envelope";
+import { sealToBytes } from "../lib/km";
+import { encodeSyncPayload, selfSyncRoomId, type SyncPayload } from "../lib/deviceSync";
 import { createMockTauriDb } from "./mockTauriDb";
 import { StoreProvider, useStore } from "../lib/store";
 import * as pgp from "../lib/pgp";
@@ -3174,5 +3178,595 @@ describe("Package B1 & B3 — StoreProvider E2E blob bypass, fallback & ServerMo
     });
     pauseErinCollectSpy.mockRestore();
     expect((await tauri.attachmentInfo(concurrentErinRes.storageId!)).exists).toBe(false);
+  }, 60000);
+
+  it("Round-13 regressions (Critical + Important 1..4 + Minor): shared verified slot protection, pre-commit WAL fail-closed, >2000 sharded v2 queue without truncation, dual-delete gating + non-resurrecting unlock, sync-delete live merge, and lock chain reset", async () => {
+    vi.stubGlobal(
+      "WebSocket",
+      class extends FakeRelaySocket {
+        constructor(url: string) {
+          super(url);
+          queueMicrotask(() => this.onopen?.());
+        }
+      },
+    );
+
+    let store!: ReturnType<typeof useStore>;
+    function Harness() {
+      store = useStore();
+      return null;
+    }
+    render(
+      <StoreProvider allowInsecureRoomUrls>
+        <Harness />
+      </StoreProvider>,
+    );
+    await waitFor(() => expect(store.ready).toBe(true));
+
+    const pass = "Round13-Strong-Pass!2026";
+    await act(async () => {
+      await store.createIdentity({ name: "AliceR13", email: "ar13@example.org", passphrase: pass, curve: "curve25519" });
+      await store.setSetting("useRelayBlobBypass", false);
+    });
+    const myFpr = normalizeFpr(store.identity!.fingerprint);
+    const keyLookupMap = new Map<string, string>();
+
+    const connectRelaySession = async (
+      wsUrl: string,
+      token: string,
+      onSend?: (ws: FakeRelaySocket, frame: Record<string, unknown>) => void,
+      extraAuthOk?: Record<string, unknown>,
+    ) => {
+      act(() => store.connectRelay(wsUrl));
+      const ws = FakeRelaySocket.last!;
+      const origSend = ws.send.bind(ws);
+      ws.send = (data: string) => {
+        origSend(data);
+        const frame = JSON.parse(data);
+        if (frame.type === "key_lookup") {
+          const fpr = String(frame.fingerprint ?? "").toLowerCase();
+          ws.emit({ type: "key", fingerprint: frame.fingerprint, public_key: keyLookupMap.get(fpr) ?? "", bundle: null });
+        } else if (frame.type === "send") {
+          onSend?.(ws, frame);
+        }
+      };
+      let bundle!: BundleV2;
+      await act(async () => {
+        ws.emit({
+          type: "hello",
+          server_name: "RelayR13",
+          nonce: `nr13_${token}`,
+          blob_bypass: { enabled: true, max_bytes: 64 * 1024 * 1024, max_total_bytes: 2 * 1024 * 1024 * 1024, ttl_secs: 604800 },
+        });
+        await waitFor(() => expect(ws.sent.some((f) => f.type === "auth" || f.type === "register" || f.type === "resume")).toBe(true));
+        const authFrame = ws.sent.find((f) => f.type === "auth" || f.type === "register" || f.type === "resume")!;
+        if (typeof authFrame.bundle === "string") {
+          bundle = JSON.parse(authFrame.bundle) as BundleV2;
+        }
+        ws.emit({
+          type: "auth_ok",
+          token,
+          queued: 0,
+          blob_bypass_enabled: true,
+          blob_max_bytes: 64 * 1024 * 1024,
+          ...(extraAuthOk ?? {}),
+        });
+      });
+      await waitFor(() => expect(store.relayStatus).toBe("online"));
+      return { ws, bundle };
+    };
+
+    const origSettingsSet = tauri.settingsSet;
+    const origContactDeleteGuarded = tauri.contactDeleteGuarded;
+    const origFtList = tauri.fileTransferList;
+    const origFtDelete = tauri.fileTransferDelete;
+
+    // 9h-i (Round-13 Critical): Two conversations referencing the SAME verified storageId ->
+    //      deleting one conversation MUST preserve the shared verified disk slot, MUST NOT enqueue it into pendingAttachmentDeletionsEnc,
+    //      and MUST keep the surviving conversation intact!
+    const bobKey = await pgp.generateIdentity({ name: "BobR13", email: "br13@example.org", passphrase: pass });
+    const frankKey = await pgp.generateIdentity({ name: "FrankR13", email: "fr13@example.org", passphrase: pass });
+    keyLookupMap.set(normalizeFpr(bobKey.fingerprint), bobKey.publicKey);
+    keyLookupMap.set(normalizeFpr(frankKey.fingerprint), frankKey.publicKey);
+    let bobContact!: Awaited<ReturnType<typeof store.addContactFromKey>>;
+    let frankContact!: Awaited<ReturnType<typeof store.addContactFromKey>>;
+    await act(async () => {
+      bobContact = await store.addContactFromKey(bobKey.publicKey, "BobR13");
+      frankContact = await store.addContactFromKey(frankKey.publicKey, "FrankR13");
+    });
+    await connectRelaySession("wss://relay-r13-1.example", "tok_r13_1", (ws, frame) => {
+      ws.emit({ type: "sent_ack", msg_id: frame.msg_id, to: frame.to, queued: false });
+    });
+    const sharedRes = await act(async () =>
+      store.sendFile(
+        { contact: bobContact },
+        { name: "shared-verified.bin", type: "application/octet-stream", data: new Uint8Array(1024).fill(0xc1) },
+      ),
+    );
+    const sharedSid = sharedRes.storageId!;
+    expect((await tauri.attachmentInfo(sharedSid)).exists).toBe(true);
+    const bobMsg = (store.messages[String(bobContact.id)] ?? []).find((m) => m.body.includes("shared-verified.bin"))!;
+    const encSharedBody = await pqSession.encryptLocalStringWithSession(null, bobMsg.body, "msg");
+    mock.db.messages.push({
+      id: Math.max(0, ...mock.db.messages.map((m) => m.id)) + 1,
+      contactId: frankContact.id,
+      groupId: null,
+      direction: "out",
+      body: encSharedBody,
+      msgId: "r13_shared_copy_msg",
+      blocks: [],
+      signatureOk: true,
+      status: "sent",
+      senderFpr: null,
+      channel: "relay",
+      createdAt: Date.now(),
+    });
+    // Reload so Frank's shared-slot message hydrates cleanly into live messagesRef
+    act(() => store.lock());
+    await waitFor(() => expect(store.unlocked).toBe(false));
+    await act(async () => {
+      await store.unlock(pass);
+    });
+    await waitFor(() => expect(store.unlocked).toBe(true));
+    expect((store.messages[String(frankContact.id)] ?? []).some((m) => m.body.includes(sharedSid))).toBe(true);
+
+    await act(async () => {
+      await store.deleteContact(frankContact.id);
+    });
+    expect(store.contacts.some((c) => c.id === frankContact.id)).toBe(false);
+    expect((await tauri.attachmentInfo(sharedSid)).exists).toBe(true);
+    expect((store.messages[String(bobContact.id)] ?? []).some((m) => m.body.includes(sharedSid))).toBe(true);
+    const rawDelAfterShared = mock.db.settings.get("pendingAttachmentDeletionsEnc");
+    if (rawDelAfterShared) {
+      const parsedDelAfterShared = JSON.parse(
+        await pqSession.decryptLocalStringWithSession(null, rawDelAfterShared, "pending-att-deletions", { allowLegacyPlaintext: false }),
+      ) as string[];
+      expect(parsedDelAfterShared).not.toContain(sharedSid);
+    }
+
+    // 9h-ii (Round-13 Important 1): WAL pre-commit fail-closed when pendingAttachmentDeletionsEnc write fails,
+    //       AND locking immediately inside contactDeleteGuarded (before cleanupAttachmentsFromMessages starts)
+    //       STILL shreds the verified disk copy on next unlock!
+    const graceKey = await pgp.generateIdentity({ name: "GraceR13", email: "gr13@example.org", passphrase: pass });
+    keyLookupMap.set(normalizeFpr(graceKey.fingerprint), graceKey.publicKey);
+    let graceContact!: Awaited<ReturnType<typeof store.addContactFromKey>>;
+    await act(async () => {
+      graceContact = await store.addContactFromKey(graceKey.publicKey, "GraceR13");
+    });
+    await connectRelaySession("wss://relay-r13-2.example", "tok_r13_2", (ws, frame) => {
+      ws.emit({ type: "sent_ack", msg_id: frame.msg_id, to: frame.to, queued: false });
+    });
+    const graceRes = await act(async () =>
+      store.sendFile(
+        { contact: graceContact },
+        { name: "grace-wal.bin", type: "application/octet-stream", data: new Uint8Array(1024).fill(0xc2) },
+      ),
+    );
+    const graceSid = graceRes.storageId!;
+    expect((await tauri.attachmentInfo(graceSid)).exists).toBe(true);
+
+    // Part A: fail-closed when WAL persist rejects
+    const failWalSpy = vi.spyOn(tauri, "settingsSet").mockImplementation(async (k, v, ep, tok) => {
+      if (k === "pendingAttachmentDeletionsEnc") throw new Error("disk full on pending deletions WAL");
+      return origSettingsSet(k, v, ep, tok);
+    });
+    await expect(store.deleteContact(graceContact.id)).rejects.toThrow(/待删附件队列|disk full/i);
+    failWalSpy.mockRestore();
+    expect(mock.db.contacts.some((c) => c.id === graceContact.id)).toBe(true);
+    expect(store.contacts.some((c) => c.id === graceContact.id)).toBe(true);
+    expect((await tauri.attachmentInfo(graceSid)).exists).toBe(true);
+
+    // Part B: lock immediately right after contactDeleteGuarded commits (before cleanupAttachmentsFromMessages ever runs)
+    const lockMidDeleteSpy = vi.spyOn(tauri, "contactDeleteGuarded").mockImplementationOnce(async (cid, opts) => {
+      const res = await origContactDeleteGuarded(cid, opts);
+      act(() => store.lock());
+      return res;
+    });
+    await act(async () => {
+      await store.deleteContact(graceContact.id);
+    });
+    lockMidDeleteSpy.mockRestore();
+    await waitFor(() => expect(store.unlocked).toBe(false));
+    expect(mock.db.contacts.some((c) => c.id === graceContact.id)).toBe(false);
+    // Still exists while locked, then unlock MUST shred it via pre-committed WAL!
+    expect((await tauri.attachmentInfo(graceSid)).exists).toBe(true);
+    await act(async () => {
+      await store.unlock(pass);
+    });
+    await waitFor(() => expect(store.unlocked).toBe(true));
+    expect((await tauri.attachmentInfo(graceSid)).exists).toBe(false);
+
+    // 9h-iii (Round-13 Important 2): >2,000 pending deletions persist as Copy-on-Write v2 generation chunks WITHOUT truncation;
+    //        unlock shreds BOTH index-0 and index-2049 real verified slots and cleans up old generation chunk keys!
+    const shardSidFirst = "0000000000000000000000000000aa01";
+    const shardSidLast = "0000000000000000000000000000aa99";
+    await tauri.attachmentPutChunk(shardSidFirst, 0, b64(new Uint8Array(64).fill(0x11)));
+    await tauri.attachmentAssemble(shardSidFirst, 1);
+    await tauri.attachmentMarkVerified(shardSidFirst, { format: "pga2", plainSize: 64, sha256: shardSidFirst.repeat(2), totalChunks: 1 });
+    await tauri.attachmentPutChunk(shardSidLast, 0, b64(new Uint8Array(64).fill(0x22)));
+    await tauri.attachmentAssemble(shardSidLast, 1);
+    await tauri.attachmentMarkVerified(shardSidLast, { format: "pga2", plainSize: 64, sha256: shardSidLast.repeat(2), totalChunks: 1 });
+    expect((await tauri.attachmentInfo(shardSidFirst)).exists).toBe(true);
+    expect((await tauri.attachmentInfo(shardSidLast)).exists).toBe(true);
+
+    // Seed 2048 dummy hex IDs + shardSidFirst (at index 0) in v1 array, lock/unlock with attachmentDelete blocked ONCE so
+    // unlock keeps all 2049 items in pendingAttachmentDeletionsRef, then delete a contact whose attachment adds shardSidLast -> 2050 items -> v2 gen=1 with 5 chunks!
+    const largeList: string[] = [shardSidFirst];
+    for (let i = 1; i < 2049; i += 1) {
+      largeList.push(`deadbeef${i.toString(16).padStart(24, "0")}`);
+    }
+    mock.db.settings.set(
+      "pendingAttachmentDeletionsEnc",
+      await pqSession.encryptLocalStringWithSession(null, JSON.stringify(largeList), "pending-att-deletions"),
+    );
+    const origAttDel = tauri.attachmentDelete;
+    const blockAllAttDelSpy = vi.spyOn(tauri, "attachmentDelete").mockRejectedValue(new Error("temporary fs busy"));
+    act(() => store.lock());
+    await waitFor(() => expect(store.unlocked).toBe(false));
+    await act(async () => {
+      await store.unlock(pass);
+    });
+    await waitFor(() => expect(store.unlocked).toBe(true));
+
+    // Trigger a contact delete referencing shardSidLast -> appends shardSidLast to the 2049-item queue (2050 items total -> 5 v2 CoW chunks!)
+    const shardContactKey = await pgp.generateIdentity({ name: "ShardR13", email: "sr13@example.org", passphrase: pass });
+    let shardContact!: Awaited<ReturnType<typeof store.addContactFromKey>>;
+    await act(async () => {
+      shardContact = await store.addContactFromKey(shardContactKey.publicKey, "ShardR13");
+    });
+    const shardMsgBody = encodeAttachmentMessage({
+      fileId: shardSidLast,
+      storageId: shardSidLast,
+      name: "shard-last.bin",
+      mime: "application/octet-stream",
+      size: 64,
+      sha256: shardSidLast.repeat(2),
+      totalChunks: 1,
+    });
+    mock.db.messages.push({
+      id: Math.max(0, ...mock.db.messages.map((m) => m.id)) + 1,
+      contactId: shardContact.id,
+      groupId: null,
+      direction: "out",
+      body: await pqSession.encryptLocalStringWithSession(null, shardMsgBody, "msg"),
+      msgId: "r13_shard_last_msg",
+      blocks: [],
+      signatureOk: true,
+      status: "sent",
+      senderFpr: null,
+      channel: "relay",
+      createdAt: Date.now(),
+    });
+    act(() => store.lock());
+    await waitFor(() => expect(store.unlocked).toBe(false));
+    await act(async () => {
+      await store.unlock(pass);
+    });
+    await waitFor(() => expect(store.unlocked).toBe(true));
+    await act(async () => {
+      await store.deleteContact(shardContact.id);
+    });
+    // Inspect persisted v2 index + generation-prefixed chunks: MUST have 5 chunks and zero truncation!
+    const rawV2Index = mock.db.settings.get("pendingAttachmentDeletionsEnc")!;
+    const parsedV2Index = JSON.parse(
+      await pqSession.decryptLocalStringWithSession(null, rawV2Index, "pending-att-deletions", { allowLegacyPlaintext: false }),
+    ) as { v: number; gen: number; chunkCount: number };
+    expect(parsedV2Index.v).toBe(2);
+    expect(parsedV2Index.gen).toBeGreaterThanOrEqual(1);
+    expect(parsedV2Index.chunkCount).toBe(5);
+    const v2Gen = parsedV2Index.gen;
+    const chunk0Plain = JSON.parse(
+      await pqSession.decryptLocalStringWithSession(
+        null,
+        mock.db.settings.get(`pendingAttachmentDeletionsEnc_cg${v2Gen}_0`)!,
+        "pending-att-deletions",
+        { allowLegacyPlaintext: false },
+      ),
+    ) as string[];
+    const chunk4Plain = JSON.parse(
+      await pqSession.decryptLocalStringWithSession(
+        null,
+        mock.db.settings.get(`pendingAttachmentDeletionsEnc_cg${v2Gen}_4`)!,
+        "pending-att-deletions",
+        { allowLegacyPlaintext: false },
+      ),
+    ) as string[];
+    expect(chunk0Plain[0]).toBe(shardSidFirst);
+    expect(chunk4Plain).toContain(shardSidLast);
+
+    // Restore attachmentDelete, lock & unlock -> ALL 2050 items (including index 0 and index 2049) shredded and chunk keys cleared!
+    blockAllAttDelSpy.mockRestore();
+    void origAttDel;
+    act(() => store.lock());
+    await waitFor(() => expect(store.unlocked).toBe(false));
+    await act(async () => {
+      await store.unlock(pass);
+    });
+    await waitFor(() => expect(store.unlocked).toBe(true));
+    expect((await tauri.attachmentInfo(shardSidFirst)).exists).toBe(false);
+    expect((await tauri.attachmentInfo(shardSidLast)).exists).toBe(false);
+    await waitFor(async () => {
+      const shrunkRaw = mock.db.settings.get("pendingAttachmentDeletionsEnc")!;
+      const shrunkArr = JSON.parse(
+        await pqSession.decryptLocalStringWithSession(null, shrunkRaw, "pending-att-deletions", { allowLegacyPlaintext: false }),
+      ) as string[];
+      expect(shrunkArr).toEqual([]);
+      expect(mock.db.settings.get(`pendingAttachmentDeletionsEnc_cg${v2Gen}_0`)).toBe("");
+      expect(mock.db.settings.get(`pendingAttachmentDeletionsEnc_cg${v2Gen}_4`)).toBe("");
+    });
+
+    // 9h-iv (Round-13 Important 3): When attachmentDelete succeeds but fileTransferDelete FAILS,
+    //       sid MUST remain queued in pendingAttachmentDeletionsEnc; on unlock, prepareUnlockedWorkspace MUST NOT resurrect
+    //       the pending-deletion transfer checkpoint into store.fileTransfers, and MUST remove both once fileTransferDelete recovers!
+    const hankKey = await pgp.generateIdentity({ name: "HankR13", email: "hr13@example.org", passphrase: pass });
+    const hankFpr = normalizeFpr(hankKey.fingerprint);
+    keyLookupMap.set(hankFpr, hankKey.publicKey);
+    let hankContact!: Awaited<ReturnType<typeof store.addContactFromKey>>;
+    await act(async () => {
+      hankContact = await store.addContactFromKey(hankKey.publicKey, "HankR13");
+    });
+    const hankSid = "aabbccddeeff00112233445566778899";
+    await tauri.attachmentPutChunk(hankSid, 0, b64(new Uint8Array(64).fill(0x33)));
+    const hankMsgBody = encodeAttachmentMessage({
+      fileId: hankSid,
+      storageId: hankSid,
+      name: "hank-checkpoint.bin",
+      mime: "application/octet-stream",
+      size: 128,
+      sha256: hankSid.repeat(2),
+      totalChunks: 2,
+    });
+    const hankMsgId = Math.max(0, ...mock.db.messages.map((m) => m.id)) + 1;
+    mock.db.messages.push({
+      id: hankMsgId,
+      contactId: hankContact.id,
+      groupId: null,
+      direction: "in",
+      body: await pqSession.encryptLocalStringWithSession(null, hankMsgBody, "msg"),
+      msgId: "r13_hank_msg",
+      blocks: [],
+      signatureOk: true,
+      status: "local",
+      senderFpr: hankFpr,
+      channel: "relay",
+      createdAt: Date.now(),
+    });
+    const hankFtPayload = await pqSession.encryptLocalStringWithSession(
+      null,
+      JSON.stringify({
+        manifest: {
+          v: 1,
+          kind: "file-manifest",
+          fileId: hankSid,
+          name: "hank-checkpoint.bin",
+          mime: "application/octet-stream",
+          size: 128,
+          sha256: hankSid.repeat(2),
+          chunkSize: 64,
+          totalChunks: 2,
+          fileKeyB64: b64(generateFileKey()),
+        },
+        receivedIndices: [0],
+        msgId: hankMsgId,
+        msgKey: String(hankContact.id),
+      }),
+      "file-transfer",
+    );
+    await tauri.fileTransferUpsert({
+      storageId: hankSid,
+      fileId: hankSid,
+      senderFpr: hankFpr,
+      direction: "in",
+      contactId: hankContact.id,
+      groupId: null,
+      status: "receiving",
+      verified: false,
+      payload: hankFtPayload,
+      updatedAt: Date.now(),
+    });
+    act(() => store.lock());
+    await waitFor(() => expect(store.unlocked).toBe(false));
+    await act(async () => {
+      await store.unlock(pass);
+    });
+    await waitFor(() => expect(store.unlocked).toBe(true));
+    expect(store.fileTransfers[hankSid]).toBeDefined();
+
+    // Fail fileTransferDelete for hankSid during deleteContact AND once during the next unlock
+    let failHankFtDeleteCount = 0;
+    const failHankFtDeleteSpy = vi.spyOn(tauri, "fileTransferDelete").mockImplementation(async (sid, ep, tok) => {
+      if (sid === hankSid && failHankFtDeleteCount < 2) {
+        failHankFtDeleteCount += 1;
+        throw new Error("sqlite busy on file_transfer_delete");
+      }
+      return origFtDelete(sid, ep, tok);
+    });
+    await act(async () => {
+      await store.deleteContact(hankContact.id);
+    });
+    // hankSid MUST STILL be in pendingAttachmentDeletionsEnc because fileTransferDelete failed!
+    const rawDelAfterHank = mock.db.settings.get("pendingAttachmentDeletionsEnc")!;
+    const arrDelAfterHank = JSON.parse(
+      await pqSession.decryptLocalStringWithSession(null, rawDelAfterHank, "pending-att-deletions", { allowLegacyPlaintext: false }),
+    ) as string[];
+    expect(arrDelAfterHank).toContain(hankSid);
+    expect(mock.db.fileTransfers.has(hankSid)).toBe(true);
+
+    // Lock & unlock while fileTransferDelete still fails once -> MUST NOT resurrect hankSid in store.fileTransfers,
+    // and background retry (where 3rd call succeeds) MUST delete the transfer row and clear the queue!
+    act(() => store.lock());
+    await waitFor(() => expect(store.unlocked).toBe(false));
+    await act(async () => {
+      await store.unlock(pass);
+    });
+    await waitFor(() => expect(store.unlocked).toBe(true));
+    expect(store.fileTransfers[hankSid]).toBeUndefined();
+    await waitFor(
+      async () => {
+        expect(mock.db.fileTransfers.has(hankSid)).toBe(false);
+        const rawCleared = mock.db.settings.get("pendingAttachmentDeletionsEnc")!;
+        const arrCleared = JSON.parse(
+          await pqSession.decryptLocalStringWithSession(null, rawCleared, "pending-att-deletions", { allowLegacyPlaintext: false }),
+        ) as string[];
+        expect(arrCleared).not.toContain(hankSid);
+      },
+      { timeout: 3000 },
+    );
+    failHankFtDeleteSpy.mockRestore();
+
+    // 9h-v (Round-13 Important 4): Incoming pigeon-sync-contact (action:"delete") merges live messages with snapMsgs
+    //      so an older-timestamp outgoing attachment sent & fully delivered (tracker cleared) while fileTransferList paused
+    //      is STILL physically shredded!
+    const ivyKey = await pgp.generateIdentity({ name: "IvyR13", email: "ir13@example.org", passphrase: pass });
+    const ivyFpr = normalizeFpr(ivyKey.fingerprint);
+    keyLookupMap.set(ivyFpr, ivyKey.publicKey);
+    let ivyContact!: Awaited<ReturnType<typeof store.addContactFromKey>>;
+    await act(async () => {
+      ivyContact = await store.addContactFromKey(ivyKey.publicKey, "IvyR13");
+    });
+    const ivyConcurrentMsgIds: string[] = [];
+    let captureIvyConcurrent = false;
+    const { ws: wsIvy, bundle: myBundle } = await connectRelaySession(
+      "wss://relay-r13-5.example",
+      "tok_r13_5",
+      (ws, frame) => {
+        if (captureIvyConcurrent) ivyConcurrentMsgIds.push(String(frame.msg_id));
+        ws.emit({ type: "sent_ack", msg_id: frame.msg_id, to: frame.to, queued: true });
+      },
+      { device_sync_enabled: true, device_count: 2 },
+    );
+    const ivyInitRes = await act(async () =>
+      store.sendFile(
+        { contact: ivyContact },
+        { name: "ivy-init.bin", type: "application/octet-stream", data: new Uint8Array(1024).fill(0xd1) },
+      ),
+    );
+    const ivyInitTs = (store.messages[String(ivyContact.id)] ?? [])[0]!.createdAt;
+
+    let releaseIvySyncFt!: () => void;
+    let ivySyncFtPaused = false;
+    const pauseIvySyncFtSpy = vi.spyOn(tauri, "fileTransferList").mockImplementationOnce(async () => {
+      ivySyncFtPaused = true;
+      await new Promise<void>((resolve) => {
+        releaseIvySyncFt = resolve;
+      });
+      return origFtList();
+    });
+
+    const syncDeletePayload: SyncPayload = {
+      v: 1,
+      kind: "pigeon-sync-contact",
+      originDeviceId: "sib_dev_r13",
+      action: "delete",
+      fingerprint: ivyFpr,
+      updatedAt: ivyInitTs + 5000,
+    };
+    const syncDelMsgId = randomMsgId();
+    const syncDelSeal = await pqSession.sealV2WithActive(
+      encodeSyncPayload(syncDeletePayload),
+      myFpr,
+      [{ fpr: myFpr, bundle: myBundle }],
+      { bundle: myBundle, ctx: { roomId: selfSyncRoomId(myFpr), msgId: syncDelMsgId, recipients: [myFpr] } },
+    );
+    const syncDelBlocks = splitMessageForNetwork(sealToBytes(syncDelSeal), DEFAULT_RELAY_BLOCK_LIMITS, {
+      preferredChunkSize: NET_FILE_BLOCK_SIZE,
+      msgId: syncDelMsgId,
+    }).map((b) => b.text);
+
+    act(() => {
+      wsIvy.emit({
+        type: "sync_message",
+        from_device_id: "sib_dev_r13",
+        msg_id: syncDelMsgId,
+        blocks: syncDelBlocks,
+        queue_id: 913,
+      });
+    });
+    await waitFor(() => expect(ivySyncFtPaused).toBe(true));
+
+    // Send concurrent older-timestamp attachment to Ivy & deliver all its packets (clearing its tracker) BEFORE releasing sync delete!
+    captureIvyConcurrent = true;
+    const ivyConcurrentRes = await act(async () =>
+      store.sendFile(
+        { contact: ivyContact },
+        { name: "ivy-concurrent-oldts.bin", type: "application/octet-stream", data: new Uint8Array(1024).fill(0xd2) },
+        { createdAt: ivyInitTs - 1 },
+      ),
+    );
+    captureIvyConcurrent = false;
+    expect(ivyConcurrentMsgIds).toHaveLength(2);
+    await act(async () => {
+      wsIvy.emit({ type: "delivered", msg_id: ivyConcurrentMsgIds[0], to: ivyFpr });
+      wsIvy.emit({ type: "delivered", msg_id: ivyConcurrentMsgIds[1], to: ivyFpr });
+    });
+    await waitFor(() => {
+      const m = (store.messages[String(ivyContact.id)] ?? []).find((x) => x.body.includes("ivy-concurrent-oldts.bin"));
+      expect(m?.status).toBe("sent");
+    });
+    expect((await tauri.attachmentInfo(ivyConcurrentRes.storageId!)).exists).toBe(true);
+
+    releaseIvySyncFt();
+    await waitFor(() => {
+      expect(store.contacts.some((c) => c.id === ivyContact.id)).toBe(false);
+      expect(wsIvy.sent.some((f) => f.type === "ack" && Array.isArray(f.ids) && (f.ids as number[]).includes(913))).toBe(true);
+    });
+    pauseIvySyncFtSpy.mockRestore();
+    expect((await tauri.attachmentInfo(ivyInitRes.storageId!)).exists).toBe(false);
+    expect((await tauri.attachmentInfo(ivyConcurrentRes.storageId!)).exists).toBe(false);
+
+    // 9h-vi (Round-13 Minor): Hanging pendingAttachmentDeletionsEnc write in session 1 followed by lock()
+    //       MUST reset pendingAttachmentDeletionsChainRef so session 2's delete completes without blocking!
+    const jackKey = await pgp.generateIdentity({ name: "JackR13", email: "jr13@example.org", passphrase: pass });
+    const kateKey = await pgp.generateIdentity({ name: "KateR13", email: "kr13@example.org", passphrase: pass });
+    keyLookupMap.set(normalizeFpr(jackKey.fingerprint), jackKey.publicKey);
+    keyLookupMap.set(normalizeFpr(kateKey.fingerprint), kateKey.publicKey);
+    let jackContact!: Awaited<ReturnType<typeof store.addContactFromKey>>;
+    let kateContact!: Awaited<ReturnType<typeof store.addContactFromKey>>;
+    await act(async () => {
+      jackContact = await store.addContactFromKey(jackKey.publicKey, "JackR13");
+      kateContact = await store.addContactFromKey(kateKey.publicKey, "KateR13");
+    });
+    await connectRelaySession("wss://relay-r13-6.example", "tok_r13_6", (ws, frame) => {
+      ws.emit({ type: "sent_ack", msg_id: frame.msg_id, to: frame.to, queued: false });
+    });
+    await act(async () => {
+      await store.sendFile(
+        { contact: jackContact },
+        { name: "jack-hang.bin", type: "application/octet-stream", data: new Uint8Array(512).fill(0xe1) },
+      );
+    });
+    const kateRes = await act(async () =>
+      store.sendFile(
+        { contact: kateContact },
+        { name: "kate-session2.bin", type: "application/octet-stream", data: new Uint8Array(512).fill(0xe2) },
+      ),
+    );
+    let hungSession1 = false;
+    const hangSession1Spy = vi.spyOn(tauri, "settingsSet").mockImplementation(async (k, v, ep, tok) => {
+      if (k === "pendingAttachmentDeletionsEnc" && !hungSession1) {
+        hungSession1 = true;
+        return await new Promise<void>(() => {
+          // Intentionally never settles (simulates stalled session-1 write)
+        });
+      }
+      return origSettingsSet(k, v, ep, tok);
+    });
+    const jackDeletePromise = store.deleteContact(jackContact.id).catch(() => {});
+    await waitFor(() => expect(hungSession1).toBe(true));
+
+    // Lock resets pendingAttachmentDeletionsChainRef! Unlock session 2 and delete Kate -> MUST complete cleanly & shred Kate's slot!
+    act(() => store.lock());
+    await waitFor(() => expect(store.unlocked).toBe(false));
+    hangSession1Spy.mockRestore();
+    await act(async () => {
+      await store.unlock(pass);
+    });
+    await waitFor(() => expect(store.unlocked).toBe(true));
+    await act(async () => {
+      await store.deleteContact(kateContact.id);
+    });
+    expect(store.contacts.some((c) => c.id === kateContact.id)).toBe(false);
+    expect((await tauri.attachmentInfo(kateRes.storageId!)).exists).toBe(false);
+    void jackDeletePromise;
   }, 60000);
 });
