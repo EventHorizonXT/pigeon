@@ -471,6 +471,8 @@ interface IncomingFileEntry {
   writeToken?: number | null;
   finalizing?: boolean;
   completed?: boolean;
+  /** Round-24 Critical: 标记该接收槽位是否已包含外部来源（OOO 排空、网络分片或重启恢复）的已确认进度，非独占槽禁止离线缺片回滚删除 */
+  hasExternalProgress?: boolean;
 }
 const ACK_TIMEOUT_MS = 15_000;
 const DEFAULT_NET_LIMITS = {
@@ -7465,6 +7467,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       opts: {
         strictDuplicate?: boolean;
         sourceOooStorageId?: string;
+        fromOfflineImport?: boolean;
         startEpoch?: number;
         wsEpoch?: string;
         writeToken?: number | null;
@@ -7522,6 +7525,9 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
           if (opts.sourceOooStorageId) {
             state.consumedOooStorageIds.add(opts.sourceOooStorageId);
           }
+          if (!opts.fromOfflineImport || opts.sourceOooStorageId) {
+            state.hasExternalProgress = true;
+          }
           state.seenChunkKeys.add(makeOooChunkKey(chunk));
           if (state.receivedIndices.size >= manifest.totalChunks && !state.finalizing && !state.completed) {
             await finalizeIncomingTransfer(state, startEpoch, wsEpoch, writeToken);
@@ -7567,6 +7573,10 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         }
         const chunkKey = makeOooChunkKey(chunk);
         state.receivedIndices.add(chunk.idx);
+        const prevExternalProgress = Boolean(state.hasExternalProgress);
+        if (!opts.fromOfflineImport || opts.sourceOooStorageId) {
+          state.hasExternalProgress = true;
+        }
         const hadConsumedOoo = opts.sourceOooStorageId ? state.consumedOooStorageIds.has(opts.sourceOooStorageId) : true;
         const hadSeenKey = state.seenChunkKeys.has(chunkKey);
         if (opts.sourceOooStorageId) {
@@ -7584,6 +7594,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
           });
         } catch (journalErr) {
           state.receivedIndices.delete(chunk.idx);
+          state.hasExternalProgress = prevExternalProgress;
           if (opts.sourceOooStorageId && !hadConsumedOoo) {
             state.consumedOooStorageIds.delete(opts.sourceOooStorageId);
           }
@@ -8440,7 +8451,13 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                         if (!found) {
                           throw new Error("未能从本地消息表读回已落盘的文件消息，已暂缓确认待重试");
                         }
-                        recoveredDbMsg = await decryptMessageRow(found);
+                        const foundPlainBody = await pqSession.decryptLocalStringWithSession(null, found.body, "msg", {
+                          allowLegacyPlaintext: true,
+                        });
+                        if (isLocalEncryptedString(foundPlainBody) || !parseAttachmentMessage(foundPlainBody)) {
+                          throw new Error("回读的文件消息正文校验失败，已暂缓确认待重试");
+                        }
+                        recoveredDbMsg = { ...found, body: foundPlainBody };
                         existingMsgRow = recoveredDbMsg;
                       }
                       // Round-22 Important 3: 将重复清单的检查点恢复与槽位登记统一纳入 withFileSlotLock(resumeStorageId)，
@@ -8451,6 +8468,20 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                         }
                         const liveNow = incomingFilesRef.current.get(resumeStorageId);
                         if (liveNow) {
+                          if (liveNow.msgId <= 0 && existingMsgRow) {
+                            liveNow.msgId = existingMsgRow.id;
+                            await persistIncomingTransfer(liveNow, "receiving", false, {
+                              startEpoch,
+                              wsEpoch,
+                              writeToken: callWriteToken,
+                            });
+                            if (!isCallSessionActive()) {
+                              throw new Error("会话在补全文件消息编号期间已锁定");
+                            }
+                          }
+                          if (recoveredDbMsg) {
+                            upsertMessageInState(key, recoveredDbMsg);
+                          }
                           activeState = liveNow;
                           return;
                         }
@@ -8697,18 +8728,38 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                   if (completedNow) {
                     return { kind: "completed" };
                   }
-                  // Round-23 Critical (I3): 锁内重查是否已被并发先到者登记了活跃槽位
+                  // Round-23/24 Critical (I3): 锁内重查是否已被并发先到者登记了活跃槽位；
+                  // 仅当该槽位已绑定真实落盘的父消息（msgId > 0 且 DB/UI 确有父行）时才直接判为 existing；
+                  // 若上次在写完 msgId=0 检查点后、插父消息前中断并于解锁恢复（msgId <= 0 或 DB 无父行），
+                  // 必须保留其已收分片进度并继续补建父消息，绝不可无父行直接 ACK！
                   const liveExisting =
                     incomingFilesRef.current.get(storageId) ?? incomingFilesRef.current.get(legacyStorageId);
+                  let orphanRecoveredSlot: IncomingFileEntry | null = null;
                   if (liveExisting) {
-                    return { kind: "existing", state: liveExisting, storageId: liveExisting.storageId };
+                    const hasLiveParent =
+                      liveExisting.msgId > 0 &&
+                      ((messagesRef.current[key] ?? []).some((m) => m.id === liveExisting.msgId) ||
+                        (await tauri.messageExists(effectiveMsgId, senderNorm, targetGroupId)));
+                    if (!isCallSessionActive()) {
+                      throw new Error("会话在锁内核验父消息归属期间已锁定");
+                    }
+                    if (hasLiveParent) {
+                      return { kind: "existing", state: liveExisting, storageId: liveExisting.storageId };
+                    }
+                    orphanRecoveredSlot = liveExisting;
                   }
                   // 辅助函数：将已存在的 DB 父消息与持久化检查点无损恢复为 existing 状态（绝不覆写已 ACK 进度或上报 manifestAdded）
                   const restoreExistingInLock = async (existingRow: Message): Promise<ManifestLockResult> => {
-                    const decryptedRow = await decryptMessageRow(existingRow);
+                    const plainBody = await pqSession.decryptLocalStringWithSession(null, existingRow.body, "msg", {
+                      allowLegacyPlaintext: true,
+                    });
                     if (!isCallSessionActive()) {
                       throw new Error("会话在恢复已有文件消息期间已锁定");
                     }
+                    if (isLocalEncryptedString(plainBody) || !parseAttachmentMessage(plainBody)) {
+                      throw new Error("已有文件消息正文解密校验失败，已暂缓确认");
+                    }
+                    const decryptedRow: Message = { ...existingRow, body: plainBody };
                     if (await isDiskCompletedForManifest(storageId)) {
                       upsertMessageInState(key, decryptedRow);
                       return { kind: "completed" };
@@ -8717,10 +8768,14 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                     if (!isCallSessionActive()) {
                       throw new Error("会话在读取已有检查点期间已锁定");
                     }
-                    const restoredIndices = new Set<number>();
-                    const restoredConsumedOoo = new Set<string>();
-                    const restoredSeenChunkKeys = new Set<string>();
-                    let restoredSourceRelayUrl: string | undefined;
+                    const restoredIndices = new Set<number>(orphanRecoveredSlot ? orphanRecoveredSlot.receivedIndices : []);
+                    const restoredConsumedOoo = new Set<string>(
+                      orphanRecoveredSlot ? orphanRecoveredSlot.consumedOooStorageIds : [],
+                    );
+                    const restoredSeenChunkKeys = new Set<string>(
+                      orphanRecoveredSlot ? orphanRecoveredSlot.seenChunkKeys : [],
+                    );
+                    let restoredSourceRelayUrl: string | undefined = orphanRecoveredSlot?.sourceRelayUrl;
                     const prevRec = persisted.find(
                       (r) =>
                         (r.storageId === storageId || r.storageId === legacyStorageId) &&
@@ -8858,16 +8913,30 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                   };
                   const incomingSourceRelayUrl =
                     (opts.sourceRelayUrl ? normalizeRelayUrl(opts.sourceRelayUrl, { allowInsecure: true }) : undefined) ??
+                    orphanRecoveredSlot?.sourceRelayUrl ??
                     (opts.channel === "relay" && relayUrlRef.current
                       ? normalizeRelayUrl(relayUrlRef.current, { allowInsecure: true })
                       : undefined);
+                  const inheritedIndices = new Set<number>(orphanRecoveredSlot ? orphanRecoveredSlot.receivedIndices : []);
+                  const inheritedConsumedOoo = new Set<string>(
+                    orphanRecoveredSlot ? orphanRecoveredSlot.consumedOooStorageIds : [],
+                  );
+                  const inheritedSeenChunkKeys = new Set<string>(
+                    orphanRecoveredSlot ? orphanRecoveredSlot.seenChunkKeys : [],
+                  );
+                  const inheritedExternal = Boolean(
+                    orphanRecoveredSlot &&
+                      (orphanRecoveredSlot.hasExternalProgress ||
+                        inheritedIndices.size > 0 ||
+                        inheritedConsumedOoo.size > 0),
+                  );
                   const stateEntry: IncomingFileEntry = {
                     storageId,
                     manifest: fileCtrl,
                     senderFpr: senderNorm,
-                    receivedIndices: new Set<number>(),
-                    consumedOooStorageIds: new Set<string>(),
-                    seenChunkKeys: new Set<string>(),
+                    receivedIndices: inheritedIndices,
+                    consumedOooStorageIds: inheritedConsumedOoo,
+                    seenChunkKeys: inheritedSeenChunkKeys,
                     msgId: 0,
                     msgKey: key,
                     contactId: targetContactId,
@@ -8875,6 +8944,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                     ...(incomingSourceRelayUrl ? { sourceRelayUrl: incomingSourceRelayUrl } : {}),
                     sessionEpoch: startEpoch,
                     writeToken: callWriteToken,
+                    ...(inheritedExternal ? { hasExternalProgress: true } : {}),
                   };
                   await persistIncomingTransfer(stateEntry, "receiving", false, {
                     startEpoch,
@@ -12410,8 +12480,8 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
               incomingSyncImagesRef.current.size < MAX_INFLIGHT_SYNC_IMAGES,
           );
 
-          // Round-23 Important (C2): 同会话断线重投时若 messageAddIfAbsent 返回 inserted=false 且界面缺失该消息，
-          // 必须从落盘记录回读解密补发到 UI 后才可 ACK，防止消息仅在库内而界面不可见！
+          // Round-23/24 Important (C2): 同会话断线重投时若 messageAddIfAbsent 返回 inserted=false 且界面缺失该消息，
+          // 必须严格解密（绝不走吞错的 decryptMessageRow）并核验正文为有效附件明文后才补发 UI 并 ACK，失败一律返回 false 暂缓！
           const ensureSyncAttachmentInUi = async (row: Message, inserted: boolean): Promise<boolean> => {
             if (!isCurrent()) return false;
             if (inserted) {
@@ -12426,9 +12496,14 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
             );
             if (alreadyInUi) return true;
             try {
-              const hydrated = await decryptMessageRow(row);
+              const plainBody = await pqSession.decryptLocalStringWithSession(null, row.body, "msg", {
+                allowLegacyPlaintext: true,
+              });
               if (!isCurrent()) return false;
-              insertMessageSorted(msgKey, hydrated);
+              if (isLocalEncryptedString(plainBody)) return false;
+              const parsedAtt = parseAttachmentMessage(plainBody);
+              if (!parsedAtt || parsedAtt.fileId !== payload.attachment.fileId) return false;
+              insertMessageSorted(msgKey, { ...row, body: plainBody });
               return true;
             } catch {
               return false;
@@ -15769,8 +15844,9 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
           const freshVer = refreshStateVersionRef.current;
           const freshMsgs = sortMessagesChronologically(await decryptMessageRows(await tauri.messagesListByGroup(gid)));
           if (isJoinAlive() && refreshStateVersionRef.current === freshVer) {
-            messagesRef.current = { ...messagesRef.current, [gid]: freshMsgs };
-            setMessages((m) => ({ ...m, [gid]: freshMsgs }));
+            const mergedFresh = mergeGroupMsgs(messagesRef.current[gid] ?? [], freshMsgs);
+            messagesRef.current = { ...messagesRef.current, [gid]: mergedFresh };
+            setMessages((m) => ({ ...m, [gid]: mergeGroupMsgs(m[gid] ?? [], freshMsgs) }));
           }
         }
       };
@@ -16359,6 +16435,10 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         }
 
         abortStatusPoll(finalUpdated.id);
+        // Round-24 Critical: 在任何后续异步二读之前立即提交端点与令牌状态，且任何异步返回后必先验 isEditAlive() 并按 ID 合并实时消息，绝不跨锁屏/切档覆写！
+        roomEndpointsRef.current = finalList;
+        setRoomEndpoints(finalList);
+        sessionTokensRef.current = finalTokens;
         // Round-22/23 Important (I1): 合并保留实时群成员，并按 refreshStateVersionRef 丢弃跨删除版本的旧消息快照，绝不复活已删消息或被踢成员！
         if (savedGroup && !wasConvDeletedSince(editStartDelGen, { contactId: null, senderFpr: "", groupId: savedGroup.id })) {
           const liveLocalGrp = groupsRef.current.find((g) => g.id === savedGroup!.id);
@@ -16373,32 +16453,34 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
             : [...groupsRef.current.filter((g) => g.id !== mergedGrp.id), mergedGrp];
           setGroups(groupsRef.current);
           if (prevGroupMsgs !== null) {
+            const mergeById = (curList: Message[], loaded: Message[]): Message[] => {
+              const byId = new Map<number, Message>();
+              for (const m of loaded) byId.set(m.id, m);
+              for (const m of curList) byId.set(m.id, m);
+              return sortMessagesChronologically([...byId.values()]);
+            };
             if (refreshStateVersionRef.current === prevGroupMsgsVer) {
               const loadedMsgs = prevGroupMsgs;
-              const mergeMsgs = (curList: Message[]): Message[] => {
-                const byId = new Map<number, Message>();
-                for (const m of loadedMsgs) byId.set(m.id, m);
-                for (const m of curList) byId.set(m.id, m);
-                return sortMessagesChronologically([...byId.values()]);
-              };
-              const mergedMsgs = mergeMsgs(messagesRef.current[nextGroupId!] ?? []);
+              const mergedMsgs = mergeById(messagesRef.current[nextGroupId!] ?? [], loadedMsgs);
               messagesRef.current = { ...messagesRef.current, [nextGroupId!]: mergedMsgs };
-              setMessages((m) => ({ ...m, [nextGroupId!]: mergeMsgs(m[nextGroupId!] ?? []) }));
+              setMessages((m) => ({ ...m, [nextGroupId!]: mergeById(m[nextGroupId!] ?? [], loadedMsgs) }));
             } else if (messagesRef.current[nextGroupId!] === undefined) {
               const freshVer = refreshStateVersionRef.current;
               const freshMsgs = sortMessagesChronologically(
                 await decryptMessageRows(await tauri.messagesListByGroup(nextGroupId!)),
               );
-              if (isEditAlive() && refreshStateVersionRef.current === freshVer) {
-                messagesRef.current = { ...messagesRef.current, [nextGroupId!]: freshMsgs };
-                setMessages((m) => ({ ...m, [nextGroupId!]: freshMsgs }));
+              if (!isEditAlive()) return finalUpdated;
+              if (
+                refreshStateVersionRef.current === freshVer &&
+                !wasConvDeletedSince(editStartDelGen, { contactId: null, senderFpr: "", groupId: nextGroupId! })
+              ) {
+                const mergedFresh = mergeById(messagesRef.current[nextGroupId!] ?? [], freshMsgs);
+                messagesRef.current = { ...messagesRef.current, [nextGroupId!]: mergedFresh };
+                setMessages((m) => ({ ...m, [nextGroupId!]: mergeById(m[nextGroupId!] ?? [], freshMsgs) }));
               }
             }
           }
         }
-        roomEndpointsRef.current = finalList;
-        setRoomEndpoints(finalList);
-        sessionTokensRef.current = finalTokens;
         return finalUpdated;
       });
 
@@ -16690,9 +16772,20 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                   const freshMsgs = sortMessagesChronologically(
                     await decryptMessageRows(await tauri.messagesListByGroup(groupId)),
                   );
-                  if (isWriteGuardActive(guard) && refreshStateVersionRef.current === freshVer) {
-                    messagesRef.current = { ...messagesRef.current, [groupId]: freshMsgs };
-                    setMessages((m) => ({ ...m, [groupId]: freshMsgs }));
+                  if (!isWriteGuardActive(guard)) return null;
+                  if (
+                    refreshStateVersionRef.current === freshVer &&
+                    !wasConvDeletedSince(approveStartDelGen, { contactId: null, senderFpr: "", groupId })
+                  ) {
+                    const mergeFresh = (curList: Message[]): Message[] => {
+                      const byId = new Map<number, Message>();
+                      for (const m of freshMsgs) byId.set(m.id, m);
+                      for (const m of curList) byId.set(m.id, m);
+                      return sortMessagesChronologically([...byId.values()]);
+                    };
+                    const mergedFresh = mergeFresh(messagesRef.current[groupId] ?? []);
+                    messagesRef.current = { ...messagesRef.current, [groupId]: mergedFresh };
+                    setMessages((m) => ({ ...m, [groupId]: mergeFresh(m[groupId] ?? []) }));
                   }
                 }
               }
@@ -18870,6 +18963,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
               contactId: rec.contactId,
               groupId: rec.groupId,
               ...(restoredSourceRelayUrl ? { sourceRelayUrl: restoredSourceRelayUrl } : {}),
+              ...(idxSet.size > 0 || consumedOooSet.size > 0 ? { hasExternalProgress: true } : {}),
             });
             restoredTransfers[rec.storageId] = {
               fileId: data.manifest.fileId,
@@ -25577,6 +25671,8 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
               }),
             );
           const isCleanupBlockedNow = () =>
+            Boolean(st.hasExternalProgress) ||
+            st.consumedOooStorageIds.size > 0 ||
             isReferencedElsewhereNow() ||
             hasUndecryptedMessagesOutside() ||
             isEntryPreCommitted(st.storageId) ||
@@ -25586,8 +25682,9 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
               senderFpr: st.senderFpr,
               groupId: st.groupId,
             });
-          // Round-23 Important (I2): 受共享引用、解密不全或 WAL 预提交阻断时整体暂缓回滚（连同父消息一并保留，绝不删父消息留下孤儿检查点！）
-          if (isCleanupBlockedNow()) {
+          // Round-23/24 Critical & Important (I2): 受外部已确认进度（OOO/网络分片）、共享引用、解密不全、WAL 预提交或非本调用独占槽位阻断时，
+          // 整体暂缓回滚（连同父消息一并保留，绝不删父消息留下孤儿检查点，也不破坏非独占槽！）
+          if (!stillOwnsSlot || isCleanupBlockedNow()) {
             return { rolledBack: false, completedConcurrently: false };
           }
           let concurrentlyVerifiedDuringRetry = false;
@@ -25604,43 +25701,56 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
             if (requireSlotDetached && incomingFilesRef.current.get(st.storageId) !== undefined) return false;
             return true;
           };
-          if (stillOwnsSlot) {
-            if (incomingFilesRef.current.get(st.storageId) === st) {
-              incomingFilesRef.current.delete(st.storageId);
-            }
+          if (incomingFilesRef.current.get(st.storageId) === st) {
+            incomingFilesRef.current.delete(st.storageId);
+          }
+          try {
             await withSameSessionEpochRetry(
               startEpoch,
               writeToken,
               wsEpoch,
               (ep) => tauri.fileTransferDelete(st.storageId, ep || undefined, writeToken ?? undefined),
               () => checkStillSafeUnverifiedBeforeAttempt(true),
-            ).catch(() => {});
+            );
+          } catch {
             if (concurrentlyVerifiedDuringRetry) {
               return { rolledBack: false, completedConcurrently: true };
             }
-            if (!isImportSessionAlive()) return { rolledBack: false, completedConcurrently: false };
-            const diskInfo2 = await tauri.attachmentInfo(st.storageId).catch(() => null);
-            if (!isImportSessionAlive() || !diskInfo2) return { rolledBack: false, completedConcurrently: false };
-            if ((diskInfo2.exists && diskInfo2.verified === true) || st.completed) {
+            // Round-24 Important (I2): fileTransferDelete 失败或前置条件拒绝时立即停止回滚并恢复内存槽位，绝不继续删除附件或父消息！
+            if (isImportSessionAlive() && incomingFilesRef.current.get(st.storageId) === undefined && !st.completed) {
+              incomingFilesRef.current.set(st.storageId, st);
+            }
+            return { rolledBack: false, completedConcurrently: false };
+          }
+          if (!isImportSessionAlive()) return { rolledBack: false, completedConcurrently: false };
+          const diskInfo2 = await tauri.attachmentInfo(st.storageId).catch(() => null);
+          if (!isImportSessionAlive() || !diskInfo2) return { rolledBack: false, completedConcurrently: false };
+          if ((diskInfo2.exists && diskInfo2.verified === true) || st.completed) {
+            return { rolledBack: false, completedConcurrently: true };
+          }
+          if (isCleanupBlockedNow() || incomingFilesRef.current.get(st.storageId) !== undefined) {
+            return { rolledBack: false, completedConcurrently: false };
+          }
+          try {
+            await withSameSessionEpochRetry(
+              startEpoch,
+              writeToken,
+              wsEpoch,
+              (ep) => tauri.attachmentDelete(st.storageId, ep || undefined, writeToken ?? undefined),
+              () => checkStillSafeUnverifiedBeforeAttempt(true),
+            );
+          } catch {
+            if (concurrentlyVerifiedDuringRetry) {
               return { rolledBack: false, completedConcurrently: true };
             }
-            if (isCleanupBlockedNow()) {
-              return { rolledBack: false, completedConcurrently: false };
+            // Round-24 Important (I2): attachmentDelete 失败或前置拒绝时立即停止，不继续删除父消息（必要时将未验证槽加入待删队列补偿）
+            if (isImportSessionAlive() && !isCleanupBlockedNow() && isValidPendingDeletionEntry(st.storageId)) {
+              pendingAttachmentDeletionsRef.current.add(st.storageId);
+              void persistPendingAttachmentDeletions({ startEpoch, wsEpoch, writeToken }).catch(() => {});
             }
-            if (incomingFilesRef.current.get(st.storageId) === undefined) {
-              await withSameSessionEpochRetry(
-                startEpoch,
-                writeToken,
-                wsEpoch,
-                (ep) => tauri.attachmentDelete(st.storageId, ep || undefined, writeToken ?? undefined),
-                () => checkStillSafeUnverifiedBeforeAttempt(true),
-              ).catch(() => {});
-              if (concurrentlyVerifiedDuringRetry) {
-                return { rolledBack: false, completedConcurrently: true };
-              }
-            }
+            return { rolledBack: false, completedConcurrently: false };
           }
-          if (!isImportSessionAlive() || isCleanupBlockedNow()) {
+          if (!isImportSessionAlive() || isCleanupBlockedNow() || incomingFilesRef.current.get(st.storageId) !== undefined) {
             return { rolledBack: false, completedConcurrently: false };
           }
           if (newlyAddedMsg) {
@@ -25652,7 +25762,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                 writeToken,
                 wsEpoch,
                 (ep) => tauri.messageDelete(added.id, ep || undefined, writeToken ?? undefined),
-                () => checkStillSafeUnverifiedBeforeAttempt(false),
+                () => checkStillSafeUnverifiedBeforeAttempt(true),
               );
               deletedMsg = true;
             } catch {
@@ -25678,7 +25788,9 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         });
       };
 
-      // P0-09 & P1-08 & P1-12: 恒定内存流式解析（支持取消信号）+ 核对磁盘 verified 状态允许半成品续导 + 严格拒绝缺片/重复片
+      // P0-09 & P1-08 & P1-12 & Round-24 Critical: 恒定内存流式解析（支持取消信号）+ 核对磁盘 verified 状态允许半成品续导 +
+      // 按本文件维度严格拒绝包内重复片，同时对已由 OOO/网络排空的非独占槽位幂等放行并禁止缺片回滚误删外部已确认进度！
+      const seenOfflineChunkIndices = new Set<number>();
       try {
         await streamParseOfflineCipherFile(
           rawOrFile,
@@ -25731,9 +25843,16 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
               if (!targetState) {
                 throw new Error("离线加密文件缺少有效清单头");
               }
+              if (seenOfflineChunkIndices.has(c.idx)) {
+                throw new Error(`加密文件包含重复的分片 #${c.idx}`);
+              }
+              seenOfflineChunkIndices.add(c.idx);
               receivedChunkCount += 1;
-              // 续导场景允许已落盘分片幂等跳过，但首次导入严格拒绝包内重复片
-              const seenInThisImport = resumingExistingIncomplete ? false : true;
+              // 续导场景或已包含外部 OOO/网络进度的非独占槽位允许已落盘分片幂等跳过，包内重复已由 seenOfflineChunkIndices 严格拦截
+              const hasExternal = Boolean(
+                targetState.hasExternalProgress || targetState.consumedOooStorageIds.size > 0,
+              );
+              const strictDup = !resumingExistingIncomplete && !hasExternal;
               await processIncomingFileChunk(
                 targetState,
                 {
@@ -25745,7 +25864,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                   nonceB64: c.nonceB64,
                   ctB64: c.ctB64,
                 },
-                { strictDuplicate: seenInThisImport },
+                { strictDuplicate: strictDup, fromOfflineImport: true },
               );
             },
           },
@@ -25764,14 +25883,20 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
             const liveAfterErr = incomingFilesRef.current.get(st.storageId);
             const diskAfterErr = await tauri.attachmentInfo(st.storageId).catch(() => null);
             const verifiedNow = Boolean(diskAfterErr?.exists && diskAfterErr.verified === true);
-            if (isImportSessionAlive() && !verifiedNow && (liveAfterErr === undefined || liveAfterErr === st)) {
+            const hasExternalAfterErr = Boolean(st.hasExternalProgress || st.consumedOooStorageIds.size > 0);
+            if (
+              isImportSessionAlive() &&
+              !verifiedNow &&
+              !hasExternalAfterErr &&
+              (liveAfterErr === undefined || liveAfterErr === st)
+            ) {
               updateFileTransfer(st.storageId, {
                 stage: "error",
                 status: wasUserCancelled ? "cancelled" : "error",
                 error: displayErr,
               });
               // P1-12: 用户取消离线导入并完成回滚清理后，立即解除同槽 tombstone，支持无需锁屏直接重导同一文件
-              if (wasUserCancelled) {
+              if (wasUserCancelled && rb.rolledBack) {
                 tombstonedStorageIdsRef.current.delete(st.storageId);
                 tombstonedStorageIdsRef.current.delete(st.manifest.fileId);
               }
@@ -25822,7 +25947,8 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         }
         if (isImportSessionAlive()) {
           const liveAfterPost = incomingFilesRef.current.get(st.storageId);
-          if (liveAfterPost === undefined || liveAfterPost === st) {
+          const hasExternalAfterPost = Boolean(st.hasExternalProgress || st.consumedOooStorageIds.size > 0);
+          if (!hasExternalAfterPost && (liveAfterPost === undefined || liveAfterPost === st)) {
             updateFileTransfer(st.storageId, {
               stage: "error",
               status: "error",
@@ -25842,6 +25968,8 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       isConversationPreCommitted,
       isEntryPreCommitted,
       isLocalCryptoReady,
+      isValidPendingDeletionEntry,
+      persistPendingAttachmentDeletions,
       processIncomingFileChunk,
       receivePasteInternal,
       toast,
