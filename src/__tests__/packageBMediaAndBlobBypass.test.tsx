@@ -12771,6 +12771,78 @@ describe("Package B1 & B3 — StoreProvider E2E blob bypass, fallback & ServerMo
     // And the queued serialized deletion MUST finish deleting sidR33 after the slot lock is released!
     await waitFor(() => expect(mock.db.attMeta.has(sidR33)).toBe(false));
 
+    // 9z-iii (Round-34 Critical): Real I/O error inside verifyAssembledFileIntegrity during final check MUST fail-closed
+    // WITHOUT triggering rollbackIncompleteImport (must preserve verified disk copy, parent message, and skip attachmentDelete)!
+    const fidR34 = "34343434343434343434343434340001";
+    const keyR34 = generateFileKey();
+    const plainR34 = new Uint8Array(1024).fill(0xca);
+    const shaR34 = sha256BytesHex(plainR34);
+    const sidR34 = deriveLocalStorageId(peer27Fpr, fidR34, {
+      conversationKey: `c:${con27.id}`,
+      manifestSha256: shaR34,
+    });
+    const manR34 = {
+      kind: "pigeon-file-manifest" as const,
+      v: 1 as const,
+      fileId: fidR34,
+      name: "r34-ioerr-failclosed.bin",
+      mime: "application/octet-stream",
+      size: plainR34.byteLength,
+      chunkSize: 1024,
+      totalChunks: 1,
+      sha256: shaR34,
+      fileKeyB64: b64(keyR34),
+    };
+    const msgIdR34 = randomMsgId();
+    const blocksR34 = await sealDmFrame27(manR34, msgIdR34);
+    const chunkR34_0 = encryptFileChunk({
+      fileKey: keyR34,
+      fileId: fidR34,
+      idx: 0,
+      totalChunks: 1,
+      fileSha256: shaR34,
+      plaintext: plainR34,
+    });
+    const pf1R34 =
+      formatOfflineStreamHeader(blocksR34) +
+      formatOfflineStreamChunk({ idx: 0, nonceB64: chunkR34_0.nonceB64, ctB64: chunkR34_0.ctB64 });
+
+    let strippedMetaOnce34 = false;
+    const stripMetaR34Spy = vi.spyOn(tauri, "attachmentInfo").mockImplementation(async (sid) => {
+      const snap = await origAttInfo32(sid);
+      if (sid === sidR34 && snap.exists && snap.verified === true && !strippedMetaOnce34) {
+        strippedMetaOnce34 = true;
+        return { ...snap, plainSize: null, sha256: null };
+      }
+      return snap;
+    });
+    const origReadChunk34 = tauri.attachmentReadChunk;
+    const failReadChunkR34Spy = vi.spyOn(tauri, "attachmentReadChunk").mockImplementation(async (sid, offset, len) => {
+      if (sid === sidR34 && strippedMetaOnce34) {
+        throw new Error("EIO: transient disk read error during verifyAssembledFileIntegrity");
+      }
+      return origReadChunk34(sid, offset, len);
+    });
+    const trackDelR34Spy = vi.spyOn(tauri, "attachmentDelete");
+    const r34Err = await act(async () =>
+      store.importOfflineEncryptedFile(pf1R34, con27.id).then(
+        () => null,
+        (e) => e,
+      ),
+    );
+    stripMetaR34Spy.mockRestore();
+    failReadChunkR34Spy.mockRestore();
+    expect(strippedMetaOnce34).toBe(true);
+    expect(r34Err).toBeTruthy();
+    expect(String(r34Err)).toMatch(/读取错误|保留本地副本|EIO/);
+    // Fail-closed: rollback MUST NOT have deleted sidR34 or its parent message!
+    expect(trackDelR34Spy.mock.calls.filter(([sid]) => sid === sidR34)).toHaveLength(0);
+    expect(mock.db.attMeta.has(sidR34)).toBe(true);
+    expect((await tauri.attachmentInfo(sidR34)).verified).toBe(true);
+    expect(mock.db.messages.some((m) => m.msgId === msgIdR34)).toBe(true);
+    expect((store.messages[String(con27.id)] ?? []).some((m) => m.msgId === msgIdR34)).toBe(true);
+    trackDelR34Spy.mockRestore();
+
     ack27Spy.mockRestore();
   }, 90000);
 });

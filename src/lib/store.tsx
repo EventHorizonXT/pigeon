@@ -26169,7 +26169,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
           ownerScope?: { contactId?: number | null; senderFpr?: string | null; groupId?: string | null };
           requireLiveRef?: boolean;
         },
-      ): Promise<{ verified: boolean; diskExists: boolean; blocked: boolean }> => {
+      ): Promise<{ verified: boolean; diskExists: boolean; blocked: boolean; ioError?: string }> => {
         return await withFileSlotLock(sid, async () => {
           const isSlotStillSafe = () =>
             isImportSessionAlive() &&
@@ -26191,12 +26191,22 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
             return { verified: false, diskExists: false, blocked: true };
           }
           const delGenBefore = slotPhysicalDeleteGenRef.current.get(sid) ?? 0;
-          const diskSnap = await tauri.attachmentInfo(sid).catch(() => null);
+          let diskSnap: Awaited<ReturnType<typeof tauri.attachmentInfo>>;
+          try {
+            diskSnap = await tauri.attachmentInfo(sid);
+          } catch (ioErr) {
+            return {
+              verified: false,
+              diskExists: false,
+              blocked: false,
+              ioError: ioErr instanceof Error ? ioErr.message : String(ioErr),
+            };
+          }
           if (!isSlotStillSafe() || (slotPhysicalDeleteGenRef.current.get(sid) ?? 0) !== delGenBefore) {
             return { verified: false, diskExists: false, blocked: true };
           }
-          if (!diskSnap?.exists || diskSnap.verified !== true) {
-            return { verified: false, diskExists: Boolean(diskSnap?.exists), blocked: false };
+          if (!diskSnap.exists || diskSnap.verified !== true) {
+            return { verified: false, diskExists: Boolean(diskSnap.exists), blocked: false };
           }
           if (verifyOpts?.manifest) {
             const m = verifyOpts.manifest;
@@ -26205,7 +26215,18 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                 return { verified: false, diskExists: true, blocked: false };
               }
             } else {
-              const okInt = await verifyAssembledFileIntegrity(sid, m.size, m.sha256, m.totalChunks).catch(() => false);
+              // Round-34 Critical: 严禁把 verifyAssembledFileIntegrity 的真实 I/O 异常吞成 false 触发回滚误删，必须返回 ioError fail-closed 保留槽位！
+              let okInt: boolean;
+              try {
+                okInt = await verifyAssembledFileIntegrity(sid, m.size, m.sha256, m.totalChunks);
+              } catch (ioErr) {
+                return {
+                  verified: false,
+                  diskExists: true,
+                  blocked: false,
+                  ioError: ioErr instanceof Error ? ioErr.message : String(ioErr),
+                };
+              }
               if (!isSlotStillSafe() || (slotPhysicalDeleteGenRef.current.get(sid) ?? 0) !== delGenBefore) {
                 return { verified: false, diskExists: false, blocked: true };
               }
@@ -26583,6 +26604,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
             if (
               isImportSessionAlive() &&
               !verifiedNow &&
+              !errCheck.ioError &&
               !hasExternalAfterErr &&
               (liveAfterErr === undefined || liveAfterErr === st)
             ) {
@@ -26645,6 +26667,10 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       if (finalCheck.blocked) {
         throw new Error("目标文件槽位已删除或正在清理，导入已中止");
       }
+      if (finalCheck.ioError) {
+        // Round-34 Critical: 读盘或完整性校验遇到真实 I/O 异常时 fail-closed，严禁进入 rollbackIncompleteImport 误删完整本地副本、检查点或父消息！
+        throw new Error(`校验已导入文件时发生读取错误，已保留本地副本待重试：${finalCheck.ioError}`);
+      }
       // Round-21/33 Critical: 仅当在槽锁与物理删除代次守卫下确认磁盘终验一致且活引用存在，才报成功！
       if (finalCheck.verified) {
         if (isImportSessionAlive()) toast(`已解密并验证文件「${st.manifest.name}」`, "success");
@@ -26660,6 +26686,9 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
           ownerScope: finalOwnerScope,
           requireLiveRef: true,
         });
+        if (postRbCheck.ioError) {
+          throw new Error(`校验已导入文件时发生读取错误，已保留本地副本待重试：${postRbCheck.ioError}`);
+        }
         if (postRbCheck.verified) {
           if (isImportSessionAlive()) toast(`已解密并验证文件「${st.manifest.name}」`, "success");
           return;
