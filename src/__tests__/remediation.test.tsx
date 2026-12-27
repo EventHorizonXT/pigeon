@@ -506,7 +506,10 @@ describe("Pigeon v26.12.22 audit remediation regressions", () => {
     await waitFor(() => expect(screen.getByRole("alert").textContent).toContain("503"));
     expect(screen.getByRole("button", { name: "重试撤回申请" })).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "仅移除本地记录" }));
-    expect(removeRoomEndpoint).toHaveBeenCalledWith("ep_1", { leaveServer: false });
+    expect(screen.getByRole("dialog", { name: "仅移除本地记录？" })).toBeTruthy();
+    expect(removeRoomEndpoint).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "确认仅移除本地" }));
+    await waitFor(() => expect(removeRoomEndpoint).toHaveBeenCalledWith("ep_1", { leaveServer: false }));
   });
 
   it("P2-02: cold-restarted approved group member removed offline fails with kicked on HTTP and WS without re-joining", async () => {

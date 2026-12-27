@@ -16,7 +16,6 @@ import {
   type ParsedRoomInvite,
 } from "../lib/roomInvite";
 import { Avatar, CopyButton, Field, Icon, Modal, Spinner } from "./common";
-import ServerModal from "./ServerModal";
 
 interface CreateRoomProps {
   onClose: () => void;
@@ -59,6 +58,7 @@ export default function CreateRoomModal({ onClose, onJoin, onOpenServerSettings,
     relayConnGen = 0,
     listRelayDirectory,
     addContactFromRelayDirectory,
+    toast,
   } = useStore();
   const online = relayStatus === "online";
   const scopeUrl = online ? canonicalScope(relayUrl) : "";
@@ -88,7 +88,7 @@ export default function CreateRoomModal({ onClose, onJoin, onOpenServerSettings,
   const prevScopeRef = useRef(relayScopeKey);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  const [showServer, setShowServer] = useState(false);
+  const [deployDirty, setDeployDirty] = useState(false);
 
   const candidates = tab === "relay" ? contacts.filter((c) => c.fingerprint) : [];
   const existingFprSet = useMemo(() => {
@@ -322,8 +322,15 @@ export default function CreateRoomModal({ onClose, onJoin, onOpenServerSettings,
     }
   }
 
+  const isDirty = Boolean(
+    name.trim() ||
+    selected.size > 0 ||
+    effectiveSelectedDirFprs.length > 0 ||
+    deployDirty,
+  );
+
   return (
-    <Modal title="新建房间" onClose={onClose} dismissible={!busy} suspended={suspended} width={620}>
+    <Modal title="新建房间" onClose={onClose} dismissible={!busy} dirty={isDirty} suspended={suspended} width={620}>
       <div className="tabs mb-4" role="tablist" aria-label="创建方式" onKeyDown={handleTabKey}>
         <button
           ref={relayTab}
@@ -378,7 +385,10 @@ export default function CreateRoomModal({ onClose, onJoin, onOpenServerSettings,
                   className="button secondary"
                   aria-haspopup="dialog"
                   disabled={busy}
-                  onClick={() => (onOpenServerSettings ? onOpenServerSettings() : setShowServer(true))}
+                  onClick={() => {
+                    if (onOpenServerSettings) onOpenServerSettings();
+                    else toast("请先关闭当前窗口，再从侧栏底部打开「私人中继」设置", "info");
+                  }}
                 >
                   <Icon name="cloud" size={16} />部署 / 连接私人中继（推荐）
                 </button>
@@ -411,7 +421,7 @@ export default function CreateRoomModal({ onClose, onJoin, onOpenServerSettings,
                   <button
                     key={c.id}
                     type="button"
-                    className="flex w-full items-center gap-2.5 px-3 py-2 text-left hover:bg-linen focus-visible:-outline-offset-2"
+                    className="touch-target-row flex w-full items-center gap-2.5 px-3 py-2 text-left hover:bg-linen focus-visible:-outline-offset-2"
                     disabled={busy}
                     aria-pressed={selected.has(c.id)}
                     onClick={() => toggle(c.id)}
@@ -436,7 +446,7 @@ export default function CreateRoomModal({ onClose, onJoin, onOpenServerSettings,
               <div className="flex items-center justify-between gap-2">
                 <button
                   type="button"
-                  className="flex items-center gap-1.5 text-left text-[13px] font-medium text-body"
+                  className="touch-target-row flex items-center gap-1.5 text-left text-[13px] font-medium text-body"
                   aria-expanded={dirOpen}
                   disabled={busy}
                   onClick={() => setDirOpen((v) => !v)}
@@ -520,7 +530,7 @@ export default function CreateRoomModal({ onClose, onJoin, onOpenServerSettings,
                           <button
                             key={norm}
                             type="button"
-                            className="flex w-full items-center gap-2.5 px-3 py-2 text-left hover:bg-linen focus-visible:-outline-offset-2"
+                            className="touch-target-row flex w-full items-center gap-2.5 px-3 py-2 text-left hover:bg-linen focus-visible:-outline-offset-2"
                             disabled={busy}
                             aria-pressed={checked}
                             onClick={() => toggleDirMember(m)}
@@ -571,18 +581,26 @@ export default function CreateRoomModal({ onClose, onJoin, onOpenServerSettings,
       </div>
 
       <div role="tabpanel" id={`${id}-deploy`} aria-labelledby={`${id}-deploy-tab`} hidden={tab !== "deploy"}>
-        <IndependentRoom active={tab === "deploy"} onJoin={onJoin} />
+        <IndependentRoom active={tab === "deploy"} onJoin={onJoin} onDirtyChange={setDeployDirty} />
       </div>
-      {showServer && !onOpenServerSettings && <ServerModal onClose={() => setShowServer(false)} />}
     </Modal>
   );
 }
 
-function IndependentRoom({ active, onJoin }: { active: boolean; onJoin: CreateRoomProps["onJoin"] }) {
+function IndependentRoom({
+  active,
+  onJoin,
+  onDirtyChange,
+}: {
+  active: boolean;
+  onJoin: CreateRoomProps["onJoin"];
+  onDirtyChange?: (dirty: boolean) => void;
+}) {
   const { identity, toast } = useStore();
   const [mode, setMode] = useState<RoomMode>("dm");
   const [roomName, setRoomName] = useState("");
-  const [secret, setSecret] = useState(() => generateRoomSecret());
+  const [initialSecret] = useState(() => generateRoomSecret());
+  const [secret, setSecret] = useState(initialSecret);
   // 全中文名称会得到同一个默认前缀，每次新建使用独立后缀。
   const [workerId] = useState(() => crypto.getRandomValues(new Uint32Array(1))[0].toString(16));
   const [restricted, setRestricted] = useState(false);
@@ -590,6 +608,18 @@ function IndependentRoom({ active, onJoin }: { active: boolean; onJoin: CreateRo
   const [pinOwner, setPinOwner] = useState(false);
   const [guests, setGuests] = useState("");
   const [platform, setPlatform] = useState<"cloudflare" | "vercel">("cloudflare");
+
+  const localDirty = Boolean(
+    roomName.trim() ||
+    secret !== initialSecret ||
+    restricted ||
+    guests.trim() ||
+    pinOwner ||
+    mode !== "dm",
+  );
+  useEffect(() => {
+    onDirtyChange?.(localDirty);
+  }, [localDirty, onDirtyChange]);
 
   // 保留表单状态，隐藏时让弹窗把初始焦点交给群名称。
   if (!active) return null;

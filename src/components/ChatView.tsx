@@ -4,7 +4,7 @@ import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useSta
 import { useStore, type ReceiveReport } from "../lib/store";
 import { formatDate, type Contact, type Group, type Message } from "../lib/types";
 import { compareMessagesChronologically, type UnreadAnchor } from "../lib/messageOrdering";
-import { Avatar, BackButton, Icon, PigeonIcon, Spinner, roomStatusLabel, transportLabel } from "./common";
+import { Avatar, BackButton, ContextMenu, Icon, PigeonIcon, Spinner, roomStatusLabel, transportLabel } from "./common";
 import { InviteButton } from "./RoomWaitingView";
 import { parseContactBundle } from "../lib/km";
 import { formatFileSize, parseAttachmentMessage } from "../lib/fileTransfer";
@@ -221,12 +221,12 @@ export default function ChatView({
     };
   }, [unlocked, identity?.fingerprint, contact?.id, contact?.fingerprint, group?.id]);
   const [showDetail, setShowDetail] = useState(false);
-  const [cipherMenuOpen, setCipherMenuOpen] = useState(false);
+  const [cipherMenuPos, setCipherMenuPos] = useState<{ x: number; y: number } | null>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const firstUnreadElRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const offlineInputRef = useRef<HTMLInputElement>(null);
-  const cipherMenuRef = useRef<HTMLDivElement>(null);
+  const cipherBtnRef = useRef<HTMLButtonElement>(null);
   const dragDepthRef = useRef(0);
   const swipeStartRef = useRef<{ x: number; y: number } | null>(null);
   const followLatest = useRef(true);
@@ -285,25 +285,6 @@ export default function ChatView({
       window.removeEventListener("pigeon:open-inspector", onOpen);
     };
   }, []);
-
-  // 点击外部或按 Escape 关闭写信栏密文工具菜单
-  useEffect(() => {
-    if (!cipherMenuOpen) return;
-    const onOutside = (event: PointerEvent) => {
-      if (cipherMenuRef.current && !cipherMenuRef.current.contains(event.target as Node)) {
-        setCipherMenuOpen(false);
-      }
-    };
-    const onKey = (event: KeyboardEvent) => {
-      if (event.key === "Escape") setCipherMenuOpen(false);
-    };
-    document.addEventListener("pointerdown", onOutside);
-    window.addEventListener("keydown", onKey);
-    return () => {
-      document.removeEventListener("pointerdown", onOutside);
-      window.removeEventListener("keydown", onKey);
-    };
-  }, [cipherMenuOpen]);
 
   const dmEndpoints = contact ? endpointsForContact(contact.id) : [];
   const endpoint = contact ? endpointForContact(contact.id, preferredEndpointId) : group && endpointForGroup(group.id);
@@ -1132,49 +1113,56 @@ export default function ChatView({
                 onChange={onPickOfflineFile}
               />
               {onNetwork ? (
-                <div className="relative" ref={cipherMenuRef}>
+                <div className="relative">
                   <button
+                    ref={cipherBtnRef}
                     type="button"
                     className="quiet-action"
                     aria-haspopup="menu"
-                    aria-expanded={cipherMenuOpen}
+                    aria-expanded={Boolean(cipherMenuPos)}
                     aria-label="更多密文工具"
                     title="离线密文块与 .pigeon-file 导入"
                     disabled={!unlocked}
-                    onClick={() => setCipherMenuOpen((v) => !v)}
+                    onClick={() => {
+                      if (cipherMenuPos) {
+                        setCipherMenuPos(null);
+                        return;
+                      }
+                      const rect = cipherBtnRef.current?.getBoundingClientRect();
+                      setCipherMenuPos({
+                        x: rect ? rect.left : 24,
+                        y: rect ? rect.top : 120,
+                      });
+                    }}
                   >
                     {pasting || importingFile ? <Spinner /> : <Icon name="more" size={16} />}
                     <span>密文工具</span>
                   </button>
-                  {cipherMenuOpen && (
-                    <div className="composer-popover" role="menu" aria-label="密文工具">
-                      <button
-                        type="button"
-                        role="menuitem"
-                        className="context-menu-item"
-                        disabled={pasting || !unlocked}
-                        onClick={() => {
-                          setCipherMenuOpen(false);
-                          void pasteCiphertext();
-                        }}
-                      >
-                        <Icon name="paste" size={15} />
-                        <span>{pasting ? "读取中…" : "粘贴密文块"}</span>
-                      </button>
-                      <button
-                        type="button"
-                        role="menuitem"
-                        className="context-menu-item"
-                        disabled={importingFile || !unlocked}
-                        onClick={() => {
-                          setCipherMenuOpen(false);
-                          offlineInputRef.current?.click();
-                        }}
-                      >
-                        <Icon name="upload" size={15} />
-                        <span>{importingFile ? "导入中…" : "导入 .pigeon-file 密文文件"}</span>
-                      </button>
-                    </div>
+                  {cipherMenuPos && (
+                    <ContextMenu
+                      x={cipherMenuPos.x}
+                      y={cipherMenuPos.y}
+                      anchorEl={cipherBtnRef.current}
+                      alignAbove
+                      label="密文工具"
+                      onClose={() => setCipherMenuPos(null)}
+                      items={[
+                        {
+                          id: "paste-cipher",
+                          label: pasting ? "读取中…" : "粘贴密文块",
+                          icon: "paste",
+                          disabled: pasting || !unlocked,
+                          onSelect: () => { void pasteCiphertext(); },
+                        },
+                        {
+                          id: "import-pigeon-file",
+                          label: importingFile ? "导入中…" : "导入 .pigeon-file 密文文件",
+                          icon: "upload",
+                          disabled: importingFile || !unlocked,
+                          onSelect: () => { offlineInputRef.current?.click(); },
+                        },
+                      ]}
+                    />
                   )}
                 </div>
               ) : (

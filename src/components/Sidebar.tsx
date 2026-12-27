@@ -624,12 +624,12 @@ export default function Sidebar({
               >
                 <span className="relative">
                   {target.type === "room" ? <span className="waiting-avatar"><Icon name="mail" size={19} /></span> : <Avatar name={title} group={group} size={40} />}
-                  {online && <span className="presence" title="对方在线" />}
+                  {online && <span className="presence" role="img" aria-label="对方在线" title="对方在线" />}
                 </span>
                 <span className="min-w-0 flex-1">
                   <span className="flex items-center gap-1.5">
                     <span className={`truncate text-[0.9375rem] ${unread > 0 ? "font-semibold text-ink" : "font-medium text-ink"}`}>{title}</span>
-                    {verified && <span className="text-safe" title="已验证身份"><Icon name="verified" size={14} /></span>}
+                    {verified && <span className="text-safe" role="img" aria-label="已验证身份" title="已验证身份"><Icon name="verified" size={14} /></span>}
                     <time className="ml-auto shrink-0 text-xs text-muted">{shortTime(createdAt)}</time>
                   </span>
                   <span className="my-0.5 flex items-center gap-2">
@@ -677,10 +677,32 @@ export default function Sidebar({
       <div
         className="sidebar-resizer"
         role="separator"
+        tabIndex={0}
         aria-orientation="vertical"
-        aria-label="拖动调整边栏宽度"
+        aria-label="调整边栏宽度"
+        aria-valuemin={MIN_SIDEBAR_WIDTH}
+        aria-valuemax={MAX_SIDEBAR_WIDTH}
+        aria-valuenow={width}
+        aria-valuetext={`${width} 像素`}
         data-dragging={resizing ? "true" : undefined}
         onPointerDown={startResize}
+        onKeyDown={(event) => {
+          let next: number | null = null;
+          if (event.key === "ArrowLeft") next = Math.max(MIN_SIDEBAR_WIDTH, width - 16);
+          else if (event.key === "ArrowRight") next = Math.min(MAX_SIDEBAR_WIDTH, width + 16);
+          else if (event.key === "Home") next = MIN_SIDEBAR_WIDTH;
+          else if (event.key === "End") next = MAX_SIDEBAR_WIDTH;
+          else if (event.key === "Enter" || event.key === " ") next = DEFAULT_SIDEBAR_WIDTH;
+          if (next === null) return;
+          event.preventDefault();
+          setWidth(next);
+          try {
+            if (next === DEFAULT_SIDEBAR_WIDTH) localStorage.removeItem(SIDEBAR_WIDTH_KEY);
+            else localStorage.setItem(SIDEBAR_WIDTH_KEY, String(next));
+          } catch {
+            // 忽略
+          }
+        }}
         onDoubleClick={() => {
           setWidth(DEFAULT_SIDEBAR_WIDTH);
           try {

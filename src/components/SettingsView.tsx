@@ -23,6 +23,7 @@ import {
   isUnlocked,
 } from "../lib/pgp";
 import { ALLOWED_FAILED_WIPE_LIMITS } from "../lib/wipeProtection";
+import { BACK_PRIORITY, useBackHandler } from "../lib/backNavigation";
 import { APP_VERSION } from "../lib/updater";
 import UpdatePanel from "./UpdatePanel";
 
@@ -141,6 +142,29 @@ export default function SettingsView({ initialTab }: { initialTab?: SettingsTab 
   const tabBtnRefs = useRef<Record<string, HTMLButtonElement | null>>({});
 
   const [activeTab, setActiveTab] = useState<SettingsTab>(() => initialTab ?? loadSavedTab());
+  const [isCompactViewport, setIsCompactViewport] = useState<boolean>(() =>
+    typeof window !== "undefined" && typeof window.matchMedia === "function"
+      ? window.matchMedia("(max-width: 767.98px)").matches
+      : false,
+  );
+  const [mobileInDetail, setMobileInDetail] = useState<boolean>(() => Boolean(initialTab));
+
+  useEffect(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
+    const mql = window.matchMedia("(max-width: 767.98px)");
+    const sync = () => setIsCompactViewport(mql.matches);
+    sync();
+    if (typeof mql.addEventListener === "function") {
+      mql.addEventListener("change", sync);
+      return () => mql.removeEventListener("change", sync);
+    }
+    mql.addListener?.(sync);
+    return () => mql.removeListener?.(sync);
+  }, []);
+
+  useBackHandler(isCompactViewport && mobileInDetail, () => setMobileInDetail(false), {
+    priority: BACK_PRIORITY.VIEW + 5,
+  });
   const [oldPass, setOldPass] = useState("");
   const [newPass, setNewPass] = useState("");
   const [newPass2, setNewPass2] = useState("");
@@ -201,6 +225,7 @@ export default function SettingsView({ initialTab }: { initialTab?: SettingsTab 
       const next = (event as CustomEvent<SettingsTab>).detail;
       if (next && SETTINGS_TABS.some((t) => t.id === next)) {
         setActiveTab(next);
+        setMobileInDetail(true);
         try {
           sessionStorage.setItem(LAST_TAB_KEY, next);
         } catch {
@@ -385,40 +410,74 @@ export default function SettingsView({ initialTab }: { initialTab?: SettingsTab 
     : [...ALLOWED_FAILED_WIPE_LIMITS, protection.failedWipeLimit].sort((a, b) => a - b);
   const revokeContactObj = contacts.find((c) => String(c.id) === revokeTarget);
 
+  const currentTabMeta = SETTINGS_TABS.find((t) => t.id === activeTab) ?? SETTINGS_TABS[0];
+  const showMobileList = isCompactViewport && !mobileInDetail;
+
   return (
     <div className="flex h-full min-h-0 flex-col">
       <header className="page-heading">
-        <BackButton always />
-        <h1>设置</h1>
+        {isCompactViewport && mobileInDetail ? (
+          <button
+            type="button"
+            className="icon-button"
+            aria-label="返回设置分类"
+            onClick={() => setMobileInDetail(false)}
+          >
+            <Icon name="arrowLeft" size={20} />
+          </button>
+        ) : (
+          <BackButton always />
+        )}
+        <h1>{isCompactViewport && mobileInDetail ? currentTabMeta.label : "设置"}</h1>
       </header>
       <div className="settings-layout">
-        <nav
-          className="settings-nav"
-          role="tablist"
-          aria-label="设置分类"
-          aria-orientation="vertical"
-          onKeyDown={handleNavKeyDown}
-        >
-          {SETTINGS_TABS.map((t) => (
-            <button
-              key={t.id}
-              ref={(el) => { tabBtnRefs.current[t.id] = el; }}
-              type="button"
-              role="tab"
-              id={`${tabId}-tab-${t.id}`}
-              aria-controls={`${tabId}-panel-${t.id}`}
-              aria-selected={activeTab === t.id}
-              tabIndex={activeTab === t.id ? 0 : -1}
-              className="settings-nav-btn"
-              onClick={() => selectTab(t.id)}
-            >
-              <Icon name={t.icon} size={16} />
-              <span>{t.label}</span>
-            </button>
-          ))}
-        </nav>
+        {!isCompactViewport ? (
+          <nav
+            className="settings-nav"
+            role="tablist"
+            aria-label="设置分类"
+            aria-orientation="vertical"
+            onKeyDown={handleNavKeyDown}
+          >
+            {SETTINGS_TABS.map((t) => (
+              <button
+                key={t.id}
+                ref={(el) => { tabBtnRefs.current[t.id] = el; }}
+                type="button"
+                role="tab"
+                id={`${tabId}-tab-${t.id}`}
+                aria-controls={`${tabId}-panel-${t.id}`}
+                aria-selected={activeTab === t.id}
+                tabIndex={activeTab === t.id ? 0 : -1}
+                className="settings-nav-btn"
+                onClick={() => selectTab(t.id)}
+              >
+                <Icon name={t.icon} size={16} />
+                <span>{t.label}</span>
+              </button>
+            ))}
+          </nav>
+        ) : showMobileList ? (
+          <nav className="settings-mobile-list" aria-label="设置分类">
+            {SETTINGS_TABS.map((t) => (
+              <button
+                key={t.id}
+                type="button"
+                className="settings-mobile-row"
+                onClick={() => {
+                  selectTab(t.id);
+                  setMobileInDetail(true);
+                }}
+              >
+                <Icon name={t.icon} size={18} className="text-muted" />
+                <span className="min-w-0 flex-1">{t.label}</span>
+                <Icon name="chevronDown" size={16} className="-rotate-90 text-muted" />
+              </button>
+            ))}
+          </nav>
+        ) : null}
 
-        <div className="settings-scroll">
+        <div className="settings-scroll" hidden={showMobileList}>
           <div className="settings-content">
             {relayStaleBundleInfo && (
               <div
@@ -431,9 +490,9 @@ export default function SettingsView({ initialTab }: { initialTab?: SettingsTab 
             )}
             {/* 1. 身份与备份 */}
             <div
-              role="tabpanel"
+              role={isCompactViewport ? undefined : "tabpanel"}
               id={`${tabId}-panel-identity`}
-              aria-labelledby={`${tabId}-tab-identity`}
+              aria-labelledby={isCompactViewport ? undefined : `${tabId}-tab-identity`}
               hidden={activeTab !== "identity"}
             >
               <Section title="我的身份">
@@ -760,9 +819,9 @@ export default function SettingsView({ initialTab }: { initialTab?: SettingsTab 
 
             {/* 2. 锁定与数据保护 */}
             <div
-              role="tabpanel"
+              role={isCompactViewport ? undefined : "tabpanel"}
               id={`${tabId}-panel-security`}
-              aria-labelledby={`${tabId}-tab-security`}
+              aria-labelledby={isCompactViewport ? undefined : `${tabId}-tab-security`}
               hidden={activeTab !== "security"}
             >
               <Section title="访问口令">
@@ -1238,9 +1297,9 @@ export default function SettingsView({ initialTab }: { initialTab?: SettingsTab 
 
             {/* 3. 设备与多端同步 */}
             <div
-              role="tabpanel"
+              role={isCompactViewport ? undefined : "tabpanel"}
               id={`${tabId}-panel-devices`}
-              aria-labelledby={`${tabId}-tab-devices`}
+              aria-labelledby={isCompactViewport ? undefined : `${tabId}-tab-devices`}
               hidden={activeTab !== "devices"}
             >
               <Section title="已连接设备与多端同步">
@@ -1425,9 +1484,9 @@ export default function SettingsView({ initialTab }: { initialTab?: SettingsTab 
 
             {/* 4. 高级密码学与传输 */}
             <div
-              role="tabpanel"
+              role={isCompactViewport ? undefined : "tabpanel"}
               id={`${tabId}-panel-advanced`}
-              aria-labelledby={`${tabId}-tab-advanced`}
+              aria-labelledby={isCompactViewport ? undefined : `${tabId}-tab-advanced`}
               hidden={activeTab !== "advanced"}
             >
               <Section title="抗量子密钥与信任">
@@ -1776,9 +1835,9 @@ export default function SettingsView({ initialTab }: { initialTab?: SettingsTab 
 
             {/* 5. 版本与危险操作 */}
             <div
-              role="tabpanel"
+              role={isCompactViewport ? undefined : "tabpanel"}
               id={`${tabId}-panel-about`}
-              aria-labelledby={`${tabId}-tab-about`}
+              aria-labelledby={isCompactViewport ? undefined : `${tabId}-tab-about`}
               hidden={activeTab !== "about"}
             >
               <Section title="版本与更新">
@@ -1791,26 +1850,46 @@ export default function SettingsView({ initialTab }: { initialTab?: SettingsTab 
                     <Icon name="lock" size={15} />
                     立即锁定私钥
                   </button>
-                  {selfRevoking ? (
-                    <div className="flex flex-wrap items-end gap-2">
-                      <Field label="自吊销原因">
-                        <input className={inputCls + " w-48"} value={selfRevokeReason} onChange={(e) => setSelfRevokeReason(e.target.value)} />
-                      </Field>
-                      <button
-                        type="button"
-                        className="button destructive"
-                        disabled={!selfRevokeReason.trim()}
-                        onClick={() => selfRevoke(selfRevokeReason).catch((e) => toast(String(e).replace(/^Error:\s*/, ""), "error"))}
-                      >
-                        确认自吊销
-                      </button>
-                      <button type="button" className={secondaryBtnCls} onClick={() => setSelfRevoking(false)}>取消</button>
-                    </div>
-                  ) : (
-                    <button type="button" className={secondaryBtnCls + " text-danger hover:bg-blush"} onClick={() => setSelfRevoking(true)}>
-                      <Icon name="alert" size={15} />
-                      吊销本身份
-                    </button>
+                  <button
+                    type="button"
+                    className={secondaryBtnCls + " text-danger hover:bg-blush"}
+                    onClick={() => {
+                      setSelfRevokeReason("");
+                      setSelfRevoking(true);
+                    }}
+                  >
+                    <Icon name="alert" size={15} />
+                    吊销本身份
+                  </button>
+                  {selfRevoking && (
+                    <ConfirmDialog
+                      title="吊销当前身份？"
+                      description="自吊销后将生成不可逆吊销声明，通知联系人不再信任当前身份公钥。请输入吊销原因后确认。"
+                      action="确认自吊销"
+                      confirmDisabled={!selfRevokeReason.trim()}
+                      onConfirm={async () => {
+                        await selfRevoke(selfRevokeReason.trim());
+                        setSelfRevokeReason("");
+                      }}
+                      onClose={() => {
+                        setSelfRevoking(false);
+                        setSelfRevokeReason("");
+                      }}
+                    >
+                      <div className="mt-3">
+                        <Field label="自吊销原因">
+                          <input
+                            className={inputCls}
+                            value={selfRevokeReason}
+                            placeholder="例如：设备丢失或密钥可能泄露"
+                            onChange={(e) => setSelfRevokeReason(e.target.value)}
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter") e.preventDefault();
+                            }}
+                          />
+                        </Field>
+                      </div>
+                    </ConfirmDialog>
                   )}
                   <button type="button" className={secondaryBtnCls + " text-danger hover:bg-blush"} onClick={() => setConfirmWipe(true)}>
                     <Icon name="trash" size={15} />

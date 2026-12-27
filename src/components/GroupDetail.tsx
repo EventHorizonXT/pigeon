@@ -17,6 +17,7 @@ export default function GroupDetail({
   const { identity, contacts, onlineFprs, addGroupMember, leaveGroup, toast, setView, endpointForGroup } = useStore();
   const [inviting, setInviting] = useState(false);
   const [confirmLeave, setConfirmLeave] = useState(false);
+  const [roomSubModalOpen, setRoomSubModalOpen] = useState(false);
   const [busy, setBusy] = useState(false);
   const wideInspector = useMediaQuery("(min-width: 1200px)");
 
@@ -46,7 +47,7 @@ export default function GroupDetail({
 
   const bodyContent = (
     <>
-      {endpoint ? <RoomInfo endpoint={endpoint} onRemoved={onClose} /> : (
+      {endpoint ? <RoomInfo endpoint={endpoint} primaryInvite={!wideInspector} onRemoved={onClose} onSubModalOpenChange={setRoomSubModalOpen} /> : (
         <>
           <div className="flex flex-col items-center gap-2 py-2">
             <Avatar name={group.name} size={54} group />
@@ -73,7 +74,7 @@ export default function GroupDetail({
                     <button
                       type="button"
                       key={c.id}
-                      className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left hover:bg-fold"
+                      className="touch-target-row flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left hover:bg-fold"
                       disabled={busy}
                       onClick={() => invite(c.id)}
                     >
@@ -87,23 +88,40 @@ export default function GroupDetail({
             )}
 
             <div className="overflow-hidden rounded-xl bg-surface ring-1 ring-line">
-              {group.members.map((fpr) => (
-                <div key={fpr} className="flex items-center gap-2.5 border-b border-line px-3 py-2.5 last:border-0">
-                  <div className="relative">
-                    <Avatar name={memberName(fpr)} size={32} />
-                    {!archived && onlineFprs.includes(fpr) && (
-                      <span className="absolute -bottom-0.5 -right-0.5 h-2.5 w-2.5 rounded-full border-2 border-[var(--surface-elevated)] bg-online" />
+              {group.members.map((fpr) => {
+                const isMemberOnline = !archived && onlineFprs.includes(fpr);
+                return (
+                  <div key={fpr} className="flex items-center gap-2.5 border-b border-line px-3 py-2.5 last:border-0">
+                    <div className="relative">
+                      <Avatar name={memberName(fpr)} size={32} />
+                      {isMemberOnline && (
+                        <span
+                          className="absolute -bottom-0.5 -right-0.5 h-2.5 w-2.5 rounded-full border-2 border-[var(--surface-elevated)] bg-online"
+                          aria-hidden="true"
+                        />
+                      )}
+                    </div>
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-1.5">
+                        <span className="truncate text-[0.8125rem] font-medium text-ink">{memberName(fpr)}</span>
+                        {!archived && (
+                          <span
+                            className={`inline-flex shrink-0 items-center gap-1 text-[0.75rem] ${isMemberOnline ? "text-safe" : "text-muted"}`}
+                            aria-label={`${memberName(fpr)} ${isMemberOnline ? "在线" : "离线"}`}
+                          >
+                            <span className="dot" data-status={isMemberOnline ? "online" : "disconnected"} aria-hidden="true" />
+                            <span>{isMemberOnline ? "在线" : "离线"}</span>
+                          </span>
+                        )}
+                      </div>
+                      <div className="truncate font-mono text-xs text-muted">{fingerprintGroups(fpr)}</div>
+                    </div>
+                    {fpr === group.creator && (
+                      <span className="role-badge role-owner">群主</span>
                     )}
                   </div>
-                  <div className="min-w-0 flex-1">
-                    <div className="truncate text-[0.8125rem] font-medium text-ink">{memberName(fpr)}</div>
-                    <div className="truncate font-mono text-xs text-muted">{fingerprintGroups(fpr)}</div>
-                  </div>
-                  {fpr === group.creator && (
-                    <span className="role-badge role-owner">群主</span>
-                  )}
-                </div>
-              ))}
+                );
+              })}
             </div>
           </div>
         </>
@@ -154,7 +172,7 @@ export default function GroupDetail({
 
   return (
     <>
-      <Modal title="群组信息" onClose={onClose} drawer suspended={suspended || confirmLeave} width={430}>
+      <Modal title="群组信息" onClose={onClose} drawer suspended={suspended || confirmLeave || roomSubModalOpen} width={430}>
         <div className="sheet-body">{bodyContent}</div>
         {footerContent && <div className="sheet-footer">{footerContent}</div>}
       </Modal>

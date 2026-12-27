@@ -134,7 +134,8 @@ export default function ServerModal({
 
   // Tab 2: Workers 一键部署草稿
   const [relayName, setRelayName] = useState("密鸽私人中继");
-  const [deploySecret, setDeploySecret] = useState(() => generateRoomSecret());
+  const [initialDeploySecret] = useState(() => generateRoomSecret());
+  const [deploySecret, setDeploySecret] = useState(initialDeploySecret);
   const [workerId] = useState(() => crypto.getRandomValues(new Uint32Array(1))[0].toString(16));
   const [restricted, setRestricted] = useState(false);
   const [extraFprs, setExtraFprs] = useState("");
@@ -449,8 +450,17 @@ export default function ServerModal({
       </button>
     ) : undefined;
 
+  const initialSecret = relayUrl ? relaySecret : "";
+  const connectDirty = !online && !connecting && (url.trim() !== relayUrl.trim() || secret !== initialSecret);
+  const deployDirty =
+    relayName !== "密鸽私人中继" ||
+    deploySecret !== initialDeploySecret ||
+    restricted ||
+    extraFprs.trim() !== "";
+  const isDirty = connectDirty || deployDirty;
+
   return (
-    <Modal title="私人中继（推荐）" onClose={onClose} suspended={suspended} footer={modalFooter} width={580}>
+    <Modal title="私人中继（推荐）" onClose={onClose} dirty={isDirty} suspended={suspended} footer={modalFooter} width={580}>
       <div className="tabs mb-4" role="tablist" aria-label="私人中继操作" onKeyDown={handleTabKey}>
         <button
           ref={connectTabRef}

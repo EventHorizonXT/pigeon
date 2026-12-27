@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { useStore } from "../lib/store";
 import { buildRoomInvite, parseRoomInvite } from "../lib/roomInvite";
 import {
@@ -21,7 +21,15 @@ import {
 } from "./common";
 import JoinRoomModal from "./JoinRoomModal";
 
-export function InviteButton({ endpoint, compact = false }: { endpoint: RoomEndpoint; compact?: boolean }) {
+export function InviteButton({
+  endpoint,
+  compact = false,
+  secondary = false,
+}: {
+  endpoint: RoomEndpoint;
+  compact?: boolean;
+  secondary?: boolean;
+}) {
   const { identity } = useStore();
   return (
     <CopyButton
@@ -36,7 +44,7 @@ export function InviteButton({ endpoint, compact = false }: { endpoint: RoomEndp
       }
       label="复制邀请链接"
       title={endpoint.secret ? "复制邀请链接（含房间口令与预期指纹）" : "复制邀请链接"}
-      className={compact ? "invite-compact" : "button primary"}
+      className={compact ? "invite-compact" : secondary ? "button secondary" : "button primary"}
     />
   );
 }
@@ -44,9 +52,13 @@ export function InviteButton({ endpoint, compact = false }: { endpoint: RoomEndp
 function EditEndpointPanel({
   endpoint,
   onDone,
+  onSubModalOpenChange,
+  requestCloseRef,
 }: {
   endpoint: RoomEndpoint;
   onDone: () => void;
+  onSubModalOpenChange?: (open: boolean) => void;
+  requestCloseRef?: React.MutableRefObject<(() => void) | null>;
 }) {
   const { probeRoom, updateRoomEndpoint } = useStore();
   const [url, setUrl] = useState(endpoint.url);
@@ -56,6 +68,32 @@ function EditEndpointPanel({
   const [preview, setPreview] = useState<RoomHealthInfo | null>(null);
   const [busy, setBusy] = useState<"probe" | "save" | null>(null);
   const [error, setError] = useState("");
+  const [confirmDiscard, setConfirmDiscard] = useState(false);
+
+  const isDirty = url !== endpoint.url || secret !== endpoint.secret || name !== endpoint.name;
+  const onSubModalOpenChangeRef = useRef(onSubModalOpenChange);
+  onSubModalOpenChangeRef.current = onSubModalOpenChange;
+  useEffect(() => {
+    onSubModalOpenChangeRef.current?.(confirmDiscard);
+  }, [confirmDiscard]);
+  useEffect(() => () => onSubModalOpenChangeRef.current?.(false), []);
+
+  const requestClose = () => {
+    if (busy) return;
+    if (isDirty) {
+      setConfirmDiscard(true);
+      return;
+    }
+    onDone();
+  };
+  if (requestCloseRef) {
+    requestCloseRef.current = requestClose;
+  }
+  useEffect(() => {
+    return () => {
+      if (requestCloseRef) requestCloseRef.current = null;
+    };
+  }, [requestCloseRef]);
 
   function handleUrlChange(value: string) {
     setPreview(null);
@@ -168,7 +206,7 @@ function EditEndpointPanel({
           <Icon name="globe" size={15} />{busy === "probe" ? "探测中…" : "探测房间"}
         </button>
         <div className="flex flex-wrap gap-2">
-          <button type="button" className="button secondary" disabled={!!busy} onClick={onDone}>
+          <button type="button" className="button secondary" disabled={!!busy} onClick={requestClose}>
             取消
           </button>
           <button type="submit" className="button primary" disabled={!url.trim() || !!busy}>
@@ -176,11 +214,33 @@ function EditEndpointPanel({
           </button>
         </div>
       </div>
+      {confirmDiscard && (
+        <ConfirmDialog
+          title="放弃未保存的节点更改？"
+          description="当前房间节点地址、口令或名称有未保存的编辑，关闭后这些更改将丢失。"
+          action="放弃并关闭"
+          onConfirm={async () => {
+            setConfirmDiscard(false);
+            onDone();
+          }}
+          onClose={() => setConfirmDiscard(false)}
+        />
+      )}
     </form>
   );
 }
 
-export function RoomInfo({ endpoint, onRemoved }: { endpoint: RoomEndpoint; onRemoved?: () => void }) {
+export function RoomInfo({
+  endpoint,
+  onRemoved,
+  onSubModalOpenChange,
+  primaryInvite = true,
+}: {
+  endpoint: RoomEndpoint;
+  onRemoved?: () => void;
+  onSubModalOpenChange?: (open: boolean) => void;
+  primaryInvite?: boolean;
+}) {
   const {
     roomRuntimes,
     reconnectRoomEndpoint,
@@ -198,11 +258,12 @@ export function RoomInfo({ endpoint, onRemoved }: { endpoint: RoomEndpoint; onRe
   const [kickTarget, setKickTarget] = useState<{ fpr: string; name: string } | null>(null);
   const [deleteHistory, setDeleteHistory] = useState(false);
   const [editing, setEditing] = useState(false);
+  const [editConfirmOpen, setEditConfirmOpen] = useState(false);
+  const editCloseRef = useRef<(() => void) | null>(null);
   const [busy, setBusy] = useState(false);
   const [pendingBusyFpr, setPendingBusyFpr] = useState<string | null>(null);
   const [pendingLoading, setPendingLoading] = useState(false);
   const [roleBusyFpr, setRoleBusyFpr] = useState<string | null>(null);
-  const [error, setError] = useState("");
   const [pendingError, setPendingError] = useState("");
   const [localPending, setLocalPending] = useState<PendingJoinSummary[]>([]);
 
@@ -300,17 +361,22 @@ export function RoomInfo({ endpoint, onRemoved }: { endpoint: RoomEndpoint; onRe
     }
   }
 
+  const hasRoomSubModal = Boolean(confirm || kickTarget || editConfirmOpen);
+  const onSubModalOpenChangeRef = useRef(onSubModalOpenChange);
+  onSubModalOpenChangeRef.current = onSubModalOpenChange;
+  useEffect(() => {
+    onSubModalOpenChangeRef.current?.(hasRoomSubModal);
+  }, [hasRoomSubModal]);
+  useEffect(() => () => onSubModalOpenChangeRef.current?.(false), []);
+
   async function remove() {
     setBusy(true);
-    setError("");
     try {
       await removeRoomEndpoint(endpoint.id, {
         leaveServer: confirm === "leave",
         deleteHistory: isGroup && deleteHistory,
       });
       onRemoved?.();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
     } finally {
       setBusy(false);
     }
@@ -331,15 +397,27 @@ export function RoomInfo({ endpoint, onRemoved }: { endpoint: RoomEndpoint; onRe
       </div>
       {runtime?.lastError && <p role="alert" className="error mt-2">{runtime.lastError}</p>}
       <div className="mt-3 flex flex-wrap items-center gap-2">
-        <InviteButton endpoint={endpoint} />
-        <button type="button" className="button secondary" disabled={busy} onClick={() => setEditing((prev) => !prev)}>
+        <InviteButton endpoint={endpoint} secondary={editing || !primaryInvite} />
+        <button
+          type="button"
+          className="button secondary"
+          disabled={busy}
+          onClick={() => (editing ? editCloseRef.current?.() : setEditing(true))}
+        >
           <Icon name="edit" size={15} />编辑节点
         </button>
         <button type="button" className="button secondary" disabled={busy} onClick={() => reconnectRoomEndpoint(endpoint.id)}>
           <Icon name="refresh" size={15} />重连
         </button>
       </div>
-      {editing && <EditEndpointPanel endpoint={endpoint} onDone={() => setEditing(false)} />}
+      {editing && (
+        <EditEndpointPanel
+          endpoint={endpoint}
+          onDone={() => setEditing(false)}
+          onSubModalOpenChange={setEditConfirmOpen}
+          requestCloseRef={editCloseRef}
+        />
+      )}
       {endpoint.secret && <p className="hint mt-2">邀请链接包含房间口令，请只发给受邀成员。</p>}
 
       {isAdmin && (
@@ -407,7 +485,7 @@ export function RoomInfo({ endpoint, onRemoved }: { endpoint: RoomEndpoint; onRe
                       </button>
                       <button
                         type="button"
-                        className="button primary text-xs"
+                        className="button secondary text-xs"
                         disabled={actionBusy}
                         onClick={() => void handleApprove(item.fingerprint, item.requestedAt)}
                       >
@@ -481,34 +559,47 @@ export function RoomInfo({ endpoint, onRemoved }: { endpoint: RoomEndpoint; onRe
         </>
       )}
 
-      {confirm ? (
-        <div className="notice mt-3">
-          <p>{confirm === "leave"
-            ? "将向房间节点请求退出并等待服务端确认（离线时无法确认退出），默认保留本地聊天记录。"
-            : "仅从本机移除该节点，保留服务端成员身份和本地聊天记录。"}</p>
-          {isGroup && (
-            <label className="mt-2 flex cursor-pointer items-center gap-2 text-xs text-body">
-              <input
-                type="checkbox"
-                checked={deleteHistory}
-                onChange={(e) => setDeleteHistory(e.target.checked)}
-              />
-              同时删除本机群组和全部本地聊天记录
-            </label>
-          )}
-          <div className="button-row mt-3">
-            <button className="button secondary" disabled={busy} onClick={() => { setConfirm(null); setDeleteHistory(false); setError(""); }}>取消</button>
-            <button className="button destructive" disabled={busy} onClick={remove}>
-              {busy ? "处理中…" : confirm === "leave" ? "确认退出服务端" : "确认仅移除本机"}
-            </button>
-          </div>
-          {error && <p className="error" role="alert">{error}</p>}
-        </div>
-      ) : (
-        <div className="mt-2 flex flex-wrap justify-between gap-2">
-          <button className="quiet-action" onClick={() => setConfirm("remove")}>仅移除本机</button>
-          <button className="quiet-action text-danger" onClick={() => setConfirm("leave")}>退出服务端房间</button>
-        </div>
+      <div className="mt-2 flex flex-wrap justify-between gap-2">
+        <button
+          type="button"
+          className="quiet-action"
+          onClick={() => {
+            setDeleteHistory(false);
+            setConfirm("remove");
+          }}
+        >
+          仅移除本机
+        </button>
+        <button
+          type="button"
+          className="quiet-action text-danger"
+          onClick={() => {
+            setDeleteHistory(false);
+            setConfirm("leave");
+          }}
+        >
+          退出服务端房间
+        </button>
+      </div>
+
+      {confirm && (
+        <ConfirmDialog
+          title={confirm === "leave" ? "退出服务端房间？" : "仅移除本机节点？"}
+          description={
+            confirm === "leave"
+              ? "将向房间节点请求退出并等待服务端确认（离线时无法确认退出），默认保留本地聊天记录。"
+              : "仅从本机移除该节点，保留服务端成员身份和本地聊天记录。"
+          }
+          action={confirm === "leave" ? "确认退出服务端" : "确认仅移除本机"}
+          checkboxLabel={isGroup ? "同时删除本机群组和全部本地聊天记录" : undefined}
+          checkboxChecked={deleteHistory}
+          onCheckboxChange={isGroup ? setDeleteHistory : undefined}
+          onConfirm={remove}
+          onClose={() => {
+            setConfirm(null);
+            setDeleteHistory(false);
+          }}
+        />
       )}
 
       {kickTarget && (
@@ -538,6 +629,8 @@ export default function RoomWaitingView({ endpoint }: { endpoint: RoomEndpoint }
   const [cancelling, setCancelling] = useState(false);
   const [reapplyOpen, setReapplyOpen] = useState(false);
   const [editingPending, setEditingPending] = useState(false);
+  const pendingEditCloseRef = useRef<(() => void) | null>(null);
+  const [confirmRemoveLocal, setConfirmRemoveLocal] = useState(false);
   const [statusError, setStatusError] = useState("");
 
   const isGroupApproval =
@@ -661,7 +754,7 @@ export default function RoomWaitingView({ endpoint }: { endpoint: RoomEndpoint }
                 <button
                   type="button"
                   className="button secondary"
-                  onClick={() => setEditingPending((prev) => !prev)}
+                  onClick={() => (editingPending ? pendingEditCloseRef.current?.() : setEditingPending(true))}
                 >
                   <Icon name="edit" size={15} />编辑节点
                 </button>
@@ -670,11 +763,15 @@ export default function RoomWaitingView({ endpoint }: { endpoint: RoomEndpoint }
                     <button
                       type="button"
                       className="button secondary"
-                      onClick={() => void removeRoomEndpoint(endpoint.id, { leaveServer: false })}
+                      onClick={() => setConfirmRemoveLocal(true)}
                     >
                       移除记录
                     </button>
-                    <button type="button" className="button primary" onClick={() => setReapplyOpen(true)}>
+                    <button
+                      type="button"
+                      className={editingPending ? "button secondary" : "button primary"}
+                      onClick={() => setReapplyOpen(true)}
+                    >
                       <Icon name="refresh" size={15} />重新申请
                     </button>
                   </>
@@ -683,7 +780,7 @@ export default function RoomWaitingView({ endpoint }: { endpoint: RoomEndpoint }
                     <button
                       type="button"
                       className="button secondary"
-                      onClick={() => void removeRoomEndpoint(endpoint.id, { leaveServer: false })}
+                      onClick={() => setConfirmRemoveLocal(true)}
                     >
                       仅移除本地记录
                     </button>
@@ -697,7 +794,7 @@ export default function RoomWaitingView({ endpoint }: { endpoint: RoomEndpoint }
                     </button>
                     <button
                       type="button"
-                      className="button primary"
+                      className={editingPending ? "button secondary" : "button primary"}
                       disabled={checking}
                       onClick={() => void manualRefresh()}
                     >
@@ -706,10 +803,31 @@ export default function RoomWaitingView({ endpoint }: { endpoint: RoomEndpoint }
                   </>
                 )}
               </div>
-              {editingPending && <EditEndpointPanel endpoint={endpoint} onDone={() => setEditingPending(false)} />}
+              {editingPending && (
+                <EditEndpointPanel
+                  endpoint={endpoint}
+                  onDone={() => setEditingPending(false)}
+                  requestCloseRef={pendingEditCloseRef}
+                />
+              )}
             </section>
           </div>
         </div>
+        {confirmRemoveLocal && (
+          <ConfirmDialog
+            title={isTerminalApproval ? "移除本地申请记录？" : "仅移除本地记录？"}
+            description={
+              isTerminalApproval
+                ? `将从本机删除「${endpoint.name}」的节点配置与审批结果记录。`
+                : `仅从本机移除「${endpoint.name}」的待审批记录，不会向服务端撤回申请；若服务端后续通过审批，需重新加入该节点。`
+            }
+            action={isTerminalApproval ? "确认移除" : "确认仅移除本地"}
+            onConfirm={async () => {
+              await removeRoomEndpoint(endpoint.id, { leaveServer: false });
+            }}
+            onClose={() => setConfirmRemoveLocal(false)}
+          />
+        )}
         {reapplyOpen && (
           <JoinRoomModal
             initial={{

@@ -361,8 +361,8 @@ export default function ImageLightbox({
 
       <div className="lightbox-footer">
         <div className="min-w-0 flex-1">
-          <div className="truncate text-[13px] font-medium text-white" title={name}>{name}</div>
-          <div className="truncate font-mono text-[11px] text-white/75">
+          <div className="lightbox-title truncate text-[13px] font-medium" title={name}>{name}</div>
+          <div className="lightbox-meta truncate font-mono text-[11px]">
             {formatFileSize(size)} · SHA-256 {sha256.slice(0, 16)}…
           </div>
         </div>

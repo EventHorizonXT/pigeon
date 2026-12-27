@@ -55,6 +55,11 @@
 
     --color-btn-ink: #141413;
     --color-on-clay: #ffffff;
+    --color-on-danger: #ffffff;
+    --color-on-success: #ffffff;
+    --color-on-dark: #ffffff;
+    --color-on-dark-muted: rgb(255 255 255 / 75%);
+    --color-switch-thumb-checked: #ffffff;
     --color-danger-bg: #9e2c22;
     --color-danger-bg-hover: #87231a;
     --color-toast-bg: #141413;
@@ -140,6 +145,11 @@
 
       --color-btn-ink: #141413;
       --color-on-clay: #141413;
+      --color-on-danger: #ffffff;
+      --color-on-success: #ffffff;
+      --color-on-dark: #ffffff;
+      --color-on-dark-muted: rgb(255 255 255 / 75%);
+      --color-switch-thumb-checked: #ffffff;
       --color-danger-bg: #c23d32;
       --color-danger-bg-hover: #b03429;
       --color-toast-bg: #2f2c27;
@@ -659,21 +669,22 @@
     border-color: var(--border-control);
     color: var(--color-ink);
   }
-  .button.destructive { color: #ffffff; background: var(--color-danger-bg); font-weight: 600; }
+  .button.destructive { color: var(--color-on-danger); background: var(--color-danger-bg); font-weight: 600; }
   .button-row { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 10px; }
   .copy-button[data-copied="true"], .copy-button[data-copied="true"]:enabled:hover {
     background: var(--color-sage);
     color: var(--color-safe);
   }
 
-  /* 物理阻尼 Switch 开关（保留原生 checkbox 语义与无障碍能力） */
+  /* 物理阻尼 Switch 开关（整行 label 可点击，保留原生 checkbox/switch 语义与 ≥44px 触控热区） */
   .switch-row {
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: 14px;
     cursor: pointer;
-    min-height: 36px;
+    min-height: 44px;
+    padding-block: 4px;
   }
   .switch-row[data-disabled="true"] { cursor: not-allowed; opacity: 0.56; }
   .switch-wrap {
@@ -686,7 +697,7 @@
   }
   .switch-input {
     position: absolute;
-    inset: 0;
+    inset: -10px -2px;
     margin: 0;
     opacity: 0;
     cursor: inherit;
@@ -723,7 +734,7 @@
   }
   .switch-input:checked + .switch-track .switch-thumb {
     transform: translateX(18px);
-    background: #ffffff;
+    background: var(--color-switch-thumb-checked);
   }
   .switch-input:active:not(:disabled) + .switch-track .switch-thumb { width: 21px; }
   .switch-input:checked:active:not(:disabled) + .switch-track .switch-thumb { transform: translateX(15px); }
@@ -970,14 +981,30 @@
   }
   .toast-item[data-kind="error"] {
     background: var(--color-toast-error-bg);
-    color: #ffffff;
+    color: var(--color-on-danger);
     pointer-events: auto;
   }
   .toast-item[data-kind="success"] {
     background: var(--color-toast-success-bg);
-    color: #ffffff;
+    color: var(--color-on-success);
   }
+  .toast-overflow-btn {
+    pointer-events: auto;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 5px 12px;
+    border-radius: 999px;
+    border: 1px solid var(--border-control);
+    background: var(--surface-elevated);
+    color: var(--color-ink);
+    font-size: 0.75rem;
+    font-weight: 500;
+    box-shadow: var(--shadow-popover);
+  }
+  .toast-overflow-btn:hover { background: var(--color-fold); }
   .toast-close {
+    position: relative;
     display: inline-flex;
     align-items: center;
     justify-content: center;
@@ -990,7 +1017,38 @@
     flex: none;
   }
   .toast-close:hover { opacity: 1; background: rgb(255 255 255 / 16%); }
-  .workspace:has(dialog[open]) > .toasts, .overlay:has(dialog[open]) > .toasts { display: none; }
+  body:has(dialog[open]) .workspace > .toasts, .workspace:has(dialog[open]) > .toasts, .overlay:has(dialog[open]) > .toasts { display: none; }
+
+  /* 移动端 iOS 风格分组列表设置导航（§6.4） */
+  .settings-mobile-list {
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    border-radius: 14px;
+    background: var(--surface-elevated);
+    border: 1px solid var(--border-hairline);
+    margin: 16px var(--gutter);
+  }
+  .settings-mobile-row {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    width: 100%;
+    min-height: 50px;
+    padding: 12px 16px;
+    text-align: left;
+    color: var(--color-ink);
+    font-size: 0.9375rem;
+    font-weight: 500;
+    border-bottom: 1px solid var(--border-hairline);
+  }
+  .settings-mobile-row:last-child { border-bottom: 0; }
+  .settings-mobile-row:active { background: var(--color-fold); }
+  .sidebar-resizer:focus-visible {
+    outline: 2px solid var(--color-clay);
+    outline-offset: -1px;
+    background: var(--color-peach);
+  }
 
   /* 上下文菜单与轻浮层菜单 */
   .context-menu {
@@ -1580,9 +1638,11 @@
     flex-direction: column;
     background: rgb(14 14 13 / 92%);
     backdrop-filter: blur(8px);
-    color: #ffffff;
+    color: var(--color-on-dark);
     animation: fade-in var(--dur-surface) var(--ease-out-damped);
   }
+  .lightbox-title { color: var(--color-on-dark); }
+  .lightbox-meta { color: var(--color-on-dark-muted); }
   .lightbox-toolbar {
     display: flex;
     align-items: center;
@@ -1602,7 +1662,7 @@
     border-radius: 999px;
     border: 1px solid rgb(255 255 255 / 18%);
     background: rgb(255 255 255 / 12%);
-    color: #ffffff;
+    color: var(--color-on-dark);
     font-size: 1rem;
     font-weight: 500;
     transition: background-color var(--dur-control) var(--ease-out-damped), transform var(--dur-control) var(--ease-spring);
@@ -2050,20 +2110,28 @@
   .composer { padding: 8px 10px 7px; border-radius: 20px; margin-bottom: max(8px, var(--safe-bottom)); }
   .composer textarea { min-height: 36px; font-size: 1rem; line-height: 1.45; margin-bottom: 4px; }
 
-  /* 移动端贴底圆角 Sheet（带控制柄 Grabber） */
-  .overlay:not(.drawer) {
+  /* 移动端贴底圆角 Sheet（带控制柄 Grabber；含紧凑态详情面板 §5.1） */
+  .overlay,
+  .overlay.drawer {
+    justify-content: center;
     align-items: flex-end;
     padding: max(36px, env(safe-area-inset-top)) 0 0;
   }
-  .overlay:not(.drawer) > .sheet {
+  .overlay > .sheet,
+  .overlay.drawer > .sheet {
+    height: auto;
+    max-height: 92dvh;
     max-width: 100% !important;
+    padding-top: 0;
     border-radius: 20px 20px 0 0;
     border-bottom: 0;
     border-left: 0;
     border-right: 0;
     animation: open-bottom-sheet 240ms var(--ease-out-damped);
   }
-  .overlay:not(.drawer) .sheet-grabber { display: block; }
+  .overlay .sheet-grabber,
+  .overlay.drawer .sheet-grabber { display: block; }
+  .overlay.drawer > .sheet > .sheet-heading { border-radius: 20px 20px 0 0; }
   .sheet-body { padding: 16px; }
   .sheet-heading { padding: 10px 12px 10px 16px; min-height: 52px; }
   .sheet-footer { padding: 12px 16px max(14px, var(--safe-bottom)); border-radius: 0; }
@@ -2071,18 +2139,6 @@
   .input, .search-field input { font-size: 1rem; }
   .sheet-body textarea.input, .onboarding textarea.input { font-size: 1rem; }
   .settings-layout { flex-direction: column; gap: 0; padding: 0; }
-  .settings-nav {
-    flex-direction: row;
-    width: 100%;
-    overflow-x: auto;
-    padding: 10px var(--gutter);
-    gap: 6px;
-    border-bottom: 1px solid var(--border-hairline);
-    background: var(--paper);
-    scrollbar-width: none;
-  }
-  .settings-nav::-webkit-scrollbar { display: none; }
-  .settings-nav-btn { width: auto; white-space: nowrap; flex: none; padding: 7px 12px; font-size: 0.8125rem; }
   .settings-scroll { padding: 0 var(--gutter) max(20px, var(--safe-bottom)); }
   .settings-section { padding: 20px 0; }
   .button { padding-inline: 12px; }
@@ -2125,13 +2181,22 @@ html[data-keyboard-open="true"] .composer {
 
 /* 触屏端全量保障 44x44px 点击热区与防 iOS 聚焦缩放（含宽屏平板/横屏触控） */
 @media (pointer: coarse) {
-  .icon-button, .invite-compact { width: 44px; height: 44px; }
+  .icon-button, .invite-compact, .touch-target-icon { min-width: 44px; min-height: 44px; width: 44px; height: 44px; }
+  .lightbox-btn { min-width: 44px; height: 44px; }
   .password-toggle { width: 44px; height: 44px; right: 2px; }
-  .button, .quiet-action, .copy-button, .switcher button, .relay-action,
+  .button, .quiet-action, .copy-button, .tabs button, .switcher button, .relay-action,
   .floating-scroll-pill, .profile-switch-link, .profile-switcher-item,
   .profile-switcher-add, .profile-switcher-manage, .identity-switch-trigger,
-  .update-asset-option, .confirm-checkbox-row {
+  .update-asset-option, .confirm-checkbox-row, .switch-row, .toast-overflow-btn,
+  .settings-mobile-row, .settings-nav-btn, .context-menu-item, .touch-target-row {
     min-height: 44px;
+  }
+  .tabs button { min-width: 44px; }
+  .switch-row { min-height: 48px; }
+  .switch-wrap::after {
+    content: "";
+    position: absolute;
+    inset: -10px -2px;
   }
   .search-field input { height: 44px; }
   .input, select.input, .search-field input, textarea.input, .composer textarea { font-size: 1rem !important; }

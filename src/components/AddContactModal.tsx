@@ -8,7 +8,6 @@ import { normalizeRelayUrl, type RelayDirectoryMember } from "../lib/relay";
 import { fingerprintGroups, type Contact } from "../lib/types";
 import { Avatar, CopyButton, Field, Icon, Modal, Spinner, inputCls, primaryBtnCls, secondaryBtnCls } from "./common";
 import { pasteText } from "../lib/platform";
-import ServerModal from "./ServerModal";
 
 const MAX_PUBLIC_KEY_FILE_BYTES = 5 * 1024 * 1024;
 const DIRECTORY_PAGE_SIZE = 50;
@@ -45,6 +44,7 @@ export default function AddContactModal({
     relayStatus,
     relayUrl = "",
     relayConnGen = 0,
+    toast,
   } = useStore();
   const online = relayStatus === "online";
   const scopeUrl = online ? canonicalScope(relayUrl) : "";
@@ -64,7 +64,6 @@ export default function AddContactModal({
   const [name, setName] = useState("");
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
-  const [showServer, setShowServer] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const readSeqRef = useRef(0);
 
@@ -299,8 +298,12 @@ export default function AddContactModal({
   }
 
   function openServer() {
-    if (onOpenServerSettings) onOpenServerSettings();
-    else setShowServer(true);
+    // P0-1: 严格遵守全局单模态栈，禁止在 Modal 内嵌套渲染 ServerModal，统一由外层 Sheet 协调器挂起父表单
+    if (onOpenServerSettings) {
+      onOpenServerSettings();
+    } else {
+      toast?.("请先关闭当前窗口，再从侧栏底部打开「私人中继」设置", "info");
+    }
   }
 
   const isDirty = Boolean(armored.trim() || lookupFpr.trim());
@@ -430,7 +433,7 @@ export default function AddContactModal({
                           ) : (
                             <button
                               type="button"
-                              className={primaryBtnCls + " min-h-8 shrink-0 px-3 py-1 text-[0.75rem]"}
+                              className={secondaryBtnCls + " min-h-8 shrink-0 px-3 py-1 text-[0.75rem]"}
                               disabled={anyBusy}
                               onClick={() => void addFromDirectory(m)}
                             >
@@ -554,7 +557,7 @@ export default function AddContactModal({
                 />
                 <button
                   type="button"
-                  className="shrink-0 rounded-lg border border-line bg-surface px-2.5 text-body hover:bg-fold"
+                  className="touch-target-icon flex shrink-0 items-center justify-center rounded-lg border border-line bg-surface px-2.5 text-body hover:bg-fold"
                   title="从剪贴板粘贴"
                   aria-label="从剪贴板粘贴"
                   disabled={busy}
@@ -618,7 +621,6 @@ export default function AddContactModal({
           </div>
         )}
       </div>
-      {showServer && !onOpenServerSettings && <ServerModal onClose={() => setShowServer(false)} />}
     </Modal>
   );
 }

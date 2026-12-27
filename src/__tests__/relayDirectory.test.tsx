@@ -174,7 +174,7 @@ describe("同中继成员发现与「在此中继中隐藏我」隐私控制", (
     });
 
     const urlInput = screen.getByLabelText<HTMLInputElement>(/中继地址或邀请链接/);
-    const hideCheckbox = screen.getByRole<HTMLInputElement>("checkbox", { name: /在此中继中隐藏我/ });
+    const hideCheckbox = screen.getByRole<HTMLInputElement>("switch", { name: /在此中继中隐藏我/ });
 
     // 1) 连接前对 relay-a 开启隐藏，切换到 relay-b 时必须重置为 false（零跨中继泄露）
     fireEvent.change(urlInput, { target: { value: "https://relay-a.workers.dev" } });
@@ -704,7 +704,7 @@ describe("同中继成员发现与「在此中继中隐藏我」隐私控制", (
     });
 
     const urlInput = screen.getByLabelText<HTMLInputElement>(/中继地址或邀请链接/);
-    const hideCheckbox = screen.getByRole<HTMLInputElement>("checkbox", { name: /在此中继中隐藏我/ });
+    const hideCheckbox = screen.getByRole<HTMLInputElement>("switch", { name: /在此中继中隐藏我/ });
     fireEvent.change(urlInput, { target: { value: "https://relay-a.workers.dev" } });
     expect(hideCheckbox.checked).toBe(true);
     fireEvent.click(hideCheckbox);

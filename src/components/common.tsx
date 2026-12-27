@@ -241,24 +241,27 @@ export function Switch({
   className?: string;
 }) {
   const id = useId();
+  const labelId = `${id}-label`;
   const descId = `${id}-desc`;
   return (
-    <div className={`switch-row ${className}`.trim()} data-disabled={disabled}>
-      <div className="min-w-0 flex-1">
-        <label htmlFor={id} className="block cursor-pointer text-[0.875rem] font-medium text-ink">
+    <label htmlFor={id} className={`switch-row ${className}`.trim()} data-disabled={disabled}>
+      <span className="min-w-0 flex-1">
+        <span id={labelId} className="block text-[0.875rem] font-medium text-ink">
           {label}
-        </label>
+        </span>
         {description && (
-          <p id={descId} className="mt-0.5 text-[0.75rem] leading-5 text-muted">
+          <span id={descId} className="mt-0.5 block text-[0.75rem] leading-5 text-muted">
             {description}
-          </p>
+          </span>
         )}
-      </div>
+      </span>
       <span className="switch-wrap">
         <input
           id={id}
           type="checkbox"
+          role="switch"
           className="switch-input"
+          aria-labelledby={labelId}
           aria-describedby={description ? descId : undefined}
           checked={checked}
           disabled={disabled}
@@ -268,7 +271,7 @@ export function Switch({
           <span className="switch-thumb" />
         </span>
       </span>
-    </div>
+    </label>
   );
 }
 
@@ -360,6 +363,7 @@ interface ModalProps {
   dismissible?: boolean;
   dirty?: boolean;
   suspended?: boolean;
+  ariaDescribedBy?: string;
   /** 仅 HistorySyncModal 自身使用，豁免全局历史同步挂起 */
   ignoreGlobalSuspend?: boolean;
   backPriority?: BackPriority;
@@ -375,6 +379,7 @@ export function Modal({
   dismissible = true,
   dirty = false,
   suspended = false,
+  ariaDescribedBy,
   ignoreGlobalSuspend = false,
   backPriority,
 }: ModalProps) {
@@ -452,8 +457,13 @@ export function Modal({
       if (first && !window.matchMedia?.("(pointer: coarse)").matches
           && first.getBoundingClientRect().bottom <= dialog.getBoundingClientRect().bottom) {
         first.focus({ preventScroll: true });
-      } else if (!hasNativeModal) {
-        dialog.querySelector("button")?.focus();
+      } else {
+        const defaultBtn = dialog.querySelector<HTMLElement>("[data-default-focus]:not(:disabled)");
+        if (defaultBtn) {
+          defaultBtn.focus({ preventScroll: true });
+        } else if (!hasNativeModal) {
+          dialog.querySelector("button")?.focus();
+        }
       }
     }
     return () => {
@@ -469,7 +479,8 @@ export function Modal({
   }, [effectiveSuspended]);
 
   function onHeaderTouchStart(event: React.TouchEvent) {
-    if (drawer || !dismissible || event.touches.length !== 1) return;
+    const isCompactViewport = typeof window !== "undefined" && Boolean(window.matchMedia?.("(max-width: 767.98px)").matches);
+    if ((drawer && !isCompactViewport) || !dismissible || event.touches.length !== 1) return;
     swipeStartY.current = event.touches[0].clientY;
   }
   function onHeaderTouchMove(event: React.TouchEvent) {
@@ -489,8 +500,9 @@ export function Modal({
     <dialog
       className={drawer ? "overlay drawer" : "overlay"}
       ref={ref}
-      hidden={suspended}
+      hidden={effectiveSuspended}
       aria-labelledby={titleId}
+      aria-describedby={ariaDescribedBy}
       onCancel={(event) => {
         event.preventDefault();
         event.stopPropagation();
@@ -523,15 +535,13 @@ export function Modal({
           ...(dragOffset > 0 ? { transform: `translateY(${dragOffset}px)`, transition: "none" } : undefined),
         }}
       >
-        {!drawer && (
-          <div
-            className="sheet-grabber"
-            aria-hidden="true"
-            onTouchStart={onHeaderTouchStart}
-            onTouchMove={onHeaderTouchMove}
-            onTouchEnd={onHeaderTouchEnd}
-          />
-        )}
+        <div
+          className="sheet-grabber"
+          aria-hidden="true"
+          onTouchStart={onHeaderTouchStart}
+          onTouchMove={onHeaderTouchMove}
+          onTouchEnd={onHeaderTouchEnd}
+        />
         <header
           className="sheet-heading"
           onTouchStart={onHeaderTouchStart}
@@ -575,6 +585,8 @@ export function ConfirmDialog({
   checkboxLabel,
   checkboxChecked = false,
   onCheckboxChange,
+  confirmDisabled = false,
+  children,
   suspended = false,
 }: {
   title: string;
@@ -587,15 +599,18 @@ export function ConfirmDialog({
   checkboxLabel?: string;
   checkboxChecked?: boolean;
   onCheckboxChange?: (checked: boolean) => void;
+  confirmDisabled?: boolean;
+  children?: React.ReactNode;
   suspended?: boolean;
 }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [passphrase, setPassphrase] = useState("");
+  const descId = useId();
   const requiresPassphrase = Boolean(passphraseLabel);
 
   async function confirm() {
-    if (busy || (requiresPassphrase && !passphrase)) return;
+    if (busy || confirmDisabled || (requiresPassphrase && !passphrase)) return;
     setBusy(true);
     setError("");
     try {
@@ -607,9 +622,10 @@ export function ConfirmDialog({
       setBusy(false);
     }
   }
-  return (
-    <Modal title={title} onClose={onClose} dismissible={!busy} suspended={suspended} width={412}>
-      <p className="text-[0.875rem] leading-6 text-body">{description}</p>
+  const dialog = (
+    <Modal title={title} ariaDescribedBy={descId} onClose={onClose} dismissible={!busy} suspended={suspended} width={412}>
+      <p id={descId} className="text-[0.875rem] leading-6 text-body">{description}</p>
+      {children}
       {checkboxLabel && onCheckboxChange && (
         <label className="confirm-checkbox-row mt-3 flex cursor-pointer items-center gap-2.5 text-[0.8125rem] text-ink">
           <input
@@ -647,12 +663,12 @@ export function ConfirmDialog({
       )}
       {error && <p className="error mt-3" role="alert">{error}</p>}
       <div className="button-row mt-5">
-        <button type="button" className="button secondary" onClick={onClose} disabled={busy}>取消</button>
+        <button type="button" className="button secondary" data-default-focus="true" onClick={onClose} disabled={busy}>取消</button>
         <button
           type="button"
           className="button destructive"
           onClick={confirm}
-          disabled={busy || (requiresPassphrase && !passphrase)}
+          disabled={busy || confirmDisabled || (requiresPassphrase && !passphrase)}
         >
           {busy && <Spinner />}
           {busy ? "处理中…" : action}
@@ -660,6 +676,7 @@ export function ConfirmDialog({
       </div>
     </Modal>
   );
+  return typeof document !== "undefined" ? createPortal(dialog, document.body) : dialog;
 }
 
 export interface ContextMenuItem {
@@ -678,62 +695,121 @@ export function ContextMenu({
   items,
   label,
   onClose,
+  anchorEl,
+  alignAbove = false,
 }: {
   x: number;
   y: number;
   items: ContextMenuItem[];
   label: string;
   onClose: () => void;
+  anchorEl?: HTMLElement | null;
+  alignAbove?: boolean;
 }) {
   const menuRef = useRef<HTMLDivElement>(null);
+  const triggerRef = useRef<HTMLElement | null>(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+  const anchorElRef = useRef<HTMLElement | null>(anchorEl ?? null);
+  anchorElRef.current = anchorEl ?? null;
   const [pos, setPos] = useState({ left: x, top: y });
+  const firstEnabledIdx = items.findIndex((item) => !item.disabled);
+  const [activeIndex, setActiveIndex] = useState(() => (firstEnabledIdx >= 0 ? firstEnabledIdx : 0));
+
+  const closeMenu = React.useCallback((restoreFocus: boolean) => {
+    onCloseRef.current();
+    if (restoreFocus) {
+      const target = triggerRef.current;
+      if (target && target.isConnected) {
+        target.focus({ preventScroll: true });
+      }
+    }
+  }, []);
 
   useLayoutEffect(() => {
+    if (!triggerRef.current) {
+      const active = document.activeElement instanceof HTMLElement && document.activeElement !== document.body
+        ? document.activeElement
+        : null;
+      triggerRef.current = active ?? anchorElRef.current;
+    }
     const el = menuRef.current;
     if (!el) return;
     const rect = el.getBoundingClientRect();
     const vw = window.innerWidth || 1024;
     const vh = window.innerHeight || 768;
+    const desiredTop = alignAbove ? y - rect.height - 6 : y;
     setPos({
       left: Math.max(8, Math.min(x, vw - rect.width - 8)),
-      top: Math.max(8, Math.min(y, vh - rect.height - 8)),
+      top: Math.max(8, Math.min(desiredTop, vh - rect.height - 8)),
     });
-    el.querySelector<HTMLButtonElement>("button:not(:disabled)")?.focus();
-  }, [x, y]);
+    const firstBtn = el.querySelector<HTMLButtonElement>('[role="menuitem"]:not(:disabled)');
+    firstBtn?.focus({ preventScroll: true });
+  }, [x, y, alignAbove]);
 
   useEffect(() => {
+    const enabledIndices = items
+      .map((item, idx) => (item.disabled ? -1 : idx))
+      .filter((idx) => idx >= 0);
+
+    const focusItemAt = (itemIdx: number) => {
+      setActiveIndex(itemIdx);
+      const btn = menuRef.current?.querySelector<HTMLButtonElement>(`[data-menu-idx="${itemIdx}"]`);
+      btn?.focus({ preventScroll: true });
+    };
+
     const onPointerDown = (event: PointerEvent) => {
-      if (menuRef.current && !menuRef.current.contains(event.target as Node)) onClose();
+      const target = event.target as Node | null;
+      if (anchorElRef.current && target && anchorElRef.current.contains(target)) {
+        return;
+      }
+      if (menuRef.current && (!target || !menuRef.current.contains(target))) {
+        closeMenu(false);
+      }
     };
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape" || ((event.metaKey || event.ctrlKey) && event.key === ".")) {
         event.preventDefault();
         event.stopPropagation();
-        onClose();
+        closeMenu(true);
         return;
       }
-      if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+      if (event.key === "Tab") {
         event.preventDefault();
-        const buttons = Array.from(menuRef.current?.querySelectorAll<HTMLButtonElement>("button:not(:disabled)") ?? []);
-        if (!buttons.length) return;
-        const idx = buttons.indexOf(document.activeElement as HTMLButtonElement);
-        const next = event.key === "ArrowDown"
-          ? buttons[(idx + 1) % buttons.length]
-          : buttons[(idx - 1 + buttons.length) % buttons.length];
-        next?.focus();
+        event.stopPropagation();
+        closeMenu(true);
+        return;
+      }
+      if (!enabledIndices.length) return;
+      const curPos = enabledIndices.indexOf(activeIndex);
+      if (event.key === "ArrowDown") {
+        event.preventDefault();
+        const nextIdx = enabledIndices[(curPos + 1) % enabledIndices.length];
+        focusItemAt(nextIdx);
+      } else if (event.key === "ArrowUp") {
+        event.preventDefault();
+        const prevIdx = enabledIndices[(curPos - 1 + enabledIndices.length) % enabledIndices.length];
+        focusItemAt(prevIdx);
+      } else if (event.key === "Home") {
+        event.preventDefault();
+        focusItemAt(enabledIndices[0]);
+      } else if (event.key === "End") {
+        event.preventDefault();
+        focusItemAt(enabledIndices[enabledIndices.length - 1]);
       }
     };
+    const onViewportChange = () => closeMenu(false);
     document.addEventListener("pointerdown", onPointerDown);
-    window.addEventListener("keydown", onKeyDown);
-    window.addEventListener("scroll", onClose, true);
-    window.addEventListener("resize", onClose);
+    window.addEventListener("keydown", onKeyDown, true);
+    window.addEventListener("scroll", onViewportChange, true);
+    window.addEventListener("resize", onViewportChange);
     return () => {
       document.removeEventListener("pointerdown", onPointerDown);
-      window.removeEventListener("keydown", onKeyDown);
-      window.removeEventListener("scroll", onClose, true);
-      window.removeEventListener("resize", onClose);
+      window.removeEventListener("keydown", onKeyDown, true);
+      window.removeEventListener("scroll", onViewportChange, true);
+      window.removeEventListener("resize", onViewportChange);
     };
-  }, [onClose]);
+  }, [activeIndex, closeMenu, items]);
 
   const menu = (
     <div
@@ -743,18 +819,29 @@ export function ContextMenu({
       aria-label={label}
       style={{ left: pos.left, top: pos.top }}
     >
-      {items.map((item) => (
+      {items.map((item, idx) => (
         <React.Fragment key={item.id}>
           {item.separatorBefore && <div className="context-menu-sep" role="separator" />}
           <button
             type="button"
             role="menuitem"
+            data-menu-idx={idx}
+            tabIndex={!item.disabled && idx === activeIndex ? 0 : -1}
             className="context-menu-item"
             data-destructive={item.destructive ? "true" : undefined}
             disabled={item.disabled}
+            onFocus={() => { if (!item.disabled) setActiveIndex(idx); }}
             onClick={() => {
-              onClose();
+              const target = triggerRef.current;
+              onCloseRef.current();
               item.onSelect();
+              if (
+                target &&
+                target.isConnected &&
+                (!document.activeElement || document.activeElement === document.body)
+              ) {
+                target.focus({ preventScroll: true });
+              }
             }}
           >
             {item.icon && <Icon name={item.icon} size={15} />}
@@ -775,6 +862,7 @@ export function Toasts({ inDialog = false }: { inDialog?: boolean }) {
   const initialId = useRef(inDialog ? toasts[toasts.length - 1]?.id ?? 0 : 0);
   const [dismissedIds, setDismissedIds] = useState<Set<number>>(() => new Set());
   const [retainedErrors, setRetainedErrors] = useState<Toast[]>([]);
+  const [expanded, setExpanded] = useState(false);
   const pausedErrorRef = useRef<Set<number>>(new Set());
   const errorTimersRef = useRef<Map<number, number>>(new Map());
   const prevUnlockedRef = useRef(unlocked);
@@ -786,6 +874,7 @@ export function Toasts({ inDialog = false }: { inDialog?: boolean }) {
       errorTimersRef.current.clear();
       setRetainedErrors([]);
       setDismissedIds(new Set());
+      setExpanded(false);
     }
     prevUnlockedRef.current = unlocked;
   }, [unlocked]);
@@ -799,7 +888,7 @@ export function Toasts({ inDialog = false }: { inDialog?: boolean }) {
       for (const err of newErrors) {
         if (!existing.has(err.id)) merged.push(err);
       }
-      return merged.slice(-4);
+      return merged.slice(-8);
     });
     for (const err of newErrors) {
       if (errorTimersRef.current.has(err.id)) continue;
@@ -827,7 +916,13 @@ export function Toasts({ inDialog = false }: { inDialog?: boolean }) {
   for (const t of toasts) {
     if (t.id > initialId.current && !dismissedIds.has(t.id)) combined.set(t.id, t);
   }
-  const visible = [...combined.values()].sort((a, b) => a.id - b.id).slice(-2);
+  const allActive = [...combined.values()].sort((a, b) => a.id - b.id);
+  const hiddenCount = Math.max(0, allActive.length - 2);
+  const visible = expanded ? allActive : allActive.slice(-2);
+
+  useEffect(() => {
+    if (hiddenCount === 0 && expanded) setExpanded(false);
+  }, [expanded, hiddenCount]);
 
   function dismissToast(id: number) {
     const timer = errorTimersRef.current.get(id);
@@ -841,12 +936,15 @@ export function Toasts({ inDialog = false }: { inDialog?: boolean }) {
   }
 
   return (
-    <div className="toasts" role="status" aria-live="polite">
+    <div className="toasts">
       {visible.map((item) => (
         <div
           key={item.id}
           className="toast-item"
           data-kind={item.kind}
+          role={item.kind === "error" ? "alert" : "status"}
+          aria-live={item.kind === "error" ? "assertive" : "polite"}
+          aria-atomic="true"
           onMouseEnter={() => {
             if (item.kind === "error") pausedErrorRef.current.add(item.id);
           }}
@@ -877,6 +975,16 @@ export function Toasts({ inDialog = false }: { inDialog?: boolean }) {
           )}
         </div>
       ))}
+      {hiddenCount > 0 && (
+        <button
+          type="button"
+          className="toast-overflow-btn"
+          aria-expanded={expanded}
+          onClick={() => setExpanded((v) => !v)}
+        >
+          {expanded ? "收起较早提示" : `还有 ${hiddenCount} 条较早提示`}
+        </button>
+      )}
     </div>
   );
 }
