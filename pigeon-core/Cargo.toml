@@ -3,7 +3,7 @@ name = "pigeon-core"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.85"
-license = "MIT"
+license-file = "LICENSE"
 description = "Pure-Rust post-quantum cryptography and protocol core for Pigeon (zero Tauri/UI/C dependencies)"
 
 [dependencies]

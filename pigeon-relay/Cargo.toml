@@ -2,7 +2,7 @@
 name = "pigeon-relay"
 version = "0.1.0"
 edition = "2021"
-license = "MIT"
+license-file = "LICENSE"
 description = "密鸽中继服务端 — 自部署的端到端加密消息中继（服务端不可见明文）"
 
 [dependencies]
