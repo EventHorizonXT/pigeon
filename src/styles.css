@@ -1017,7 +1017,7 @@
     flex: none;
   }
   .toast-close:hover { opacity: 1; background: rgb(255 255 255 / 16%); }
-  body:has(dialog[open]) .workspace > .toasts, .workspace:has(dialog[open]) > .toasts, .overlay:has(dialog[open]) > .toasts { display: none; }
+  body:has(dialog[open]) .toasts[data-toast-scope="global"], .workspace:has(dialog[open]) > .toasts, .overlay:has(dialog[open]) > .toasts { display: none; }
 
   /* 移动端 iOS 风格分组列表设置导航（§6.4） */
   .settings-mobile-list {
@@ -2197,6 +2197,15 @@ html[data-keyboard-open="true"] .composer {
     content: "";
     position: absolute;
     inset: -10px -2px;
+  }
+  .sidebar-resizer::before {
+    content: "";
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    left: -19px;
+    right: -19px;
+    min-height: 44px;
   }
   .search-field input { height: 44px; }
   .input, select.input, .search-field input, textarea.input, .composer textarea { font-size: 1rem !important; }

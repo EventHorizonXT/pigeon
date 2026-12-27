@@ -371,7 +371,8 @@ export default function MessageBubble({
   } = useStore();
   const [retrying, setRetrying] = useState(false);
   const [copiedBody, setCopiedBody] = useState(false);
-  const [menuPos, setMenuPos] = useState<{ x: number; y: number } | null>(null);
+  const [menuPos, setMenuPos] = useState<{ x: number; y: number; anchorEl: HTMLElement | null; fromToggle?: boolean } | null>(null);
+  const moreMenuBtnRef = useRef<HTMLButtonElement>(null);
   const [attCopyMissing, setAttCopyMissing] = useState(false);
   const longPressTimer = useRef<number>();
   const copyResetTimer = useRef<number>();
@@ -550,7 +551,7 @@ export default function MessageBubble({
     // 若用户已划选文本，保留浏览器原生复制右键菜单
     if (window.getSelection?.()?.toString().trim()) return;
     event.preventDefault();
-    setMenuPos({ x: event.clientX, y: event.clientY });
+    setMenuPos({ x: event.clientX, y: event.clientY, anchorEl: moreMenuBtnRef.current });
   }
 
   function onTouchStart(event: React.TouchEvent) {
@@ -558,7 +559,7 @@ export default function MessageBubble({
     const touch = event.touches[0];
     window.clearTimeout(longPressTimer.current);
     longPressTimer.current = window.setTimeout(() => {
-      setMenuPos({ x: touch.clientX, y: touch.clientY });
+      setMenuPos({ x: touch.clientX, y: touch.clientY, anchorEl: moreMenuBtnRef.current });
     }, 500);
   }
 
@@ -619,13 +620,18 @@ export default function MessageBubble({
                 </button>
               )}
               <button
+                ref={moreMenuBtnRef}
                 type="button"
                 className="message-micro-btn"
                 aria-label="更多消息操作"
                 title="更多操作"
                 onClick={(event) => {
+                  if (menuPos) {
+                    setMenuPos(null);
+                    return;
+                  }
                   const rect = event.currentTarget.getBoundingClientRect();
-                  setMenuPos({ x: rect.left, y: rect.bottom + 4 });
+                  setMenuPos({ x: rect.left, y: rect.bottom + 4, anchorEl: event.currentTarget, fromToggle: true });
                 }}
               >
                 <Icon name="more" size={14} />
@@ -653,6 +659,8 @@ export default function MessageBubble({
         <ContextMenu
           x={menuPos.x}
           y={menuPos.y}
+          anchorEl={menuPos.anchorEl}
+          toggleTrigger={Boolean(menuPos.fromToggle)}
           items={menuItems}
           label="消息操作"
           onClose={() => setMenuPos(null)}

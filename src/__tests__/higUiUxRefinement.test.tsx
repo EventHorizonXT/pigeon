@@ -17,7 +17,7 @@ import CreateRoomModal from "../components/CreateRoomModal";
 import GroupDetail from "../components/GroupDetail";
 import RoomWaitingView, { RoomInfo } from "../components/RoomWaitingView";
 import ServerModal from "../components/ServerModal";
-import { ContextMenu, Modal, Switch, Toasts } from "../components/common";
+import { ContextMenu, Modal, Switch, ToastQueueProvider, Toasts } from "../components/common";
 import { copyText, openExternalUrl } from "../lib/platform";
 import * as imageCompress from "../lib/imageCompress";
 import { encodeAttachmentMessage } from "../lib/fileTransfer";
@@ -1527,7 +1527,7 @@ describe("Apple HIG UI/UX 升级回归测试", () => {
     await waitFor(() => expect(removeRoomEndpoint).toHaveBeenCalledWith("ep_term", { leaveServer: false }));
     unmountWait();
 
-    // P0-3: SettingsView self-revoke opens shared ConfirmDialog with reason input, Enter blocked, Cancel default focus, and aria-describedby
+    // P0-3: SettingsView self-revoke opens shared ConfirmDialog with Cancel default focus (even when reason input is present!), Enter blocked, and aria-describedby
     const selfRevoke = vi.fn().mockResolvedValue(undefined);
     vi.mocked(useStore).mockReturnValue(
       makeBaseStore({ selfRevoke }) as unknown as ReturnType<typeof useStore>,
@@ -1536,6 +1536,8 @@ describe("Apple HIG UI/UX 升级回归测试", () => {
     fireEvent.click(screen.getByRole("button", { name: "吊销本身份" }));
     const revokeDlg = screen.getByRole("dialog", { name: "吊销当前身份？" });
     expect(revokeDlg.getAttribute("aria-describedby")).toBeTruthy();
+    const cancelRevokeBtn = within(revokeDlg).getByRole("button", { name: "取消" });
+    expect(document.activeElement).toBe(cancelRevokeBtn);
     const confirmRevokeBtn = screen.getByRole("button", { name: "确认自吊销" }) as HTMLButtonElement;
     expect(confirmRevokeBtn.disabled).toBe(true);
     const reasonInput = within(revokeDlg).getByLabelText("自吊销原因");
@@ -1723,25 +1725,41 @@ describe("Apple HIG UI/UX 升级回归测试", () => {
     expect(Number(sep.getAttribute("aria-valuenow"))).toBe(260);
     unmountSb();
 
-    // P0-4 + Single-Dialog Stack: ContactDetail drawer + RoomInfo ConfirmDialog keeps strictly <=1 dialog[open] and 0 nested <dialog>
+    // P0-2 & P0-4: Multi-endpoint ContactDetail keeps strictly <=1 Primary when 2nd endpoint enters edit, AND synchronous single-dialog stack (MutationObserver peak dialog[open] <= 1 + exact trigger focus restoration)
     mockMatchMedia(false);
-    const contactEp = {
-      id: "ep_contact_dm",
+    const contactEp1 = {
+      id: "ep_contact_dm_1",
       mode: "dm" as const,
-      url: "https://dm.example",
+      url: "https://dm1.example",
       secret: "s1",
-      name: "私聊节点",
+      name: "私聊节点一",
       transport: "ws" as const,
       contactId: 1,
       groupId: null,
       createdAt: Date.now(),
     };
+    const contactEp2 = {
+      id: "ep_contact_dm_2",
+      mode: "dm" as const,
+      url: "https://dm2.example",
+      secret: "s2",
+      name: "私聊节点二",
+      transport: "ws" as const,
+      contactId: 1,
+      groupId: null,
+      createdAt: Date.now() + 1,
+    };
     vi.mocked(useStore).mockReturnValue(
       makeBaseStore({
-        roomEndpoints: [contactEp],
+        roomEndpoints: [contactEp1, contactEp2],
         removeRoomEndpoint: vi.fn().mockResolvedValue(undefined),
       }) as unknown as ReturnType<typeof useStore>,
     );
+    let maxOpenDialogs = 0;
+    const obs = new MutationObserver(() => {
+      maxOpenDialogs = Math.max(maxOpenDialogs, document.querySelectorAll("dialog[open]").length);
+    });
+    obs.observe(document.body, { attributes: true, attributeFilter: ["open"], childList: true, subtree: true });
     const { unmount: unmountCdRoom } = render(
       <ContactDetail
         contact={{
@@ -1756,14 +1774,105 @@ describe("Apple HIG UI/UX 升级回归测试", () => {
       />,
     );
     expect(document.querySelectorAll("dialog[open]")).toHaveLength(1);
-    fireEvent.click(screen.getByRole("button", { name: "退出服务端房间" }));
+    expect(document.querySelectorAll(".button.primary")).toHaveLength(1);
+    const editBtns = screen.getAllByRole("button", { name: "编辑节点" });
+    fireEvent.click(editBtns[1]);
+    expect(document.querySelectorAll(".button.primary")).toHaveLength(1);
+    expect((editBtns[0] as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.click(screen.getByRole("button", { name: "取消" }));
+    expect(document.querySelectorAll(".button.primary")).toHaveLength(1);
+
+    const leaveBtns = screen.getAllByRole("button", { name: "退出服务端房间" });
+    leaveBtns[0].focus();
+    fireEvent.click(leaveBtns[0]);
     expect(document.querySelectorAll("dialog[open]")).toHaveLength(1);
     expect(document.querySelectorAll("dialog dialog")).toHaveLength(0);
-    expect(screen.getByRole("dialog", { name: "退出服务端房间？" })).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: "取消" }));
+    const leaveConfirmDlg = screen.getByRole("dialog", { name: "退出服务端房间？" });
+    expect(document.activeElement).toBe(within(leaveConfirmDlg).getByRole("button", { name: "取消" }));
+    fireEvent.click(within(leaveConfirmDlg).getByRole("button", { name: "取消" }));
     expect(document.querySelectorAll("dialog[open]")).toHaveLength(1);
     expect(screen.getByRole("dialog", { name: "联系人详情" })).toBeTruthy();
+    expect(document.activeElement).toBe(leaveBtns[0]);
+    expect(maxOpenDialogs).toBeLessThanOrEqual(1);
+    obs.disconnect();
     unmountCdRoom();
+
+    // P1-1: IndependentRoom tracks platform & joinApproval edits as dirty
+    vi.mocked(useStore).mockReturnValue(makeBaseStore({ relayStatus: "disconnected" }) as unknown as ReturnType<typeof useStore>);
+    const onDeployClose = vi.fn();
+    const { unmount: unmountIndep } = render(<CreateRoomModal onClose={onDeployClose} onJoin={vi.fn()} onOpenServerSettings={vi.fn()} />);
+    fireEvent.click(screen.getByRole("tab", { name: /独立单房间/ }));
+    fireEvent.click(screen.getByRole("button", { name: "Vercel" }));
+    fireEvent.click(screen.getByRole("button", { name: "关闭" }));
+    expect(onDeployClose).not.toHaveBeenCalled();
+    expect(screen.getByText(/有未保存的输入/)).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "继续编辑" }));
+    fireEvent.click(screen.getByRole("button", { name: /Cloudflare Workers/ }));
+    fireEvent.click(screen.getByRole("button", { name: "群聊" }));
+    fireEvent.click(screen.getByRole("checkbox", { name: /开启群聊管理员审批入群/ }));
+    fireEvent.click(screen.getByRole("button", { name: "私聊" }));
+    fireEvent.click(screen.getByRole("button", { name: "关闭" }));
+    expect(onDeployClose).not.toHaveBeenCalled();
+    expect(screen.getByText(/有未保存的输入/)).toBeTruthy();
+    unmountIndep();
+
+    // P1-4: Sidebar right-click ContextMenu captures anchorEl and restores focus to exact row even when search input was focused
+    vi.mocked(useStore).mockReturnValue(
+      makeBaseStore({
+        relayStatus: "online",
+        contacts: [
+          {
+            id: 1,
+            name: "Alice",
+            fingerprint: "b".repeat(40),
+            publicKey: "PUB",
+            verified: true,
+            createdAt: Date.now(),
+          },
+        ],
+      }) as unknown as ReturnType<typeof useStore>,
+    );
+    const { unmount: unmountSbCtx } = render(
+      <Sidebar onAddContact={vi.fn()} onCreateRoom={vi.fn()} onServerSettings={vi.fn()} onJoin={vi.fn()} />,
+    );
+    const searchBox = screen.getByRole("searchbox");
+    searchBox.focus();
+    expect(document.activeElement).toBe(searchBox);
+    const convBtn = screen.getByRole("button", { name: /Alice/ });
+    fireEvent.contextMenu(convBtn, { clientX: 40, clientY: 80 });
+    expect(screen.getByRole("menu", { name: "会话操作" })).toBeTruthy();
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(screen.queryByRole("menu")).toBeNull();
+    expect(document.activeElement).toBe(convBtn);
+    unmountSbCtx();
+
+    // P1-6: Shared ToastQueueProvider exposes data-toast-scope="global"|"dialog", carries unread errors into open Modal, filters stale info, and syncs dismiss across both scopes
+    vi.mocked(useStore).mockReturnValue(
+      makeBaseStore({
+        toasts: [
+          { id: 10, text: "已有未读错误", kind: "error" },
+          { id: 11, text: "旧普通提示", kind: "info" },
+        ],
+      }) as unknown as ReturnType<typeof useStore>,
+    );
+    const { unmount: unmountSharedToasts } = render(
+      <ToastQueueProvider>
+        <Modal title="示例弹窗" onClose={vi.fn()}>
+          <p>内容</p>
+        </Modal>
+        <Toasts />
+      </ToastQueueProvider>,
+    );
+    const globalScope = document.querySelector('.toasts[data-toast-scope="global"]') as HTMLElement;
+    const dialogScope = document.querySelector('.toasts[data-toast-scope="dialog"]') as HTMLElement;
+    expect(globalScope).toBeTruthy();
+    expect(dialogScope).toBeTruthy();
+    expect(within(dialogScope).getByRole("alert").textContent).toContain("已有未读错误");
+    expect(within(dialogScope).queryByText("旧普通提示")).toBeNull();
+    fireEvent.click(within(dialogScope).getByRole("button", { name: "关闭提示" }));
+    expect(within(dialogScope).queryByRole("alert")).toBeNull();
+    expect(within(globalScope).queryByRole("alert")).toBeNull();
+    unmountSharedToasts();
 
     // P1-11: GroupDetail dual-encodes member online status with visible text & aria-label
     vi.mocked(useStore).mockReturnValue(
@@ -1788,15 +1897,17 @@ describe("Apple HIG UI/UX 升级回归测试", () => {
     expect(screen.getByText("在线")).toBeTruthy();
     unmountGd();
 
-    // P1-2, P1-8 & P2-1: CSS mobile sheet drawer, coarse 44px touch targets, and --color-on-* semantic tokens
+    // P1-2, P1-6, P1-8 & P2-1: CSS mobile sheet drawer, global toast dialog selector, coarse 44px touch targets (incl. sidebar-resizer), and --color-on-* semantic tokens
     const css = fsMod.readFileSync(pathMod.resolve("src/styles.css"), "utf8");
     const lightboxSrc = fsMod.readFileSync(pathMod.resolve("src/components/ImageLightbox.tsx"), "utf8");
     expect(css).toContain("--color-on-danger:");
     expect(css).toContain("--color-on-dark:");
     expect(css).toContain("--color-switch-thumb-checked:");
     expect(css).toContain(".overlay.drawer > .sheet");
+    expect(css).toContain('body:has(dialog[open]) .toasts[data-toast-scope="global"]');
     expect(css).toContain(".tabs button");
     expect(css).toContain(".lightbox-btn { min-width: 44px; height: 44px; }");
+    expect(css).toContain(".sidebar-resizer::before");
     expect(lightboxSrc).not.toContain("text-white");
   });
 });

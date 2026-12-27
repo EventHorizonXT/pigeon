@@ -32,19 +32,10 @@ export default function ContactDetail({
   const [editing, setEditing] = useState(false);
   const [nameDraft, setNameDraft] = useState(contact.name);
   const [confirmDelete, setConfirmDelete] = useState(false);
-  const [openRoomSubModalIds, setOpenRoomSubModalIds] = useState<string[]>([]);
-  const roomSubModalOpen = openRoomSubModalIds.length > 0;
+  const [editingEndpointId, setEditingEndpointId] = useState<string | null>(null);
   const wideInspector = useMediaQuery("(min-width: 1200px)");
   const sec = useMemo(() => contactSecurity(contact.id), [contact, contacts, identity, contactSecurity]);
   const endpoints = roomEndpoints.filter((room) => room.mode === "dm" && room.contactId === contact.id);
-
-  function handleRoomSubModalChange(roomId: string, open: boolean) {
-    setOpenRoomSubModalIds((prev) => {
-      const has = prev.includes(roomId);
-      if (open === has) return prev;
-      return open ? [...prev, roomId] : prev.filter((id) => id !== roomId);
-    });
-  }
 
   useEffect(() => {
     if (!identity || !contact.fingerprint) return;
@@ -76,9 +67,10 @@ export default function ContactDetail({
         <RoomInfo
           key={room.id}
           endpoint={room}
-          primaryInvite={!wideInspector && idx === 0}
+          primaryInvite={!wideInspector && idx === 0 && editingEndpointId === null}
+          editDisabled={editingEndpointId !== null && editingEndpointId !== room.id}
+          onEditingChange={(ed) => setEditingEndpointId((prev) => (ed ? room.id : prev === room.id ? null : prev))}
           onRemoved={onClose}
-          onSubModalOpenChange={(open) => handleRoomSubModalChange(room.id, open)}
         />
       ))}
       {/* 名片 */}
@@ -272,7 +264,7 @@ export default function ContactDetail({
 
   return (
     <>
-      <Modal title="联系人详情" onClose={onClose} drawer suspended={suspended || confirmDelete || roomSubModalOpen} width={430}>
+      <Modal title="联系人详情" onClose={onClose} drawer suspended={suspended || confirmDelete} width={430}>
         <div className="sheet-body">{bodyContent}</div>
         <div className="sheet-footer">{footerContent}</div>
       </Modal>

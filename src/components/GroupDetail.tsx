@@ -17,7 +17,6 @@ export default function GroupDetail({
   const { identity, contacts, onlineFprs, addGroupMember, leaveGroup, toast, setView, endpointForGroup } = useStore();
   const [inviting, setInviting] = useState(false);
   const [confirmLeave, setConfirmLeave] = useState(false);
-  const [roomSubModalOpen, setRoomSubModalOpen] = useState(false);
   const [busy, setBusy] = useState(false);
   const wideInspector = useMediaQuery("(min-width: 1200px)");
 
@@ -47,7 +46,7 @@ export default function GroupDetail({
 
   const bodyContent = (
     <>
-      {endpoint ? <RoomInfo endpoint={endpoint} primaryInvite={!wideInspector} onRemoved={onClose} onSubModalOpenChange={setRoomSubModalOpen} /> : (
+      {endpoint ? <RoomInfo endpoint={endpoint} primaryInvite={!wideInspector} onRemoved={onClose} /> : (
         <>
           <div className="flex flex-col items-center gap-2 py-2">
             <Avatar name={group.name} size={54} group />
@@ -172,7 +171,7 @@ export default function GroupDetail({
 
   return (
     <>
-      <Modal title="群组信息" onClose={onClose} drawer suspended={suspended || confirmLeave || roomSubModalOpen} width={430}>
+      <Modal title="群组信息" onClose={onClose} drawer suspended={suspended || confirmLeave} width={430}>
         <div className="sheet-body">{bodyContent}</div>
         {footerContent && <div className="sheet-footer">{footerContent}</div>}
       </Modal>

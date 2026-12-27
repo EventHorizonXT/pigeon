@@ -52,12 +52,10 @@ export function InviteButton({
 function EditEndpointPanel({
   endpoint,
   onDone,
-  onSubModalOpenChange,
   requestCloseRef,
 }: {
   endpoint: RoomEndpoint;
   onDone: () => void;
-  onSubModalOpenChange?: (open: boolean) => void;
   requestCloseRef?: React.MutableRefObject<(() => void) | null>;
 }) {
   const { probeRoom, updateRoomEndpoint } = useStore();
@@ -71,12 +69,6 @@ function EditEndpointPanel({
   const [confirmDiscard, setConfirmDiscard] = useState(false);
 
   const isDirty = url !== endpoint.url || secret !== endpoint.secret || name !== endpoint.name;
-  const onSubModalOpenChangeRef = useRef(onSubModalOpenChange);
-  onSubModalOpenChangeRef.current = onSubModalOpenChange;
-  useEffect(() => {
-    onSubModalOpenChangeRef.current?.(confirmDiscard);
-  }, [confirmDiscard]);
-  useEffect(() => () => onSubModalOpenChangeRef.current?.(false), []);
 
   const requestClose = () => {
     if (busy) return;
@@ -233,13 +225,15 @@ function EditEndpointPanel({
 export function RoomInfo({
   endpoint,
   onRemoved,
-  onSubModalOpenChange,
   primaryInvite = true,
+  editDisabled = false,
+  onEditingChange,
 }: {
   endpoint: RoomEndpoint;
   onRemoved?: () => void;
-  onSubModalOpenChange?: (open: boolean) => void;
   primaryInvite?: boolean;
+  editDisabled?: boolean;
+  onEditingChange?: (editing: boolean) => void;
 }) {
   const {
     roomRuntimes,
@@ -258,8 +252,13 @@ export function RoomInfo({
   const [kickTarget, setKickTarget] = useState<{ fpr: string; name: string } | null>(null);
   const [deleteHistory, setDeleteHistory] = useState(false);
   const [editing, setEditing] = useState(false);
-  const [editConfirmOpen, setEditConfirmOpen] = useState(false);
   const editCloseRef = useRef<(() => void) | null>(null);
+  const onEditingChangeRef = useRef(onEditingChange);
+  onEditingChangeRef.current = onEditingChange;
+  useEffect(() => {
+    onEditingChangeRef.current?.(editing);
+  }, [editing]);
+  useEffect(() => () => onEditingChangeRef.current?.(false), []);
   const [busy, setBusy] = useState(false);
   const [pendingBusyFpr, setPendingBusyFpr] = useState<string | null>(null);
   const [pendingLoading, setPendingLoading] = useState(false);
@@ -361,14 +360,6 @@ export function RoomInfo({
     }
   }
 
-  const hasRoomSubModal = Boolean(confirm || kickTarget || editConfirmOpen);
-  const onSubModalOpenChangeRef = useRef(onSubModalOpenChange);
-  onSubModalOpenChangeRef.current = onSubModalOpenChange;
-  useEffect(() => {
-    onSubModalOpenChangeRef.current?.(hasRoomSubModal);
-  }, [hasRoomSubModal]);
-  useEffect(() => () => onSubModalOpenChangeRef.current?.(false), []);
-
   async function remove() {
     setBusy(true);
     try {
@@ -401,7 +392,8 @@ export function RoomInfo({
         <button
           type="button"
           className="button secondary"
-          disabled={busy}
+          disabled={busy || (!editing && editDisabled)}
+          title={!editing && editDisabled ? "请先完成或取消当前正在编辑的节点" : undefined}
           onClick={() => (editing ? editCloseRef.current?.() : setEditing(true))}
         >
           <Icon name="edit" size={15} />编辑节点
@@ -414,7 +406,6 @@ export function RoomInfo({
         <EditEndpointPanel
           endpoint={endpoint}
           onDone={() => setEditing(false)}
-          onSubModalOpenChange={setEditConfirmOpen}
           requestCloseRef={editCloseRef}
         />
       )}

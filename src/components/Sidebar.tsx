@@ -76,7 +76,7 @@ export default function Sidebar({
   const [query, setQuery] = useState("");
   const [width, setWidth] = useState(loadSidebarWidth);
   const [resizing, setResizing] = useState(false);
-  const [ctxMenu, setCtxMenu] = useState<{ x: number; y: number; conv: Conversation } | null>(null);
+  const [ctxMenu, setCtxMenu] = useState<{ x: number; y: number; conv: Conversation; anchorEl: HTMLElement | null } | null>(null);
   const [confirmRemoveConv, setConfirmRemoveConv] = useState<Conversation | null>(null);
   const [deleteGroupHistory, setDeleteGroupHistory] = useState(false);
   const [profileMenuOpen, setProfileMenuOpen] = useState(false);
@@ -608,14 +608,15 @@ export default function Sidebar({
                 onClick={() => setView(target)}
                 onContextMenu={(event) => {
                   event.preventDefault();
-                  setCtxMenu({ x: event.clientX, y: event.clientY, conv });
+                  setCtxMenu({ x: event.clientX, y: event.clientY, conv, anchorEl: event.currentTarget });
                 }}
                 onTouchStart={(event) => {
                   if (event.touches.length !== 1) return;
                   const t = event.touches[0];
+                  const anchorEl = event.currentTarget;
                   window.clearTimeout(longPressTimer.current);
                   longPressTimer.current = window.setTimeout(() => {
-                    setCtxMenu({ x: t.clientX, y: t.clientY, conv });
+                    setCtxMenu({ x: t.clientX, y: t.clientY, conv, anchorEl });
                   }, 520);
                 }}
                 onTouchMove={() => window.clearTimeout(longPressTimer.current)}
@@ -716,6 +717,7 @@ export default function Sidebar({
         <ContextMenu
           x={ctxMenu.x}
           y={ctxMenu.y}
+          anchorEl={ctxMenu.anchorEl}
           items={buildContextMenuItems(ctxMenu.conv)}
           label="会话操作"
           onClose={() => setCtxMenu(null)}

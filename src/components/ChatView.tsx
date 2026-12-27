@@ -1143,6 +1143,7 @@ export default function ChatView({
                       x={cipherMenuPos.x}
                       y={cipherMenuPos.y}
                       anchorEl={cipherBtnRef.current}
+                      toggleTrigger
                       alignAbove
                       label="密文工具"
                       onClose={() => setCipherMenuPos(null)}

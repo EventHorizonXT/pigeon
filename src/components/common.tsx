@@ -1,5 +1,5 @@
 // 通用小组件：图标、头像、复制按钮、开关、加载器、弹窗、确认框、上下文菜单、吐司
-import React, { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { mountPigeon } from "../icons/pigeon";
 import type { RoomTransport } from "../lib/types";
@@ -343,6 +343,13 @@ export function CopyButton({
 // H3: 统一全局模态挂起上下文，确保历史同步弹窗打开时自动挂起全应用内任意 Modal/Drawer/ConfirmDialog，全场严格单开并恢复焦点
 const ModalSuspendContext = React.createContext<boolean>(false);
 
+interface ParentModalHandle {
+  suspendBeforeChildOpen: () => void;
+  releaseAfterChildClose: () => void;
+}
+// P0-4: 父子 Modal 同步单栈协调上下文（即使子 ConfirmDialog 通过 Portal 挂载到 body，也能在子 showModal 前同步挂起父 Modal 并捕获原焦点）
+const ParentModalContext = React.createContext<ParentModalHandle | null>(null);
+
 export function ModalSuspendProvider({
   suspended,
   children,
@@ -384,7 +391,13 @@ export function Modal({
   backPriority,
 }: ModalProps) {
   const globallySuspended = React.useContext(ModalSuspendContext);
-  const effectiveSuspended = suspended || (!ignoreGlobalSuspend && globallySuspended);
+  const parentModal = React.useContext(ParentModalContext);
+  const parentModalRef = useRef<ParentModalHandle | null>(parentModal);
+  parentModalRef.current = parentModal;
+  const [childModalCount, setChildModalCount] = useState(0);
+  const childModalCountRef = useRef(0);
+  const isMountedRef = useRef(true);
+  const effectiveSuspended = suspended || childModalCount > 0 || (!ignoreGlobalSuspend && globallySuspended);
   const ref = useRef<HTMLDialogElement>(null);
   const sheetRef = useRef<HTMLDivElement>(null);
   const backdropPress = useRef(false);
@@ -398,9 +411,40 @@ export function Modal({
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
 
+  const modalHandle = useMemo<ParentModalHandle>(() => ({
+    suspendBeforeChildOpen: () => {
+      childModalCountRef.current += 1;
+      const dialog = ref.current;
+      if (dialog) {
+        if (document.activeElement instanceof HTMLElement && dialog.contains(document.activeElement)) {
+          suspendedFocusRef.current = document.activeElement;
+        }
+        wasSuspendedRef.current = true;
+        if (typeof dialog.showModal === "function" && typeof dialog.close === "function" && dialog.open) {
+          dialog.close();
+        } else {
+          dialog.removeAttribute("open");
+        }
+        dialog.hidden = true;
+      }
+      if (isMountedRef.current) {
+        setChildModalCount((c) => c + 1);
+      }
+    },
+    releaseAfterChildClose: () => {
+      childModalCountRef.current = Math.max(0, childModalCountRef.current - 1);
+      if (isMountedRef.current) {
+        setChildModalCount((c) => Math.max(0, c - 1));
+      }
+    },
+  }), []);
+
   useLayoutEffect(() => {
+    isMountedRef.current = true;
     mountTriggerRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     return () => {
+      isMountedRef.current = false;
+      if (parentModalRef.current) return;
       const target = mountTriggerRef.current;
       if (target && target.isConnected) {
         target.focus({ preventScroll: true });
@@ -425,12 +469,13 @@ export function Modal({
     dismissible,
   });
 
-  // 根据 effectiveSuspended 切换单栈打开/挂起态，保留组件草稿与焦点并在恢复时精准归位，确保顶层仅存在一个打开的模态对话框。
+  // 根据 effectiveSuspended 切换单栈打开/挂起态，保留组件草稿与焦点并在恢复时精准归位，确保顶层任意时刻仅存在一个打开的模态对话框。
   useLayoutEffect(() => {
     const dialog = ref.current;
     if (!dialog) return;
     const hasNativeModal = typeof dialog.showModal === "function";
-    if (effectiveSuspended) {
+    const shouldSuspend = effectiveSuspended || childModalCountRef.current > 0;
+    if (shouldSuspend) {
       if (document.activeElement instanceof HTMLElement && dialog.contains(document.activeElement)) {
         suspendedFocusRef.current = document.activeElement;
       }
@@ -440,8 +485,16 @@ export function Modal({
       } else {
         dialog.removeAttribute("open");
       }
+      dialog.hidden = true;
       return;
     }
+    const parent = parentModalRef.current;
+    let notifiedParent = false;
+    if (parent) {
+      parent.suspendBeforeChildOpen();
+      notifiedParent = true;
+    }
+    dialog.hidden = false;
     if (hasNativeModal) {
       if (!dialog.open) dialog.showModal();
     } else {
@@ -453,14 +506,15 @@ export function Modal({
     if (resumeTarget && resumeTarget.isConnected && dialog.contains(resumeTarget)) {
       resumeTarget.focus({ preventScroll: true });
     } else {
-      const first = dialog.querySelector<HTMLElement>("input:not(:disabled):not([type=checkbox]),textarea:not(:disabled)");
-      if (first && !window.matchMedia?.("(pointer: coarse)").matches
-          && first.getBoundingClientRect().bottom <= dialog.getBoundingClientRect().bottom) {
-        first.focus({ preventScroll: true });
+      // P0-3: 若对话框声明了显式安全默认焦点（如破坏性 ConfirmDialog 的取消按钮），优先聚焦它而非输入框
+      const defaultBtn = dialog.querySelector<HTMLElement>("[data-default-focus]:not(:disabled)");
+      if (defaultBtn) {
+        defaultBtn.focus({ preventScroll: true });
       } else {
-        const defaultBtn = dialog.querySelector<HTMLElement>("[data-default-focus]:not(:disabled)");
-        if (defaultBtn) {
-          defaultBtn.focus({ preventScroll: true });
+        const first = dialog.querySelector<HTMLElement>("input:not(:disabled):not([type=checkbox]),textarea:not(:disabled)");
+        if (first && !window.matchMedia?.("(pointer: coarse)").matches
+            && first.getBoundingClientRect().bottom <= dialog.getBoundingClientRect().bottom) {
+          first.focus({ preventScroll: true });
         } else if (!hasNativeModal) {
           dialog.querySelector("button")?.focus();
         }
@@ -474,6 +528,9 @@ export function Modal({
         dialog.close();
       } else {
         dialog.removeAttribute("open");
+      }
+      if (notifiedParent) {
+        parent!.releaseAfterChildClose();
       }
     };
   }, [effectiveSuspended]);
@@ -566,10 +623,12 @@ export function Modal({
             </div>
           </div>
         )}
-        {drawer ? children : <div className="sheet-body">{children}</div>}
-        {!drawer && footer && <footer className="sheet-footer">{footer}</footer>}
+        <ParentModalContext.Provider value={modalHandle}>
+          {drawer ? children : <div className="sheet-body">{children}</div>}
+          {!drawer && footer && <footer className="sheet-footer">{footer}</footer>}
+        </ParentModalContext.Provider>
       </div>
-      <Toasts inDialog />
+      {!effectiveSuspended && <Toasts inDialog />}
     </dialog>
   );
 }
@@ -696,6 +755,7 @@ export function ContextMenu({
   label,
   onClose,
   anchorEl,
+  toggleTrigger = false,
   alignAbove = false,
 }: {
   x: number;
@@ -704,6 +764,7 @@ export function ContextMenu({
   label: string;
   onClose: () => void;
   anchorEl?: HTMLElement | null;
+  toggleTrigger?: boolean;
   alignAbove?: boolean;
 }) {
   const menuRef = useRef<HTMLDivElement>(null);
@@ -731,7 +792,7 @@ export function ContextMenu({
       const active = document.activeElement instanceof HTMLElement && document.activeElement !== document.body
         ? document.activeElement
         : null;
-      triggerRef.current = active ?? anchorElRef.current;
+      triggerRef.current = anchorElRef.current ?? active;
     }
     const el = menuRef.current;
     if (!el) return;
@@ -760,7 +821,7 @@ export function ContextMenu({
 
     const onPointerDown = (event: PointerEvent) => {
       const target = event.target as Node | null;
-      if (anchorElRef.current && target && anchorElRef.current.contains(target)) {
+      if (toggleTrigger && anchorElRef.current && target && anchorElRef.current.contains(target)) {
         return;
       }
       if (menuRef.current && (!target || !menuRef.current.contains(target))) {
@@ -809,7 +870,7 @@ export function ContextMenu({
       window.removeEventListener("scroll", onViewportChange, true);
       window.removeEventListener("resize", onViewportChange);
     };
-  }, [activeIndex, closeMenu, items]);
+  }, [activeIndex, closeMenu, items, toggleTrigger]);
 
   const menu = (
     <div
@@ -855,16 +916,28 @@ export function ContextMenu({
   return typeof document !== "undefined" ? createPortal(menu, document.body) : menu;
 }
 
-export function Toasts({ inDialog = false }: { inDialog?: boolean }) {
+interface ToastQueueValue {
+  retainedErrors: Toast[];
+  dismissedIds: Set<number>;
+  dismissToast: (id: number) => void;
+  pauseErrorTimer: (id: number) => void;
+  resumeErrorTimer: (id: number) => void;
+}
+
+const ToastQueueContext = React.createContext<ToastQueueValue | null>(null);
+
+function useToastQueueState(): ToastQueueValue {
   const store = useStore();
   const toasts = store?.toasts ?? [];
   const unlocked = store?.unlocked;
-  const initialId = useRef(inDialog ? toasts[toasts.length - 1]?.id ?? 0 : 0);
   const [dismissedIds, setDismissedIds] = useState<Set<number>>(() => new Set());
-  const [retainedErrors, setRetainedErrors] = useState<Toast[]>([]);
-  const [expanded, setExpanded] = useState(false);
+  const [retainedErrors, setRetainedErrors] = useState<Toast[]>(() =>
+    toasts.filter((t) => t.kind === "error").slice(-8),
+  );
   const pausedErrorRef = useRef<Set<number>>(new Set());
   const errorTimersRef = useRef<Map<number, number>>(new Map());
+  const dismissedIdsRef = useRef<Set<number>>(dismissedIds);
+  dismissedIdsRef.current = dismissedIds;
   const prevUnlockedRef = useRef(unlocked);
 
   // 锁定时（unlocked 从 true -> false）立刻清零所有残留报错 Toast，避免锁屏泄露任何前态文案
@@ -872,15 +945,15 @@ export function Toasts({ inDialog = false }: { inDialog?: boolean }) {
     if (prevUnlockedRef.current === true && unlocked === false) {
       for (const t of errorTimersRef.current.values()) window.clearTimeout(t);
       errorTimersRef.current.clear();
+      pausedErrorRef.current.clear();
       setRetainedErrors([]);
       setDismissedIds(new Set());
-      setExpanded(false);
     }
     prevUnlockedRef.current = unlocked;
   }, [unlocked]);
 
   useEffect(() => {
-    const newErrors = toasts.filter((t) => t.kind === "error" && t.id > initialId.current);
+    const newErrors = toasts.filter((t) => t.kind === "error" && !dismissedIdsRef.current.has(t.id));
     if (!newErrors.length) return;
     setRetainedErrors((prev) => {
       const existing = new Set(prev.map((x) => x.id));
@@ -909,12 +982,71 @@ export function Toasts({ inDialog = false }: { inDialog?: boolean }) {
     };
   }, []);
 
+  const dismissToast = useCallback((id: number) => {
+    const timer = errorTimersRef.current.get(id);
+    if (timer) {
+      window.clearTimeout(timer);
+      errorTimersRef.current.delete(id);
+    }
+    pausedErrorRef.current.delete(id);
+    setRetainedErrors((prev) => prev.filter((x) => x.id !== id));
+    setDismissedIds((prev) => {
+      if (prev.has(id)) return prev;
+      const next = new Set(prev);
+      next.add(id);
+      return next;
+    });
+  }, []);
+
+  const pauseErrorTimer = useCallback((id: number) => {
+    pausedErrorRef.current.add(id);
+  }, []);
+
+  const resumeErrorTimer = useCallback((id: number) => {
+    pausedErrorRef.current.delete(id);
+    if (!errorTimersRef.current.has(id)) {
+      const t = window.setTimeout(() => {
+        errorTimersRef.current.delete(id);
+        setRetainedErrors((prev) => prev.filter((x) => x.id !== id));
+      }, 2200);
+      errorTimersRef.current.set(id, t);
+    }
+  }, []);
+
+  return useMemo(
+    () => ({ retainedErrors, dismissedIds, dismissToast, pauseErrorTimer, resumeErrorTimer }),
+    [retainedErrors, dismissedIds, dismissToast, pauseErrorTimer, resumeErrorTimer],
+  );
+}
+
+export function ToastQueueProvider({ children }: { children: React.ReactNode }) {
+  const queue = useToastQueueState();
+  return <ToastQueueContext.Provider value={queue}>{children}</ToastQueueContext.Provider>;
+}
+
+function ToastsView({ inDialog, queue }: { inDialog: boolean; queue: ToastQueueValue }) {
+  const store = useStore();
+  const toasts = store?.toasts ?? [];
+  const unlocked = store?.unlocked;
+  const initialId = useRef(inDialog ? toasts[toasts.length - 1]?.id ?? 0 : 0);
+  const [expanded, setExpanded] = useState(false);
+  const prevUnlockedRef = useRef(unlocked);
+
+  useEffect(() => {
+    if (prevUnlockedRef.current === true && unlocked === false) {
+      setExpanded(false);
+    }
+    prevUnlockedRef.current = unlocked;
+  }, [unlocked]);
+
   const combined = new Map<number, Toast>();
-  for (const t of retainedErrors) {
-    if (t.id > initialId.current && !dismissedIds.has(t.id)) combined.set(t.id, t);
+  for (const t of queue.retainedErrors) {
+    if (!queue.dismissedIds.has(t.id)) combined.set(t.id, t);
   }
   for (const t of toasts) {
-    if (t.id > initialId.current && !dismissedIds.has(t.id)) combined.set(t.id, t);
+    if (!queue.dismissedIds.has(t.id) && (t.id > initialId.current || t.kind === "error")) {
+      combined.set(t.id, t);
+    }
   }
   const allActive = [...combined.values()].sort((a, b) => a.id - b.id);
   const hiddenCount = Math.max(0, allActive.length - 2);
@@ -924,19 +1056,8 @@ export function Toasts({ inDialog = false }: { inDialog?: boolean }) {
     if (hiddenCount === 0 && expanded) setExpanded(false);
   }, [expanded, hiddenCount]);
 
-  function dismissToast(id: number) {
-    const timer = errorTimersRef.current.get(id);
-    if (timer) {
-      window.clearTimeout(timer);
-      errorTimersRef.current.delete(id);
-    }
-    pausedErrorRef.current.delete(id);
-    setRetainedErrors((prev) => prev.filter((x) => x.id !== id));
-    setDismissedIds((prev) => new Set(prev).add(id));
-  }
-
   return (
-    <div className="toasts">
+    <div className="toasts" data-toast-scope={inDialog ? "dialog" : "global"}>
       {visible.map((item) => (
         <div
           key={item.id}
@@ -946,19 +1067,10 @@ export function Toasts({ inDialog = false }: { inDialog?: boolean }) {
           aria-live={item.kind === "error" ? "assertive" : "polite"}
           aria-atomic="true"
           onMouseEnter={() => {
-            if (item.kind === "error") pausedErrorRef.current.add(item.id);
+            if (item.kind === "error") queue.pauseErrorTimer(item.id);
           }}
           onMouseLeave={() => {
-            if (item.kind === "error") {
-              pausedErrorRef.current.delete(item.id);
-              if (!errorTimersRef.current.has(item.id)) {
-                const t = window.setTimeout(() => {
-                  errorTimersRef.current.delete(item.id);
-                  setRetainedErrors((prev) => prev.filter((x) => x.id !== item.id));
-                }, 2200);
-                errorTimersRef.current.set(item.id, t);
-              }
-            }
+            if (item.kind === "error") queue.resumeErrorTimer(item.id);
           }}
         >
           <Icon name={item.kind === "error" ? "alert" : item.kind === "success" ? "check" : "mail"} size={16} />
@@ -968,7 +1080,7 @@ export function Toasts({ inDialog = false }: { inDialog?: boolean }) {
               type="button"
               className="toast-close"
               aria-label="关闭提示"
-              onClick={() => dismissToast(item.id)}
+              onClick={() => queue.dismissToast(item.id)}
             >
               <Icon name="x" size={14} />
             </button>
@@ -987,6 +1099,19 @@ export function Toasts({ inDialog = false }: { inDialog?: boolean }) {
       )}
     </div>
   );
+}
+
+function StandaloneToasts({ inDialog }: { inDialog: boolean }) {
+  const queue = useToastQueueState();
+  return <ToastsView inDialog={inDialog} queue={queue} />;
+}
+
+export function Toasts({ inDialog = false }: { inDialog?: boolean }) {
+  const sharedQueue = React.useContext(ToastQueueContext);
+  if (sharedQueue) {
+    return <ToastsView inDialog={inDialog} queue={sharedQueue} />;
+  }
+  return <StandaloneToasts inDialog={inDialog} />;
 }
 
 export function Field({ label, children, hint, error }: {

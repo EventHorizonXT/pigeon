@@ -25,7 +25,7 @@ import CreateRoomModal from "./components/CreateRoomModal";
 import JoinRoomModal from "./components/JoinRoomModal";
 import RoomWaitingView from "./components/RoomWaitingView";
 import HistorySyncModal from "./components/HistorySyncModal";
-import { BackButton, Icon, ModalSuspendProvider, PigeonIcon, Spinner, Toasts } from "./components/common";
+import { BackButton, Icon, ModalSuspendProvider, PigeonIcon, Spinner, ToastQueueProvider, Toasts } from "./components/common";
 import type { ParsedRoomInvite } from "./lib/roomInvite";
 import { BACK_PRIORITY, useBackHandler, useBackNavigationBridge } from "./lib/backNavigation";
 
@@ -629,10 +629,10 @@ export function AppInner() {
   }
 
   return (
-    <>
+    <ToastQueueProvider>
       {content}
       <Toasts />
-    </>
+    </ToastQueueProvider>
   );
 }
 

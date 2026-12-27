@@ -613,9 +613,11 @@ function IndependentRoom({
     roomName.trim() ||
     secret !== initialSecret ||
     restricted ||
-    guests.trim() ||
+    !joinApproval ||
     pinOwner ||
-    mode !== "dm",
+    guests.trim() ||
+    mode !== "dm" ||
+    platform !== "cloudflare",
   );
   useEffect(() => {
     onDirtyChange?.(localDirty);
