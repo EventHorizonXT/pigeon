@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Pigeon",
-  "version": "26.12.27-fix3",
+  "version": "26.12.27-fix4",
   "identifier": "app.pigeon.desktop",
   "build": {
     "beforeDevCommand": "npm run dev",
@@ -30,14 +30,14 @@
     "targets": "all",
     "macOS": {
       "minimumSystemVersion": "13.0",
-      "bundleVersion": "26122703"
+      "bundleVersion": "26122704"
     },
     "iOS": {
       "minimumSystemVersion": "16.4",
-      "bundleVersion": "26122703"
+      "bundleVersion": "26122704"
     },
     "android": {
-      "versionCode": 26122703
+      "versionCode": 26122704
     },
     "icon": [
       "icons/32x32.png",
@@ -48,7 +48,7 @@
     ],
     "windows": {
       "wix": {
-        "version": "26.12.27.3"
+        "version": "26.12.27.4"
       }
     }
   }
