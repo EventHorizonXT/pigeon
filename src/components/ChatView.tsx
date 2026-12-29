@@ -4,17 +4,38 @@ import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useSta
 import { useStore, type ReceiveReport } from "../lib/store";
 import { formatDate, type Contact, type Group, type Message } from "../lib/types";
 import { compareMessagesChronologically, type UnreadAnchor } from "../lib/messageOrdering";
-import { Avatar, BackButton, ContextMenu, Icon, PigeonIcon, Spinner, roomStatusLabel, transportLabel } from "./common";
+import { Avatar, BackButton, ChatToastDock, ContextMenu, DiscardPartialDialog, Icon, PigeonIcon, Spinner, preferredScrollBehavior, roomStatusLabel, transportLabel } from "./common";
 import { InviteButton } from "./RoomWaitingView";
 import { parseContactBundle } from "../lib/km";
-import { formatFileSize, parseAttachmentMessage } from "../lib/fileTransfer";
+import { ATTACHMENT_MESSAGE_PREFIX, formatFileSize, parseAttachmentMessage } from "../lib/fileTransfer";
 import { maybeCompressImageFile } from "../lib/imageCompress";
 import MessageBubble, { type MessageGroupPosition } from "./MessageBubble";
+import { parsePartialProgress } from "../lib/transferCenter";
 import { pasteText } from "../lib/platform";
 import ContactDetail from "./ContactDetail";
 import GroupDetail from "./GroupDetail";
+import ChatSearchPanel from "./ChatSearchPanel";
+import {
+  clearPendingSearchJump,
+  consumePendingSearchJump,
+  normalizeIdentityFpr,
+  peekPendingSearchJump,
+  setPendingSearchJump,
+  type ChatSearchResult,
+  type ChatSearchScope,
+} from "./chatLocalSearch";
+import {
+  MAX_MOUNTED_MESSAGES,
+  MESSAGE_PAGE_SIZE,
+  SEARCH_JUMP_CONTEXT_COUNT,
+  UNREAD_JUMP_CONTEXT_COUNT,
+  useChatMessageWindow,
+} from "./useChatMessageWindow";
+import "./chatViewExtras.css";
 
 const GROUP_WINDOW_MS = 3 * 60 * 1000;
+const TOP_AUTO_LOAD_THRESHOLD = 48;
+const BOTTOM_AUTO_LOAD_THRESHOLD = 48;
 
 function computeGroupPositions(items: Message[], firstUnreadMsgId?: number | null): MessageGroupPosition[] {
   const canCluster = (a: Message, b: Message) => {
@@ -79,24 +100,55 @@ function captureFirstVisibleMessageAnchor(scrollEl: HTMLElement): { msgId: numbe
   return fallback;
 }
 
+function scrollToElement(
+  scrollEl: HTMLElement,
+  targetEl: HTMLElement,
+  behavior: ScrollBehavior,
+  prevScrollStateRef: React.MutableRefObject<{
+    scrollTop: number;
+    anchor: { msgId: number; top: number } | null;
+  }>,
+) {
+  const elTop = getElementTopInScrollContainer(scrollEl, targetEl);
+  if (elTop !== null) {
+    const targetScrollTop = Math.max(0, elTop - 12);
+    if (typeof scrollEl.scrollTo === "function") {
+      try {
+        scrollEl.scrollTo({ top: targetScrollTop, behavior });
+      } catch {
+        scrollEl.scrollTop = targetScrollTop;
+      }
+    } else {
+      scrollEl.scrollTop = targetScrollTop;
+    }
+    prevScrollStateRef.current.scrollTop = targetScrollTop;
+    prevScrollStateRef.current.anchor = captureFirstVisibleMessageAnchor(scrollEl);
+  } else if (typeof targetEl.scrollIntoView === "function") {
+    targetEl.scrollIntoView({ behavior, block: "start" });
+  }
+}
+
 function PartialBanner({ contactId, groupId }: { contactId: number | null; groupId: string | null }) {
-  const { partials, clearPartial } = useStore();
+  const { partials } = useStore();
+  const [discardId, setDiscardId] = useState<string | null>(null);
   const mine = partials.filter((p) => p.contextContactId === (groupId ? null : contactId));
   if (mine.length === 0) return null;
   return (
     <div className="partials">
       {mine.map((p) => {
-        const received = Object.keys(JSON.parse(p.received)).length;
+        const progress = parsePartialProgress(p);
         return (
           <div key={p.msgId} className="notice flex items-center gap-2">
             <Icon name="inbox" size={15} />
             <span className="tabular-nums">
-              已收到 {received}/{p.total} 块，可分次粘贴剩余密文（{p.msgId}）
+              {progress.corruptReceivedJson
+                ? "无法核对已收分片，请重新粘贴完整密文"
+                : `已收到 ${progress.receivedCount}/${progress.total} 块，可分次粘贴剩余密文`}（{p.msgId}）
             </span>
             <button
               type="button"
-              className="quiet-action ml-auto shrink-0"
-              onClick={() => clearPartial(p.msgId)}
+              className="quiet-action ml-auto shrink-0 text-danger"
+              onClick={() => setDiscardId(p.msgId)}
               title="放弃这条未完成的消息"
             >
               放弃
@@ -104,6 +156,9 @@ function PartialBanner({ contactId, groupId }: { contactId: number | null; group
           </div>
         );
       })}
+      {discardId && mine.some((p) => p.msgId === discardId) && (
+        <DiscardPartialDialog msgId={discardId} onClose={() => setDiscardId(null)} />
+      )}
     </div>
   );
 }
@@ -117,7 +172,7 @@ interface ChatViewProps {
   sidebarCollapsed?: boolean;
   onExpandSidebar?: () => void;
   unreadAnchor?: UnreadAnchor | null;
-  onFollowLatestChange?: (following: boolean) => void;
+  onFollowLatestChange?: (following: boolean, convKey?: string | null) => void;
   historySyncOpen?: boolean;
 }
 
@@ -137,6 +192,7 @@ export default function ChatView({
     messages,
     partials,
     contacts,
+    groups = [],
     sendMessage,
     sendGroupMessage,
     sendFile,
@@ -161,30 +217,65 @@ export default function ChatView({
   } = useStore();
 
   const list = contact ? messages[String(contact.id)] ?? [] : group ? messages[group.id] ?? [] : [];
+  const convKey = contact ? `chat:${contact.id}` : group ? `group:${group.id}` : null;
+  const identityFpr = normalizeIdentityFpr(identity?.fingerprint);
+  const initialSearchJumpMsgId = unlocked ? peekPendingSearchJump(convKey, identityFpr) : null;
+  const followLatest = useRef(initialSearchJumpMsgId === null);
+  const [isFollowingLatest, setIsFollowingLatest] = useState(initialSearchJumpMsgId === null);
+  // 初始 following 置 null，确保按会话键首次同步跟底状态（尤其是搜索跳转的 false）不会被去重吞掉
+  const lastReportedFollowRef = useRef<{ convKey: string | null; following: boolean | null }>({
+    convKey,
+    following: null,
+  });
+
+  const {
+    visibleMessages,
+    windowStartIndex,
+    windowEndIndex,
+    hiddenOlderCount,
+    hiddenNewerCount,
+    hasOlderMessages,
+    hasNewerMessages,
+    loadOlder,
+    loadNewer,
+    jumpToLatest: jumpToLatestWindow,
+    revealMessage,
+  } = useChatMessageWindow(convKey, list, {
+    pageSize: MESSAGE_PAGE_SIZE,
+    maxMounted: MAX_MOUNTED_MESSAGES,
+    followLatest: isFollowingLatest,
+    initialRevealMsgId: initialSearchJumpMsgId,
+    initialRevealContextBefore: SEARCH_JUMP_CONTEXT_COUNT,
+  });
+  const hasNewerMessagesRef = useRef(hasNewerMessages);
+  hasNewerMessagesRef.current = hasNewerMessages;
   const pendingOutgoingTransfers = useMemo(() => {
+    const candidates = Object.values(fileTransfers ?? {}).filter((t) => {
+      if (t.direction !== "out" || t.status !== "sending") return false;
+      return group ? t.groupId === group.id : contact ? t.contactId === contact.id : false;
+    });
+    if (candidates.length === 0) return [];
     const renderedKeys = new Set<string>();
-    for (const m of list) {
-      if (m.direction !== "out") continue;
+    const unmatched = new Set(candidates);
+    // 仅对严格匹配附件前缀的消息做解析，自尾向前全部命中后立即停止
+    for (let i = list.length - 1; i >= 0 && unmatched.size > 0; i--) {
+      const m = list[i];
+      if (m.direction !== "out" || !m.body.startsWith(ATTACHMENT_MESSAGE_PREFIX)) continue;
       const att = parseAttachmentMessage(m.body);
       if (!att) continue;
       if (att.storageId) renderedKeys.add(att.storageId);
       if (att.fileId) renderedKeys.add(att.fileId);
+      for (const t of unmatched) {
+        const sid = t.storageId ?? t.fileId;
+        if (renderedKeys.has(sid) || renderedKeys.has(t.fileId)) {
+          unmatched.delete(t);
+        }
+      }
     }
-    return Object.values(fileTransfers ?? {}).filter((t) => {
-      if (t.direction !== "out" || t.status !== "sending") return false;
-      const belongsHere = group
-        ? t.groupId === group.id
-        : contact
-          ? t.contactId === contact.id
-          : false;
-      if (!belongsHere) return false;
-      const sid = t.storageId ?? t.fileId;
-      return !renderedKeys.has(sid) && !renderedKeys.has(t.fileId);
-    });
+    return Array.from(unmatched);
   }, [contact, fileTransfers, group, list]);
   const listRef = useRef(list);
   listRef.current = list;
-  const convKey = contact ? `chat:${contact.id}` : group ? `group:${group.id}` : null;
   const title = contact ? contact.name : group?.name ?? "";
   const [sending, setSending] = useState(false);
   const [pasting, setPasting] = useState(false);
@@ -221,23 +312,44 @@ export default function ChatView({
     };
   }, [unlocked, identity?.fingerprint, contact?.id, contact?.fingerprint, group?.id]);
   const [showDetail, setShowDetail] = useState(false);
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [searchScope, setSearchScope] = useState<ChatSearchScope>("current");
+  const [searchQuery, setSearchQuery] = useState("");
+  const [searchDateFrom, setSearchDateFrom] = useState("");
+  const [searchDateTo, setSearchDateTo] = useState("");
+  const [activeSearchResultKey, setActiveSearchResultKey] = useState<string | null>(null);
+  const [highlightedMsgId, setHighlightedMsgId] = useState<number | null>(initialSearchJumpMsgId);
   const [cipherMenuPos, setCipherMenuPos] = useState<{ x: number; y: number } | null>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
+  const streamRef = useRef<HTMLDivElement>(null);
   const firstUnreadElRef = useRef<HTMLDivElement>(null);
+  const searchBtnRef = useRef<HTMLButtonElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const offlineInputRef = useRef<HTMLInputElement>(null);
   const cipherBtnRef = useRef<HTMLButtonElement>(null);
   const dragDepthRef = useRef(0);
   const swipeStartRef = useRef<{ x: number; y: number } | null>(null);
-  const followLatest = useRef(true);
-  const lastReportedFollowRef = useRef(true);
   const [belowViewportNewCount, setBelowViewportNewCount] = useState(0);
   const [unreadJumpDismissed, setUnreadJumpDismissed] = useState(false);
   const [isFirstUnreadAboveViewport, setIsFirstUnreadAboveViewport] = useState(false);
   const hasEvaluatedAboveViewportRef = useRef(false);
   const prevAnchorFirstIdRef = useRef<number | null>(null);
+  const pendingOlderLoadRef = useRef(false);
+  const pendingNewerLoadRef = useRef(false);
+  const pendingScrollToLatestRef = useRef(false);
+  const topAutoLoadArmedRef = useRef(true);
+  const bottomAutoLoadArmedRef = useRef(true);
+  const pendingJumpRef = useRef<{ msgId: number; behavior: ScrollBehavior; kind: "unread" | "search" } | null>(
+    initialSearchJumpMsgId !== null
+      ? { msgId: initialSearchJumpMsgId, behavior: "auto", kind: "search" }
+      : null,
+  );
+  const countedTailIdsRef = useRef<Set<number>>(new Set());
+  const prevConvKeyRef = useRef(convKey);
+  const prevIdentityFprRef = useRef(identityFpr);
   const prevScrollStateRef = useRef<{
     ids: Set<number>;
+    firstId: number | null;
     lastId: number | null;
     lastCreatedAt: number;
     bottomBaseline: { createdAt: number; id: number } | null;
@@ -247,6 +359,7 @@ export default function ChatView({
     initialized: boolean;
   }>({
     ids: new Set(),
+    firstId: null,
     lastId: null,
     lastCreatedAt: 0,
     bottomBaseline: null,
@@ -259,20 +372,113 @@ export default function ChatView({
   const reportFollowLatest = useCallback(
     (following: boolean) => {
       followLatest.current = following;
-      if (lastReportedFollowRef.current !== following) {
-        lastReportedFollowRef.current = following;
-        onFollowLatestChange?.(following);
+      setIsFollowingLatest((prev) => (prev === following ? prev : following));
+      if (
+        lastReportedFollowRef.current.convKey !== convKey ||
+        lastReportedFollowRef.current.following !== following
+      ) {
+        lastReportedFollowRef.current = { convKey, following };
+        onFollowLatestChange?.(following, convKey);
       }
     },
-    [onFollowLatestChange],
+    [convKey, onFollowLatestChange],
   );
 
-  const activeUnreadAnchor = useMemo(() => {
-    if (!unreadAnchor || unreadAnchor.unreadCount <= 0) return null;
-    if (convKey && unreadAnchor.convKey !== convKey) return null;
-    if (!list.some((m) => m.id === unreadAnchor.firstUnreadMsgId)) return null;
-    return unreadAnchor;
+  // 锁屏或切换身份时立即清空本机内存搜索状态与跨会话跳转槽，杜绝跨身份明文残留
+  useLayoutEffect(() => {
+    const switchedIdentity = prevIdentityFprRef.current !== identityFpr;
+    prevIdentityFprRef.current = identityFpr;
+    if (!unlocked || switchedIdentity) {
+      clearPendingSearchJump();
+      setSearchOpen(false);
+      setSearchScope("current");
+      setSearchQuery("");
+      setSearchDateFrom("");
+      setSearchDateTo("");
+      setActiveSearchResultKey(null);
+      setHighlightedMsgId(null);
+      if (pendingJumpRef.current?.kind === "search") {
+        pendingJumpRef.current = null;
+      }
+    }
+  }, [unlocked, identityFpr]);
+
+  // ⌘F / Ctrl+F 在当前聊天内打开本机搜索（有弹窗或灯箱时避免穿透）
+  useEffect(() => {
+    if (!unlocked) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.isComposing || event.keyCode === 229) return;
+      if (!(event.metaKey || event.ctrlKey) || event.shiftKey || event.altKey) return;
+      if (event.key.toLowerCase() !== "f") return;
+      if (document.querySelector("dialog[open], .lightbox-backdrop")) return;
+      event.preventDefault();
+      setSearchOpen(true);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [unlocked]);
+
+  const { activeUnreadAnchor, firstUnreadIndex } = useMemo(() => {
+    if (!unreadAnchor || unreadAnchor.unreadCount <= 0) {
+      return { activeUnreadAnchor: null, firstUnreadIndex: -1 };
+    }
+    if (convKey && unreadAnchor.convKey !== convKey) {
+      return { activeUnreadAnchor: null, firstUnreadIndex: -1 };
+    }
+    let idx = -1;
+    for (let i = list.length - 1; i >= 0; i--) {
+      if (list[i].id === unreadAnchor.firstUnreadMsgId) {
+        idx = i;
+        break;
+      }
+    }
+    if (idx === -1) {
+      return { activeUnreadAnchor: null, firstUnreadIndex: -1 };
+    }
+    return { activeUnreadAnchor: unreadAnchor, firstUnreadIndex: idx };
   }, [unreadAnchor, convKey, list]);
+
+  const isFirstUnreadAboveWindow =
+    activeUnreadAnchor !== null && firstUnreadIndex >= 0 && firstUnreadIndex < windowStartIndex;
+  const isFirstUnreadOutsideWindow =
+    activeUnreadAnchor !== null &&
+    firstUnreadIndex >= 0 &&
+    (firstUnreadIndex < windowStartIndex || firstUnreadIndex >= windowEndIndex);
+
+  // 若调用方未通过 key 重挂载直接切换会话，重置滚动、高亮与未读定位状态
+  useLayoutEffect(() => {
+    if (prevConvKeyRef.current === convKey) return;
+    prevConvKeyRef.current = convKey;
+    const pendingMsgId = unlocked ? peekPendingSearchJump(convKey, identityFpr) : null;
+    prevScrollStateRef.current = {
+      ids: new Set(),
+      firstId: null,
+      lastId: null,
+      lastCreatedAt: 0,
+      bottomBaseline: null,
+      scrollHeight: 0,
+      scrollTop: 0,
+      anchor: null,
+      initialized: false,
+    };
+    countedTailIdsRef.current.clear();
+    pendingOlderLoadRef.current = false;
+    pendingNewerLoadRef.current = false;
+    pendingScrollToLatestRef.current = false;
+    pendingJumpRef.current =
+      pendingMsgId !== null ? { msgId: pendingMsgId, behavior: "auto", kind: "search" } : null;
+    topAutoLoadArmedRef.current = true;
+    bottomAutoLoadArmedRef.current = true;
+    hasEvaluatedAboveViewportRef.current = false;
+    prevAnchorFirstIdRef.current = null;
+    setBelowViewportNewCount(0);
+    setUnreadJumpDismissed(false);
+    setIsFirstUnreadAboveViewport(false);
+    setHighlightedMsgId(pendingMsgId);
+    setActiveSearchResultKey(null);
+    lastReportedFollowRef.current = { convKey, following: null };
+    reportFollowLatest(pendingMsgId === null);
+  }, [convKey, identityFpr, unlocked, reportFollowLatest]);
 
   // ⌘I 切换详情检查器 / 侧栏右键「查看详情」显式展开检查器
   useEffect(() => {
@@ -327,6 +533,23 @@ export default function ChatView({
   const visiblePartials = partials.filter((p) => p.contextContactId === (contact?.id ?? null));
 
   const scrollToLatest = useCallback(() => {
+    const curLast = listRef.current[listRef.current.length - 1] ?? null;
+    const tail = curLast ? { createdAt: curLast.createdAt, id: curLast.id } : null;
+    prevScrollStateRef.current.bottomBaseline = tail;
+    countedTailIdsRef.current.clear();
+    setHighlightedMsgId(null);
+    setBelowViewportNewCount(0);
+    reportFollowLatest(true);
+    topAutoLoadArmedRef.current = true;
+    bottomAutoLoadArmedRef.current = true;
+    pendingJumpRef.current = null;
+
+    if (hasNewerMessagesRef.current) {
+      pendingScrollToLatestRef.current = true;
+      jumpToLatestWindow();
+      return;
+    }
+
     const scroll = scrollRef.current;
     if (scroll) {
       scroll.scrollTop = Math.max(0, scroll.scrollHeight - scroll.clientHeight);
@@ -334,19 +557,47 @@ export default function ChatView({
       prevScrollStateRef.current.scrollTop = scroll.scrollTop;
       prevScrollStateRef.current.anchor = captureFirstVisibleMessageAnchor(scroll);
     }
-    const curLast = listRef.current[listRef.current.length - 1] ?? null;
-    prevScrollStateRef.current.bottomBaseline = curLast ? { createdAt: curLast.createdAt, id: curLast.id } : null;
-    reportFollowLatest(true);
-    setBelowViewportNewCount(0);
-  }, [reportFollowLatest]);
+  }, [jumpToLatestWindow, reportFollowLatest]);
+
+  const loadOlderMessages = useCallback(() => {
+    if (!hasOlderMessages) return;
+    const scrollEl = scrollRef.current;
+    if (scrollEl) {
+      prevScrollStateRef.current.scrollHeight = scrollEl.scrollHeight;
+      prevScrollStateRef.current.scrollTop = scrollEl.scrollTop;
+      prevScrollStateRef.current.anchor = captureFirstVisibleMessageAnchor(scrollEl);
+    }
+    reportFollowLatest(false);
+    pendingOlderLoadRef.current = true;
+    topAutoLoadArmedRef.current = false;
+    if (!loadOlder()) {
+      pendingOlderLoadRef.current = false;
+    }
+  }, [hasOlderMessages, loadOlder, reportFollowLatest]);
+
+  const loadNewerMessages = useCallback(() => {
+    if (!hasNewerMessages) return;
+    const scrollEl = scrollRef.current;
+    if (scrollEl) {
+      prevScrollStateRef.current.scrollHeight = scrollEl.scrollHeight;
+      prevScrollStateRef.current.scrollTop = scrollEl.scrollTop;
+      prevScrollStateRef.current.anchor = captureFirstVisibleMessageAnchor(scrollEl);
+    }
+    reportFollowLatest(false);
+    pendingNewerLoadRef.current = true;
+    bottomAutoLoadArmedRef.current = false;
+    if (!loadNewer()) {
+      pendingNewerLoadRef.current = false;
+    }
+  }, [hasNewerMessages, loadNewer, reportFollowLatest]);
 
   // 软键盘弹出 / VisualViewport 缩放时保持跟底滚动
   useEffect(() => {
     const onViewportResize = () => {
-      if (!followLatest.current) return;
+      if (!followLatest.current || hasNewerMessagesRef.current) return;
       if (typeof requestAnimationFrame === "function") {
         requestAnimationFrame(() => {
-          if (followLatest.current) scrollToLatest();
+          if (followLatest.current && !hasNewerMessagesRef.current) scrollToLatest();
         });
       } else {
         scrollToLatest();
@@ -356,10 +607,85 @@ export default function ChatView({
     return () => window.removeEventListener("pigeon:viewport-resize", onViewportResize);
   }, [scrollToLatest]);
 
+  // 图片加载与动态高度变化稳定性：跟底时贴底，翻阅历史/跳转后按锚点冻结视口不跳动（兼容无 overflow-anchor 的 WebView）
+  useEffect(() => {
+    const scrollEl = scrollRef.current;
+    const streamEl = streamRef.current;
+    if (!scrollEl || !streamEl) return;
+
+    const stabilizeScroll = () => {
+      if (scrollEl.clientHeight <= 0) return;
+      if (pendingJumpRef.current !== null || pendingScrollToLatestRef.current) return;
+      if (followLatest.current && !hasNewerMessagesRef.current) {
+        const nextTop = Math.max(0, scrollEl.scrollHeight - scrollEl.clientHeight);
+        if (Math.abs(scrollEl.scrollTop - nextTop) > 0.5) {
+          scrollEl.scrollTop = nextTop;
+        }
+        prevScrollStateRef.current.scrollHeight = scrollEl.scrollHeight;
+        prevScrollStateRef.current.scrollTop = nextTop;
+        prevScrollStateRef.current.anchor = captureFirstVisibleMessageAnchor(scrollEl);
+        return;
+      }
+      const prev = prevScrollStateRef.current;
+      if (!prev.initialized) return;
+      const prevAnchor = prev.anchor;
+      if (prevAnchor !== null) {
+        const anchorEl = scrollEl.querySelector<HTMLElement>(`[data-msg-id="${prevAnchor.msgId}"]`);
+        if (anchorEl) {
+          const nextTop = getElementTopInScrollContainer(scrollEl, anchorEl);
+          if (nextTop !== null) {
+            const anchorDelta = nextTop - prevAnchor.top;
+            if (anchorDelta !== 0) {
+              scrollEl.scrollTop = Math.max(0, prev.scrollTop + anchorDelta);
+            }
+            prev.scrollHeight = scrollEl.scrollHeight;
+            prev.scrollTop = scrollEl.scrollTop;
+            prev.anchor = captureFirstVisibleMessageAnchor(scrollEl);
+            return;
+          }
+        }
+      }
+      prev.scrollHeight = scrollEl.scrollHeight;
+      prev.scrollTop = scrollEl.scrollTop;
+    };
+
+    const onCaptureLoad = (e: Event) => {
+      const target = e.target as HTMLElement | null;
+      if (target && target.tagName === "IMG") {
+        stabilizeScroll();
+      }
+    };
+    scrollEl.addEventListener("load", onCaptureLoad, true);
+
+    let observer: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== "undefined") {
+      observer = new ResizeObserver(stabilizeScroll);
+      observer.observe(streamEl);
+      observer.observe(scrollEl);
+    }
+    return () => {
+      scrollEl.removeEventListener("load", onCaptureLoad, true);
+      observer?.disconnect();
+    };
+  }, []);
+
   const evaluateFirstUnreadVisibility = useCallback(() => {
+    if (!activeUnreadAnchor) {
+      setIsFirstUnreadAboveViewport(false);
+      return;
+    }
+    if (isFirstUnreadAboveWindow) {
+      setIsFirstUnreadAboveViewport(true);
+      hasEvaluatedAboveViewportRef.current = true;
+      return;
+    }
+    if (isFirstUnreadOutsideWindow) {
+      setIsFirstUnreadAboveViewport(false);
+      return;
+    }
     const scrollEl = scrollRef.current;
     const targetEl = firstUnreadElRef.current;
-    if (!scrollEl || !targetEl || !activeUnreadAnchor) {
+    if (!scrollEl || !targetEl) {
       setIsFirstUnreadAboveViewport(false);
       return;
     }
@@ -368,7 +694,7 @@ export default function ChatView({
     if (above) {
       hasEvaluatedAboveViewportRef.current = true;
     }
-  }, [activeUnreadAnchor]);
+  }, [activeUnreadAnchor, isFirstUnreadAboveWindow, isFirstUnreadOutsideWindow]);
 
   const jumpToFirstUnread = useCallback(() => {
     const scrollEl = scrollRef.current;
@@ -376,29 +702,72 @@ export default function ChatView({
     reportFollowLatest(false);
     setUnreadJumpDismissed(true);
     setIsFirstUnreadAboveViewport(false);
-    if (!scrollEl || !targetEl) return;
-    const scrollBehavior: ScrollBehavior =
-      typeof window !== "undefined" && window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches
-        ? "auto"
-        : "smooth";
-    const elTop = getElementTopInScrollContainer(scrollEl, targetEl);
-    if (elTop !== null) {
-      const targetScrollTop = Math.max(0, elTop - 12);
-      if (typeof scrollEl.scrollTo === "function") {
-        try {
-          scrollEl.scrollTo({ top: targetScrollTop, behavior: scrollBehavior });
-        } catch {
-          scrollEl.scrollTop = targetScrollTop;
-        }
-      } else {
-        scrollEl.scrollTop = targetScrollTop;
-      }
-      prevScrollStateRef.current.scrollTop = targetScrollTop;
-      prevScrollStateRef.current.anchor = captureFirstVisibleMessageAnchor(scrollEl);
-    } else if (typeof targetEl.scrollIntoView === "function") {
-      targetEl.scrollIntoView({ behavior: scrollBehavior, block: "start" });
+    setHighlightedMsgId(null);
+    topAutoLoadArmedRef.current = false;
+    bottomAutoLoadArmedRef.current = false;
+    const scrollBehavior = preferredScrollBehavior();
+    if (isFirstUnreadOutsideWindow && activeUnreadAnchor) {
+      pendingJumpRef.current = {
+        msgId: activeUnreadAnchor.firstUnreadMsgId,
+        behavior: scrollBehavior,
+        kind: "unread",
+      };
+      revealMessage(activeUnreadAnchor.firstUnreadMsgId, UNREAD_JUMP_CONTEXT_COUNT);
+      return;
     }
-  }, [reportFollowLatest]);
+    if (!scrollEl || !targetEl) return;
+    scrollToElement(scrollEl, targetEl, scrollBehavior, prevScrollStateRef);
+  }, [activeUnreadAnchor, isFirstUnreadOutsideWindow, reportFollowLatest, revealMessage]);
+
+  const jumpToMessageInCurrent = useCallback(
+    (msgId: number) => {
+      reportFollowLatest(false);
+      setHighlightedMsgId(msgId);
+      topAutoLoadArmedRef.current = false;
+      bottomAutoLoadArmedRef.current = false;
+      const scrollBehavior = preferredScrollBehavior();
+      const scrollEl = scrollRef.current;
+      const targetEl = scrollEl?.querySelector<HTMLElement>(`[data-msg-id="${msgId}"]`) ?? null;
+      if (scrollEl && targetEl) {
+        scrollToElement(scrollEl, targetEl, scrollBehavior, prevScrollStateRef);
+        topAutoLoadArmedRef.current = scrollEl.scrollTop > TOP_AUTO_LOAD_THRESHOLD;
+        bottomAutoLoadArmedRef.current =
+          scrollEl.scrollHeight - scrollEl.scrollTop - scrollEl.clientHeight > BOTTOM_AUTO_LOAD_THRESHOLD;
+        return;
+      }
+      pendingJumpRef.current = {
+        msgId,
+        behavior: scrollBehavior,
+        kind: "search",
+      };
+      revealMessage(msgId, SEARCH_JUMP_CONTEXT_COUNT);
+    },
+    [reportFollowLatest, revealMessage],
+  );
+
+  const handleSelectSearchResult = useCallback(
+    (result: ChatSearchResult) => {
+      if (!unlocked) return;
+      setActiveSearchResultKey(result.key);
+      if (result.convKey === convKey) {
+        jumpToMessageInCurrent(result.messageId);
+        return;
+      }
+      setPendingSearchJump({
+        identityFpr,
+        convKey: result.convKey,
+        msgId: result.messageId,
+      });
+      setSearchOpen(false);
+      setView(result.view);
+    },
+    [unlocked, convKey, identityFpr, jumpToMessageInCurrent, setView],
+  );
+
+  const closeSearchPanel = useCallback(() => {
+    setSearchOpen(false);
+    searchBtnRef.current?.focus();
+  }, []);
 
   // 当未读定位锚点首次出现或最早未读消息变更为更早消息时重置顶部跳转胶囊状态
   useLayoutEffect(() => {
@@ -413,38 +782,122 @@ export default function ChatView({
     return () => {
       if (raf && typeof cancelAnimationFrame === "function") cancelAnimationFrame(raf);
     };
-  }, [activeUnreadAnchor?.firstUnreadMsgId, activeUnreadAnchor?.unreadCount, list.length, evaluateFirstUnreadVisibility]);
+  }, [
+    activeUnreadAnchor?.firstUnreadMsgId,
+    activeUnreadAnchor?.unreadCount,
+    isFirstUnreadAboveWindow,
+    isFirstUnreadOutsideWindow,
+    visibleMessages.length,
+    evaluateFirstUnreadVisibility,
+  ]);
 
-  // 智能滚动管理：首次进入滚动到底部；回填旧队列消息插入视口上方时保持阅读位置不跳动；底部新消息按跟底状态决定自动滚动或显示底部胶囊
+  // 智能滚动管理：首次进入滚动到底部（或直达跨会话搜索目标）；双向扩页/回填保持锚点不跳动；尾部新消息按跟底/分离状态滚动或显示胶囊
   useLayoutEffect(() => {
     const scrollEl = scrollRef.current;
     const prev = prevScrollStateRef.current;
-    const last = list[list.length - 1] ?? null;
+    const first = visibleMessages[0] ?? null;
+    const last = visibleMessages[visibleMessages.length - 1] ?? null;
+    const listTail = list.length > 0 ? list[list.length - 1] : null;
+    const wasPendingOlderLoad = pendingOlderLoadRef.current;
+    const wasPendingNewerLoad = pendingNewerLoadRef.current;
+    pendingOlderLoadRef.current = false;
+    pendingNewerLoadRef.current = false;
+
+    const recordSnapshot = () => {
+      prev.ids = new Set(visibleMessages.map((m) => m.id));
+      prev.firstId = first?.id ?? null;
+      prev.lastId = last?.id ?? null;
+      prev.lastCreatedAt = last?.createdAt ?? 0;
+      if (scrollEl) {
+        prev.scrollHeight = scrollEl.scrollHeight;
+        prev.scrollTop = scrollEl.scrollTop;
+        prev.anchor = captureFirstVisibleMessageAnchor(scrollEl);
+      }
+    };
 
     if (!prev.initialized) {
-      if (list.length > 0) {
+      if (visibleMessages.length > 0) {
+        const pendingInitJump = pendingJumpRef.current;
+        if (pendingInitJump && pendingInitJump.kind === "search") {
+          consumePendingSearchJump(convKey, identityFpr);
+          const targetEl = scrollEl?.querySelector<HTMLElement>(`[data-msg-id="${pendingInitJump.msgId}"]`) ?? null;
+          pendingJumpRef.current = null;
+          if (scrollEl && targetEl) {
+            reportFollowLatest(false);
+            scrollToElement(scrollEl, targetEl, pendingInitJump.behavior, prevScrollStateRef);
+            const tail = listTail ? { createdAt: listTail.createdAt, id: listTail.id } : null;
+            prev.bottomBaseline = tail;
+            countedTailIdsRef.current.clear();
+            recordSnapshot();
+            prev.initialized = true;
+            topAutoLoadArmedRef.current = scrollEl.scrollTop > TOP_AUTO_LOAD_THRESHOLD;
+            bottomAutoLoadArmedRef.current =
+              scrollEl.scrollHeight - scrollEl.scrollTop - scrollEl.clientHeight > BOTTOM_AUTO_LOAD_THRESHOLD;
+            evaluateFirstUnreadVisibility();
+            return;
+          }
+          setHighlightedMsgId(null);
+        }
         scrollToLatest();
-        prev.ids = new Set(list.map((m) => m.id));
-        prev.lastId = last?.id ?? null;
-        prev.lastCreatedAt = last?.createdAt ?? 0;
-        prev.bottomBaseline = last ? { createdAt: last.createdAt, id: last.id } : null;
-        prev.scrollHeight = scrollEl?.scrollHeight ?? 0;
-        prev.scrollTop = scrollEl?.scrollTop ?? 0;
+        recordSnapshot();
+        const tail = listTail ? { createdAt: listTail.createdAt, id: listTail.id } : null;
+        prev.bottomBaseline = tail;
+        countedTailIdsRef.current.clear();
         prev.initialized = true;
+        if (scrollEl) {
+          topAutoLoadArmedRef.current =
+            scrollEl.scrollHeight <= scrollEl.clientHeight + 2 || scrollEl.scrollTop > TOP_AUTO_LOAD_THRESHOLD;
+          bottomAutoLoadArmedRef.current = true;
+        }
         evaluateFirstUnreadVisibility();
       }
       return;
     }
 
-    const added: Message[] = [];
-    for (const m of list) {
-      if (!prev.ids.has(m.id)) added.push(m);
+    // 显式「回到最新」切回最新页后立即贴底
+    if (pendingScrollToLatestRef.current && !hasNewerMessages) {
+      pendingScrollToLatestRef.current = false;
+      if (scrollEl) {
+        scrollEl.scrollTop = Math.max(0, scrollEl.scrollHeight - scrollEl.clientHeight);
+      }
+      const tail = listTail ? { createdAt: listTail.createdAt, id: listTail.id } : null;
+      prev.bottomBaseline = tail;
+      countedTailIdsRef.current.clear();
+      recordSnapshot();
+      topAutoLoadArmedRef.current = (scrollEl?.scrollTop ?? 0) > TOP_AUTO_LOAD_THRESHOLD;
+      bottomAutoLoadArmedRef.current = true;
+      evaluateFirstUnreadVisibility();
+      return;
     }
 
+    // 从完整列表尾部逆扫至 bottomBaseline（O(基线后消息数)），同时兼顾分离窗口新消息提示与乱序后解码的实时新消息
+    const newlyArrivedAtTail: Message[] = [];
+    if (listTail !== null) {
+      const baseline = prev.bottomBaseline;
+      for (let i = list.length - 1; i >= 0; i--) {
+        const m = list[i];
+        if (baseline !== null && compareMessagesChronologically(m, baseline) <= 0) break;
+        if (!countedTailIdsRef.current.has(m.id)) {
+          countedTailIdsRef.current.add(m.id);
+          newlyArrivedAtTail.push(m);
+        }
+      }
+      newlyArrivedAtTail.reverse();
+    } else {
+      countedTailIdsRef.current.clear();
+    }
+
+    const visibleIdSet = new Set(visibleMessages.map((m) => m.id));
+    const added: Message[] = [];
+    for (const m of visibleMessages) {
+      if (!prev.ids.has(m.id)) added.push(m);
+    }
+    const hadTopRemoval = prev.firstId !== null && !visibleIdSet.has(prev.firstId);
+    const hadBottomRemoval = prev.lastId !== null && !visibleIdSet.has(prev.lastId);
+
+    const appendedAtBottom: Message[] = [];
+    const backfilledAbove: Message[] = [];
     if (added.length > 0) {
-      const appendedAtBottom: Message[] = [];
-      const backfilledAbove: Message[] = [];
-      // 向上翻阅时以离底瞬间的基线 frontier 区分「底部并发新消息」与「上方历史回填」，避免后解码的较早实时新消息被误判为上方回填
       const frontier = followLatest.current
         ? prev.lastId !== null
           ? { createdAt: prev.lastCreatedAt, id: prev.lastId }
@@ -457,63 +910,128 @@ export default function ChatView({
           backfilledAbove.push(m);
         }
       }
+    }
 
-      if (backfilledAbove.length > 0 && !followLatest.current && scrollEl) {
-        // 优先使用锚点消息偏移差补偿，防止同时插入上方回填与底部新消息时把底部高度错误累加进 scrollTop
-        let adjustedByAnchor = false;
-        const prevAnchor = prev.anchor;
-        if (prevAnchor !== null) {
-          const anchorEl = scrollEl.querySelector<HTMLElement>(`[data-msg-id="${prevAnchor.msgId}"]`);
-          if (anchorEl) {
-            const nextTop = getElementTopInScrollContainer(scrollEl, anchorEl);
-            if (nextTop !== null) {
-              const anchorDelta = nextTop - prevAnchor.top;
-              if (anchorDelta !== 0) {
-                scrollEl.scrollTop = Math.max(0, scrollEl.scrollTop + anchorDelta);
-              }
-              adjustedByAnchor = true;
-            }
-          }
+    // 未读或搜索跳转目标此前不在窗口内：扩页提交后直接滚至目标元素，不被上方锚点补偿覆盖
+    const pendingJump = pendingJumpRef.current;
+    if (pendingJump !== null && scrollEl) {
+      const targetEl =
+        pendingJump.kind === "unread"
+          ? activeUnreadAnchor?.firstUnreadMsgId === pendingJump.msgId
+            ? firstUnreadElRef.current
+            : null
+          : scrollEl.querySelector<HTMLElement>(`[data-msg-id="${pendingJump.msgId}"]`);
+      if (targetEl) {
+        pendingJumpRef.current = null;
+        if (pendingJump.kind === "search") {
+          consumePendingSearchJump(convKey, identityFpr);
         }
-        if (!adjustedByAnchor && appendedAtBottom.length === 0) {
-          const delta = scrollEl.scrollHeight - prev.scrollHeight;
-          if (delta > 0) {
-            scrollEl.scrollTop += delta;
-          }
-        }
-      }
-
-      if (appendedAtBottom.length > 0) {
-        if (followLatest.current || appendedAtBottom.some((m) => m.direction === "out")) {
-          scrollToLatest();
-        } else {
-          const newInCount = appendedAtBottom.filter((m) => m.direction === "in").length;
+        if (newlyArrivedAtTail.length > 0) {
+          const newInCount = newlyArrivedAtTail.filter((m) => m.direction === "in").length;
           if (newInCount > 0) {
             setBelowViewportNewCount((c) => c + newInCount);
           }
         }
-      } else if (backfilledAbove.length > 0 && followLatest.current) {
-        scrollToLatest();
+        scrollToElement(scrollEl, targetEl, pendingJump.behavior, prevScrollStateRef);
+        recordSnapshot();
+        topAutoLoadArmedRef.current = scrollEl.scrollTop > TOP_AUTO_LOAD_THRESHOLD;
+        bottomAutoLoadArmedRef.current =
+          scrollEl.scrollHeight - scrollEl.scrollTop - scrollEl.clientHeight > BOTTOM_AUTO_LOAD_THRESHOLD;
+        evaluateFirstUnreadVisibility();
+        return;
+      }
+      if (
+        (pendingJump.kind === "unread" &&
+          (activeUnreadAnchor?.firstUnreadMsgId !== pendingJump.msgId || !isFirstUnreadOutsideWindow)) ||
+        (pendingJump.kind === "search" && !visibleIdSet.has(pendingJump.msgId) && !list.some((m) => m.id === pendingJump.msgId))
+      ) {
+        pendingJumpRef.current = null;
       }
     }
 
-    prev.ids = new Set(list.map((m) => m.id));
-    prev.lastId = last?.id ?? null;
-    prev.lastCreatedAt = last?.createdAt ?? 0;
-    if (followLatest.current) {
-      prev.bottomBaseline = last ? { createdAt: last.createdAt, id: last.id } : null;
+    const shouldCompensatePosition =
+      !followLatest.current &&
+      scrollEl &&
+      (backfilledAbove.length > 0 || hadTopRemoval || wasPendingNewerLoad);
+
+    if (shouldCompensatePosition) {
+      let adjustedByAnchor = false;
+      const prevAnchor = prev.anchor;
+      if (prevAnchor !== null) {
+        const anchorEl = scrollEl.querySelector<HTMLElement>(`[data-msg-id="${prevAnchor.msgId}"]`);
+        if (anchorEl) {
+          const nextTop = getElementTopInScrollContainer(scrollEl, anchorEl);
+          if (nextTop !== null) {
+            const anchorDelta = nextTop - prevAnchor.top;
+            if (anchorDelta !== 0) {
+              // 以插入/裁剪前的视口为基准，避免浏览器原生滚动锚定已生效时重复补偿。
+              scrollEl.scrollTop = Math.max(0, prev.scrollTop + anchorDelta);
+            }
+            adjustedByAnchor = true;
+          }
+        }
+      }
+      if (
+        !adjustedByAnchor &&
+        appendedAtBottom.length === 0 &&
+        !hadTopRemoval &&
+        !hadBottomRemoval &&
+        backfilledAbove.length > 0
+      ) {
+        const delta = scrollEl.scrollHeight - prev.scrollHeight;
+        if (delta > 0) {
+          scrollEl.scrollTop = prev.scrollTop + delta;
+        }
+      }
     }
+
+    if (newlyArrivedAtTail.length > 0) {
+      if (
+        (followLatest.current && !hasNewerMessages) ||
+        newlyArrivedAtTail.some((m) => m.direction === "out")
+      ) {
+        scrollToLatest();
+      } else {
+        const newInCount = newlyArrivedAtTail.filter((m) => m.direction === "in").length;
+        if (newInCount > 0) {
+          setBelowViewportNewCount((c) => c + newInCount);
+        }
+      }
+    } else if (backfilledAbove.length > 0 && followLatest.current && !hasNewerMessages) {
+      scrollToLatest();
+    }
+
+    if (followLatest.current && !hasNewerMessages) {
+      prev.bottomBaseline = listTail ? { createdAt: listTail.createdAt, id: listTail.id } : null;
+      countedTailIdsRef.current.clear();
+    }
+    recordSnapshot();
     if (scrollEl) {
-      prev.scrollHeight = scrollEl.scrollHeight;
-      prev.scrollTop = scrollEl.scrollTop;
-      prev.anchor = captureFirstVisibleMessageAnchor(scrollEl);
+      if (wasPendingOlderLoad) {
+        topAutoLoadArmedRef.current = scrollEl.scrollTop > TOP_AUTO_LOAD_THRESHOLD;
+      }
+      if (wasPendingNewerLoad) {
+        bottomAutoLoadArmedRef.current =
+          scrollEl.scrollHeight - scrollEl.scrollTop - scrollEl.clientHeight > BOTTOM_AUTO_LOAD_THRESHOLD;
+      }
     }
     evaluateFirstUnreadVisibility();
-  }, [list, scrollToLatest, evaluateFirstUnreadVisibility]);
+  }, [
+    list,
+    visibleMessages,
+    convKey,
+    identityFpr,
+    hasNewerMessages,
+    activeUnreadAnchor?.firstUnreadMsgId,
+    isFirstUnreadOutsideWindow,
+    reportFollowLatest,
+    scrollToLatest,
+    evaluateFirstUnreadVisibility,
+  ]);
 
   const dateGroups = useMemo(() => {
     const groups: { day: string; items: Message[]; positions: MessageGroupPosition[] }[] = [];
-    for (const m of list) {
+    for (const m of visibleMessages) {
       const day = formatDate(m.createdAt);
       const lastG = groups[groups.length - 1];
       if (lastG && lastG.day === day) lastG.items.push(m);
@@ -523,7 +1041,7 @@ export default function ChatView({
       g.positions = computeGroupPositions(g.items, activeUnreadAnchor?.firstUnreadMsgId ?? null);
     }
     return groups;
-  }, [list, activeUnreadAnchor?.firstUnreadMsgId]);
+  }, [visibleMessages, activeUnreadAnchor?.firstUnreadMsgId]);
 
   const showUnreadJumpPill =
     Boolean(activeUnreadAnchor && activeUnreadAnchor.unreadCount > 0) &&
@@ -532,24 +1050,58 @@ export default function ChatView({
 
   function handleMessageScroll(e: React.UIEvent<HTMLDivElement>) {
     const el = e.currentTarget;
-    const atBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 48;
-    reportFollowLatest(atBottom);
-    if (atBottom) {
+    const distanceToBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    // 窗口尚未贴合最新消息时，滚到当前切片底部不得误标 followLatest=true（防止把未挂载的底部消息提前标已读）
+    const atTrueBottom = !hasNewerMessages && distanceToBottom < 48;
+    reportFollowLatest(atTrueBottom);
+    if (atTrueBottom) {
       const curLast = listRef.current[listRef.current.length - 1] ?? null;
       prevScrollStateRef.current.bottomBaseline = curLast ? { createdAt: curLast.createdAt, id: curLast.id } : null;
+      countedTailIdsRef.current.clear();
       setBelowViewportNewCount(0);
     }
     prevScrollStateRef.current.scrollHeight = el.scrollHeight;
     prevScrollStateRef.current.scrollTop = el.scrollTop;
     prevScrollStateRef.current.anchor = captureFirstVisibleMessageAnchor(el);
 
-    if (activeUnreadAnchor && !unreadJumpDismissed && firstUnreadElRef.current) {
-      const above = isElementAboveScrollViewport(el, firstUnreadElRef.current);
-      setIsFirstUnreadAboveViewport(above);
-      if (above) {
+    if (el.scrollTop > TOP_AUTO_LOAD_THRESHOLD) {
+      topAutoLoadArmedRef.current = true;
+    } else if (
+      prevScrollStateRef.current.initialized &&
+      hasOlderMessages &&
+      !pendingOlderLoadRef.current &&
+      topAutoLoadArmedRef.current &&
+      el.scrollHeight > el.clientHeight + 2
+    ) {
+      loadOlderMessages();
+    }
+
+    if (distanceToBottom > BOTTOM_AUTO_LOAD_THRESHOLD) {
+      bottomAutoLoadArmedRef.current = true;
+    } else if (
+      prevScrollStateRef.current.initialized &&
+      hasNewerMessages &&
+      !pendingNewerLoadRef.current &&
+      bottomAutoLoadArmedRef.current &&
+      el.scrollHeight > el.clientHeight + 2
+    ) {
+      loadNewerMessages();
+    }
+
+    if (activeUnreadAnchor && !unreadJumpDismissed) {
+      if (isFirstUnreadAboveWindow) {
+        setIsFirstUnreadAboveViewport(true);
         hasEvaluatedAboveViewportRef.current = true;
-      } else if (hasEvaluatedAboveViewportRef.current) {
-        setUnreadJumpDismissed(true);
+      } else if (isFirstUnreadOutsideWindow) {
+        setIsFirstUnreadAboveViewport(false);
+      } else if (firstUnreadElRef.current) {
+        const above = isElementAboveScrollViewport(el, firstUnreadElRef.current);
+        setIsFirstUnreadAboveViewport(above);
+        if (above) {
+          hasEvaluatedAboveViewportRef.current = true;
+        } else if (hasEvaluatedAboveViewportRef.current) {
+          setUnreadJumpDismissed(true);
+        }
       }
     }
   }
@@ -854,6 +1406,20 @@ export default function ChatView({
           </button>
           {endpoint && <InviteButton compact endpoint={endpoint} />}
           <button
+            ref={searchBtnRef}
+            type="button"
+            className="icon-button"
+            aria-pressed={searchOpen}
+            aria-expanded={searchOpen}
+            data-testid="chat-search-toggle"
+            disabled={!unlocked}
+            onClick={() => setSearchOpen((v) => !v)}
+            aria-label="搜索消息"
+            title="搜索消息 (⌘F)"
+          >
+            <Icon name="search" size={19} />
+          </button>
+          <button
             type="button"
             className="icon-button"
             aria-pressed={showDetail}
@@ -911,6 +1477,30 @@ export default function ChatView({
           )}
         </div>
 
+        {searchOpen && unlocked && (
+          <ChatSearchPanel
+            unlocked={unlocked}
+            messages={messages}
+            contacts={contacts}
+            groups={groups}
+            currentConvKey={convKey}
+            identityName={identity?.name}
+            scope={searchScope}
+            onScopeChange={setSearchScope}
+            query={searchQuery}
+            onQueryChange={setSearchQuery}
+            dateFrom={searchDateFrom}
+            onDateFromChange={setSearchDateFrom}
+            dateTo={searchDateTo}
+            onDateToChange={setSearchDateTo}
+            activeResultKey={activeSearchResultKey}
+            onSelectResult={handleSelectSearchResult}
+            onClose={closeSearchPanel}
+          />
+        )}
+
+        <ChatToastDock />
+
         <div className="message-viewport">
           {showUnreadJumpPill && activeUnreadAnchor && (
             <button
@@ -931,7 +1521,7 @@ export default function ChatView({
             ref={scrollRef}
             onScroll={handleMessageScroll}
           >
-            <div className="message-stream">
+            <div className="message-stream" ref={streamRef}>
               {list.length === 0 && !visiblePartials.length && pendingOutgoingTransfers.length === 0 && (
                 <div className="empty-chat">
                   <PigeonIcon />
@@ -947,32 +1537,77 @@ export default function ChatView({
                   </p>
                 </div>
               )}
+              {hasOlderMessages && (
+                <div className="chat-window-edge">
+                  <button
+                    type="button"
+                    className="quiet-action text-xs text-muted"
+                    data-testid="load-older-messages"
+                    onClick={loadOlderMessages}
+                  >
+                    <Icon name="chevronUp" size={14} />
+                    <span className="tabular-nums">加载更早消息（还有 {hiddenOlderCount} 条）</span>
+                  </button>
+                </div>
+              )}
               {dateGroups.map(({ day, items, positions }) => (
                 <section key={day}>
                   <h2 className="day-rule">{day}</h2>
-                  {items.map((message, idx) => (
-                    <React.Fragment key={message.id}>
-                      {activeUnreadAnchor && message.id === activeUnreadAnchor.firstUnreadMsgId && (
-                        <div
-                          ref={firstUnreadElRef}
-                          className="unread-divider"
-                          data-testid="unread-divider"
-                          role="separator"
-                          aria-label="以下为未读消息"
-                        >
-                          <span>以下为未读消息</span>
-                        </div>
-                      )}
+                  {items.map((message, idx) => {
+                    const bubble = (
                       <MessageBubble
                         message={message}
                         sender={senderName(message)}
                         groupPosition={positions[idx]}
                         isDirectChat={!group}
                       />
-                    </React.Fragment>
-                  ))}
+                    );
+                    return (
+                      <React.Fragment key={message.id}>
+                        {activeUnreadAnchor && message.id === activeUnreadAnchor.firstUnreadMsgId && (
+                          <div
+                            ref={firstUnreadElRef}
+                            className="unread-divider"
+                            data-testid="unread-divider"
+                            role="separator"
+                            aria-label="以下为未读消息"
+                          >
+                            <span>以下为未读消息</span>
+                          </div>
+                        )}
+                        {highlightedMsgId === message.id ? (
+                          <div className="message-search-highlight-wrap" data-search-highlight="true">
+                            {bubble}
+                          </div>
+                        ) : (
+                          bubble
+                        )}
+                      </React.Fragment>
+                    );
+                  })}
                 </section>
               ))}
+              {hasNewerMessages && (
+                <div className="chat-window-edge chat-window-edge--bottom">
+                  <button
+                    type="button"
+                    className="quiet-action text-xs text-muted"
+                    data-testid="load-newer-messages"
+                    onClick={loadNewerMessages}
+                  >
+                    <Icon name="chevronDown" size={14} />
+                    <span className="tabular-nums">加载更新消息（还有 {hiddenNewerCount} 条）</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="quiet-action text-xs text-clay"
+                    data-testid="jump-to-latest-inline"
+                    onClick={scrollToLatest}
+                  >
+                    回到最新
+                  </button>
+                </div>
+              )}
               {pendingOutgoingTransfers.map((transfer) => {
                 const transferKey = transfer.storageId ?? transfer.fileId;
                 const total = Math.max(1, transfer.totalChunks || 1);
@@ -1041,7 +1676,7 @@ export default function ChatView({
             </div>
           </div>
 
-          {belowViewportNewCount > 0 && (
+          {belowViewportNewCount > 0 ? (
             <button
               type="button"
               className="floating-scroll-pill new-messages-pill"
@@ -1055,7 +1690,17 @@ export default function ChatView({
                   : "查看新消息"}
               </span>
             </button>
-          )}
+          ) : hasNewerMessages ? (
+            <button
+              type="button"
+              className="floating-scroll-pill new-messages-pill"
+              data-testid="jump-to-latest-pill"
+              onClick={scrollToLatest}
+            >
+              <Icon name="chevronDown" size={14} />
+              <span>回到最新</span>
+            </button>
+          ) : null}
         </div>
         <PartialBanner contactId={contact?.id ?? null} groupId={group?.id ?? null} />
         <div className="composer">

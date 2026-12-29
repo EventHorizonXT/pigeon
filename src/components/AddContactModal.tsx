@@ -27,11 +27,13 @@ export default function AddContactModal({
   onAdded,
   onOpenServerSettings,
   suspended = false,
+  initialMode,
 }: {
   onClose: () => void;
   onAdded: (c: Contact) => void;
   onOpenServerSettings?: () => void;
   suspended?: boolean;
+  initialMode?: "directory" | "lookup" | "paste";
 }) {
   const {
     contacts = [],
@@ -52,7 +54,7 @@ export default function AddContactModal({
   const scopeKeyRef = useRef(relayScopeKey);
   scopeKeyRef.current = relayScopeKey;
 
-  const [mode, setMode] = useState<"directory" | "lookup" | "paste">(() => (online ? "directory" : "paste"));
+  const [mode, setMode] = useState<"directory" | "lookup" | "paste">(() => initialMode ?? (online ? "directory" : "paste"));
   const tabId = useId();
   const dirTabRef = useRef<HTMLButtonElement>(null);
   const lookupTabRef = useRef<HTMLButtonElement>(null);
@@ -382,13 +384,40 @@ export default function AddContactModal({
                 )}
 
                 {dirUnsupported ? (
-                  <p className="rounded-xl bg-linen px-3.5 py-4 text-center text-[0.8125rem] leading-6 text-body ring-1 ring-line">
-                    当前私人中继版本不支持成员目录，请升级服务端，或改用「按指纹查找」。
-                  </p>
+                  <div className="space-y-3 rounded-xl bg-linen px-3.5 py-4 text-center text-[0.8125rem] leading-6 text-body ring-1 ring-line">
+                    <p className="m-0">当前私人中继版本不支持成员目录，请升级服务端，或改用「按指纹查找」。</p>
+                    <div className="flex flex-wrap items-center justify-center gap-2">
+                      <button
+                        type="button"
+                        className={secondaryBtnCls + " text-xs"}
+                        data-testid="directory-disabled-lookup-btn"
+                        disabled={anyBusy}
+                        onClick={() => selectMode("lookup")}
+                      >
+                        <Icon name="search" size={14} />
+                        去按指纹查找
+                      </button>
+                    </div>
+                  </div>
                 ) : dirEnabled === false ? (
-                  <p className="rounded-xl bg-linen px-3.5 py-4 text-center text-[0.8125rem] leading-6 text-body ring-1 ring-line">
-                    此中继已关闭成员目录。你仍可通过对方分享的完整指纹在「按指纹查找」中添加。
-                  </p>
+                  <div className="space-y-3 rounded-xl bg-linen px-3.5 py-4 text-center text-[0.8125rem] leading-6 text-body ring-1 ring-line" data-testid="directory-closed-guide">
+                    <p className="m-0">此中继已关闭成员目录。你仍可通过对方分享的完整指纹在「按指纹查找」中添加。</p>
+                    <div className="flex flex-wrap items-center justify-center gap-2">
+                      <button
+                        type="button"
+                        className={primaryBtnCls + " text-xs"}
+                        data-testid="directory-disabled-lookup-btn"
+                        disabled={anyBusy}
+                        onClick={() => selectMode("lookup")}
+                      >
+                        <Icon name="search" size={14} />
+                        去按指纹查找
+                      </button>
+                      {identity?.fingerprint && (
+                        <CopyButton text={identity.fingerprint} label="复制我的指纹" title="复制本机完整指纹发给好友" />
+                      )}
+                    </div>
+                  </div>
                 ) : loadedQuery !== dirQuery.trim() || (dirLoading && dirMembers.length === 0) ? (
                   <p className="flex items-center justify-center gap-2 rounded-xl bg-linen px-3.5 py-5 text-center text-[0.8125rem] text-muted">
                     <Spinner />正在获取同中继成员…

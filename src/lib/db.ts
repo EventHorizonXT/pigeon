@@ -37,6 +37,44 @@ import type {
   UpdateDownloadResult,
 } from "./types";
 
+export interface MessagePageOptions {
+  /** 上一页返回的 nextAfterId；首页省略或传 null */
+  afterId?: number | null;
+  /** 快照高水位 id；首页省略或传 null，续页传入首页返回的 maxId */
+  maxId?: number | null;
+  /** 每页上限，默认 200，钳制到 [1, 1000] */
+  limit?: number;
+  /** 可选代次守卫（续页建议传首页返回的 workspaceEpoch） */
+  expectedEpoch?: string;
+  /** 可选活跃写会话令牌（Web/JS 锁屏或切身份栅栏；Tauri 路径会转成 rendererId + lockGen） */
+  expectedSessionToken?: number;
+}
+
+export interface MessagePageResult {
+  items: Message[];
+  /** 下一页游标（仅 hasMore 为 true 时非 null，严格大于本页上一游标） */
+  nextAfterId: number | null;
+  hasMore: boolean;
+  /** 本次快照高水位 id（首页捕获后原样透传给后续页） */
+  maxId: number;
+  /** 当前库工作区代次（用于跨页校验防切身份/解锁/抹除串读） */
+  workspaceEpoch: string;
+}
+
+function buildMessagePageArgs(
+  scope: { contactId: number | null } | { groupId: string },
+  opts?: MessagePageOptions,
+): Record<string, unknown> {
+  return {
+    ...scope,
+    ...(opts?.afterId !== undefined ? { afterId: opts.afterId } : {}),
+    ...(opts?.maxId !== undefined ? { maxId: opts.maxId } : {}),
+    ...(opts?.limit !== undefined ? { limit: opts.limit } : {}),
+    ...(opts?.expectedEpoch !== undefined ? { expectedEpoch: opts.expectedEpoch } : {}),
+    ...(opts?.expectedSessionToken !== undefined ? { expectedSessionToken: opts.expectedSessionToken } : {}),
+  };
+}
+
 export function inTauri(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 }
@@ -231,7 +269,11 @@ export const tauri = {
     }),
 
   messagesList: (contactId: number | null) => call<Message[]>("messages_list", { contactId }),
+  messagesListPage: (contactId: number | null, opts?: MessagePageOptions) =>
+    call<MessagePageResult>("messages_list_page", buildMessagePageArgs({ contactId }, opts)),
   messagesListByGroup: (groupId: string) => call<Message[]>("messages_list_by_group", { groupId }),
+  messagesListByGroupPage: (groupId: string, opts?: MessagePageOptions) =>
+    call<MessagePageResult>("messages_list_by_group_page", buildMessagePageArgs({ groupId }, opts)),
   messageAdd: (message: Omit<Message, "id">, expectedEpoch?: string, expectedSessionToken?: number) =>
     call<Message>("message_add", {
       message: { id: 0, channel: null, ...message },

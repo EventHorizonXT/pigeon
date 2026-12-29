@@ -17,7 +17,7 @@ import CreateRoomModal from "../components/CreateRoomModal";
 import GroupDetail from "../components/GroupDetail";
 import RoomWaitingView, { RoomInfo } from "../components/RoomWaitingView";
 import ServerModal from "../components/ServerModal";
-import { ContextMenu, Modal, Switch, ToastQueueProvider, Toasts } from "../components/common";
+import { ContextMenu, Modal, ModalSuspendProvider, Switch, ToastQueueProvider, Toasts } from "../components/common";
 import { copyText, openExternalUrl } from "../lib/platform";
 import * as imageCompress from "../lib/imageCompress";
 import { encodeAttachmentMessage } from "../lib/fileTransfer";
@@ -195,7 +195,7 @@ describe("Apple HIG UI/UX 升级回归测试", () => {
     const state = makeBaseStore();
     vi.mocked(useStore).mockReturnValue(state as unknown as ReturnType<typeof useStore>);
 
-    render(<App />);
+    const { rerender } = render(<App />);
     const sidebar = within(screen.getByRole("complementary", { name: "会话列表" }));
     fireEvent.click(sidebar.getByRole("button", { name: "新建房间" }));
 
@@ -209,6 +209,13 @@ describe("Apple HIG UI/UX 升级回归测试", () => {
     const serverDialog = screen.getByRole("dialog", { name: /私人中继/ });
     expect(serverDialog).toBeTruthy();
 
+    vi.mocked(useStore).mockReturnValue({
+      ...state, relayStatus: "online", relayUrl: "wss://relay.example.test", relayDirectoryEnabled: true,
+    } as unknown as ReturnType<typeof useStore>);
+    rerender(<App />);
+    expect(screen.getByText(/返回「新建房间」/)).toBeTruthy();
+    expect(screen.queryByTestId("relay-guide-directory-btn")).toBeNull();
+    expect(document.querySelectorAll("dialog[open]")).toHaveLength(1);
     fireEvent.click(within(serverDialog).getByRole("button", { name: "关闭" }));
     expect(document.querySelectorAll("dialog[open]")).toHaveLength(1);
     expect(screen.getByRole("dialog", { name: "新建房间" })).toBeTruthy();
@@ -430,9 +437,53 @@ describe("Apple HIG UI/UX 升级回归测试", () => {
     expect(lock).toHaveBeenCalledTimes(1);
 
     // 锁屏后窗口标题必须回退为「密鸽」，绝不泄露联系人名
-    vi.mocked(useStore).mockReturnValue(makeBaseStore({ unlocked: false, view: { type: "chat", contactId: 1 } }) as unknown as ReturnType<typeof useStore>);
+    vi.mocked(useStore).mockReturnValue(makeBaseStore({
+      unlocked: false,
+      view: { type: "chat", contactId: 1 },
+      toasts: [{ id: 32, kind: "error", text: "秘密联系人发来的附件" }],
+    }) as unknown as ReturnType<typeof useStore>);
     rerender(<App />);
     expect(document.title).toBe("密鸽");
+    expect(document.body.textContent).not.toContain("秘密联系人");
+    expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
+  it("同步审批期间挂起图片预览和键盘拦截，审批关闭后恢复预览", () => {
+    vi.mocked(useStore).mockReturnValue(makeBaseStore() as unknown as ReturnType<typeof useStore>);
+    const onClose = vi.fn();
+    const view = (suspended: boolean) => (
+      <ModalSuspendProvider suspended={suspended}>
+        <ImageLightbox src="blob:demo" name="sample.png" size={128} sha256={"a".repeat(64)} onSave={vi.fn()} onClose={onClose} />
+        {suspended && <Modal title="收到附件取回请求" ignoreGlobalSuspend onClose={vi.fn()}><p>核对请求</p></Modal>}
+      </ModalSuspendProvider>
+    );
+    const { rerender } = render(view(false));
+    expect(screen.getByRole("button", { name: "关闭预览" })).toBeTruthy();
+    rerender(view(true));
+    expect(screen.getAllByRole("dialog")).toHaveLength(1);
+    expect(screen.getByRole("dialog", { name: "收到附件取回请求" })).toBeTruthy();
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(onClose).not.toHaveBeenCalled();
+    rerender(view(false));
+    expect(document.activeElement).toBe(screen.getByRole("button", { name: "关闭预览" }));
+  });
+
+  it("聊天中损坏的分片不导致白屏，放弃前先聚焦取消并要求确认", async () => {
+    const clearPartial = vi.fn().mockResolvedValue(undefined);
+    const state = makeBaseStore({
+      clearPartial,
+      partials: [{ msgId: "P1", contextContactId: 1, total: 3, received: "{" }],
+    });
+    vi.mocked(useStore).mockReturnValue(state as unknown as ReturnType<typeof useStore>);
+    render(<ChatView contact={state.contacts[0]} input="" setInput={vi.fn()} />);
+    expect(screen.getByText(/无法核对已收分片/)).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "放弃" }));
+    const dialog = screen.getByRole("dialog", { name: "放弃这条未完成的密文分片？" });
+    expect(document.activeElement).toBe(within(dialog).getByRole("button", { name: "取消" }));
+    expect(clearPartial).not.toHaveBeenCalled();
+    fireEvent.click(within(dialog).getByRole("button", { name: "确认放弃" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(clearPartial).toHaveBeenCalledWith("P1");
   });
 
   it("ImageLightbox 键盘 Focus Trap 与关闭后焦点恢复", () => {
@@ -1900,6 +1951,11 @@ describe("Apple HIG UI/UX 升级回归测试", () => {
     // P1-2, P1-6, P1-8 & P2-1: CSS mobile sheet drawer, global toast dialog selector, coarse 44px touch targets (incl. sidebar-resizer), and --color-on-* semantic tokens
     const css = fsMod.readFileSync(pathMod.resolve("src/styles.css"), "utf8");
     const lightboxSrc = fsMod.readFileSync(pathMod.resolve("src/components/ImageLightbox.tsx"), "utf8");
+    const transferCss = fsMod.readFileSync(pathMod.resolve("src/components/transferCenter.css"), "utf8");
+    const searchCss = fsMod.readFileSync(pathMod.resolve("src/components/chatViewExtras.css"), "utf8");
+    expect(transferCss).toMatch(/@media \(pointer: coarse\)[\s\S]*?\.tc-filter-btn\s*\{[^}]*min-height:\s*44px/);
+    expect(searchCss).toContain('.chat-search-scope-btn[aria-pressed="true"]');
+    expect(searchCss).not.toContain("aria-selected");
     expect(css).toContain("--color-on-danger:");
     expect(css).toContain("--color-on-dark:");
     expect(css).toContain("--color-switch-thumb-checked:");

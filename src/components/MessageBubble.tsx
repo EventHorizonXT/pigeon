@@ -1,6 +1,8 @@
 import React, { useEffect, useRef, useState } from "react";
-import { formatTime, type FileTransferState, type Message } from "../lib/types";
+import { formatTime, type FileTransferState, type Message, type RelayDeviceInfo } from "../lib/types";
 import { useStore } from "../lib/store";
+import type { OutgoingAttachmentFetchState, RequestAttachmentFetchParams } from "../lib/historySync";
+import { evaluatePlaceholderFetchEligibility, findMatchingTransfer, verifyAttachmentInfoMatchesDescriptor } from "../lib/migrationChecklist";
 import {
   formatFileSize,
   isImageMime,
@@ -9,7 +11,7 @@ import {
 } from "../lib/fileTransfer";
 import { tauri } from "../lib/db";
 import { copyText, revokeTrackedPreviewUrl, type AttachmentVerifyExpectation } from "../lib/platform";
-import { Avatar, ContextMenu, CopyButton, Icon, type ContextMenuItem } from "./common";
+import { Avatar, ContextMenu, CopyButton, Icon, Spinner, type ContextMenuItem } from "./common";
 import ImageLightbox from "./ImageLightbox";
 
 export type MessageGroupPosition = "single" | "first" | "middle" | "last";
@@ -57,6 +59,15 @@ function AttachmentCard({
   att,
   transfer,
   isOutgoing,
+  messageId,
+  conversationKey,
+  outgoingFetch,
+  otherDevices = [],
+  relayOnlineForFetch = false,
+  deviceSyncEnabled = false,
+  refreshDevices,
+  eligibility,
+  onRequestFetch,
   onCancel,
   onRetryDownload,
   onSaveFile,
@@ -67,6 +78,15 @@ function AttachmentCard({
   att: AttachmentDescriptor;
   transfer?: FileTransferState;
   isOutgoing?: boolean;
+  messageId?: number;
+  conversationKey?: string;
+  outgoingFetch?: OutgoingAttachmentFetchState | null;
+  otherDevices?: RelayDeviceInfo[];
+  relayOnlineForFetch?: boolean;
+  deviceSyncEnabled?: boolean;
+  refreshDevices?: () => Promise<RelayDeviceInfo[]>;
+  eligibility: ReturnType<typeof evaluatePlaceholderFetchEligibility>;
+  onRequestFetch?: (params: RequestAttachmentFetchParams) => Promise<boolean>;
   onCancel?: (transferKey: string) => void;
   onRetryDownload?: (storageId: string) => Promise<void>;
   onSaveFile: (
@@ -87,15 +107,84 @@ function AttachmentCard({
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
   const [lightboxOpen, setLightboxOpen] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [pickerOpen, setPickerOpen] = useState(false);
+  const [requestingFetch, setRequestingFetch] = useState(false);
+  const [localFetchNotice, setLocalFetchNotice] = useState<string | null>(null);
   const [inView, setInView] = useState(() => typeof IntersectionObserver === "undefined");
   const cardRef = useRef<HTMLDivElement>(null);
   const storageId = att.storageId ?? att.fileId;
   const isImage = isImageMime(att.mime, att.name);
 
-  const isCancelledAtt = Boolean(att.cancelled || transfer?.status === "cancelled");
+  const matchesFetch = Boolean(
+    outgoingFetch &&
+      messageId !== undefined &&
+      outgoingFetch.messageId === messageId &&
+      outgoingFetch.storageId === storageId,
+  );
+  const fetchAwaiting = Boolean(matchesFetch && outgoingFetch?.phase === "awaiting_approval");
+  const fetchActive = Boolean(
+    matchesFetch &&
+      (outgoingFetch?.phase === "awaiting_approval" ||
+        outgoingFetch?.phase === "receiving" ||
+        outgoingFetch?.phase === "verifying"),
+  );
+  const fetchFailed = Boolean(
+    matchesFetch &&
+      (outgoingFetch?.phase === "rejected" ||
+        outgoingFetch?.phase === "cancelled" ||
+        outgoingFetch?.phase === "error"),
+  );
+  // 取回任务失败或中断不会取消原消息。关闭弹窗后仍可从占位卡片重新选设备。
+  const canFetchAgain = eligibility === "eligible" && !transfer?.canRetryDownload;
+  const isCancelledAtt = Boolean(att.cancelled || (!canFetchAgain && transfer?.status === "cancelled"));
   const inProgress = !isCancelledAtt && (transfer?.status === "sending" || transfer?.status === "receiving");
-  const failed = isCancelledAtt || transfer?.status === "error";
-  const ready = !isCancelledAtt && (transfer?.status === "ready" || (!transfer && diskReady));
+  const failed = isCancelledAtt || (!canFetchAgain && transfer?.status === "error");
+  // 严格保护：在等待确认、接收分片或校验落盘完成前，绝不展示「保存文件」
+  const ready = !isCancelledAtt && !fetchActive && !fetchFailed && (transfer?.status === "ready" || (!transfer && diskReady));
+
+  async function triggerFetch(targetDeviceId?: string, targetDeviceName?: string) {
+    if (!onRequestFetch || messageId === undefined || !conversationKey || requestingFetch) return;
+    setLocalFetchNotice(null);
+    if (!relayOnlineForFetch || !deviceSyncEnabled) {
+      setLocalFetchNotice("当前未连接私人中继或未开启多端同步，请上线后重试");
+      return;
+    }
+    if (!targetDeviceId && pickerOpen && otherDevices.length > 1) {
+      setPickerOpen(false);
+      return;
+    }
+    setRequestingFetch(true);
+    try {
+      if (!targetDeviceId) {
+        // 初次进入聊天或重连后只有设备数，列表可能为空或已过期。
+        const devices = refreshDevices
+          ? (await refreshDevices()).filter((d) => !d.isCurrent)
+          : otherDevices;
+        if (!cardRef.current) return;
+        if (!devices.length) {
+          setLocalFetchNotice("未发现其他同身份设备，请确认旧设备已连接同一中继后重试");
+          return;
+        }
+        if (devices.length > 1) {
+          setPickerOpen(true);
+          return;
+        }
+        targetDeviceId = devices[0].deviceId;
+        targetDeviceName = devices[0].deviceName;
+      }
+      const ok = await onRequestFetch({
+        messageId,
+        conversationKey,
+        targetDeviceId,
+        targetDeviceName,
+      });
+      if (ok) setPickerOpen(false);
+    } catch {
+      setLocalFetchNotice(targetDeviceId ? "取回请求发送失败，请重试" : "无法刷新设备列表，请检查中继连接后重试");
+    } finally {
+      setRequestingFetch(false);
+    }
+  }
 
   useEffect(() => {
     if (!isImage || inView || typeof IntersectionObserver === "undefined") return;
@@ -115,18 +204,19 @@ function AttachmentCard({
   }, [isImage, inView]);
 
   useEffect(() => {
+    setDiskReady(false);
     if (transfer && transfer.status !== "ready") return;
     let alive = true;
     tauri
       .attachmentInfo(storageId)
       .then((info) => {
-        if (alive && info.exists && info.verified !== false) setDiskReady(true);
+        if (alive) setDiskReady(verifyAttachmentInfoMatchesDescriptor(info, att).status === "verified");
       })
       .catch(() => {});
     return () => {
       alive = false;
     };
-  }, [storageId, transfer?.status]);
+  }, [storageId, att.sha256, att.size, att.totalChunks, transfer?.status]);
 
   useEffect(() => {
     if (!isImage || !ready || !inView) return;
@@ -215,7 +305,7 @@ function AttachmentCard({
             {saving ? "保存中…" : "保存文件"}
           </button>
         )}
-        {inProgress && onCancel && (
+        {inProgress && !fetchActive && onCancel && (
           <button
             type="button"
             className="quiet-action shrink-0 text-clay"
@@ -266,14 +356,83 @@ function AttachmentCard({
         </div>
       )}
 
-      {!inProgress && !failed && !ready && (
-        <p className="mt-2 text-xs text-muted">
-          {att.syncedFromOtherDevice
-            ? "来自其他设备 · 本机未缓存原件"
-            : "等待接收完整分片，或本地附件已清理。"}
-        </p>
+      {fetchAwaiting && outgoingFetch && (
+        <div className="mt-2 space-y-1 text-xs text-muted" role="status" aria-live="polite" data-testid="att-fetch-awaiting">
+          <p className="text-ink">等待旧设备「{outgoingFetch.targetDeviceName}」确认发送…</p>
+          <p className="font-mono text-[0.75rem] tabular-nums">核对验证码：{outgoingFetch.pairCode}</p>
+        </div>
       )}
 
+      {canFetchAgain && fetchFailed && outgoingFetch && (
+        <div className="mt-2 flex flex-wrap items-center justify-between gap-2" data-testid="att-fetch-failed">
+          <p className="text-xs text-danger">{outgoingFetch.error || "附件取回失败，可重试"}</p>
+          {onRequestFetch && outgoingFetch.rejectReason !== "too_large" && (
+            <button
+              type="button"
+              className="quiet-action shrink-0 text-xs text-ink bg-paper ring-1 ring-line px-2 py-0.5"
+              disabled={requestingFetch}
+              onClick={() => void triggerFetch(outgoingFetch.targetDeviceId, outgoingFetch.targetDeviceName)}
+            >
+              {requestingFetch && <Spinner />}
+              {requestingFetch ? "请求中…" : "重试取回"}
+            </button>
+          )}
+        </div>
+      )}
+
+      {!inProgress && !failed && !fetchActive && !fetchFailed && !ready && (
+        <div className="mt-2 space-y-1.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <p className="text-xs text-muted">
+              {att.syncedFromOtherDevice
+                ? eligibility === "over_limit"
+                  ? "原件超过取回上限，请在旧设备保存后另行传输。"
+                  : transfer?.error || "来自其他设备 · 本机未缓存原件"
+                : "等待接收完整分片，或本地附件已清理。"}
+            </p>
+            {canFetchAgain && onRequestFetch && messageId !== undefined && conversationKey && (
+              <button
+                type="button"
+                className="quiet-action shrink-0 text-xs text-ink bg-paper ring-1 ring-line px-2 py-0.5"
+                disabled={requestingFetch}
+                aria-expanded={otherDevices.length > 1 ? pickerOpen : undefined}
+                onClick={() => void triggerFetch()}
+                data-testid="att-fetch-request-btn"
+              >
+                {requestingFetch && <Spinner />}
+                {requestingFetch ? "请求中…" : otherDevices.length > 1 ? "选择设备取回" : "向旧设备取回"}
+              </button>
+            )}
+          </div>
+          {pickerOpen && otherDevices.length > 1 && (
+            <div role="group" aria-label="选择取回原件的设备" className="rounded-lg bg-linen p-2 ring-1 ring-line space-y-1" data-testid="att-fetch-device-picker">
+              {otherDevices.map((dev) => (
+                <div key={dev.deviceId} className="flex items-center justify-between gap-2 text-xs">
+                  <span className="truncate text-ink">
+                    {dev.deviceName}
+                    <span className="ml-1 text-[0.75rem] text-muted">{dev.online ? "（在线）" : "（离线）"}</span>
+                  </span>
+                  <button
+                    type="button"
+                    className="quiet-action shrink-0 text-xs text-ink bg-paper ring-1 ring-line px-2 py-0.5"
+                    disabled={requestingFetch}
+                    aria-label={`请求取回 · ${dev.deviceName}（${dev.online ? "在线" : "离线"}）`}
+                    onClick={() => void triggerFetch(dev.deviceId, dev.deviceName)}
+                  >
+                    请求取回
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
+      {localFetchNotice && !ready && !fetchActive && !att.cancelled && (
+        <p className="text-xs text-clay" role="status" data-testid="att-fetch-local-notice">
+          {localFetchNotice}
+        </p>
+      )}
       {att.caption && <p className="attachment-caption" dir="auto">{att.caption}</p>}
 
       {meta && <div className="attachment-meta-row">{meta}</div>}
@@ -368,6 +527,12 @@ export default function MessageBubble({
     loadAttachmentPreviewUrl,
     identity,
     settings,
+    relayDevices = [],
+    relayDeviceSyncEnabled = false,
+    relayStatus = "disconnected",
+    outgoingAttachmentFetch = null,
+    requestAttachmentFetch,
+    refreshRelayDevices,
   } = useStore();
   const [retrying, setRetrying] = useState(false);
   const [copiedBody, setCopiedBody] = useState(false);
@@ -385,7 +550,7 @@ export default function MessageBubble({
   const outgoing = message.direction === "out";
   const displaySender = (sender?.trim() || (outgoing ? identity?.name?.trim() || "我" : "对方"));
   const att = parseAttachmentMessage(message.body);
-  const transfer = att ? (att.storageId ? fileTransfers?.[att.storageId] : fileTransfers?.[att.fileId]) : undefined;
+  const transfer = att && fileTransfers ? findMatchingTransfer(fileTransfers, att) : undefined;
   const attStorageId = att ? (att.storageId ?? att.fileId) : null;
   const shouldCheckMissingCopy = Boolean(
     outgoing &&
@@ -591,9 +756,19 @@ export default function MessageBubble({
           <div className="message-bubble-wrap">
             {att ? (
               <AttachmentCard
+                key={`${message.id}:${attStorageId}`}
                 att={att}
                 transfer={transfer}
                 isOutgoing={outgoing}
+                messageId={message.id}
+                conversationKey={message.groupId ?? (message.contactId !== null && message.contactId !== undefined ? String(message.contactId) : undefined)}
+                outgoingFetch={outgoingAttachmentFetch}
+                otherDevices={relayDevices.filter((d) => !d.isCurrent)}
+                relayOnlineForFetch={relayStatus === "online"}
+                deviceSyncEnabled={relayDeviceSyncEnabled}
+                refreshDevices={refreshRelayDevices}
+                eligibility={evaluatePlaceholderFetchEligibility(att, message)}
+                onRequestFetch={requestAttachmentFetch}
                 onCancel={cancelFileTransfer}
                 onRetryDownload={retryIncomingFileDownload}
                 onSaveFile={saveAttachmentFile}

@@ -2,7 +2,7 @@ import React, { useCallback, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { BACK_PRIORITY, useBackHandler } from "../lib/backNavigation";
 import { formatFileSize } from "../lib/fileTransfer";
-import { Icon } from "./common";
+import { Icon, useModalSuspended } from "./common";
 
 interface ImageLightboxProps {
   src: string;
@@ -45,7 +45,13 @@ function clampOffset(
   };
 }
 
-export default function ImageLightbox({
+export default function ImageLightbox(props: ImageLightboxProps) {
+  // 同步审批期间移除灯箱的焦点陷阱与返回键监听，关闭审批后恢复预览。
+  const suspended = useModalSuspended();
+  return suspended ? null : <ActiveImageLightbox {...props} />;
+}
+
+function ActiveImageLightbox({
   src,
   name,
   size,

@@ -5,7 +5,7 @@
 **[简体中文](README.md)** · **[English](README.en.md)** · **[User Wiki (ZH)](https://github.com/EventHorizonXT/pigeon/wiki)** · **[Threat Model (ZH)](THREAT_MODEL.md)** · **[Security Policy (ZH)](SECURITY.md)**
 
 > **High-Trust Local Client + Self-Hosted Untrusted Relay + Serverless Offline Ciphertext**
-> Cross-platform end-to-end encrypted messenger and file transfer built on OpenPGP and hybrid post-quantum cryptography (**X25519 + ML-KEM-768 / Ed25519 + ML-DSA-65**). Deploy **one Cloudflare Worker (free tier ready)** for all direct messages, group chats, and multi-device sync—or exchange offline ciphertext blocks and `.pigeon-file` archives with zero servers.
+> Cross-platform end-to-end encrypted messenger and file transfer built on OpenPGP and hybrid post-quantum cryptography (**X25519 + ML-KEM-768 / Ed25519 + ML-DSA-65**). Deploy one Cloudflare Worker for all direct messages, group chats, and multi-device sync—or exchange offline ciphertext blocks and `.pigeon-file` archives with zero servers.
 
 <p align="left">
   <a href="https://deploy.workers.cloudflare.com/?url=https://github.com/EventHorizonXT/pigeon/tree/main/pigeon-relay/cloudflare">
@@ -49,11 +49,13 @@ flowchart LR
 
 ---
 
-## 3-Minute Quick Start
+## Quick Start
 
 1. **Install the native client**: Download your platform package from **[GitHub Releases](https://github.com/EventHorizonXT/pigeon/releases/latest)** and verify its integrity via `SHA256SUMS.txt` and `gh attestation verify <file> --repo EventHorizonXT/pigeon --signer-workflow EventHorizonXT/pigeon/.github/workflows/release.yml --deny-self-hosted-runners`.
-2. **Deploy your private relay in 1 minute (recommended default)**: Click **Deploy Workers Relay to Cloudflare** above and configure `RELAY_NAME` and secret `RELAY_SECRET` (optional `ALLOWED_FPRS` allowlist and R2 `BLOBS` binding)—or run the standalone Rust/Docker relay (`pigeon-relay/`), or skip servers completely in offline mode.
+2. **Deploy your private relay (recommended default)**: Click **Deploy Workers Relay to Cloudflare** above and configure `RELAY_NAME` and secret `RELAY_SECRET` (optional `ALLOWED_FPRS` allowlist and R2 `BLOBS` binding)—or run the standalone Rust/Docker relay (`pigeon-relay/`), or skip servers completely in offline mode.
 3. **Connect & verify**: Paste your relay URL and secret (or scan an offline-generated `pigeon://relay` QR invite with optional tamper-checked inviter fingerprint and domain-separated long-term identity digest `bh`), and compare the **60-digit Safety Number v2** out-of-band before marking contacts as Verified.
+
+For a device move, import the same full encrypted identity backup `.pigeon.json` and use the same private relay on both devices. Keep the old device online and approve history sync explicitly. Historical attachments appear as placeholders first. A chat card can request an original up to 16 MiB from the online old device. Importing only `.asc` or `.pgp` creates a new post-quantum keyring and cannot sync history from the old device.
 
 ---
 
@@ -71,7 +73,7 @@ flowchart LR
 | Aspect | **Pigeon** | **Signal** | **SimpleX** | **Matrix (Element)** | **Delta Chat** |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **Account Identity** | Pure local keypair (no phone/email) | Phone number required | No global identifiers | Homeserver account | Existing email account |
-| **Self-Hosting Cost** | **Very low** (1 free CF Worker or 1 Rust binary) | Not practically self-hostable | Moderate (VPS for SMP/XFTP) | High (Synapse + DB ops) | Reuses email / Chatmail |
+| **Self-Hosting Cost** | **Low** (1 CF Worker or 1 Rust binary) | Not practically self-hostable | Moderate (VPS for SMP/XFTP) | High (Synapse + DB ops) | Reuses email / Chatmail |
 | **Offline Zero-Server Mode** | **First-class** (blocks + `.pigeon-file`) | No | No | No | No |
 | **Post-Quantum Crypto** | **X25519+ML-KEM-768 & Ed25519+ML-DSA-65** | PQXDH (ML-KEM-1024) | Hybrid PQ KEM | Evolving | Depends on OpenPGP |
 | **Forward Secrecy Model** | Windowed Forward Secrecy (auto single-device prekey rotation + automatic expiry pruning) to preserve offline & multi-device sync | Per-message Double Ratchet | Double Ratchet | Olm / Megolm | No per-message ratchet |

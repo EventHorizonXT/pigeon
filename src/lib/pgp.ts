@@ -4,7 +4,10 @@
 //   且通过渲染进程握手、单调锁定代次、会话修订号、提交令牌定向撤销与 fail-closed IPC 防止竞态与静默降级。
 // - Web / PWA / 非 Tauri 环境：透明使用 openpgp.js v6，且与原生侧保持一致的 Binary UTF-8 帧格式、锁定代次与 P0-01 异常分类语义。
 import { invoke } from "@tauri-apps/api/core";
-import * as openpgp from "openpgp";
+import type { Key, PrivateKey } from "openpgp";
+
+// 原生桥接不需要 Web 实现。浏览器仅在进入 Web 分支时加载，离线启动由 SW 预缓存同一构建的分包。
+const loadWebPgp = () => import("./webPgp");
 
 export type CurveId = "curve25519" | "p256";
 
@@ -89,7 +92,7 @@ export type LocalPgpKeyHandle =
       stageSeq: number;
       rendererId: string;
     }
-  | { kind: "web"; key: openpgp.PrivateKey; fingerprint: string; lockGen: number };
+  | { kind: "web"; key: PrivateKey; fingerprint: string; lockGen: number };
 
 // ---------- 严格 Base64 与原生 IPC 响应校验工具（fail-closed, A02, A11） ----------
 
@@ -353,9 +356,10 @@ function validateArmoredKeyPacketsStrict(
   return decoded;
 }
 
-async function readStrictWebPublicKey(armored: string, label = "公钥"): Promise<openpgp.Key> {
+async function readStrictWebPublicKey(armored: string, label = "公钥"): Promise<Key> {
   validateArmoredKeyPacketsStrict(armored, "public");
   const trimmed = armored.trim();
+  const openpgp = await loadWebPgp();
   const keys = await openpgp.readKeys({ armoredKeys: trimmed });
   if (keys.length !== 1) {
     throw new Error(`检测到多个拼接或非法的${label}，请仅提供单个公钥`);
@@ -370,9 +374,10 @@ async function readStrictWebPublicKey(armored: string, label = "公钥"): Promis
 async function readStrictWebPrivateKey(
   armored: string,
   requireBoundEncryptionSubkey = false,
-): Promise<openpgp.PrivateKey> {
+): Promise<PrivateKey> {
   validateArmoredKeyPacketsStrict(armored, "private");
   const trimmed = armored.trim();
+  const openpgp = await loadWebPgp();
   const keys = await openpgp.readPrivateKeys({ armoredKeys: trimmed });
   if (keys.length !== 1) {
     throw new Error("检测到多个拼接或非法的私钥，请仅提供单个私钥");
@@ -385,7 +390,7 @@ async function readStrictWebPrivateKey(
 }
 
 /** R2-P1-06: 与 Rust validate_identity_has_bound_encryption_subkey 一致的 Web 端绑定加密子密钥校验 */
-async function assertWebKeyHasBoundEncryptionSubkey(key: openpgp.PrivateKey): Promise<void> {
+async function assertWebKeyHasBoundEncryptionSubkey(key: PrivateKey): Promise<void> {
   try {
     // 传入 date = null 检查加密子密钥存在性、有效绑定自签名与未吊销状态，与 Rust 保持一致
     await key.getEncryptionKey(undefined, null);
@@ -546,7 +551,7 @@ function parseNativeUnlockOutcome<T>(
 
 let nativeRendererId: string | null = null;
 let initSessionPromise: Promise<string> | null = null;
-let unlockedWebPrivate: openpgp.PrivateKey | null = null;
+let unlockedWebPrivate: PrivateKey | null = null;
 let unlockedNative = false;
 let unlockedNativeLockGen = -1;
 let unlockedNativeSessionRev = -1;
@@ -896,7 +901,7 @@ export async function lockIdentityAsync(): Promise<void> {
   }
 }
 
-async function requireWebUnlocked(): Promise<openpgp.PrivateKey> {
+async function requireWebUnlocked(): Promise<PrivateKey> {
   if (!unlockedWebPrivate) throw new Error("私钥未解锁，请先输入口令解锁");
   return unlockedWebPrivate;
 }
@@ -1025,6 +1030,7 @@ export async function generateIdentity(opts: {
     curve === "p256"
       ? { type: "ecc" as const, curve: "nistP256" as const }
       : { type: "curve25519" as const };
+  const openpgp = await loadWebPgp();
   const { privateKey, publicKey } = await openpgp.generateKey({
     ...params,
     userIDs: [{ name: opts.name, email: opts.email }],
@@ -1140,6 +1146,7 @@ export async function binaryPublicKeyToArmored(bytes: Uint8Array): Promise<strin
   if (tags[0] !== 6 || tags.filter((t) => t === 6).length !== 1) {
     throw new Error("检测到多个拼接或非法的二进制公钥，请仅提供单个公钥");
   }
+  const openpgp = await loadWebPgp();
   const keys = await openpgp.readKeys({ binaryKeys: bytes });
   if (keys.length !== 1) {
     throw new Error("检测到多个拼接的二进制公钥，请仅提供单个公钥");
@@ -1191,6 +1198,7 @@ export async function binaryPrivateKeyToArmored(bytes: Uint8Array): Promise<stri
   if (tags[0] !== 5 || tags.filter((t) => t === 5).length !== 1) {
     throw new Error("检测到多个拼接或非法的二进制私钥，请仅提供单个私钥文件");
   }
+  const openpgp = await loadWebPgp();
   const keys = await openpgp.readPrivateKeys({ binaryKeys: bytes });
   if (keys.length !== 1) {
     throw new Error("检测到多个拼接的二进制私钥，请仅提供单个私钥文件");
@@ -1300,6 +1308,7 @@ export async function importIdentity(
   if (hasPassphrase) {
     if (!passphrase) throw new PassphraseMismatchError("该私钥受口令保护，请输入口令");
     try {
+      const openpgp = await loadWebPgp();
       await openpgp.decryptKey({ privateKey: key, passphrase });
     } catch (err) {
       if (isOpenPgpWrongPassphraseError(err)) {
@@ -1441,6 +1450,7 @@ export async function decryptPrivateKeyLocal(
       throw new PassphraseMismatchError("口令错误");
     }
     try {
+      const openpgp = await loadWebPgp();
       unlocked = await openpgp.decryptKey({ privateKey: key, passphrase });
     } catch (err) {
       if (clientLockSeq !== startSeq || clientLockGen !== gen) {
@@ -1702,6 +1712,7 @@ export async function changePassphrase(
     );
   }
 
+  const openpgp = await loadWebPgp();
   const key = await readStrictWebPrivateKey(armoredPrivateKey, true);
   let decrypted = key;
   if (!key.isDecrypted()) {
@@ -1818,6 +1829,7 @@ export async function encryptFor(
   const signingKey = await requireWebUnlocked();
   const encryptionKey = await readStrictWebPublicKey(contactPublicKeyArmored, "收件人公钥");
   // A13: 显式 Binary UTF-8 帧，完整保留 \r、\r\n、\n 与前导 BOM
+  const openpgp = await loadWebPgp();
   const message = await openpgp.createMessage({ binary: new TextEncoder().encode(plaintext) });
   return openpgp.encrypt({
     message,
@@ -1892,7 +1904,8 @@ export async function encryptAndSignWithKey(
     return decodeStrictB64Bounded(res, "PGP 密文", MAX_PGP_MESSAGE_BYTES);
   }
 
-  let signingKey: openpgp.PrivateKey;
+  const openpgp = await loadWebPgp();
+  let signingKey: PrivateKey;
   if (typeof senderPrivateKey === "string") {
     let parsed = await readStrictWebPrivateKey(senderPrivateKey, false);
     if (!parsed.isDecrypted()) {
@@ -1955,8 +1968,9 @@ export async function decryptFrom(
 
   const startSeq = clientLockSeq;
   const decryptionKey = await requireWebUnlocked();
+  const openpgp = await loadWebPgp();
   const message = await openpgp.readMessage({ binaryMessage: binary });
-  let verificationKeys: openpgp.Key | undefined;
+  let verificationKeys: Key | undefined;
   if (verificationPublicKeyArmored) {
     verificationKeys = await readStrictWebPublicKey(verificationPublicKeyArmored, "验签公钥");
   }
@@ -2013,6 +2027,7 @@ export async function peekSignerKeyId(binary: Uint8Array): Promise<string | null
   }
 
   try {
+    const openpgp = await loadWebPgp();
     const message = await openpgp.readMessage({ binaryMessage: binary });
     const ids = message.getSigningKeyIDs();
     return ids.length > 0 ? keyIdHex(ids[0]) : null;
@@ -2064,6 +2079,7 @@ export async function signDetachedB64WithKey(
   if (signingKey.kind !== "web") {
     throw new Error("Web 模式下无法使用原生私钥句柄签名");
   }
+  const openpgp = await loadWebPgp();
   const message = await openpgp.createMessage({ binary: data });
   const sig = await openpgp.sign({
     message,
@@ -2089,6 +2105,7 @@ export async function signDetachedB64(data: Uint8Array): Promise<string> {
   }
 
   const signingKey = await requireWebUnlocked();
+  const openpgp = await loadWebPgp();
   const message = await openpgp.createMessage({ binary: data });
   const sig = await openpgp.sign({
     message,
@@ -2128,6 +2145,7 @@ export async function signDetachedWithPrivateKeyB64(
     return parseStrictNonEmptyB64String(raw, "PGP 分离签名", MAX_PGP_SIG_BYTES);
   }
 
+  const openpgp = await loadWebPgp();
   let key = await readStrictWebPrivateKey(armoredPrivateKey, false);
   if (!key.isDecrypted()) {
     key = await openpgp.decryptKey({ privateKey: key, passphrase });
@@ -2163,6 +2181,7 @@ export async function verifyDetachedB64(
   try {
     const key = await readStrictWebPublicKey(armoredPublicKey, "验签公钥");
     const sigBytes = decodeStrictB64Bounded(sigB64, "PGP 分离签名", MAX_PGP_SIG_BYTES);
+    const openpgp = await loadWebPgp();
     const message = await openpgp.createMessage({ binary: data });
     const signature = await openpgp.readSignature({
       binarySignature: sigBytes,
@@ -2198,6 +2217,7 @@ export async function encryptForMany(
   const encryptionKeys = await Promise.all(
     contactPublicKeyArmors.map((a) => readStrictWebPublicKey(a, "收件人公钥")),
   );
+  const openpgp = await loadWebPgp();
   const message = await openpgp.createMessage({ binary: new TextEncoder().encode(plaintext) });
   return openpgp.encrypt({
     message,

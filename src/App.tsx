@@ -3,7 +3,9 @@ import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useSta
 import { StoreProvider, useStore, type View } from "./lib/store";
 import type { Message } from "./lib/types";
 import {
+  addedInboundMessages,
   computeUnreadForConversation,
+  countUnreadMessages,
   isMessageAfterWatermark,
   maxWatermark,
   mergeBackfilledUnreadWatermark,
@@ -16,7 +18,6 @@ import {
 import Onboarding from "./components/Onboarding";
 import Sidebar from "./components/Sidebar";
 import ChatView from "./components/ChatView";
-import SettingsView from "./components/SettingsView";
 import UnknownView from "./components/UnknownView";
 import AddContactModal from "./components/AddContactModal";
 import UnlockModal from "./components/UnlockModal";
@@ -25,11 +26,15 @@ import CreateRoomModal from "./components/CreateRoomModal";
 import JoinRoomModal from "./components/JoinRoomModal";
 import RoomWaitingView from "./components/RoomWaitingView";
 import HistorySyncModal from "./components/HistorySyncModal";
+import { FirstEntryPaths } from "./components/ConnectionGuide";
+import { clearPendingSearchJump, normalizeIdentityFpr, peekPendingSearchJump } from "./components/chatLocalSearch";
+import { clearMigrationHandoff } from "./lib/migrationChecklist";
 import { BackButton, Icon, ModalSuspendProvider, PigeonIcon, Spinner, ToastQueueProvider, Toasts } from "./components/common";
 import type { ParsedRoomInvite } from "./lib/roomInvite";
 import { BACK_PRIORITY, useBackHandler, useBackNavigationBridge } from "./lib/backNavigation";
 
 const OFFLINE_BURST_AGE_MS = 15_000;
+const SettingsView = React.lazy(() => import("./components/SettingsView"));
 
 function activeConvKey(view: View): string | null {
   if (!view) return null;
@@ -41,6 +46,8 @@ function activeConvKey(view: View): string | null {
 function MainArea({
   onJoin,
   onAddContact,
+  onDeployRelay,
+  onOfflineExchange,
   sidebarCollapsed,
   onExpandSidebar,
   activeUnreadAnchor,
@@ -49,10 +56,12 @@ function MainArea({
 }: {
   onJoin: () => void;
   onAddContact: () => void;
+  onDeployRelay: () => void;
+  onOfflineExchange: () => void;
   sidebarCollapsed: boolean;
   onExpandSidebar: () => void;
   activeUnreadAnchor: UnreadAnchor | null;
-  onFollowLatestChange: (following: boolean) => void;
+  onFollowLatestChange: (following: boolean, convKey?: string | null) => void;
   historySyncOpen: boolean;
 }) {
   const { view, contacts, groups, roomEndpoints } = useStore();
@@ -71,7 +80,13 @@ function MainArea({
       },
     };
   }
-  if (view?.type === "settings") return <SettingsView />;
+  if (view?.type === "settings") {
+    return (
+      <React.Suspense fallback={<div className="landing" role="status"><Spinner />正在打开设置…</div>}>
+        <SettingsView />
+      </React.Suspense>
+    );
+  }
   if (view?.type === "unknown") return <UnknownView onAddContact={onAddContact} />;
   if (view?.type === "room") {
     const endpoint = roomEndpoints.find((room) => room.id === view.endpointId);
@@ -132,24 +147,37 @@ function MainArea({
         )}
         {view && <BackButton always />}
       </div>
-      <div className="mx-auto my-auto max-w-md text-center">
+      <div className="mx-auto my-auto max-w-2xl text-center">
         <PigeonIcon />
         <h1>密鸽 Pigeon</h1>
         <p className="prose-copy">
           {contacts.length || groups.length || roomEndpoints.length
             ? "选择一段会话，继续你们的加密通信。"
-            : "你可以在侧栏新建房间，也可以加入已有房间或添加联系人。"}
+            : "选择最适合你的开始方式，所有消息始终端到端加密。"}
         </p>
-        <div className="mt-6 flex flex-wrap justify-center gap-3">
-          <button type="button" className="button primary" onClick={onJoin}><Icon name="link" size={16} />加入加密房间</button>
-          <button type="button" className="button secondary" onClick={onAddContact}><Icon name="userPlus" size={16} />添加联系人</button>
-        </div>
+        {contacts.length || groups.length || roomEndpoints.length ? (
+          <div className="mt-6 flex flex-wrap justify-center gap-3">
+            <button type="button" className="button primary" onClick={onJoin}><Icon name="link" size={16} />加入加密房间</button>
+            <button type="button" className="button secondary" onClick={onAddContact}><Icon name="userPlus" size={16} />添加联系人</button>
+          </div>
+        ) : (
+          <FirstEntryPaths
+            onReceivedInvite={onJoin}
+            onDeployRelay={onDeployRelay}
+            onOfflineExchange={onOfflineExchange}
+          />
+        )}
       </div>
     </div>
   );
 }
 
-type Panel = "add" | "create" | "server" | { join: Partial<ParsedRoomInvite> } | null;
+type Panel =
+  | { add: "directory" | "lookup" | "paste" | undefined; seq: number }
+  | "create"
+  | { server: "connect" | "deploy" }
+  | { join: Partial<ParsedRoomInvite> }
+  | null;
 
 export function AppInner() {
   const store = useStore();
@@ -159,7 +187,16 @@ export function AppInner() {
     contacts, groups, roomEndpoints, messages,
     incomingHistorySync, outgoingHistorySync,
   } = store;
-  const historySyncOpen = Boolean(incomingHistorySync || outgoingHistorySync);
+  const historySyncOpen = Boolean(
+    incomingHistorySync || outgoingHistorySync || store.incomingAttachmentFetch || store.outgoingAttachmentFetch,
+  );
+  const announcedOffline = useRef(false);
+  useEffect(() => {
+    if (unlocked && store.updates?.offlineReady && !announcedOffline.current) {
+      announcedOffline.current = true;
+      toast("应用资源已缓存，可以离线启动。实时收发仍需联网。", "success");
+    }
+  }, [unlocked, store.updates?.offlineReady, toast]);
   const hasStoreWatermarks =
     typeof store.markConversationRead === "function" && store.readWatermarks !== undefined;
   const storeReadWatermarks = store.readWatermarks;
@@ -179,12 +216,30 @@ export function AppInner() {
   const effectiveWatermarks = hasStoreWatermarks ? storeReadWatermarks : fallbackWatermarks;
   const watermarksReady = hasStoreWatermarks ? storeReadWatermarksReady : true;
   const [activeUnreadAnchor, setActiveUnreadAnchor] = useState<UnreadAnchor | null>(null);
-  const [isActiveChatFollowingLatest, setIsActiveChatFollowingLatest] = useState(true);
+  const [followState, setFollowState] = useState<{ convKey: string | null; following: boolean }>({
+    convKey: null,
+    following: true,
+  });
+  const followStateRef = useRef<{ convKey: string | null; following: boolean }>({
+    convKey: null,
+    following: true,
+  });
+  const handleFollowLatestChange = useCallback((following: boolean, convKey?: string | null) => {
+    const targetKey = convKey ?? prevActiveKeyRef.current;
+    followStateRef.current = { convKey: targetKey, following };
+    setFollowState((prev) =>
+      prev.convKey === targetKey && prev.following === following
+        ? prev
+        : { convKey: targetKey, following },
+    );
+  }, []);
+  const identityFpr = normalizeIdentityFpr(store.identity?.fingerprint);
   const initializedUnreadRef = useRef(false);
   const prevActiveKeyRef = useRef<string | null>(null);
-  const prevMsgIdsByConvRef = useRef<Map<string, Set<number>>>(new Map());
+  const prevMessagesByConvRef = useRef<Record<string, Message[]>>({});
   const activeVisitUnreadIdsRef = useRef<Set<number>>(new Set());
 
+  const addPanelSeqRef = useRef(0);
   const close = () => {
     setServerSubOpen(false);
     setPanel(null);
@@ -195,11 +250,27 @@ export function AppInner() {
   };
   const add = () => {
     setServerSubOpen(false);
-    setPanel("add");
+    setPanel({ add: undefined, seq: ++addPanelSeqRef.current });
+  };
+  const addOffline = () => {
+    setServerSubOpen(false);
+    setPanel({ add: "paste", seq: ++addPanelSeqRef.current });
+  };
+  const addDirectory = () => {
+    setServerSubOpen(false);
+    setPanel({ add: "directory", seq: ++addPanelSeqRef.current });
+  };
+  const addLookup = () => {
+    setServerSubOpen(false);
+    setPanel({ add: "lookup", seq: ++addPanelSeqRef.current });
   };
   const server = () => {
     setServerSubOpen(false);
-    setPanel("server");
+    setPanel({ server: "connect" });
+  };
+  const deployRelay = () => {
+    setServerSubOpen(false);
+    setPanel({ server: "deploy" });
   };
   const openServerFromChild = () => setServerSubOpen(true);
   const closeServerFromChild = () => setServerSubOpen(false);
@@ -212,17 +283,20 @@ export function AppInner() {
     priority: BACK_PRIORITY.VIEW,
   });
 
-  // P1-02: 锁定或身份清空时立即清除包含邀请链接/口令的弹窗面板状态、设置页记忆与内存态未读锚点
+  // P1-02: 锁定或身份清空时立即清除包含邀请链接/口令的弹窗面板状态、跨会话跳转槽、导入提示、设置页记忆与内存态未读锚点
   useEffect(() => {
     if (!unlocked || !hasIdentity) {
+      clearPendingSearchJump();
+      clearMigrationHandoff();
       setPanel(null);
       setServerSubOpen(false);
       setFallbackWatermarks({});
       setActiveUnreadAnchor(null);
-      setIsActiveChatFollowingLatest(true);
+      followStateRef.current = { convKey: null, following: true };
+      setFollowState({ convKey: null, following: true });
       initializedUnreadRef.current = false;
       prevActiveKeyRef.current = null;
-      prevMsgIdsByConvRef.current.clear();
+      prevMessagesByConvRef.current = {};
       activeVisitUnreadIdsRef.current.clear();
       try {
         sessionStorage.removeItem("pigeon.settings.lastTab");
@@ -280,7 +354,12 @@ export function AppInner() {
 
   // 同步追踪会话切换、进会话未读定位快照、已打开会话的离线突发消息以及非当前会话的回填未读
   useLayoutEffect(() => {
-    if (!unlocked || !ready || !watermarksReady) return;
+    if (!unlocked || !hasIdentity) {
+      prevMessagesByConvRef.current = {};
+      initializedUnreadRef.current = false;
+      return;
+    }
+    if (!ready || !watermarksReady) return;
 
     const curKey = activeConvKey(view);
 
@@ -288,11 +367,7 @@ export function AppInner() {
     if (!initializedUnreadRef.current) {
       initializedUnreadRef.current = true;
       prevActiveKeyRef.current = curKey;
-      const initialIds = new Map<string, Set<number>>();
-      for (const [k, list] of Object.entries(convMessagesMap)) {
-        initialIds.set(k, new Set(list.map((m) => m.id)));
-      }
-      prevMsgIdsByConvRef.current = initialIds;
+      prevMessagesByConvRef.current = convMessagesMap;
 
       if (!hasStoreWatermarks) {
         const initWm: ReadWatermarkMap = {};
@@ -305,6 +380,9 @@ export function AppInner() {
 
       if (curKey && convMessagesMap[curKey]) {
         const curList = convMessagesMap[curKey];
+        const isSearchJumpArrival =
+          peekPendingSearchJump(curKey, identityFpr) !== null ||
+          (followStateRef.current.convKey === curKey && followStateRef.current.following === false);
         const info = computeUnreadForConversation(curList, effectiveWatermarks[curKey]);
         if (info.unreadCount > 0 && info.firstUnreadMsgId !== null) {
           activeVisitUnreadIdsRef.current = new Set(info.unreadIds);
@@ -317,41 +395,40 @@ export function AppInner() {
           activeVisitUnreadIdsRef.current.clear();
           setActiveUnreadAnchor(null);
         }
-        markRead(curKey, curList);
+        if (!isSearchJumpArrival) {
+          markRead(curKey, curList);
+        }
       }
       return;
     }
 
     // 2. 对比各会话新增入站消息（排除多端历史同步导入的旧消息，防止误亮未读或弹出未读分隔条）
     const newlyAddedInboundByConv = new Map<string, Message[]>();
-    const nextIdsMap = new Map<string, Set<number>>();
     for (const [k, list] of Object.entries(convMessagesMap)) {
-      const prevIds = prevMsgIdsByConvRef.current.get(k);
-      const nextIds = new Set<number>();
-      const addedIn: Message[] = [];
-      for (const m of list) {
-        nextIds.add(m.id);
-        if (
-          m.direction === "in" &&
-          (!prevIds || !prevIds.has(m.id)) &&
-          !storeIsHistorySyncedMessageId?.(m.id)
-        ) {
-          addedIn.push(m);
-        }
-      }
-      nextIdsMap.set(k, nextIds);
+      const previous = prevMessagesByConvRef.current[k];
+      if (previous === list) continue;
+      const addedIn = addedInboundMessages(previous ?? [], list, storeIsHistorySyncedMessageId);
       if (addedIn.length > 0) {
         newlyAddedInboundByConv.set(k, addedIn);
       }
     }
-    prevMsgIdsByConvRef.current = nextIdsMap;
+    prevMessagesByConvRef.current = convMessagesMap;
 
     const switchedConv = curKey !== prevActiveKeyRef.current;
     prevActiveKeyRef.current = curKey;
+    let persistBackfilledForCurrent = false;
 
-    // 3. 切入新会话：先捕获未读定位快照，再将侧栏水位标为已读
+    // 3. 切入新会话：先捕获未读定位快照；若为跨会话搜索跳转（未贴底），跳过强制跟底与整段标读，待实际滚到尾部再推进
     if (switchedConv) {
-      setIsActiveChatFollowingLatest(true);
+      const isSearchJumpArrival =
+        curKey !== null &&
+        (peekPendingSearchJump(curKey, identityFpr) !== null ||
+          (followStateRef.current.convKey === curKey && followStateRef.current.following === false));
+      persistBackfilledForCurrent = isSearchJumpArrival;
+      if (!isSearchJumpArrival) {
+        followStateRef.current = { convKey: curKey, following: true };
+        setFollowState({ convKey: curKey, following: true });
+      }
       if (!curKey || !convMessagesMap[curKey]) {
         activeVisitUnreadIdsRef.current.clear();
         setActiveUnreadAnchor(null);
@@ -374,7 +451,9 @@ export function AppInner() {
           activeVisitUnreadIdsRef.current.clear();
           setActiveUnreadAnchor(null);
         }
-        markRead(curKey, curList);
+        if (!isSearchJumpArrival) {
+          markRead(curKey, curList);
+        }
       }
     } else if (curKey && convMessagesMap[curKey]) {
       // 4. 留在当前会话期间收到离线队列突发消息（createdAt 距今 > 15s）：建立/扩展未读锚点，不静默吞掉
@@ -405,8 +484,15 @@ export function AppInner() {
           }
         }
       }
-      // 仅当用户贴底跟看最新消息时推进当前会话的已读水位；向上翻阅历史期间暂缓推进，以便锁屏重开保留底部未看新消息
-      if (isActiveChatFollowingLatest) {
+      // 仅当当前会话确实处于贴底跟看最新消息状态时推进已读水位；搜索跳转/向上翻阅期间暂缓推进并持久记录老时间入站回填
+      const isFollowingCurrent =
+        followStateRef.current.convKey === curKey
+          ? followStateRef.current.following
+          : followState.convKey === curKey
+            ? followState.following
+            : true;
+      persistBackfilledForCurrent = !isFollowingCurrent;
+      if (isFollowingCurrent) {
         const latestWm = watermarkForMessages(curList);
         const existingWm = effectiveWatermarks[curKey];
         if (!watermarksEqual(existingWm, maxWatermark(existingWm, latestWm))) {
@@ -415,9 +501,9 @@ export function AppInner() {
       }
     }
 
-    // 5. 非当前会话收到早于既有水位的离线回填入站消息时，加密持久化至已读水位回填集合
+    // 5. 非当前会话，或当前会话未跟底/搜索跳转时收到早于既有水位的非历史同步入站消息，加密持久化至已读水位回填集合
     for (const [k, addedIn] of newlyAddedInboundByConv.entries()) {
-      if (k === curKey) continue;
+      if (k === curKey && !persistBackfilledForCurrent) continue;
       const wm = effectiveWatermarks[k] ?? ZERO_READ_WATERMARK;
       const olderIds = addedIn.filter((m) => !isMessageAfterWatermark(m, wm)).map((m) => m.id);
       if (olderIds.length > 0) {
@@ -426,13 +512,15 @@ export function AppInner() {
     }
   }, [
     unlocked,
+    hasIdentity,
     ready,
     watermarksReady,
     view,
     convMessagesMap,
     effectiveWatermarks,
     hasStoreWatermarks,
-    isActiveChatFollowingLatest,
+    identityFpr,
+    followState,
     markRead,
     recordBackfilled,
     storeIsHistorySyncedMessageId,
@@ -446,14 +534,14 @@ export function AppInner() {
       if (k === curKey) {
         out[k] = 0;
       } else {
-        out[k] = computeUnreadForConversation(list, effectiveWatermarks[k]).unreadCount;
+        out[k] = countUnreadMessages(list, effectiveWatermarks[k]);
       }
     }
     return out;
   }, [unlocked, watermarksReady, convMessagesMap, effectiveWatermarks, view]);
 
   // 动态窗口标题（HIG 工具栏规范：反映当前视图，锁屏态不泄露任何会话名）
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (typeof document === "undefined") return;
     if (!hasIdentity || !unlocked) {
       document.title = "密鸽";
@@ -582,6 +670,8 @@ export function AppInner() {
             onAddContact={add}
             onCreateRoom={() => { setServerSubOpen(false); setPanel("create"); }}
             onServerSettings={server}
+            onDeployRelay={deployRelay}
+            onOfflineExchange={addOffline}
             onJoin={join}
             searchInputRef={searchInputRef}
             collapsed={sidebarCollapsed}
@@ -593,15 +683,19 @@ export function AppInner() {
             <MainArea
               onJoin={join}
               onAddContact={add}
+              onDeployRelay={deployRelay}
+              onOfflineExchange={addOffline}
               sidebarCollapsed={sidebarCollapsed}
               onExpandSidebar={() => setSidebarCollapsed(false)}
               activeUnreadAnchor={activeUnreadAnchor}
-              onFollowLatestChange={setIsActiveChatFollowingLatest}
+              onFollowLatestChange={handleFollowLatestChange}
               historySyncOpen={historySyncOpen}
             />
           </main>
-          {panel === "add" && (
+          {panel && typeof panel === "object" && "add" in panel && (
             <AddContactModal
+              key={`add-${panel.seq}`}
+              initialMode={panel.add}
               suspended={serverSubOpen || historySyncOpen}
               onClose={close}
               onOpenServerSettings={openServerFromChild}
@@ -616,10 +710,17 @@ export function AppInner() {
               onJoin={(invite) => { setServerSubOpen(false); setPanel({ join: invite }); }}
             />
           )}
-          {(panel === "server" || serverSubOpen) && (
-            <ServerModal suspended={historySyncOpen} onClose={serverSubOpen ? closeServerFromChild : close} />
+          {((panel && typeof panel === "object" && "server" in panel) || serverSubOpen) && (
+            <ServerModal
+              initialTab={serverSubOpen ? "connect" : panel && typeof panel === "object" && "server" in panel ? panel.server : "connect"}
+              suspended={historySyncOpen}
+              onClose={serverSubOpen ? closeServerFromChild : close}
+              returnTo={serverSubOpen ? (panel === "create" ? "新建房间" : "添加联系人") : undefined}
+              onOpenDirectory={addDirectory}
+              onOpenFingerprintLookup={addLookup}
+            />
           )}
-          {panel && typeof panel === "object" && (
+          {panel && typeof panel === "object" && "join" in panel && (
             <JoinRoomModal suspended={historySyncOpen} initial={panel.join} onClose={close} />
           )}
           <HistorySyncModal />
@@ -631,7 +732,7 @@ export function AppInner() {
   return (
     <ToastQueueProvider>
       {content}
-      <Toasts />
+      {(!hasIdentity || unlocked) && <Toasts />}
     </ToastQueueProvider>
   );
 }

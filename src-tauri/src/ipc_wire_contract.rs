@@ -140,6 +140,16 @@ fn ipc_wire_contract() {
             },
             "inserted":true
         })),
+        "MessagePageResult":request::<db::MessagePageResult>(json!({
+            "items":[{
+                "id":1,"contactId":1,"groupId":null,"direction":"in","body":"text","msgId":"m","blocks":["a"],
+                "signatureOk":true,"status":"local","senderFpr":fpr,"channel":"relay","createdAt":1
+            }],
+            "nextAfterId":null,
+            "hasMore":false,
+            "maxId":1,
+            "workspaceEpoch":"epoch"
+        })),
         "PartialMessage":request::<PartialMessage>(json!({"msgId":"m","total":1,"received":"{}","contextContactId":1,"createdAt":1})),
         "PersistedFileTransfer":request::<PersistedFileTransfer>(json!({
             "storageId":"s","fileId":"f","senderFpr":fpr,"direction":"in","contactId":1,"groupId":null,

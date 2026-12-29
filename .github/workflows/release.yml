@@ -222,35 +222,45 @@ jobs:
           fi
           PLATFORM_ROWS=""
           if platform_enabled "windows"; then
-            PLATFORM_ROWS="${PLATFORM_ROWS}| **Windows** | \`Pigeon_${TAG}_windows_x64.msi\` / \`_setup.exe\` | Windows 10/11 x64 安装包 |\n"
+            PLATFORM_ROWS="${PLATFORM_ROWS}| **Windows** | \`Pigeon_${TAG}_windows_x64.msi\` / \`_setup.exe\` | Windows 10/11 x64，核验来源后运行安装程序。流水线未做 Authenticode 签名验证 |\n"
           fi
           if platform_enabled "linux"; then
-            PLATFORM_ROWS="${PLATFORM_ROWS}| **Linux** | \`Pigeon_${TAG}_linux_x64.deb\` / \`.rpm\` / \`.AppImage\` | Ubuntu / Debian / Fedora / 通用 Linux |\n"
+            PLATFORM_ROWS="${PLATFORM_ROWS}| **Linux** | \`Pigeon_${TAG}_linux_x64.deb\` / \`.rpm\` / \`.AppImage\` | 用系统包管理器安装，或给 AppImage 添加执行权限。未做发行版仓库签名验证 |\n"
           fi
           if platform_enabled "macos"; then
-            PLATFORM_ROWS="${PLATFORM_ROWS}| **macOS** | \`Pigeon_${TAG}_macos_universal.dmg\` / \`_arm64.dmg\` | macOS 13.0+（当前未公证，首次运行右键「打开」） |\n"
+            PLATFORM_ROWS="${PLATFORM_ROWS}| **macOS** | \`Pigeon_${TAG}_macos_universal.dmg\` / \`_arm64.dmg\` | macOS 13+，打开磁盘映像后拖入应用程序。未验证 Developer ID 签名，未公证 |\n"
           fi
           if platform_enabled "android"; then
-            PLATFORM_ROWS="${PLATFORM_ROWS}| **Android** | \`Pigeon_${TAG}_android_arm64.apk\` | Android arm64 正式签名包（仅手动预发布流水线允许生成隔离包名 \`app.pigeon.desktop.test\` 的 \`_test_signed.apk\`） |\n"
+            PLATFORM_ROWS="${PLATFORM_ROWS}| **Android** | \`Pigeon_${TAG}_android_arm64.apk\` | Android arm64，验证 APK 签名后安装。正式标签要求正式签名，手动预发布可能改为独立包名的 \`_test_signed.apk\` 测试签名包 |\n"
           fi
           if platform_enabled "ios"; then
             PLATFORM_ROWS="${PLATFORM_ROWS}| **iOS** | \`Pigeon_${TAG}_ios_arm64_unsigned.ipa\` | iOS 16.4+ 未签名测试包（可用 AltStore / Sideloadly / Xcode 个人证书重签安装） |\n"
           fi
           if platform_enabled "web-and-harmony"; then
-            PLATFORM_ROWS="${PLATFORM_ROWS}| **鸿蒙 HarmonyOS & Web PWA** | \`Pigeon_${TAG}_harmony_project.zip\` & \`Pigeon_${TAG}_web_pwa.zip\` | 鸿蒙工程已内置最新 \`rawfile/dist\`，DevEco Studio 打开即可签出 \`.hap\`；Web PWA 支持首次访问后离线冷启动 |\n"
+            PLATFORM_ROWS="${PLATFORM_ROWS}| **鸿蒙 HarmonyOS & Web PWA** | \`Pigeon_${TAG}_harmony_project.zip\` & \`Pigeon_${TAG}_web_pwa.zip\` | 鸿蒙工程需在 DevEco Studio 构建并自行签名。Web 包解压后部署到 HTTPS，解锁并等待离线就绪提示 |\n"
           fi
           cat > release-notes.md <<EOF
           ## 密鸽 Pigeon ${TAG}
           ${PARTIAL_BANNER}
           端到端抗量子加密聊天工具（**X25519 + ML-KEM-768 / Ed25519 + ML-DSA-65**）· 服务器不可信设计 · **私人中继（推荐默认）与独立单房间自由混用**。
 
-          ### 本版重点体验与 Apple HIG 全面精修（${TAG}）
-          - **全客户端 Apple HIG 合规与无障碍闭环（4 P0 + 13 P1 + 1 P2 全部闭合）**：
-            - **严格单模态栈与破坏性确认**：移除 \`AddContactModal\` / \`CreateRoomModal\` 内嵌回退弹窗，新增同步 \`ParentModalContext\` 单栈协调确保 Portal 确认框与父抽屉间任意时刻峰值 \`dialog[open] <= 1\` 且关闭精准恢复触发焦点；将账号自吊销、独立房间退出/移除、审批等待页移除记录全面迁入统一 \`ConfirmDialog\`（绑定 \`aria-describedby\`、默认聚焦安全「取消」、拦截隐式 Enter）；
-            - **单视图唯一主操作与脏表单保护**：目录成员「添加」、待审批「同意」及多节点编辑/宽屏检查器下的重复主按钮降级为 Secondary；为新建房间（含独立部署审批与平台选项）、私人中继设置与节点编辑面板补齐未保存离开确认；
-            - **移动端原生人机工学与全键盘可达**：窄屏（\`<768px\`）联系人/群组详情升级为贴底圆角移动 Sheet（带 Grabber 与下拉关闭），设置页升级为 iOS 式分组列表到二级子页钻取并统一响应系统返回键；\`ContextMenu\` 与写信栏密文工具补齐 roving \`tabIndex\`、方向键循环、\`Tab\` 封闭与 \`anchorEl\` 焦点恢复；
-            - **触控热区、状态语义与视觉 Token**：\`Switch\` 升级为整行 \`<label>\` 与 \`role="switch"\`，补齐触控端（含标签页、看图器、边栏拖拽条）全量 \`≥44×44 CSS px\` 热区与边栏分隔条键盘调宽；全局/弹窗共享 Toast 队列支持「还有 N 条较早提示」展开、\`role="alert"\` 错误播报与跨作用域消隐同步；群成员与侧栏在线/已验证状态补齐可见文本与 ARIA 双重编码；新增 \`--color-on-*\` 语义色 Token 消除散落硬编码白色。
-          - **完整延续 \`v26.12.27-fix3\` 安全与可靠性基线**：中继与本地多后端存储一致性（\`NotFound\` 与瞬态 I/O 隔离、出站单调状态守卫、条件删群/仅改名事务）、全链路发送/回执/删除 WAL 预提交与多槽锁 fail-closed 闭环、SLSA 构建溯源、可选 \`PGB1\` 大对象旁路、发图智能 WebP 压缩、窗口级前向保密（WFS）、\`PigeonSeal v2\` 分档填充与 UnifiedPush 零明文唤醒。
+          ### 验证范围
+
+          真机记录默认为「本次未报告」。自动检查覆盖本机中继、隔离的 Chrome 客户端和存储回归。各平台的安装、设备型号、系统版本及签名结果以 [该标签的发行记录](https://github.com/${REPO}/blob/${TAG}/RELEASE.md) 及本页实测补充为准。构建溯源仅用于核对产物来源。威胁模型和已知限制见 [安全边界](https://github.com/${REPO}/blob/${TAG}/THREAT_MODEL.md)。
+
+          ### 客户端功能
+
+          - **长会话翻页**。SQLite 与 IndexedDB 支持游标分页。聊天窗口每页 80 条，向前或向后翻阅时最多同时渲染 160 条。加载前文时保持阅读位置，也可跳至首条未读或回到最新消息。
+          - **本机消息搜索**。在聊天中按 ⌘F 或 Ctrl+F，可按正文、附件名和日期搜索当前或全部会话，选择结果直接定位。检索只在解锁后的本机内存中进行，不保存搜索词或明文索引。
+          - **离线与传输中心**。在「设置 → 设备与多端同步」统一查看排队中、待导入、待补分片和可重试的任务，核对缺片编号、补齐密文块、导入离线文件或重试传输。
+          - **跨设备按需取回附件原件**。历史同步先迁移附件占位信息。对于私人中继会话中符合条件的单个原件（≤ 16 MiB），可向同一身份的在线旧设备请求取回。两端核对验证码、文件名和校验值，旧设备明确批准后才发送，新设备校验通过后加密保存。
+          - **首次连接引导**。从「收到邀请」「我来建中继」「离线交换」三种方式开始。连接前可查看中继可见的网络地址、指纹、通信时间和密文大小等元数据，连接后可按目录状态选择浏览成员或按指纹查找。
+          - **换机清单**。导出前说明完整加密身份备份与单独私钥的差异。导入后可查看旧设备状态，并盘点本机附件中已保存、待补、失败和跳过的项目。完整身份备份不含聊天记录和附件原件。
+          - **Web 离线启动**。Web OpenPGP 独立分包、按需加载。Service Worker 仅在当前页面入口匹配本版资源清单且预缓存完整时提示离线就绪。实时收发仍需联网。
+          - **窄屏聊天提示**。Toast 停靠在聊天页内，优先显示错误，可展开其他提示或手动关闭错误，为消息和输入栏保留空间。
+          - **在线状态恢复**。重连后快速复查联系人在线状态，超过 256 个查询目标时按批轮转，避免只刷新名单前部。
+
+          本版完整延续 \`v26.12.27-fix4\` 的全客户端 Apple HIG 与无障碍改进，以及 \`v26.12.27-fix3\` 的安全与可靠性基线。
 
           ### 一键部署你自己的私人中继或独立单房间
 
@@ -297,9 +307,12 @@ jobs:
       - name: 安装 Linux 桌面库依赖以运行 src-tauri 测试
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev libssl-dev pkg-config
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev libssl-dev pkg-config fonts-noto-cjk
       - name: 前端类型检查、全量测试与生产构建
-        run: npm ci && npm run typecheck && npm test && npm run build
+        run: npm ci && npm run typecheck && npm test && npm run test:scripts && npm run build
+      - name: Workers 私人中继类型检查、测试与试构建
+        working-directory: pigeon-relay/cloudflare
+        run: npm ci && npm run typecheck && npm test && npm run dry-run && npm run dry-run -- --config wrangler.rc.jsonc
       - name: Serverless 房间同步校验、类型检查与全量测试
         run: cd pigeon-room && npm ci && npm run check:sync && npm run typecheck && npm test
       - name: Rust 核心密码库、客户端与经典中继服务端严格静态检查与测试
@@ -307,6 +320,11 @@ jobs:
           (cd pigeon-core && cargo clippy --locked --all-targets -- -D warnings && cargo test --locked --all-targets)
           (cd src-tauri && cargo clippy --locked --all-targets -- -D warnings && cargo test --locked)
           (cd pigeon-relay && cargo clippy --locked --all-targets -- -D warnings && cargo clippy --locked --all-targets --features testing -- -D warnings && cargo test --locked && cargo test --locked --features testing)
+      - name: Chrome 双端通信、换机和离线启动回归（本机 Rust 与 Workers）
+        timeout-minutes: 15
+        run: |
+          npm run test:browser
+          npm run test:browser -- --workers
 
   windows:
     needs: [prepare-release, verify-gate]

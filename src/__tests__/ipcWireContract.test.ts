@@ -239,9 +239,12 @@ it.each(["Rust serde", "mockTauriDb"])("%s → real native unlock, rotation, sea
   await tauri.groupsList();
   const row = await tauri.messageAdd(t.Message as Message);
   await tauri.messageAddIfAbsent({ ...(t.Message as Message), msgId: "m2" });
-  await tauri.messagesList(contact.id);
-  await tauri.messagesListByGroup("g");
   const curEpoch = (await tauri.identityGateStatus()).workspaceEpoch;
+  await tauri.messagesList(contact.id);
+  await tauri.messagesListPage(contact.id, { limit: 10, expectedEpoch: curEpoch });
+  await tauri.messagesListPage(null, { limit: 10, expectedEpoch: curEpoch });
+  await tauri.messagesListByGroup("g");
+  await tauri.messagesListByGroupPage("g", { limit: 10, expectedEpoch: curEpoch });
   await tauri.messageSetStatus(row.id, "sent", curEpoch);
   await tauri.messageUpdateBody(row.id, "updated");
   await tauri.messageExists(row.msgId, fingerprint, "g");

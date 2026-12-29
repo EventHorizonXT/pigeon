@@ -1,0 +1,22 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "pigeon-relay-rc",
+  "main": "src/index.ts",
+  "compatibility_date": "2025-09-01",
+  "compatibility_flags": ["nodejs_compat"],
+  "observability": { "enabled": false },
+  "durable_objects": {
+    "bindings": [{ "name": "RELAY", "class_name": "PigeonRelayDO" }]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["PigeonRelayDO"] }],
+  "r2_buckets": [
+    { "binding": "BLOBS", "bucket_name": "pigeon-blobs-rc" }
+  ],
+  // 独立验收环境。缺少 RELAY_SECRET 时保持关闭，禁止复用正式环境口令与存储。
+  "vars": {
+    "RELAY_NAME": "Pigeon RC",
+    "ALLOW_PUBLIC_RELAY": "false",
+    "QUEUE_TTL_SECS": "3600",
+    "BLOB_TTL_SECS": "3600"
+  }
+}

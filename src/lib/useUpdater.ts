@@ -26,6 +26,7 @@ export interface UpdateDownloadState {
 }
 
 type UpdateState = {
+  offlineReady?: boolean;
   platform?: Platform;
   loading?: boolean;
   release?: Release;
@@ -65,8 +66,26 @@ export function useUpdater(enabled: boolean, demo: boolean, settings: AppSetting
       if (!signal.aborted) setState((s) => ({ ...s, platform }));
     }).catch(() => {}); // 识别失败时仍可手动前往发布页
     if (!demo && !hasNativeCoreBridge() && navigator.serviceWorker?.register) {
-      void navigator.serviceWorker.getRegistration().then((registration) => {
-        if (!registration && !signal.aborted) return navigator.serviceWorker.register("./sw.js");
+      void navigator.serviceWorker.getRegistration().then(async (registration) => {
+        if (signal.aborted || registration?.active) return;
+        const installed = registration ?? await navigator.serviceWorker.register("./sw.js");
+        const entry = document.querySelector<HTMLScriptElement>('script[type="module"][src]')?.src;
+        if (!entry || !installed || signal.aborted) return;
+        const current = await navigator.serviceWorker.ready;
+        if (!current.active || current.scope !== installed.scope || signal.aborted) return;
+        const { port1, port2 } = new MessageChannel();
+        const close = () => {
+          clearTimeout(timer);
+          port1.close();
+          signal.removeEventListener("abort", close);
+        };
+        const timer = setTimeout(close, 10_000);
+        signal.addEventListener("abort", close);
+        port1.onmessage = ({ data }) => {
+          close();
+          if (data?.ready === true && !signal.aborted) setState((s) => ({ ...s, offlineReady: true }));
+        };
+        current.active.postMessage({ type: "CHECK_OFFLINE", entry }, [port2]);
       }).catch(() => {});
     }
     let unlisten: (() => void) | null = null;

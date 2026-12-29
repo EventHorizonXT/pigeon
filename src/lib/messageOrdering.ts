@@ -250,16 +250,43 @@ export function watermarksEqual(a: ReadWatermark | undefined, b: ReadWatermark |
   return true;
 }
 
-/** 计算单个会话中位于已读水位之后或命中持久化回填未读集合的入站未读数及最早未读消息 ID */
-export function computeUnreadForConversation(
+/** Store 以不可变数组更新消息。单条追加或回填只需比较首尾，重排时仅为变动区间建临时集合。 */
+export function addedInboundMessages(
+  previous: readonly Message[],
+  current: readonly Message[],
+  isSynced?: (id: number) => boolean,
+): Message[] {
+  if (previous === current || current.length === 0) return [];
+  let start = 0;
+  let oldEnd = previous.length;
+  let end = current.length;
+  while (start < oldEnd && start < end && previous[start].id === current[start].id) start++;
+  while (start < oldEnd && start < end && previous[oldEnd - 1].id === current[end - 1].id) {
+    oldEnd--;
+    end--;
+  }
+  if (start === end) return [];
+  const existing = new Set<number>();
+  for (let i = start; i < oldEnd; ++i) existing.add(previous[i].id);
+  const added: Message[] = [];
+  for (let i = start; i < end; ++i) {
+    const m = current[i];
+    if (m.direction === "in" && !existing.has(m.id) && !isSynced?.(m.id)) added.push(m);
+  }
+  return added;
+}
+
+/** 侧栏只需要数量，避免为所有非当前会话分配未读 ID 数组。 */
+export function countUnreadMessages(
   list: readonly Message[],
   wm: ReadWatermark | undefined,
   extraUnreadIds?: ReadonlySet<number>,
-): { unreadCount: number; firstUnreadMsgId: number | null; unreadIds: number[] } {
+  collectIds?: number[],
+): number {
   const baseline = wm ?? ZERO_READ_WATERMARK;
   const persistedBackfilled =
     wm?.backfilledUnreadIds && wm.backfilledUnreadIds.length > 0 ? new Set(wm.backfilledUnreadIds) : null;
-  const unreadIds: number[] = [];
+  let count = 0;
   for (const m of list) {
     if (m.direction !== "in") continue;
     if (
@@ -267,14 +294,21 @@ export function computeUnreadForConversation(
       persistedBackfilled?.has(m.id) ||
       extraUnreadIds?.has(m.id)
     ) {
-      unreadIds.push(m.id);
+      count++;
+      collectIds?.push(m.id);
     }
   }
-  return {
-    unreadCount: unreadIds.length,
-    firstUnreadMsgId: unreadIds.length > 0 ? unreadIds[0] : null,
-    unreadIds,
-  };
+  return count;
+}
+
+export function computeUnreadForConversation(
+  list: readonly Message[],
+  wm: ReadWatermark | undefined,
+  extraUnreadIds?: ReadonlySet<number>,
+): { unreadCount: number; firstUnreadMsgId: number | null; unreadIds: number[] } {
+  const unreadIds: number[] = [];
+  const unreadCount = countUnreadMessages(list, wm, extraUnreadIds, unreadIds);
+  return { unreadCount, firstUnreadMsgId: unreadIds[0] ?? null, unreadIds };
 }
 
 export function serializeReadWatermarks(map: ReadWatermarkMap): string {

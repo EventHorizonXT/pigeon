@@ -152,13 +152,18 @@ describe("Cloudflare Workers 私人中继前端集成", () => {
     });
 
     const connectTab = screen.getByRole("tab", { name: /连接私人中继/ });
-    const deployTab = screen.getByRole("tab", { name: /1 分钟部署 Workers 中继/ });
+    const deployTab = screen.getByRole("tab", { name: /部署 Workers 中继/ });
+    const goDeployBtn = screen.getByRole("button", { name: /前往部署 Workers 中继/ });
     expect(connectTab.getAttribute("aria-selected")).toBe("true");
+    expect(deployTab.textContent).not.toMatch(/1 分钟|免费/);
+    expect(goDeployBtn.textContent).not.toMatch(/1 分钟|免费/);
 
     // 键盘切换到部署页
     fireEvent.keyDown(connectTab, { key: "ArrowRight" });
     expect(document.activeElement).toBe(deployTab);
-    const deployPanel = within(screen.getByRole("tabpanel", { name: /1 分钟部署 Workers 中继/ }));
+    const deployPanelEl = screen.getByRole("tabpanel", { name: /部署 Workers 中继/ });
+    expect(deployPanelEl.textContent).not.toMatch(/1 分钟|免费|零服务器费用/);
+    const deployPanel = within(deployPanelEl);
     expect(deployPanel.getByText(/全部私聊 \+ 多个群聊/)).toBeTruthy();
     expect(deployPanel.getByText(/应用层不限群数，受平台配额约束/)).toBeTruthy();
 

@@ -1,0 +1,197 @@
+/* 离线与传输中心专属样式（仅作用于 .tc-*，不修改全局样式） */
+
+.tc-root {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.tc-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.tc-filters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.tc-filter-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 30px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--border-hairline);
+  background: var(--surface-elevated);
+  color: var(--color-body);
+  font-size: 0.75rem;
+  font-weight: 500;
+  cursor: pointer;
+  font-variant-numeric: tabular-nums;
+}
+
+@media (hover: hover) {
+  .tc-filter-btn:hover {
+    background: var(--color-fold);
+  }
+}
+
+.tc-filter-btn[aria-pressed="true"] {
+  border-color: color-mix(in srgb, var(--color-accent) 48%, var(--border-hairline));
+  background: color-mix(in srgb, var(--color-peach) 65%, var(--color-paper));
+  color: var(--color-ink);
+}
+
+.tc-filter-count {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 0.6875rem;
+  color: var(--color-muted);
+}
+
+.tc-filter-btn[aria-pressed="true"] .tc-filter-count {
+  color: var(--color-clay);
+}
+
+.tc-relay-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 12px;
+  border-radius: 10px;
+  background: var(--color-linen);
+  border: 1px solid var(--border-hairline);
+  font-size: 0.75rem;
+  color: var(--color-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.tc-import-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px;
+  border-radius: 12px;
+  background: var(--color-linen);
+  border: 1px solid var(--border-hairline);
+}
+
+.tc-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.tc-item {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 11px 12px;
+  border-radius: 12px;
+  background: var(--surface-elevated);
+  border: 1px solid var(--border-hairline);
+}
+
+.tc-item-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.tc-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 0.6875rem;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.tc-badge[data-tone="ok"] {
+  background: var(--color-sage);
+  color: var(--color-safe);
+}
+
+.tc-badge[data-tone="warn"] {
+  background: var(--color-peach);
+  color: var(--color-clay);
+}
+
+.tc-badge[data-tone="danger"] {
+  background: var(--color-blush);
+  color: var(--color-danger);
+}
+
+.tc-badge[data-tone="muted"] {
+  background: var(--color-fold);
+  color: var(--color-muted);
+}
+
+.tc-item-title {
+  font-size: 0.875rem;
+  font-weight: 600;
+  color: var(--color-ink);
+  word-break: break-word;
+}
+
+.tc-item-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.75rem;
+  color: var(--color-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.tc-item-missing {
+  padding: 5px 8px;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--color-peach) 55%, var(--color-paper));
+  font-size: 0.75rem;
+  line-height: 1.45;
+  color: var(--color-clay);
+}
+
+.tc-item-next {
+  font-size: 0.75rem;
+  line-height: 1.45;
+  color: var(--color-body);
+}
+
+.tc-item-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding-top: 2px;
+}
+
+.tc-empty {
+  padding: 18px 14px;
+  border-radius: 12px;
+  background: var(--color-linen);
+  border: 1px dashed var(--border-hairline);
+  text-align: center;
+  font-size: 0.8125rem;
+  color: var(--color-muted);
+}
+
+@media (pointer: coarse) {
+  .tc-import-panel select,
+  .tc-filter-btn {
+    min-width: 44px;
+    min-height: 44px;
+  }
+  .tc-filter-btn {
+    padding: 6px 12px;
+  }
+}

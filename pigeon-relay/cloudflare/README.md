@@ -10,9 +10,9 @@
 - **同中继成员目录与隐私隐藏**：私密中继（配置了 `RELAY_SECRET` 或 `ALLOWED_FPRS`）默认开启成员目录，公开开放中继（`ALLOW_PUBLIC_RELAY=true` 且无口令/白名单）默认关闭（可用 `ALLOW_DIRECTORY` 显式覆盖）。客户端支持「在此中继中隐藏我」（`register`/`auth`/`resume` 握手首帧即携带 `discoverable` 实现零暴露窗口，在线可动态 `set_discoverable` 切换），隐藏后不再出现在目录中，但仍支持通过主动分享的完整指纹精确 `key_lookup`；目录昵称由服务端从已存公钥主 User ID 提取，客户端一键添加时始终重新拉取公钥材料并在本机派生核验 OpenPGP 指纹（忽略服务端昵称；若对方附带 `BundleV2` 密钥束，则额外校验 Ed25519 + ML-DSA-65 双自签名与 PGP 绑定签名）。
 - **服务端不可信**：仅转发客户端加密好的 `PigeonSeal v2` / OpenPGP 密文块；身份指纹从公钥派生；挑战签名校验公钥吊销、过期与签名能力；`key_lookup` 仅限已认证成员调用；会话令牌仅存 SHA-256 哈希；消息先原子持久化入队再直推（群发任一收件人满队则整批回滚返回 `queue_full`），在消息被接收入队且接收方于 TTL 内完成显式 `ack` 的前提下可避免断连丢包。
 
-## 方式一：浏览器一键部署（推荐，1 分钟）
+## 方式一：浏览器一键部署（推荐）
 
-1. 在密鸽 App 点击侧栏底部「**私人中继**」→ 切换到「**1 分钟部署 Workers 中继（推荐）**」，确认 `RELAY_NAME` 与自动生成的高熵 `RELAY_SECRET`（可按需勾选 `ALLOWED_FPRS`）。
+1. 在密鸽 App 点击侧栏底部「**私人中继**」→ 切换到「**部署 Workers 中继（推荐）**」，确认 `RELAY_NAME` 与自动生成的高熵 `RELAY_SECRET`（可按需勾选 `ALLOWED_FPRS`）。
 2. 点击「**一键部署到 Cloudflare Workers**」（或上方按钮），登录 GitHub 与 Cloudflare 完成创建。
 3. 进入 Cloudflare Dashboard → **Workers & Pages** → 你的 Worker → **Settings → Variables and Secrets**：
    - 修改 `RELAY_NAME`（可选）

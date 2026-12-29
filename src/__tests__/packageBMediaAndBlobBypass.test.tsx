@@ -12095,11 +12095,11 @@ describe("Package B1 & B3 — StoreProvider E2E blob bypass, fallback & ServerMo
     });
     expect(parseAttachmentMessage((store.messages[String(con27.id)] ?? []).find((m) => m.id === rowIdRefr31)!.body)?.storageId).toBeUndefined();
 
-    const origMsgList31 = tauri.messagesList;
+    const origMsgList31 = tauri.messagesListPage;
     let releaseStaleRefresh31!: () => void;
     let staleRefreshPaused31 = false;
-    const pauseStaleRefreshSpy = vi.spyOn(tauri, "messagesList").mockImplementation(async (cid) => {
-      const rows = await origMsgList31(cid);
+    const pauseStaleRefreshSpy = vi.spyOn(tauri, "messagesListPage").mockImplementation(async (cid, options) => {
+      const rows = await origMsgList31(cid, options);
       if (cid === con27.id && !staleRefreshPaused31) {
         staleRefreshPaused31 = true;
         await new Promise<void>((resolve) => {

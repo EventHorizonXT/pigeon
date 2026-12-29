@@ -6,6 +6,11 @@ import { DEFAULT_FAILED_WIPE_LIMIT } from "../lib/wipeProtection";
 import * as pgp from "../lib/pgp";
 import type { CurveId } from "../lib/pgp";
 import { BACK_PRIORITY, useBackHandler } from "../lib/backNavigation";
+import {
+  MIGRATION_EXPORT_SCOPE,
+  clearMigrationHandoff,
+  setMigrationHandoff,
+} from "../lib/migrationChecklist";
 
 const MAX_KEY_FILE_BYTES = 5 * 1024 * 1024;
 
@@ -14,6 +19,7 @@ export default function Onboarding() {
     createIdentity,
     importIdentityFlow,
     importFullBackup,
+    setView,
     profiles = [],
     activeProfileId = "default",
     switchProfile,
@@ -26,6 +32,11 @@ export default function Onboarding() {
   const switchMenuRef = useRef<HTMLDivElement>(null);
   const switchTriggerRef = useRef<HTMLButtonElement>(null);
   const otherProfiles = profiles.filter((p) => p.id !== activeProfileId);
+
+  useEffect(() => {
+    // 每次进入引导页时清除残留的导入交接标记，避免跨身份串显
+    clearMigrationHandoff();
+  }, []);
 
   useEffect(() => {
     if (!switchMenuOpen) return;
@@ -144,6 +155,12 @@ export default function Onboarding() {
         await importFullBackup(trimmed, importPass, legacyPgpPass || undefined);
       } else {
         await importIdentityFlow(trimmed, importPass, newLocalPass || undefined);
+      }
+      // 纯内存态标记本次导入类型并直接定位设置页「设备与多端同步」，不持久化任何身份标识
+      setMigrationHandoff(isFullBackup ? "full_backup" : "pgp_private_key");
+      setView?.({ type: "settings" });
+      if (typeof window !== "undefined") {
+        window.dispatchEvent(new CustomEvent("pigeon:settings-tab", { detail: "devices" }));
       }
     } catch (e) {
       setError(String(e).replace(/^Error:\s*/, ""));
@@ -416,7 +433,42 @@ export default function Onboarding() {
                       }}
                       placeholder="选择本地 .pigeon.json / .asc 文件，或直接粘贴内容…"
                     />
-                    <p className="hint mt-1.5">密鸽的 JSON 备份包含抗量子密钥。仅导入 PGP 私钥时会生成新的抗量子密钥。</p>
+                    <p className="hint mt-1.5">密鸽的 JSON 完整备份包含抗量子密钥。仅导入 PGP 私钥（.asc / .pgp）会生成新的抗量子密钥，无法与原旧机同步历史记录。</p>
+                    <div
+                      className="mt-2.5 space-y-1 rounded-xl border border-line bg-linen/60 px-3 py-2 text-xs leading-5 text-body"
+                      data-testid="onboarding-import-scope"
+                    >
+                      <div className="font-medium text-ink">导入范围与下一步</div>
+                      {(() => {
+                        const trimmedImport = armored.trim();
+                        const isJsonBackup = trimmedImport.startsWith("{") && trimmedImport.includes("pigeon-full-backup");
+                        const isPgpKeyOnly = Boolean(trimmedImport) && !isJsonBackup;
+                        return (
+                          <>
+                            {MIGRATION_EXPORT_SCOPE.map((item) => {
+                              const desc = isJsonBackup
+                                ? item.includedInFullBackup
+                                : isPgpKeyOnly
+                                  ? item.includedInPgpKeyOnly
+                                  : item.id === "identity"
+                                    ? "完整备份含抗量子身份锚；仅 PGP 私钥（.asc / .pgp）会生成新抗量子密钥，无法与原旧机同步历史"
+                                    : item.includedInFullBackup;
+                              return (
+                                <div key={item.id} className="text-muted">
+                                  <span className="font-medium text-ink">{item.label}：</span>
+                                  {desc}
+                                </div>
+                              );
+                            })}
+                            <div className="text-muted">
+                              {isPgpKeyOnly
+                                ? "仅导入经典 PGP 私钥（.asc / .pgp）不兼容原旧机历史同步；如需从旧机迁移聊天记录，请导出并导入同一套完整加密身份备份（.pigeon.json）。"
+                                : "导入完整加密备份后将自动进入「设置 → 设备与多端同步」，若旧机离线可待上线后再同步；仅导入 .asc / .pgp 私钥无法从原旧机同步历史，需使用同一套完整加密身份备份。"}
+                            </div>
+                          </>
+                        );
+                      })()}
+                    </div>
                   </div>
                   <Field label="备份 / 私钥口令" hint="若为新版完整加密备份，仅输入此备份口令即可直接恢复">
                     <input

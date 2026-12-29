@@ -934,6 +934,18 @@ fn check_optional_native_session_guard(
     Ok(())
 }
 
+fn check_page_native_session_guard(
+    pgp_sessions: &PgpSessions,
+    pq_sessions: &PqSessions,
+    renderer_id: Option<&str>,
+    lock_gen: Option<u64>,
+) -> Result<(), String> {
+    if renderer_id.is_some() != lock_gen.is_some() {
+        return Err("会话守卫参数不完整".into());
+    }
+    check_optional_native_session_guard(pgp_sessions, pq_sessions, renderer_id, lock_gen)
+}
+
 #[tauri::command]
 fn contacts_list(vault: tauri::State<ActiveVault>) -> Result<Vec<db::Contact>, String> {
     with_conn(&vault, db::contacts_list)
@@ -1044,6 +1056,38 @@ fn messages_list(
     contact_id: Option<i64>,
 ) -> Result<Vec<db::Message>, String> {
     with_conn(&vault, |c| db::messages_list(c, contact_id))
+}
+
+#[allow(clippy::too_many_arguments)]
+#[tauri::command]
+fn messages_list_page(
+    vault: tauri::State<ActiveVault>,
+    pgp_sessions: tauri::State<PgpSessions>,
+    pq_sessions: tauri::State<PqSessions>,
+    contact_id: Option<i64>,
+    after_id: Option<i64>,
+    max_id: Option<i64>,
+    limit: Option<u32>,
+    expected_epoch: Option<String>,
+    renderer_id: Option<String>,
+    lock_gen: Option<u64>,
+) -> Result<db::MessagePageResult, String> {
+    with_conn(&vault, |c| {
+        check_page_native_session_guard(
+            &pgp_sessions,
+            &pq_sessions,
+            renderer_id.as_deref(),
+            lock_gen,
+        )?;
+        db::messages_list_page(
+            c,
+            contact_id,
+            after_id,
+            max_id,
+            limit,
+            expected_epoch.as_deref(),
+        )
+    })
 }
 
 #[tauri::command]
@@ -1225,6 +1269,38 @@ fn messages_list_by_group(
     group_id: String,
 ) -> Result<Vec<db::Message>, String> {
     with_conn(&vault, |c| db::messages_list_by_group(c, &group_id))
+}
+
+#[allow(clippy::too_many_arguments)]
+#[tauri::command]
+fn messages_list_by_group_page(
+    vault: tauri::State<ActiveVault>,
+    pgp_sessions: tauri::State<PgpSessions>,
+    pq_sessions: tauri::State<PqSessions>,
+    group_id: String,
+    after_id: Option<i64>,
+    max_id: Option<i64>,
+    limit: Option<u32>,
+    expected_epoch: Option<String>,
+    renderer_id: Option<String>,
+    lock_gen: Option<u64>,
+) -> Result<db::MessagePageResult, String> {
+    with_conn(&vault, |c| {
+        check_page_native_session_guard(
+            &pgp_sessions,
+            &pq_sessions,
+            renderer_id.as_deref(),
+            lock_gen,
+        )?;
+        db::messages_list_by_group_page(
+            c,
+            &group_id,
+            after_id,
+            max_id,
+            limit,
+            expected_epoch.as_deref(),
+        )
+    })
 }
 
 #[tauri::command]
@@ -4017,7 +4093,9 @@ macro_rules! pigeon_invoke_handler {
             contact_delete,
             contact_delete_guarded,
             messages_list,
+            messages_list_page,
             messages_list_by_group,
+            messages_list_by_group_page,
             message_add,
             message_add_if_absent,
             message_set_status,
@@ -4190,6 +4268,30 @@ mod tests {
         assert_eq!(std::fs::read(&dest).unwrap(), b"NEW-ENCRYPTED-STREAM-PAYLOAD");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn check_page_native_session_guard_rejects_partial_or_stale_bindings() {
+        let pgp = PgpSessions::new();
+        let pq = PqSessions::new();
+        let init1 = pgp.0.init_session().unwrap();
+        let r1 = init1.renderer_id;
+        let g1 = init1.floor;
+        let _ = pq.0.sync_init_session(&r1, g1).unwrap();
+
+        assert!(check_page_native_session_guard(&pgp, &pq, None, None).is_ok());
+        assert!(check_page_native_session_guard(&pgp, &pq, Some(&r1), None).is_err());
+        assert!(check_page_native_session_guard(&pgp, &pq, None, Some(g1)).is_err());
+        assert!(check_page_native_session_guard(&pgp, &pq, Some(&r1), Some(g1)).is_ok());
+        assert!(check_page_native_session_guard(&pgp, &pq, Some("other"), Some(g1)).is_err());
+
+        let init2 = pgp.0.init_session().unwrap();
+        let r2 = init2.renderer_id;
+        let g2 = init2.floor;
+        let _ = pq.0.sync_init_session(&r2, g2).unwrap();
+        assert!(check_page_native_session_guard(&pgp, &pq, Some(&r1), Some(g1)).is_err());
+        assert!(check_page_native_session_guard(&pgp, &pq, Some(&r2), Some(g1)).is_err());
+        assert!(check_page_native_session_guard(&pgp, &pq, Some(&r2), Some(g2)).is_ok());
     }
 
     #[test]

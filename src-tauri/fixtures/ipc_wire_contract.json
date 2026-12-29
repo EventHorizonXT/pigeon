@@ -222,6 +222,30 @@
         "status": "local"
       }
     },
+    "MessagePageResult": {
+      "hasMore": false,
+      "items": [
+        {
+          "blocks": [
+            "a"
+          ],
+          "body": "text",
+          "channel": "relay",
+          "contactId": 1,
+          "createdAt": 1,
+          "direction": "in",
+          "groupId": null,
+          "id": 1,
+          "msgId": "m",
+          "senderFpr": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "signatureOk": true,
+          "status": "local"
+        }
+      ],
+      "maxId": 1,
+      "nextAfterId": null,
+      "workspaceEpoch": "epoch"
+    },
     "NativeLockResult": {
       "floor": 2,
       "pqSessionRev": 3,

@@ -209,6 +209,12 @@ export function Avatar({ name, size = 40, group = false }: { name: string; size?
   );
 }
 
+export function preferredScrollBehavior(): ScrollBehavior {
+  return typeof window !== "undefined" && window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches
+    ? "auto"
+    : "smooth";
+}
+
 export function useMediaQuery(query: string): boolean {
   const [matches, setMatches] = useState(() => {
     if (typeof window === "undefined" || typeof window.matchMedia !== "function") return false;
@@ -343,6 +349,10 @@ export function CopyButton({
 // H3: 统一全局模态挂起上下文，确保历史同步弹窗打开时自动挂起全应用内任意 Modal/Drawer/ConfirmDialog，全场严格单开并恢复焦点
 const ModalSuspendContext = React.createContext<boolean>(false);
 
+export function useModalSuspended() {
+  return React.useContext(ModalSuspendContext);
+}
+
 interface ParentModalHandle {
   suspendBeforeChildOpen: () => void;
   releaseAfterChildClose: () => void;
@@ -390,7 +400,7 @@ export function Modal({
   ignoreGlobalSuspend = false,
   backPriority,
 }: ModalProps) {
-  const globallySuspended = React.useContext(ModalSuspendContext);
+  const globallySuspended = useModalSuspended();
   const parentModal = React.useContext(ParentModalContext);
   const parentModalRef = useRef<ParentModalHandle | null>(parentModal);
   parentModalRef.current = parentModal;
@@ -630,6 +640,22 @@ export function Modal({
       </div>
       {!effectiveSuspended && <Toasts inDialog />}
     </dialog>
+  );
+}
+
+export function DiscardPartialDialog({ msgId, onClose }: { msgId: string; onClose: () => void }) {
+  const { clearPartial, toast } = useStore();
+  return (
+    <ConfirmDialog
+      title="放弃这条未完成的密文分片？"
+      description={`放弃后将清理已收到的分片缓存（${msgId}），如需接收该消息请让发送方重新发送。`}
+      action="确认放弃"
+      onConfirm={async () => {
+        await clearPartial(msgId);
+        toast?.(`已放弃未完成分片 ${msgId}`, "success");
+      }}
+      onClose={onClose}
+    />
   );
 }
 
@@ -922,14 +948,18 @@ interface ToastQueueValue {
   dismissToast: (id: number) => void;
   pauseErrorTimer: (id: number) => void;
   resumeErrorTimer: (id: number) => void;
+  chatDockHost: HTMLElement | null;
+  registerChatDockHost: (el: HTMLElement | null) => () => void;
 }
 
 const ToastQueueContext = React.createContext<ToastQueueValue | null>(null);
+const COMPACT_TOAST_DOCK_QUERY = "(max-width: 767.98px)";
 
 function useToastQueueState(): ToastQueueValue {
   const store = useStore();
   const toasts = store?.toasts ?? [];
   const unlocked = store?.unlocked;
+  const [chatDockHost, setChatDockHost] = useState<HTMLElement | null>(null);
   const [dismissedIds, setDismissedIds] = useState<Set<number>>(() => new Set());
   const [retainedErrors, setRetainedErrors] = useState<Toast[]>(() =>
     toasts.filter((t) => t.kind === "error").slice(-8),
@@ -1013,9 +1043,24 @@ function useToastQueueState(): ToastQueueValue {
     }
   }, []);
 
+  const registerChatDockHost = useCallback((el: HTMLElement | null) => {
+    setChatDockHost(el);
+    return () => {
+      setChatDockHost((prev) => (prev === el ? null : prev));
+    };
+  }, []);
+
   return useMemo(
-    () => ({ retainedErrors, dismissedIds, dismissToast, pauseErrorTimer, resumeErrorTimer }),
-    [retainedErrors, dismissedIds, dismissToast, pauseErrorTimer, resumeErrorTimer],
+    () => ({
+      retainedErrors,
+      dismissedIds,
+      dismissToast,
+      pauseErrorTimer,
+      resumeErrorTimer,
+      chatDockHost,
+      registerChatDockHost,
+    }),
+    [retainedErrors, dismissedIds, dismissToast, pauseErrorTimer, resumeErrorTimer, chatDockHost, registerChatDockHost],
   );
 }
 
@@ -1024,13 +1069,38 @@ export function ToastQueueProvider({ children }: { children: React.ReactNode }) 
   return <ToastQueueContext.Provider value={queue}>{children}</ToastQueueContext.Provider>;
 }
 
-function ToastsView({ inDialog, queue }: { inDialog: boolean; queue: ToastQueueValue }) {
+// 窄屏聊天视图内嵌 Toast 停靠位：将全局提示放入文档流顶部，避免浮层盖住首条消息或压缩到输入栏。
+export function ChatToastDock() {
+  const queue = React.useContext(ToastQueueContext);
+  const isCompact = useMediaQuery(COMPACT_TOAST_DOCK_QUERY);
+  const hostRef = useRef<HTMLDivElement>(null);
+  const register = queue?.registerChatDockHost;
+
+  useLayoutEffect(() => {
+    if (!isCompact || !register || !hostRef.current) return;
+    return register(hostRef.current);
+  }, [isCompact, register]);
+
+  if (!queue || !isCompact) return null;
+  return <div ref={hostRef} className="chat-toast-dock" data-testid="chat-toast-dock" />;
+}
+
+function ToastsView({
+  inDialog,
+  queue,
+  placement,
+}: {
+  inDialog: boolean;
+  queue: ToastQueueValue;
+  placement: "fixed" | "chat-dock";
+}) {
   const store = useStore();
   const toasts = store?.toasts ?? [];
   const unlocked = store?.unlocked;
   const initialId = useRef(inDialog ? toasts[toasts.length - 1]?.id ?? 0 : 0);
   const [expanded, setExpanded] = useState(false);
   const prevUnlockedRef = useRef(unlocked);
+  const listId = useId();
 
   useEffect(() => {
     if (prevUnlockedRef.current === true && unlocked === false) {
@@ -1050,14 +1120,38 @@ function ToastsView({ inDialog, queue }: { inDialog: boolean; queue: ToastQueueV
   }
   const allActive = [...combined.values()].sort((a, b) => a.id - b.id);
   const hiddenCount = Math.max(0, allActive.length - 2);
-  const visible = expanded ? allActive : allActive.slice(-2);
+  // 窄屏停靠区按“错误优先、同类保留最新”筛选两条，避免旧错误与关闭按钮被后续普通提示挤出；
+  // 桌面与弹窗保持原有按时间取末两条的顺序。
+  const ordered = placement === "chat-dock"
+    ? [
+        ...allActive.filter((t) => t.kind === "error").sort((a, b) => b.id - a.id),
+        ...allActive.filter((t) => t.kind !== "error").sort((a, b) => b.id - a.id),
+      ]
+    : allActive;
+  const collapsedVisible = placement === "chat-dock" ? ordered.slice(0, 2) : ordered.slice(-2);
+  const hiddenItems = placement === "chat-dock"
+    ? ordered.slice(2)
+    : ordered.slice(0, Math.max(0, ordered.length - 2));
+  const minCollapsedVisibleId = collapsedVisible.length > 0
+    ? Math.min(...collapsedVisible.map((t) => t.id))
+    : Infinity;
+  const hasHiddenNewer = hiddenItems.some((t) => t.id > minCollapsedVisibleId);
+  const overflowLabel = expanded
+    ? (hasHiddenNewer ? "收起其他提示" : "收起较早提示")
+    : (hasHiddenNewer ? `还有 ${hiddenCount} 条其他提示` : `还有 ${hiddenCount} 条较早提示`);
+  const visible = expanded ? ordered : collapsedVisible;
 
   useEffect(() => {
     if (hiddenCount === 0 && expanded) setExpanded(false);
   }, [expanded, hiddenCount]);
 
   return (
-    <div className="toasts" data-toast-scope={inDialog ? "dialog" : "global"}>
+    <div
+      id={listId}
+      className="toasts"
+      data-toast-scope={inDialog ? "dialog" : "global"}
+      data-toast-placement={placement}
+    >
       {visible.map((item) => (
         <div
           key={item.id}
@@ -1072,9 +1166,17 @@ function ToastsView({ inDialog, queue }: { inDialog: boolean; queue: ToastQueueV
           onMouseLeave={() => {
             if (item.kind === "error") queue.resumeErrorTimer(item.id);
           }}
+          onFocus={() => {
+            if (item.kind === "error") queue.pauseErrorTimer(item.id);
+          }}
+          onBlur={(event) => {
+            if (item.kind === "error" && !event.currentTarget.contains(event.relatedTarget as Node | null)) {
+              queue.resumeErrorTimer(item.id);
+            }
+          }}
         >
           <Icon name={item.kind === "error" ? "alert" : item.kind === "success" ? "check" : "mail"} size={16} />
-          <span className="min-w-0 flex-1">{item.text}</span>
+          <span className="toast-text min-w-0 flex-1">{item.text}</span>
           {item.kind === "error" && (
             <button
               type="button"
@@ -1092,9 +1194,10 @@ function ToastsView({ inDialog, queue }: { inDialog: boolean; queue: ToastQueueV
           type="button"
           className="toast-overflow-btn"
           aria-expanded={expanded}
+          aria-controls={listId}
           onClick={() => setExpanded((v) => !v)}
         >
-          {expanded ? "收起较早提示" : `还有 ${hiddenCount} 条较早提示`}
+          {overflowLabel}
         </button>
       )}
     </div>
@@ -1103,13 +1206,15 @@ function ToastsView({ inDialog, queue }: { inDialog: boolean; queue: ToastQueueV
 
 function StandaloneToasts({ inDialog }: { inDialog: boolean }) {
   const queue = useToastQueueState();
-  return <ToastsView inDialog={inDialog} queue={queue} />;
+  return <ToastsView inDialog={inDialog} queue={queue} placement="fixed" />;
 }
 
 export function Toasts({ inDialog = false }: { inDialog?: boolean }) {
   const sharedQueue = React.useContext(ToastQueueContext);
   if (sharedQueue) {
-    return <ToastsView inDialog={inDialog} queue={sharedQueue} />;
+    const dockTarget = !inDialog && sharedQueue.chatDockHost?.isConnected ? sharedQueue.chatDockHost : null;
+    const view = <ToastsView inDialog={inDialog} queue={sharedQueue} placement={dockTarget ? "chat-dock" : "fixed"} />;
+    return dockTarget ? createPortal(view, dockTarget) : view;
   }
   return <StandaloneToasts inDialog={inDialog} />;
 }

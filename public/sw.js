@@ -23,6 +23,17 @@ self.addEventListener("install", (event) => {
 
 self.addEventListener("message", (event) => {
   if (event.data?.type === "SKIP_WAITING") event.waitUntil(self.skipWaiting());
+  if (event.data?.type === "CHECK_OFFLINE" && event.ports[0]) {
+    event.waitUntil((async () => {
+      // 页面的入口脚本必须属于此版本，旧版本的缓存不能为新页面背书。
+      const entry = event.data.entry;
+      const matches = PRECACHE_ASSETS.some((path) => new URL(path, self.location.href).href === entry);
+      const cache = await caches.open(CACHE);
+      const urls = new Set((await cache.keys()).map((request) => request.url));
+      const ready = matches && ALL_PRECACHE.every((path) => urls.has(new URL(path, self.location.href).href));
+      event.ports[0].postMessage({ ready });
+    })());
+  }
 });
 
 self.addEventListener("activate", (event) => {
@@ -58,15 +69,8 @@ self.addEventListener("fetch", (event) => {
   // 页面导航：network-first，确保及时获取最新安全修复版，离线时再回退缓存壳
   if (req.mode === "navigate") {
     event.respondWith(
-      fetch(req)
-        .then((resp) => {
-          if (resp.ok) {
-            const copy = resp.clone();
-            event.waitUntil(caches.open(CACHE).then((c) => c.put("./index.html", copy)));
-          }
-          return resp;
-        })
-        .catch(() => caches.match("./index.html").then((hit) => hit || Response.error())),
+      // 新版入口在新版 worker 安装时随依赖一起更新，勿用网络响应单独覆盖旧缓存入口。
+      fetch(req).catch(() => caches.match("./index.html", { cacheName: CACHE }).then((hit) => hit || Response.error())),
     );
     return;
   }

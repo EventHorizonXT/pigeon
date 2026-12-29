@@ -3,9 +3,15 @@
 // - 独立域名域隔离：relay-history-sync:<myFpr>:<sessionId>:<fromDeviceId>:<toDeviceId>
 // - 6 位视觉验证码由双方独立从 SHA-256 派生，绝不经网络传输
 import { sha256 } from "@noble/hashes/sha2.js";
-import { normalizeFpr } from "./bundle";
+import { decodeStrictB64, normalizeFpr } from "./bundle";
 import { isValidDeviceId, MAX_SYNC_TEXT_CHARS, sanitizeDeviceName } from "./deviceSync";
-import { encodeAttachmentMessage, parseAttachmentMessage } from "./fileTransfer";
+import {
+  FILE_CHUNK_SIZE,
+  encodeAttachmentMessage,
+  isValidFileId,
+  parseAttachmentMessage,
+  totalChunksForSize,
+} from "./fileTransfer";
 import { randomSeed } from "./pq";
 import type { Direction, Message, MessageChannel } from "./types";
 
@@ -235,10 +241,22 @@ export interface OutgoingHistorySyncState {
   totalBatches: number;
   receivedBatches: number;
   importedContacts: number;
+  /** 兼容原有语义：包含重复/无需更新、本地删除墓碑跳过、自指纹忽略以及密钥校验失败被拒的全部未导入联系人数 */
   skippedContacts: number;
   importedGroups: number;
+  /** 本次同步中未新建的群组数（含已存在群组与已排除的 pigeon-room 群组） */
+  skippedGroups?: number;
   importedMessages: number;
+  /** 兼容原有语义：包含重复消息、排除的 room 消息以及目标会话缺失/无效等全部未导入消息数 */
   skippedMessages: number;
+  /** skippedContacts 中真正失败的子集（密钥缺失/损坏、验签失败、禁止 BundleV2 降级或 PQ 锚点冲突），不含重复/墓碑/自指纹忽略 */
+  failedContacts?: number;
+  /** skippedGroups 中真正失败的子集（不含已存在群组或被隔离排除的 room 群组；当前仅作扩展统计，无批内单群失败时为 0） */
+  failedGroups?: number;
+  /** skippedMessages 中真正失败的子集（目标联系人/群组缺失或消息目标类型无效），不含重复消息或被隔离排除的 room 消息 */
+  failedMessages?: number;
+  /** 本次同步实际新写入本地的消息主键列表；仅在 phase 推进为 "done" 时一次性写入，不在接收过程中逐条拷贝 */
+  syncedMessageIds?: number[];
   totalContacts: number;
   totalGroups: number;
   totalMessages: number;
@@ -274,6 +292,7 @@ export function stripAttachmentForHistory(body: string): string {
     sha256: att.sha256,
     totalChunks: att.totalChunks,
     ...(att.caption ? { caption: att.caption } : {}),
+    ...(att.cancelled ? { cancelled: true } : {}),
     syncedFromOtherDevice: true,
   });
 }
@@ -800,6 +819,453 @@ export function parseHistorySyncPayload(raw: string): HistorySyncPayload | null 
       return {
         ...base,
         kind: "pigeon-history-cancel",
+        ...(reason ? { reason } : {}),
+      };
+    }
+
+    default:
+      return null;
+  }
+}
+
+// ============================================================================
+// 单附件按需取回协议（复用 relay-history-sync 域名域与同身份 PigeonSeal v2 通道）
+// - 旧版客户端 parseHistorySyncPayload 对未知 kind 返回 null 并安全 ACK，保持向后兼容
+// - 请求帧不携带也不信任远端 storageId；发送端严格按本地已授权消息与槽位读取
+// ============================================================================
+
+export const MAX_ATTACHMENT_FETCH_BYTES = 16 * 1024 * 1024;
+export const MAX_ATTACHMENT_FETCH_CHUNKS = Math.ceil(MAX_ATTACHMENT_FETCH_BYTES / FILE_CHUNK_SIZE);
+export const MAX_ATTACHMENT_FETCH_CHUNK_CT_B64_LEN = Math.ceil((FILE_CHUNK_SIZE + 64) / 3) * 4 + 16;
+export const ATTACHMENT_FETCH_CHUNK_MAX_BYTES = MAX_ATTACHMENT_FETCH_CHUNK_CT_B64_LEN + 4096;
+export const ATTACHMENT_FETCH_SESSION_TTL_MS = 2 * 60 * 1000;
+export const ATTACHMENT_FETCH_CHUNK_ACK_TIMEOUT_MS = 30 * 1000;
+export const ATTACHMENT_FETCH_IDLE_TIMEOUT_MS = ATTACHMENT_FETCH_CHUNK_ACK_TIMEOUT_MS * 2;
+export const ATTACHMENT_FETCH_SEND_PACING_MS = 55;
+
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
+const VALID_ATTACHMENT_FETCH_REJECT_REASONS = new Set<AttachmentFetchRejectReason>([
+  "denied",
+  "busy",
+  "expired",
+  "cancelled",
+  "not_found",
+  "too_large",
+  "offline",
+  "error",
+]);
+
+export type AttachmentFetchRejectReason =
+  | "denied"
+  | "busy"
+  | "expired"
+  | "cancelled"
+  | "not_found"
+  | "too_large"
+  | "offline"
+  | "error";
+
+export interface AttachmentFetchReqPayload {
+  v: 1;
+  kind: "pigeon-att-fetch-req";
+  sessionId: string;
+  fromDeviceId: string;
+  toDeviceId: string;
+  requesterName: string;
+  createdAt: number;
+  expiresAt: number;
+  targetType: "dm" | "group";
+  peerFpr?: string;
+  groupId?: string;
+  msgId: string;
+  fileId: string;
+  name: string;
+  mime: string;
+  size: number;
+  sha256: string;
+  totalChunks: number;
+}
+
+export interface AttachmentFetchAcceptPayload {
+  v: 1;
+  kind: "pigeon-att-fetch-accept";
+  sessionId: string;
+  fromDeviceId: string;
+  toDeviceId: string;
+  fileId: string;
+  size: number;
+  sha256: string;
+  totalChunks: number;
+  fileKeyB64: string;
+}
+
+export interface AttachmentFetchRejectPayload {
+  v: 1;
+  kind: "pigeon-att-fetch-reject";
+  sessionId: string;
+  fromDeviceId: string;
+  toDeviceId: string;
+  reason: AttachmentFetchRejectReason;
+  message?: string;
+}
+
+export interface AttachmentFetchChunkPayload {
+  v: 1;
+  kind: "pigeon-att-fetch-chunk";
+  sessionId: string;
+  fromDeviceId: string;
+  toDeviceId: string;
+  fileId: string;
+  idx: number;
+  totalChunks: number;
+  fileSha256: string;
+  nonceB64: string;
+  ctB64: string;
+}
+
+export interface AttachmentFetchChunkAckPayload {
+  v: 1;
+  kind: "pigeon-att-fetch-chunk-ack";
+  sessionId: string;
+  fromDeviceId: string;
+  toDeviceId: string;
+  fileId: string;
+  idx: number;
+}
+
+export interface AttachmentFetchDonePayload {
+  v: 1;
+  kind: "pigeon-att-fetch-done";
+  sessionId: string;
+  fromDeviceId: string;
+  toDeviceId: string;
+  fileId: string;
+  size: number;
+  sha256: string;
+  totalChunks: number;
+}
+
+export interface AttachmentFetchDoneAckPayload {
+  v: 1;
+  kind: "pigeon-att-fetch-done-ack";
+  sessionId: string;
+  fromDeviceId: string;
+  toDeviceId: string;
+  fileId: string;
+  sha256: string;
+  totalChunks: number;
+}
+
+export interface AttachmentFetchCancelPayload {
+  v: 1;
+  kind: "pigeon-att-fetch-cancel";
+  sessionId: string;
+  fromDeviceId: string;
+  toDeviceId: string;
+  reason?: string;
+}
+
+export type AttachmentFetchPayload =
+  | AttachmentFetchReqPayload
+  | AttachmentFetchAcceptPayload
+  | AttachmentFetchRejectPayload
+  | AttachmentFetchChunkPayload
+  | AttachmentFetchChunkAckPayload
+  | AttachmentFetchDonePayload
+  | AttachmentFetchDoneAckPayload
+  | AttachmentFetchCancelPayload;
+
+export interface RequestAttachmentFetchParams {
+  messageId: number;
+  conversationKey: string;
+  targetDeviceId: string;
+  targetDeviceName?: string;
+}
+
+export interface IncomingAttachmentFetchState {
+  sessionId: string;
+  requesterDeviceId: string;
+  requesterName: string;
+  pairCode: string;
+  expiresAt: number;
+  phase: "awaiting_approval" | "sending" | "done" | "rejected" | "cancelled" | "error";
+  targetType: "dm" | "group";
+  conversationLabel: string;
+  msgId: string;
+  fileId: string;
+  fileName: string;
+  mime: string;
+  size: number;
+  sha256: string;
+  totalChunks: number;
+  sentChunks: number;
+  deliveryState?: "pending" | "relay_accepted" | "receiver_confirmed";
+  rejectReason?: AttachmentFetchRejectReason;
+  error?: string | null;
+}
+
+export interface OutgoingAttachmentFetchState {
+  sessionId: string;
+  targetDeviceId: string;
+  targetDeviceName: string;
+  pairCode: string;
+  expiresAt: number;
+  phase: "awaiting_approval" | "receiving" | "verifying" | "done" | "rejected" | "cancelled" | "error";
+  messageId: number;
+  conversationKey: string;
+  msgId: string;
+  fileId: string;
+  storageId: string;
+  fileName: string;
+  mime: string;
+  size: number;
+  sha256: string;
+  totalChunks: number;
+  receivedChunks: number;
+  rejectReason?: AttachmentFetchRejectReason;
+  error?: string | null;
+}
+
+export function deriveAttachmentFetchPairCode(
+  myFpr: string,
+  sessionId: string,
+  requesterDeviceId: string,
+  responderDeviceId: string,
+): string {
+  const input = `pigeon-att-fetch-pair-v1|${normalizeFpr(myFpr)}|${sessionId}|${requesterDeviceId}|${responderDeviceId}`;
+  const digest = sha256(utf8Encoder.encode(input));
+  const value =
+    (((digest[0] << 24) >>> 0) | (digest[1] << 16) | (digest[2] << 8) | digest[3]) >>> 0;
+  const code = String(value % 1_000_000).padStart(6, "0");
+  return `${code.slice(0, 3)} ${code.slice(3)}`;
+}
+
+export function validateAttachmentFetchReqFreshness(
+  req: AttachmentFetchReqPayload,
+  nowMs = Date.now(),
+): { ok: true } | { ok: false; reason: "expired" | "invalid" } {
+  if (req.createdAt > nowMs + HISTORY_MAX_FUTURE_SKEW_MS) {
+    return { ok: false, reason: "invalid" };
+  }
+  if (req.expiresAt <= req.createdAt || req.expiresAt - req.createdAt > HISTORY_MAX_TTL_MS) {
+    return { ok: false, reason: "invalid" };
+  }
+  if (nowMs > req.expiresAt) {
+    return { ok: false, reason: "expired" };
+  }
+  return { ok: true };
+}
+
+export function encodeAttachmentFetchPayload(payload: AttachmentFetchPayload): string {
+  return JSON.stringify(payload);
+}
+
+function sanitizeControlText(raw: unknown, maxLen: number): string | null {
+  if (typeof raw !== "string") return null;
+  const cleaned = raw.replace(/[\u0000-\u001f\u007f-\u009f]+/g, " ").trim().slice(0, maxLen);
+  return cleaned || null;
+}
+
+function isStrictB64WithByteLength(raw: unknown, exactBytes: number): raw is string {
+  if (typeof raw !== "string" || !raw) return false;
+  try {
+    return decodeStrictB64(raw).byteLength === exactBytes;
+  } catch {
+    return false;
+  }
+}
+
+export function parseAttachmentFetchPayload(raw: string): AttachmentFetchPayload | null {
+  const byteLen = utf8Encoder.encode(raw).byteLength;
+  if (byteLen === 0 || byteLen > ATTACHMENT_FETCH_CHUNK_MAX_BYTES) return null;
+
+  let obj: Record<string, unknown>;
+  try {
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+    obj = parsed as Record<string, unknown>;
+  } catch {
+    return null;
+  }
+
+  if (obj.v !== 1) return null;
+  if (!isValidHistorySessionId(obj.sessionId)) return null;
+  if (!isValidDeviceId(obj.fromDeviceId) || !isValidDeviceId(obj.toDeviceId)) return null;
+  if (obj.fromDeviceId === obj.toDeviceId) return null;
+
+  if (obj.kind !== "pigeon-att-fetch-chunk" && byteLen > HISTORY_CONTROL_MAX_BYTES) {
+    return null;
+  }
+
+  const base = {
+    v: 1 as const,
+    sessionId: obj.sessionId,
+    fromDeviceId: obj.fromDeviceId,
+    toDeviceId: obj.toDeviceId,
+  };
+
+  switch (obj.kind) {
+    case "pigeon-att-fetch-req": {
+      if (typeof obj.requesterName !== "string") return null;
+      if (!isSafeTimestamp(obj.createdAt) || !isSafeTimestamp(obj.expiresAt)) return null;
+      if (obj.targetType !== "dm" && obj.targetType !== "group") return null;
+      if (typeof obj.msgId !== "string" || !MSG_ID_RE.test(obj.msgId)) return null;
+      if (typeof obj.fileId !== "string" || !isValidFileId(obj.fileId)) return null;
+      const name = sanitizeControlText(obj.name, 255);
+      const mime = sanitizeControlText(obj.mime, 128);
+      if (!name || !mime) return null;
+      if (!isSafeNonNegInt(obj.size, MAX_ATTACHMENT_FETCH_BYTES)) return null;
+      if (typeof obj.sha256 !== "string" || !SHA256_HEX_RE.test(obj.sha256)) return null;
+      if (!isSafeNonNegInt(obj.totalChunks, MAX_ATTACHMENT_FETCH_CHUNKS) || obj.totalChunks < 1) return null;
+      if (obj.totalChunks !== totalChunksForSize(obj.size)) return null;
+
+      if (obj.targetType === "dm") {
+        if (obj.groupId !== undefined || !isValidFprHex(obj.peerFpr)) return null;
+        return {
+          ...base,
+          kind: "pigeon-att-fetch-req",
+          requesterName: sanitizeDeviceName(obj.requesterName) || obj.fromDeviceId.slice(0, 8),
+          createdAt: obj.createdAt,
+          expiresAt: obj.expiresAt,
+          targetType: "dm",
+          peerFpr: normalizeFpr(obj.peerFpr),
+          msgId: obj.msgId,
+          fileId: obj.fileId,
+          name,
+          mime,
+          size: obj.size,
+          sha256: obj.sha256,
+          totalChunks: obj.totalChunks,
+        };
+      }
+      if (obj.peerFpr !== undefined || typeof obj.groupId !== "string" || !GROUP_ID_RE.test(obj.groupId.trim())) {
+        return null;
+      }
+      return {
+        ...base,
+        kind: "pigeon-att-fetch-req",
+        requesterName: sanitizeDeviceName(obj.requesterName) || obj.fromDeviceId.slice(0, 8),
+        createdAt: obj.createdAt,
+        expiresAt: obj.expiresAt,
+        targetType: "group",
+        groupId: obj.groupId.trim().toLowerCase(),
+        msgId: obj.msgId,
+        fileId: obj.fileId,
+        name,
+        mime,
+        size: obj.size,
+        sha256: obj.sha256,
+        totalChunks: obj.totalChunks,
+      };
+    }
+
+    case "pigeon-att-fetch-accept": {
+      if (typeof obj.fileId !== "string" || !isValidFileId(obj.fileId)) return null;
+      if (!isSafeNonNegInt(obj.size, MAX_ATTACHMENT_FETCH_BYTES)) return null;
+      if (typeof obj.sha256 !== "string" || !SHA256_HEX_RE.test(obj.sha256)) return null;
+      if (!isSafeNonNegInt(obj.totalChunks, MAX_ATTACHMENT_FETCH_CHUNKS) || obj.totalChunks < 1) return null;
+      if (obj.totalChunks !== totalChunksForSize(obj.size)) return null;
+      if (!isStrictB64WithByteLength(obj.fileKeyB64, 32)) return null;
+      return {
+        ...base,
+        kind: "pigeon-att-fetch-accept",
+        fileId: obj.fileId,
+        size: obj.size,
+        sha256: obj.sha256,
+        totalChunks: obj.totalChunks,
+        fileKeyB64: obj.fileKeyB64,
+      };
+    }
+
+    case "pigeon-att-fetch-reject": {
+      if (
+        typeof obj.reason !== "string" ||
+        !VALID_ATTACHMENT_FETCH_REJECT_REASONS.has(obj.reason as AttachmentFetchRejectReason)
+      ) {
+        return null;
+      }
+      const message = sanitizeControlText(obj.message, 200) ?? undefined;
+      return {
+        ...base,
+        kind: "pigeon-att-fetch-reject",
+        reason: obj.reason as AttachmentFetchRejectReason,
+        ...(message ? { message } : {}),
+      };
+    }
+
+    case "pigeon-att-fetch-chunk": {
+      if (typeof obj.fileId !== "string" || !isValidFileId(obj.fileId)) return null;
+      if (!isSafeNonNegInt(obj.totalChunks, MAX_ATTACHMENT_FETCH_CHUNKS) || obj.totalChunks < 1) return null;
+      if (!isSafeNonNegInt(obj.idx, obj.totalChunks - 1)) return null;
+      if (typeof obj.fileSha256 !== "string" || !SHA256_HEX_RE.test(obj.fileSha256)) return null;
+      if (!isStrictB64WithByteLength(obj.nonceB64, 24)) return null;
+      if (typeof obj.ctB64 !== "string" || !obj.ctB64 || obj.ctB64.length > MAX_ATTACHMENT_FETCH_CHUNK_CT_B64_LEN) {
+        return null;
+      }
+      let ctLen = 0;
+      try {
+        ctLen = decodeStrictB64(obj.ctB64).byteLength;
+      } catch {
+        return null;
+      }
+      if (ctLen < 16 || ctLen > FILE_CHUNK_SIZE + 64) return null;
+      return {
+        ...base,
+        kind: "pigeon-att-fetch-chunk",
+        fileId: obj.fileId,
+        idx: obj.idx,
+        totalChunks: obj.totalChunks,
+        fileSha256: obj.fileSha256,
+        nonceB64: obj.nonceB64,
+        ctB64: obj.ctB64,
+      };
+    }
+
+    case "pigeon-att-fetch-chunk-ack": {
+      if (typeof obj.fileId !== "string" || !isValidFileId(obj.fileId)) return null;
+      if (!isSafeNonNegInt(obj.idx, MAX_ATTACHMENT_FETCH_CHUNKS - 1)) return null;
+      return {
+        ...base,
+        kind: "pigeon-att-fetch-chunk-ack",
+        fileId: obj.fileId,
+        idx: obj.idx,
+      };
+    }
+
+    case "pigeon-att-fetch-done": {
+      if (typeof obj.fileId !== "string" || !isValidFileId(obj.fileId)) return null;
+      if (!isSafeNonNegInt(obj.size, MAX_ATTACHMENT_FETCH_BYTES)) return null;
+      if (typeof obj.sha256 !== "string" || !SHA256_HEX_RE.test(obj.sha256)) return null;
+      if (!isSafeNonNegInt(obj.totalChunks, MAX_ATTACHMENT_FETCH_CHUNKS) || obj.totalChunks < 1) return null;
+      if (obj.totalChunks !== totalChunksForSize(obj.size)) return null;
+      return {
+        ...base,
+        kind: "pigeon-att-fetch-done",
+        fileId: obj.fileId,
+        size: obj.size,
+        sha256: obj.sha256,
+        totalChunks: obj.totalChunks,
+      };
+    }
+
+    case "pigeon-att-fetch-done-ack": {
+      if (typeof obj.fileId !== "string" || !isValidFileId(obj.fileId)) return null;
+      if (typeof obj.sha256 !== "string" || !SHA256_HEX_RE.test(obj.sha256)) return null;
+      if (!isSafeNonNegInt(obj.totalChunks, MAX_ATTACHMENT_FETCH_CHUNKS) || obj.totalChunks < 1) return null;
+      return {
+        ...base,
+        kind: "pigeon-att-fetch-done-ack",
+        fileId: obj.fileId,
+        sha256: obj.sha256,
+        totalChunks: obj.totalChunks,
+      };
+    }
+
+    case "pigeon-att-fetch-cancel": {
+      const reason = sanitizeControlText(obj.reason, 200) ?? undefined;
+      return {
+        ...base,
+        kind: "pigeon-att-fetch-cancel",
         ...(reason ? { reason } : {}),
       };
     }

@@ -12,6 +12,7 @@ import {
   Spinner,
   Switch,
   inputCls,
+  preferredScrollBehavior,
   primaryBtnCls,
   secondaryBtnCls,
 } from "./common";
@@ -25,6 +26,14 @@ import {
 import { ALLOWED_FAILED_WIPE_LIMITS } from "../lib/wipeProtection";
 import { BACK_PRIORITY, useBackHandler } from "../lib/backNavigation";
 import { APP_VERSION } from "../lib/updater";
+import {
+  clearMigrationHandoff,
+  getMigrationHandoff,
+  subscribeMigrationHandoff,
+  type MigrationHandoff,
+} from "../lib/migrationChecklist";
+import { ExportScopeSummary, PostImportChecklistCard } from "./MigrationChecklistCard";
+import TransferCenter from "./TransferCenter";
 import UpdatePanel from "./UpdatePanel";
 
 function describeKeystoreBackend(
@@ -129,6 +138,7 @@ export default function SettingsView({ initialTab }: { initialTab?: SettingsTab 
     deviceId, deviceName, relayStatus, relayDeviceSyncEnabled, relayDeviceCount, relayDevices,
     relayStaleBundleInfo,
     refreshRelayDevices, renameRelayDevice, revokeRelayDevice, requestHistorySync,
+    messages = {}, fileTransfers = {},
     pushWebhookUrl = "", pushWebhookKind = "bark", pushWakeupSupported = false, pushWakeupEnabledOnServer = false,
     savePushWebhook,
     profiles = [], activeProfileId = "default", securityPosture = null,
@@ -140,14 +150,29 @@ export default function SettingsView({ initialTab }: { initialTab?: SettingsTab 
   const safeRelayDevices = relayDevices ?? [];
   const tabId = useId();
   const tabBtnRefs = useRef<Record<string, HTMLButtonElement | null>>({});
+  const transferCenterRef = useRef<HTMLDivElement>(null);
 
-  const [activeTab, setActiveTab] = useState<SettingsTab>(() => initialTab ?? loadSavedTab());
+  const [migrationHandoff, setMigrationHandoffState] = useState<MigrationHandoff | null>(() =>
+    getMigrationHandoff(),
+  );
+  const [activeTab, setActiveTab] = useState<SettingsTab>(() =>
+    initialTab ?? (getMigrationHandoff() ? "devices" : loadSavedTab()),
+  );
   const [isCompactViewport, setIsCompactViewport] = useState<boolean>(() =>
     typeof window !== "undefined" && typeof window.matchMedia === "function"
       ? window.matchMedia("(max-width: 767.98px)").matches
       : false,
   );
-  const [mobileInDetail, setMobileInDetail] = useState<boolean>(() => Boolean(initialTab));
+  const [mobileInDetail, setMobileInDetail] = useState<boolean>(() =>
+    Boolean(initialTab || getMigrationHandoff()),
+  );
+
+  useEffect(() => {
+    setMigrationHandoffState(getMigrationHandoff());
+    return subscribeMigrationHandoff(() => {
+      setMigrationHandoffState(getMigrationHandoff());
+    });
+  }, []);
 
   useEffect(() => {
     if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
@@ -272,6 +297,7 @@ export default function SettingsView({ initialTab }: { initialTab?: SettingsTab 
 
   useEffect(() => {
     if (!unlocked) {
+      clearMigrationHandoff();
       try {
         sessionStorage.removeItem(LAST_TAB_KEY);
       } catch {
@@ -412,6 +438,7 @@ export default function SettingsView({ initialTab }: { initialTab?: SettingsTab 
 
   const currentTabMeta = SETTINGS_TABS.find((t) => t.id === activeTab) ?? SETTINGS_TABS[0];
   const showMobileList = isCompactViewport && !mobileInDetail;
+  const inSettingsDetail = !showMobileList;
 
   return (
     <div className="flex h-full min-h-0 flex-col">
@@ -549,6 +576,7 @@ export default function SettingsView({ initialTab }: { initialTab?: SettingsTab 
                 </div>
                 {backingUp && (
                   <div className="mt-3 rounded-xl bg-linen p-3.5 ring-1 ring-line">
+                    <ExportScopeSummary compact messagesByConv={messages} fileTransfers={fileTransfers} />
                     <div className="flex flex-wrap items-end gap-2">
                       <Field label="完整备份加密口令（至少 6 位）" hint="将使用此口令独立封装整个备份，新设备恢复时仅需输入此备份口令">
                         <input
@@ -571,6 +599,11 @@ export default function SettingsView({ initialTab }: { initialTab?: SettingsTab 
                 <p className="mt-2.5 text-[0.75rem] leading-5 text-muted">
                   「完整加密备份」同时包含 OpenPGP 私钥、抗量子身份锚与组织证书，可在新设备无损恢复身份。
                 </p>
+                <ExportScopeSummary
+                  messagesByConv={messages}
+                  fileTransfers={fileTransfers}
+                  enabled={inSettingsDetail && activeTab === "identity"}
+                />
                 <details className="deploy-details mt-3">
                   <summary>仅导出经典 OpenPGP 私钥（.asc，不含抗量子密钥环）</summary>
                   <div className="mt-2.5">
@@ -1340,6 +1373,18 @@ export default function SettingsView({ initialTab }: { initialTab?: SettingsTab 
                     </button>
                   </div>
 
+                  <PostImportChecklistCard
+                    handoff={migrationHandoff}
+                    onDismissHandoff={clearMigrationHandoff}
+                    relayStatus={relayStatus}
+                    relayDeviceSyncEnabled={relayDeviceSyncEnabled}
+                    relayDevices={safeRelayDevices}
+                    currentDeviceId={deviceId}
+                    messagesByConv={messages}
+                    fileTransfers={fileTransfers}
+                    enabled={inSettingsDetail && activeTab === "devices"}
+                  />
+
                   <div className="protection-card space-y-3">
                     <div className="flex flex-wrap items-end gap-2">
                       <Field label="当前设备名称" hint={deviceId ? `设备 ID：${deviceId.slice(0, 12)}…` : undefined}>
@@ -1480,6 +1525,12 @@ export default function SettingsView({ initialTab }: { initialTab?: SettingsTab 
                   )}
                 </div>
               </Section>
+
+              <div ref={transferCenterRef} id="transfer-center-section" role="region" aria-label="离线与传输中心" tabIndex={-1}>
+                <Section title="离线与传输中心">
+                  <TransferCenter active={inSettingsDetail && activeTab === "devices"} />
+                </Section>
+              </div>
             </div>
 
             {/* 4. 高级密码学与传输 */}
@@ -1765,6 +1816,25 @@ export default function SettingsView({ initialTab }: { initialTab?: SettingsTab 
               </Section>
 
               <Section title="媒体与文件传输">
+                <div className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-xl bg-linen px-3.5 py-2.5 text-[0.75rem] text-muted ring-1 ring-line">
+                  <span>需要查看排队中、待导入、待补分片或可重试任务？</span>
+                  <button
+                    type="button"
+                    className={secondaryBtnCls + " min-h-8 px-2.5 text-xs"}
+                    onClick={() => {
+                      selectTab("devices");
+                      if (isCompactViewport) setMobileInDetail(true);
+                      requestAnimationFrame(() => {
+                        const section = transferCenterRef.current;
+                        section?.focus({ preventScroll: true });
+                        section?.scrollIntoView?.({ behavior: preferredScrollBehavior(), block: "start" });
+                      });
+                    }}
+                  >
+                    <Icon name="inbox" size={14} />
+                    打开离线与传输中心
+                  </button>
+                </div>
                 <div className="protection-card space-y-3">
                   <Switch
                     label="发图本地智能压缩（WebP / 1920px）"

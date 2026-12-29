@@ -422,6 +422,54 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
           .map((m) => ({ ...m, channel: m.channel ?? null }))
           .sort((a, b) => a.createdAt - b.createdAt || a.id - b.id) as unknown as T,
       );
+    case "messages_list_page":
+    case "messages_list_by_group_page": {
+      const curEpoch = s.settings.get("workspace_epoch_v1") ?? "demo-1";
+      const expEpoch = typeof args.expectedEpoch === "string" ? args.expectedEpoch : "";
+      if (expEpoch && expEpoch !== curEpoch) {
+        throw new Error("[WORKSPACE_EPOCH_MISMATCH] 身份状态已在其他会话中发生变更，本次读取已中止");
+      }
+      const rawLimit = args.limit;
+      let pageLimit = 200;
+      if (rawLimit !== undefined && rawLimit !== null) {
+        const n = Number(rawLimit);
+        if (!Number.isFinite(n) || n < 0) throw new Error("无效的分页大小");
+        pageLimit = Math.min(1000, Math.max(1, Math.floor(n)));
+      }
+      const parsePageId = (raw: unknown, label: string): number | null => {
+        if (raw === undefined || raw === null) return null;
+        if (typeof raw !== "number" || !Number.isSafeInteger(raw)) throw new Error(`无效的分页游标 ${label}`);
+        return raw;
+      };
+      const afterId = parsePageId(args.afterId, "afterId");
+      const requestedMaxId = parsePageId(args.maxId, "maxId");
+      const effectiveMaxId =
+        requestedMaxId ?? (s.messages.length === 0 ? 0 : Math.max(...s.messages.map((m) => m.id)));
+      const isGroup = cmd === "messages_list_by_group_page";
+      const cid = isGroup ? null : args.contactId == null ? null : Number(args.contactId);
+      const gid = isGroup ? String(args.groupId ?? "") : null;
+      if (
+        (!isGroup && cid !== null && Number.isNaN(cid)) ||
+        effectiveMaxId < 0 ||
+        (afterId !== null && afterId >= effectiveMaxId)
+      ) {
+        return delay({ items: [], nextAfterId: null, hasMore: false, maxId: effectiveMaxId, workspaceEpoch: curEpoch } as unknown as T);
+      }
+      const matched = s.messages
+        .filter((m) => {
+          if (isGroup) return m.groupId === gid;
+          return cid === null ? m.contactId == null && m.groupId == null : m.contactId === cid;
+        })
+        .filter((m) => (afterId === null || m.id > afterId) && m.id <= effectiveMaxId)
+        .sort((a, b) => a.id - b.id);
+      const hasMore = matched.length > pageLimit;
+      const items = (hasMore ? matched.slice(0, pageLimit) : matched).map((m) => ({
+        ...m,
+        channel: m.channel ?? null,
+      }));
+      const nextAfterId = hasMore && items.length > 0 ? items[items.length - 1].id : null;
+      return delay({ items, nextAfterId, hasMore, maxId: effectiveMaxId, workspaceEpoch: curEpoch } as unknown as T);
+    }
     case "message_add":
     case "message_add_if_absent": {
       const raw = args.message as unknown as Message;

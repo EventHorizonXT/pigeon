@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from "react";
 import { useStore, type View } from "../lib/store";
 import { Avatar, ConfirmDialog, ContextMenu, Icon, PigeonIcon, roomStatusLabel, type ContextMenuItem } from "./common";
+import { deriveRelayDisplayState, FirstEntryPaths } from "./ConnectionGuide";
 import { shortTime, type RoomEndpoint } from "../lib/types";
 import { latestChronologicalMessage } from "../lib/messageOrdering";
 import { isImageMime, parseAttachmentMessage } from "../lib/fileTransfer";
@@ -34,6 +35,8 @@ interface SidebarProps {
   onAddContact: () => void;
   onCreateRoom: () => void;
   onServerSettings: () => void;
+  onDeployRelay?: () => void;
+  onOfflineExchange?: () => void;
   onJoin: () => void;
   searchInputRef?: React.RefObject<HTMLInputElement>;
   collapsed?: boolean;
@@ -60,6 +63,8 @@ export default function Sidebar({
   onAddContact,
   onCreateRoom,
   onServerSettings,
+  onDeployRelay,
+  onOfflineExchange,
   onJoin,
   searchInputRef,
   collapsed = false,
@@ -68,11 +73,12 @@ export default function Sidebar({
   onMarkRead,
 }: SidebarProps) {
   const {
-    updates, unlocked, demoMode, identity, contacts, groups, messages, view, setView, lock, partials, relayStatus, relayServerName,
+    updates, unlocked, demoMode, identity, contacts, groups, messages, view, setView, lock, partials, relayStatus, relayError = null, relayServerName,
     roomEndpoints, roomRuntimes, endpointForContact, endpointsForContact, endpointForGroup, onlineFprs, reconnectRoomEndpoint, toast,
     deleteContact, leaveGroup, removeRoomEndpoint,
     profiles = [], activeProfileId = "default", switchProfile, createProfile,
   } = useStore();
+  const relayDisplayState = deriveRelayDisplayState(relayStatus, relayError);
   const [query, setQuery] = useState("");
   const [width, setWidth] = useState(loadSidebarWidth);
   const [resizing, setResizing] = useState(false);
@@ -579,7 +585,12 @@ export default function Sidebar({
                 <>
                   <PigeonIcon />
                   <p>还没有会话</p>
-                  <p>连接「私人中继」（推荐 Workers）即可开展私聊与多个群组，也支持独立单房间或离线密文。</p>
+                  <FirstEntryPaths
+                    compact
+                    onReceivedInvite={onJoin}
+                    onDeployRelay={onDeployRelay ?? onServerSettings}
+                    onOfflineExchange={onOfflineExchange ?? onAddContact}
+                  />
                 </>
               )}
             </div>
@@ -667,10 +678,22 @@ export default function Sidebar({
 
         <footer className="sidebar-footer">
           {partials.length > 0 && <p className="pb-2 text-center text-xs text-clay tabular-nums">{partials.length} 条消息在等待剩余密文块</p>}
-          <button type="button" className="relay-action" onClick={onServerSettings} title="私人中继设置（推荐 Cloudflare Workers）">
+          <button
+            type="button"
+            className="relay-action"
+            data-relay-status={relayDisplayState}
+            onClick={onServerSettings}
+            title={
+              relayDisplayState === "error" && relayError
+                ? `私人中继连接失败：${relayError}`
+                : "私人中继设置（推荐 Cloudflare Workers）"
+            }
+          >
             <Icon name="globe" size={15} />私人中继
-            <span className="dot ml-auto" data-status={relayStatus} />
-            <span className="min-w-0 truncate">{relayStatus === "online" && relayServerName ? relayServerName : roomStatusLabel[relayStatus]}</span>
+            <span className="dot ml-auto" data-status={relayDisplayState} />
+            <span className="min-w-0 truncate">
+              {relayDisplayState === "online" && relayServerName ? relayServerName : roomStatusLabel[relayDisplayState]}
+            </span>
             <Icon name="chevronDown" className="-rotate-90" size={14} />
           </button>
         </footer>

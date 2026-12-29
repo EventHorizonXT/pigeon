@@ -20,6 +20,7 @@ jobs:
           npm ci
           npm run typecheck
           npm test
+          npm run test:scripts
           npm run build
 
       - name: Verify pigeon-room workspace & core sync
@@ -35,10 +36,11 @@ jobs:
       - name: Verify pigeon-relay/cloudflare worker & tests
         working-directory: pigeon-relay/cloudflare
         run: |
-          npm install
+          npm ci
           npm run typecheck
           npm test
           npm run dry-run
+          npm run dry-run -- --config wrangler.rc.jsonc
 
       - name: Verify standalone one-click deploy isolation (Cloudflare Relay, Cloudflare Room & Vercel Room)
         run: |
@@ -88,7 +90,7 @@ jobs:
       - name: Install Linux GTK/WebKit libs for Tauri crate tests
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev libssl-dev build-essential
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev libssl-dev build-essential fonts-noto-cjk
       - name: Lint & test src-tauri (locked)
         working-directory: src-tauri
         run: |
@@ -101,6 +103,20 @@ jobs:
           cargo clippy --locked --all-targets --features testing -- -D warnings
           cargo test --locked
           cargo test --locked --features testing
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - name: Prepare production client and local Workers runtime
+        run: |
+          npm ci
+          npm ci --prefix pigeon-relay/cloudflare
+          npm run build
+      - name: Chrome regression with loopback Rust and Workers relays
+        timeout-minutes: 15
+        run: |
+          npm run test:browser
+          npm run test:browser -- --workers
 
   rust-msrv:
     runs-on: ubuntu-22.04

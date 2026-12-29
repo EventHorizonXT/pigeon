@@ -1,4 +1,4 @@
-// 私人中继中心：Tab 1 连接私人中继（Workers / Rust），Tab 2 1 分钟部署 Cloudflare Workers 中继（推荐默认）
+// 私人中继中心：Tab 1 连接私人中继（Workers / Rust），Tab 2 部署 Cloudflare Workers 中继（推荐默认）
 import React, { useEffect, useId, useMemo, useRef, useState } from "react";
 import { formatFileSize } from "../lib/fileTransfer";
 import { openExternalUrl } from "../lib/platform";
@@ -15,6 +15,7 @@ import {
   sanitizeRelayWorkerName,
 } from "../lib/roomInvite";
 import { CopyButton, Field, Icon, Modal, Spinner, Switch, inputCls, primaryBtnCls, secondaryBtnCls } from "./common";
+import { deriveRelayDisplayState, RelayConnectedGuide, RelayMetadataNotice } from "./ConnectionGuide";
 
 function canonicalRelayScope(raw: string): string {
   const trimmed = raw.trim();
@@ -32,9 +33,17 @@ function canonicalRelayScope(raw: string): string {
 export default function ServerModal({
   onClose,
   suspended = false,
+  initialTab = "connect",
+  returnTo,
+  onOpenDirectory,
+  onOpenFingerprintLookup,
 }: {
   onClose: () => void;
   suspended?: boolean;
+  initialTab?: "connect" | "deploy";
+  returnTo?: "新建房间" | "添加联系人";
+  onOpenDirectory?: () => void;
+  onOpenFingerprintLookup?: () => void;
 }) {
   const {
     identity,
@@ -65,7 +74,7 @@ export default function ServerModal({
   const deployTabRef = useRef<HTMLButtonElement>(null);
   const urlInputRef = useRef<HTMLInputElement>(null);
 
-  const [tab, setTab] = useState<"connect" | "deploy">("connect");
+  const [tab, setTab] = useState<"connect" | "deploy">(initialTab);
 
   // Tab 1: 连接草稿（口令草稿严格绑定当前规范化端点，切换地址或取消连接立即清空）
   const [url, setUrl] = useState(relayUrl);
@@ -142,6 +151,14 @@ export default function ServerModal({
 
   const online = relayStatus === "online";
   const connecting = relayStatus === "connecting";
+  const displayState = deriveRelayDisplayState(relayStatus, relayError);
+  const hasError = displayState === "error";
+
+  useEffect(() => {
+    if (!online) {
+      setShowQrInvite(false);
+    }
+  }, [online]);
 
   const parsedExtraFprs = extraFprs
     .split(/[,，;；\n]/)
@@ -489,7 +506,7 @@ export default function ServerModal({
           onClick={() => selectTab("deploy")}
         >
           <Icon name="cloud" size={16} />
-          1 分钟部署 Workers 中继（推荐）
+          部署 Workers 中继（推荐）
         </button>
       </div>
 
@@ -503,22 +520,28 @@ export default function ServerModal({
           }}
         >
           <div
+            data-testid="relay-status-banner"
+            data-status={displayState}
             className={
               "flex items-center gap-2 rounded-lg px-4 py-3 text-[13px] " +
               (online
                 ? "bg-sage text-safe"
                 : connecting
                   ? "bg-peach text-clay"
-                  : "bg-linen text-body")
+                  : hasError
+                    ? "bg-blush text-danger"
+                    : "bg-linen text-body")
             }
           >
-            <span className="dot" data-status={relayStatus} />
-            <span className="min-w-0 flex-1 truncate">
+            <span className="dot" data-status={displayState} />
+            <span className="min-w-0 flex-1 truncate" role="status">
               {online
                 ? `已连接：${relayServerName || relayUrl}`
                 : connecting
                   ? "正在连接…"
-                  : "未连接私人中继"}
+                  : hasError
+                    ? "连接失败，请检查地址、口令或网络后重连"
+                    : "未连接私人中继"}
             </span>
             {online && relayInvite && (
               <div className="flex items-center gap-1.5 shrink-0">
@@ -577,6 +600,28 @@ export default function ServerModal({
               />
             </div>
           )}
+
+          {online && returnTo && (
+            <p className="hint">关闭此窗口即可返回「{returnTo}」，继续编辑已保留的草稿。</p>
+          )}
+          {online && !returnTo && (
+            <RelayConnectedGuide
+              directoryEnabled={relayDirectoryEnabled}
+              fingerprint={identity?.fingerprint}
+              inviteExpanded={showQrInvite}
+              onBrowseDirectory={() => {
+                if (onOpenDirectory && !isDirty) onOpenDirectory();
+                else toast("请关闭此窗口后，在「添加联系人」中浏览同中继成员", "info");
+              }}
+              onLookupFingerprint={() => {
+                if (onOpenFingerprintLookup && !isDirty) onOpenFingerprintLookup();
+                else toast("请关闭此窗口后，在「添加联系人 → 按指纹查找」中添加", "info");
+              }}
+              onInviteFriends={() => setShowQrInvite((v) => !v)}
+            />
+          )}
+
+          {!online && <RelayMetadataNotice />}
 
           {online && (
             <div className="rounded-xl border border-line bg-linen/60 px-3.5 py-2.5 text-xs space-y-2" data-testid="relay-capacity-card">
@@ -794,14 +839,14 @@ export default function ServerModal({
 
           <div className="rounded-lg bg-linen px-4 py-3 text-[12px] leading-5 text-body ring-1 ring-line">
             <p className="mb-1 font-medium text-body">为什么推荐 Cloudflare Workers 私人中继？</p>
-            1 个免费 Cloudflare Worker 就能承载你的<strong>全部私聊与多个群组</strong>（应用层不限群数，受平台配额约束），零 VPS 成本，支持离线 7 天暂存与显式 ACK 防丢包。中继只转发端到端密文，永远无法读取消息内容。
+            1 个 Cloudflare Worker 就能承载你的<strong>全部私聊与多个群组</strong>（应用层不限群数，受平台配额约束），无需自备 VPS，支持离线 7 天暂存与显式 ACK 防丢包。中继只转发端到端密文，永远无法读取消息内容。
             <div className="mt-2">
               <button
                 type="button"
                 className="quiet-action text-clay"
                 onClick={() => selectTab("deploy")}
               >
-                还没有私人中继？1 分钟免费部署 Workers 中继 →
+                还没有私人中继？前往部署 Workers 中继 →
               </button>
             </div>
           </div>
@@ -811,7 +856,7 @@ export default function ServerModal({
       <div role="tabpanel" id={`${id}-deploy`} aria-labelledby={`${id}-deploy-tab`} hidden={tab !== "deploy"}>
         <div className="flex flex-col gap-4">
           <p className="hint text-balance">
-            <strong>1 个免费 Cloudflare Worker = 全部私聊 + 多个群聊</strong>（应用层不限群数，受平台配额约束），零服务器费用、零外置数据库（内置 SQLite Durable Object）。
+            <strong>1 个 Cloudflare Worker = 全部私聊 + 多个群聊</strong>（应用层不限群数，受平台配额约束），无需自备服务器或外置数据库（内置 SQLite Durable Object）。
           </p>
 
           <section className="deploy-step flex flex-col gap-3.5">

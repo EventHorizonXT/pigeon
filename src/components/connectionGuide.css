@@ -1,0 +1,208 @@
+/* 连接引导与三入口专属样式（仅由 ConnectionGuide.tsx 导入，复用全局主题变量） */
+
+.conn-paths {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+  width: min(100%, 640px);
+  margin: 22px auto 0;
+  text-align: left;
+}
+
+.conn-paths--compact {
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px;
+  width: 100%;
+  margin: 12px 0 0;
+}
+
+.conn-path-card {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+  width: 100%;
+  padding: 14px;
+  border-radius: 14px;
+  border: 1px solid var(--border-hairline);
+  background: var(--surface-elevated);
+  color: var(--color-ink);
+  text-align: left;
+  cursor: pointer;
+  transition:
+    background-color var(--dur-control) var(--ease-out-damped),
+    border-color var(--dur-control) var(--ease-out-damped),
+    transform var(--dur-press) var(--ease-out-damped);
+}
+
+.conn-paths--compact .conn-path-card {
+  flex-direction: row;
+  align-items: center;
+  gap: 10px;
+  padding: 11px 12px;
+}
+
+@media (hover: hover) {
+  .conn-path-card:hover {
+    background: var(--color-fold);
+    border-color: color-mix(in srgb, var(--color-accent) 42%, var(--border-hairline));
+  }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .conn-path-card:active {
+    transform: scale(0.985);
+  }
+}
+
+.conn-path-card:focus-visible {
+  outline: 2px solid var(--color-clay);
+  outline-offset: 2px;
+}
+
+.conn-path-card--accent {
+  border-color: color-mix(in srgb, var(--color-accent) 36%, var(--border-hairline));
+  background: color-mix(in srgb, var(--color-peach) 28%, var(--surface-elevated));
+}
+
+.conn-path-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 34px;
+  height: 34px;
+  border-radius: 10px;
+  flex: none;
+  background: var(--color-linen);
+  color: var(--color-ink);
+  border: 1px solid var(--border-hairline);
+}
+
+.conn-path-card--accent .conn-path-icon {
+  background: color-mix(in srgb, var(--color-peach) 72%, var(--color-surface));
+  color: var(--color-clay);
+}
+
+.conn-path-body {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1;
+}
+
+.conn-path-title {
+  font-size: 0.9375rem;
+  font-weight: 600;
+  line-height: 1.3;
+  color: var(--color-ink);
+}
+
+.conn-path-desc {
+  font-size: 0.75rem;
+  line-height: 1.45;
+  color: var(--color-muted);
+}
+
+.conn-path-arrow {
+  display: none;
+  color: var(--color-muted);
+  flex: none;
+}
+
+.conn-paths--compact .conn-path-arrow {
+  display: inline-flex;
+}
+
+.conn-meta-notice {
+  border-radius: 12px;
+  padding: 11px 14px;
+  background: color-mix(in srgb, var(--color-linen) 88%, var(--color-surface));
+  border: 1px solid var(--border-hairline);
+  font-size: 0.75rem;
+  line-height: 1.5;
+  color: var(--color-body);
+}
+
+.conn-meta-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 6px;
+  font-size: 0.8125rem;
+  font-weight: 600;
+  color: var(--color-ink);
+}
+
+.conn-meta-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.conn-meta-list li strong {
+  color: var(--color-ink);
+}
+
+.conn-next-guide {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  border-radius: 12px;
+  padding: 12px 14px;
+  border: 1px solid color-mix(in srgb, var(--color-safe) 28%, var(--border-hairline));
+  background: color-mix(in srgb, var(--color-sage) 48%, var(--color-surface));
+  font-size: 0.8125rem;
+  line-height: 1.5;
+  color: var(--color-body);
+}
+
+.conn-next-guide--directory-off {
+  border-color: color-mix(in srgb, var(--color-accent) 34%, var(--border-hairline));
+  background: color-mix(in srgb, var(--color-peach) 44%, var(--color-surface));
+}
+
+.conn-next-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-weight: 600;
+  color: var(--color-ink);
+}
+
+.conn-next-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.sidebar-empty:has(.conn-paths--compact) {
+  max-width: none;
+  width: 100%;
+  padding-inline: 12px;
+  text-align: center;
+}
+
+@media (max-width: 960px) {
+  .conn-paths:not(.conn-paths--compact) {
+    grid-template-columns: minmax(0, 1fr);
+    max-width: 400px;
+  }
+  .conn-paths:not(.conn-paths--compact) .conn-path-card {
+    flex-direction: row;
+    align-items: center;
+  }
+  .conn-paths:not(.conn-paths--compact) .conn-path-arrow {
+    display: inline-flex;
+  }
+}
+
+@media (pointer: coarse) {
+  .conn-path-card {
+    min-height: 44px;
+  }
+}

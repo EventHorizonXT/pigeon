@@ -802,3 +802,600 @@ describe("Web/PWA IndexedDB 持久化存储（P0-1 & P1-13）", () => {
     expect(rollbackOk.members).toEqual([creatorFpr]);
   });
 });
+
+interface MockIdxSpec {
+  name: string;
+  keyPath: string;
+}
+interface MockStoreState {
+  keyPath?: string;
+  autoIncrement?: boolean;
+  seq: number;
+  data: Map<IDBValidKey, unknown>;
+  indexes: Map<string, MockIdxSpec>;
+}
+interface MockStats {
+  storeGetAll: number;
+  storeGetAllKeys: number;
+  indexGetAll: Record<string, number>;
+  indexGetAllKeys: Record<string, number>;
+}
+
+const ALL_MSG_INDEXES: MockIdxSpec[] = [
+  { name: "by_contact", keyPath: "contactId" },
+  { name: "by_group", keyPath: "groupId" },
+  { name: "by_msg_id", keyPath: "msgId" },
+];
+const FPR_A = "a".repeat(40);
+const FPR_B = "b".repeat(40);
+const FPR_C = "c".repeat(40);
+
+const makeMsg = (overrides: Record<string, unknown> = {}) => ({
+  contactId: 1 as number | null,
+  groupId: null as string | null,
+  direction: "in",
+  body: "m",
+  msgId: "M1",
+  blocks: [] as string[],
+  signatureOk: true,
+  status: "local",
+  senderFpr: FPR_A,
+  createdAt: 100,
+  ...overrides,
+});
+
+const isValidKey = (v: unknown): v is IDBValidKey =>
+  (typeof v === "number" && !Number.isNaN(v)) || typeof v === "string";
+
+const cmpKey = (a: IDBValidKey, b: IDBValidKey) => {
+  const diff = (typeof a === "number" ? 0 : 1) - (typeof b === "number" ? 0 : 1);
+  if (diff !== 0) return diff;
+  return a < b ? -1 : a > b ? 1 : 0;
+};
+
+function installIndexedMockIDB(opts?: {
+  initialVersion?: number;
+  seed?: (stores: Map<string, MockStoreState>) => void;
+  omitIndexNames?: boolean;
+  onIndexAccess?: (store: string, idx: string) => void;
+  onIndexGetAll?: (store: string, idx: string) => void;
+  onMessageRequest?: (action: "get" | "add" | "put") => void;
+}) {
+  const dbs = new Map<string, { version: number; stores: Map<string, MockStoreState> }>();
+  const rwQueues = new Map<string, Promise<void>>();
+  const stats: MockStats = { storeGetAll: 0, storeGetAllKeys: 0, indexGetAll: {}, indexGetAllKeys: {} };
+  const resetStats = () => {
+    stats.storeGetAll = 0;
+    stats.storeGetAllKeys = 0;
+    stats.indexGetAll = {};
+    stats.indexGetAllKeys = {};
+  };
+  let lastDb = "pigeon-secure-db-v1";
+  const ensure = (stores: Map<string, MockStoreState>, name: string, o?: { keyPath?: string; autoIncrement?: boolean }) => {
+    let st = stores.get(name);
+    if (!st) stores.set(name, (st = { keyPath: o?.keyPath, autoIncrement: o?.autoIncrement, seq: 0, data: new Map(), indexes: new Map() }));
+    return st;
+  };
+  const getMap = (name: string) => ensure(dbs.get(lastDb)!.stores, name).data;
+
+  const makeTx = (dbName: string, stores: Map<string, MockStoreState>, mode: IDBTransactionMode) => {
+    let aborted = false;
+    let settled = false;
+    let release: (() => void) | null = null;
+    let ready = Promise.resolve();
+    const snapshots = new Map<MockStoreState, Pick<MockStoreState, "data" | "seq">>();
+    if (mode === "readwrite") {
+      const prev = rwQueues.get(dbName) ?? Promise.resolve();
+      ready = prev.then(() => {
+        for (const st of stores.values()) snapshots.set(st, { data: new Map(st.data), seq: st.seq });
+      });
+      rwQueues.set(dbName, prev.then(() => new Promise<void>((r) => (release = r))));
+    }
+    const pending = new Set<Promise<void>>();
+    const finish = (kind: "complete" | "abort") => {
+      if (settled) return;
+      settled = true;
+      if (kind === "abort") {
+        for (const [st, saved] of snapshots) Object.assign(st, saved);
+      }
+      release?.();
+      release = null;
+      if (kind === "abort") tx.onabort?.();
+      else tx.oncomplete?.();
+    };
+    const run = <T,>(fn: () => T, after?: () => void): IDBRequest<T> => {
+      const req = { result: undefined as unknown as T, error: null as DOMException | null, onsuccess: null as ((e: Event) => void) | null, onerror: null as ((e: Event) => void) | null };
+      const p = ready.then(() => new Promise<void>((res) => queueMicrotask(() => {
+        if (aborted) {
+          req.error = new DOMException("aborted", "AbortError");
+          req.onerror?.({} as Event);
+        } else {
+          try {
+            req.result = fn();
+            after?.();
+            req.onsuccess?.({} as Event);
+          } catch (e) {
+            req.error = e as DOMException;
+            req.onerror?.({} as Event);
+          }
+        }
+        res();
+      })));
+      pending.add(p);
+      void p.finally(() => pending.delete(p));
+      return req as unknown as IDBRequest<T>;
+    };
+    const tx = {
+      error: null as DOMException | null,
+      oncomplete: null as (() => void) | null,
+      onerror: null as (() => void) | null,
+      onabort: null as (() => void) | null,
+      abort: () => { aborted = true; finish("abort"); },
+      objectStore(s: string) {
+        const st = stores.get(s)!;
+        const sorted = () => [...st.data.entries()].sort((a, b) => cmpKey(a[0], b[0]));
+        const matchIdx = (spec: MockIdxSpec, q?: IDBValidKey) => {
+          if (q !== undefined && !isValidKey(q)) throw new DOMException("invalid key", "DataError");
+          return sorted().filter(([, v]) => {
+            const kv = (v as Record<string, unknown>)[spec.keyPath];
+            return isValidKey(kv) && (q === undefined || kv === q);
+          });
+        };
+        return {
+          ...(opts?.omitIndexNames ? {} : { indexNames: { contains: (n: string) => st.indexes.has(n) } }),
+          index(n: string) {
+            opts?.onIndexAccess?.(s, n);
+            const spec = st.indexes.get(n);
+            if (!spec) throw new DOMException(`Index ${n} not found`, "NotFoundError");
+            return {
+              keyPath: spec.keyPath,
+              getAll: (q?: IDBValidKey) => {
+                if (s === "messages") stats.indexGetAll[n] = (stats.indexGetAll[n] ?? 0) + 1;
+                return run(() => matchIdx(spec, q).map(([, v]) => structuredClone(v)), () => opts?.onIndexGetAll?.(s, n));
+              },
+              getAllKeys: (q?: IDBValidKey) => {
+                if (s === "messages") stats.indexGetAllKeys[n] = (stats.indexGetAllKeys[n] ?? 0) + 1;
+                return run(() => matchIdx(spec, q).map(([k]) => k));
+              },
+            };
+          },
+          get: (k: IDBValidKey) => run(
+            () => (st.data.has(k) ? structuredClone(st.data.get(k)) : undefined),
+            () => { if (s === "messages") opts?.onMessageRequest?.("get"); },
+          ),
+          getAll: () => run(() => { if (s === "messages") stats.storeGetAll += 1; return sorted().map(([, v]) => structuredClone(v)); }),
+          getAllKeys: () => run(() => { if (s === "messages") stats.storeGetAllKeys += 1; return sorted().map(([k]) => k); }),
+          count: () => run(() => st.data.size),
+          put: (v: unknown, k?: IDBValidKey) => run(() => {
+            const copy = structuredClone(v);
+            const key = st.keyPath ? ((copy as Record<string, unknown>)[st.keyPath] as IDBValidKey) : (k as IDBValidKey);
+            st.data.set(key, copy);
+            return key;
+          }, () => { if (s === "messages") opts?.onMessageRequest?.("put"); }),
+          add: (v: Record<string, unknown>) => run(() => {
+            const copy = structuredClone(v);
+            let key = st.keyPath ? (copy[st.keyPath] as IDBValidKey | undefined) : undefined;
+            if (key === undefined && st.autoIncrement) { key = ++st.seq; if (st.keyPath) copy[st.keyPath] = key; }
+            st.data.set(key as IDBValidKey, copy);
+            return key as IDBValidKey;
+          }, () => { if (s === "messages") opts?.onMessageRequest?.("add"); }),
+          delete: (k: IDBValidKey) => run(() => { st.data.delete(k); return undefined; }),
+          clear: () => run(() => { st.data.clear(); return undefined; }),
+        };
+      },
+    };
+    const poll = () => {
+      if (aborted || settled) return;
+      if (pending.size > 0) void Promise.all([...pending]).then(() => setTimeout(poll, 0));
+      else finish("complete");
+    };
+    if (mode !== "versionchange") void ready.then(() => setTimeout(poll, 1));
+    return { tx, waitIdle: async () => { while (pending.size > 0) await Promise.all([...pending]); } };
+  };
+
+  (globalThis as unknown as { indexedDB?: unknown }).indexedDB = {
+    open(name: string, version?: number) {
+      lastDb = name;
+      const req = { result: null as unknown as IDBDatabase, error: null as DOMException | null, transaction: null as unknown as IDBTransaction, onupgradeneeded: null as ((e: Event) => void) | null, onsuccess: null as ((e: Event) => void) | null, onerror: null as ((e: Event) => void) | null, onblocked: null as ((e: Event) => void) | null };
+      queueMicrotask(async () => {
+        let entry = dbs.get(name);
+        const isNew = !entry;
+        if (!entry) {
+          entry = { version: opts?.initialVersion ?? 0, stores: new Map() };
+          opts?.seed?.(entry.stores);
+          dbs.set(name, entry);
+        }
+        const target = version ?? 1;
+        const db = {
+          onversionchange: null as ((e: Event) => void) | null,
+          objectStoreNames: { contains: (s: string) => entry!.stores.has(s) },
+          createObjectStore: (s: string, o?: { keyPath?: string; autoIncrement?: boolean }) => {
+            const st = ensure(entry!.stores, s, o);
+            return { createIndex: (n: string, kp: string) => (st.indexes.set(n, { name: n, keyPath: kp }), {}) };
+          },
+          close: () => {},
+          transaction: (_n: string[], mode: IDBTransactionMode = "readonly") => makeTx(name, entry!.stores, mode).tx,
+        } as unknown as IDBDatabase;
+        req.result = db;
+        if ((isNew && opts?.initialVersion === undefined) || target > entry.version) {
+          entry.version = target;
+          const up = makeTx(name, entry.stores, "versionchange");
+          req.transaction = up.tx as unknown as IDBTransaction;
+          req.onupgradeneeded?.({} as Event);
+          await up.waitIdle();
+          up.tx.oncomplete?.();
+        }
+        req.onsuccess?.({} as Event);
+      });
+      return req;
+    },
+  };
+  return { stats, resetStats, getMap };
+}
+
+function seedV5(
+  stores: Map<string, MockStoreState>,
+  opts: {
+    indexes?: MockIdxSpec[];
+    migrated?: boolean;
+    clean?: string;
+    messages?: Array<Record<string, unknown>>;
+    contacts?: Array<Record<string, unknown>>;
+    groups?: Array<Record<string, unknown>>;
+  } = {},
+) {
+  const mk = (name: string, keyPath?: string, autoIncrement?: boolean) => {
+    const st: MockStoreState = { keyPath, autoIncrement, seq: 0, data: new Map(), indexes: new Map() };
+    stores.set(name, st);
+    return st;
+  };
+  const meta = mk("meta");
+  mk("gate_meta").data.set("primary", { exists: true, hasPassphrase: false, workspaceEpoch: "ep-1" });
+  const contacts = mk("contacts", "id", true);
+  const groups = mk("groups", "id");
+  const messages = mk("messages", "id", true);
+  ["partials", "attachments", "attachment_chunks", "file_transfers"].forEach((s) => mk(s, s === "partials" ? "msgId" : s === "attachments" ? "fileId" : s === "file_transfers" ? "storageId" : undefined));
+  meta.data.set("setting:workspace_epoch_v1", "ep-1");
+  if (opts.migrated) meta.data.set("web_v5_dedup_migrated_v1", "1");
+  if (opts.clean !== undefined) meta.data.set("web_msg_id_index_clean_v1", opts.clean);
+  for (const idx of opts.indexes ?? []) messages.indexes.set(idx.name, idx);
+  for (const c of opts.contacts ?? []) { contacts.data.set(Number(c.id), structuredClone(c)); contacts.seq = Math.max(contacts.seq, Number(c.id)); }
+  for (const g of opts.groups ?? []) groups.data.set(String(g.id), structuredClone(g));
+  for (const m of opts.messages ?? []) { messages.data.set(Number(m.id), structuredClone(m)); messages.seq = Math.max(messages.seq, Number(m.id)); }
+}
+
+describe("Web IndexedDB 按索引读取与去重优化（P0）", () => {
+  afterEach(async () => {
+    await resetWebDbConnection();
+    delete (globalThis as unknown as { indexedDB?: unknown }).indexedDB;
+  });
+
+  it("新库使用索引读写，保留未归属(null/缺字段)、createdAt+id 排序、守卫与并发原子性且 0 次全库扫描", async () => {
+    const mock = installIndexedMockIDB();
+    const created = await webDbInvoke<{ workspaceEpoch: string }>("identity_create_if_empty", {
+      identity: { name: "Idx", email: "", publicKey: "PUB", privateKey: "PRIV", fingerprint: FPR_A, curve: "curve25519", hasPassphrase: false, pqKeys: "ENC", createdAt: 1 },
+    });
+    const tok = beginActiveWriteSession();
+    try {
+      const c1 = await webDbInvoke<{ id: number }>("contact_add", { contact: { name: "C1", publicKey: "PK", fingerprint: FPR_B, verified: false, createdAt: 1 } });
+      await webDbInvoke("group_upsert", { group: { id: "g1", name: "G1", creator: FPR_A, members: [FPR_A], createdAt: 1 } });
+      mock.resetStats();
+
+      const seeds = [
+        makeMsg({ contactId: c1.id, body: "dm-tie-1", msgId: "DM_1", createdAt: 200 }),
+        makeMsg({ contactId: c1.id, direction: "out", body: "dm-early", msgId: "DM_2", status: "sent", createdAt: 100 }),
+        makeMsg({ contactId: c1.id, body: "dm-tie-2", msgId: "DM_3", createdAt: 200 }),
+        makeMsg({ contactId: 0, body: "dm-zero", msgId: "DM_0", createdAt: 50 }),
+        makeMsg({ contactId: null, groupId: "g1", body: "grp-tie-1", msgId: "G_1", senderFpr: FPR_B, createdAt: 300 }),
+        makeMsg({ contactId: null, groupId: "g1", body: "grp-early", msgId: "G_2", createdAt: 150 }),
+        makeMsg({ contactId: null, groupId: "g1", body: "grp-tie-2", msgId: "G_1", senderFpr: FPR_C, createdAt: 300 }),
+        makeMsg({ contactId: null, groupId: "", body: "grp-empty", msgId: "G_0", createdAt: 70 }),
+        makeMsg({ contactId: null, body: "unassigned-null", msgId: "U_1", createdAt: 400 }),
+      ];
+      const added = [];
+      for (const message of seeds) added.push(await webDbInvoke<{ id: number }>("message_add", { message, expectedEpoch: created.workspaceEpoch, expectedSessionToken: tok }));
+      const msgMap = mock.getMap("messages");
+      msgMap.set(999, { id: 999, direction: "in", body: "unassigned-missing", msgId: "U_2", blocks: [], signatureOk: true, status: "local", senderFpr: FPR_A, createdAt: 400 });
+      msgMap.set(1000, makeMsg({ id: 1000, contactId: Number.NaN, msgId: "NAN_1", createdAt: 10 }));
+      expect(mock.stats.storeGetAll).toBe(0);
+      expect(mock.stats.indexGetAll.by_contact ?? 0).toBe(0);
+      expect(mock.stats.indexGetAll.by_group ?? 0).toBe(0);
+
+      // 读取排序与未归属语义
+      mock.resetStats();
+      expect((await webDbInvoke<Array<{ body: string }>>("messages_list", { contactId: c1.id })).map((r) => r.body)).toEqual(["dm-early", "dm-tie-1", "dm-tie-2"]);
+      expect((await webDbInvoke<Array<{ body: string }>>("messages_list", { contactId: 0 })).map((r) => r.body)).toEqual(["dm-zero"]);
+      expect(await webDbInvoke("messages_list", { contactId: Number.NaN })).toEqual([]);
+      expect((await webDbInvoke<Array<{ msgId: string }>>("messages_list", { contactId: null })).map((r) => r.msgId)).toEqual(["U_1", "U_2"]);
+      expect((await webDbInvoke<Array<{ body: string }>>("messages_list_by_group", { groupId: "g1" })).map((r) => r.body)).toEqual(["grp-early", "grp-tie-1", "grp-tie-2"]);
+      expect((await webDbInvoke<Array<{ body: string }>>("messages_list_by_group", { groupId: "" })).map((r) => r.body)).toEqual(["grp-empty"]);
+      expect(mock.stats).toMatchObject({ storeGetAll: 0, storeGetAllKeys: 1, indexGetAll: { by_contact: 2, by_group: 2 }, indexGetAllKeys: { by_contact: 1, by_group: 1 } });
+
+      // message_exists_by_msg_id 精确匹配与 senderFpr/groupId 守卫
+      mock.resetStats();
+      for (const [args, expected] of [
+        [{ msgId: "G_1", senderFpr: FPR_B, groupId: "g1" }, true],
+        [{ msgId: "G_1", senderFpr: FPR_C, groupId: "g1" }, true],
+        [{ msgId: "G_1", senderFpr: "9".repeat(40), groupId: "g1" }, false],
+        [{ msgId: "G_1", senderFpr: FPR_B, groupId: "g2" }, false],
+        [{ msgId: "  G_1  " }, false],
+      ] as const) {
+        expect(await webDbInvoke("message_exists_by_msg_id", { ...args })).toBe(expected);
+      }
+      expect(mock.stats).toMatchObject({ storeGetAll: 0, indexGetAll: { by_msg_id: 5 } });
+
+      // 去重守卫矩阵（trim、方向、群入站 senderFpr 大小写、空白 msgId）
+      mock.resetStats();
+      const dedupCases: Array<[Record<string, unknown>, boolean, number?]> = [
+        [makeMsg({ contactId: c1.id, msgId: "  DM_1  " }), false, added[0].id],
+        [makeMsg({ contactId: c1.id, direction: "out", msgId: "DM_1" }), true],
+        [makeMsg({ contactId: null, groupId: "g1", msgId: " G_1 ", senderFpr: FPR_B.toUpperCase() }), false, added[4].id],
+        [makeMsg({ contactId: null, groupId: "g1", msgId: "G_1", senderFpr: "d".repeat(40) }), true],
+        [makeMsg({ contactId: c1.id, msgId: "   " }), true],
+        [makeMsg({ contactId: c1.id, msgId: "" }), true],
+      ];
+      for (const [message, inserted, id] of dedupCases) {
+        const res = await webDbInvoke<{ message: { id: number; channel: string | null }; inserted: boolean }>("message_add_if_absent", { message, expectedEpoch: created.workspaceEpoch, expectedSessionToken: tok });
+        expect(res.inserted).toBe(inserted);
+        if (id !== undefined) {
+          expect(res.message.id).toBe(id);
+          expect(res.message.channel).toBeNull();
+        }
+      }
+
+      // 并发串行原子去重 + epoch 守卫
+      const race = makeMsg({ contactId: c1.id, msgId: "RACE_1", createdAt: 600 });
+      const [r1, r2] = await Promise.all([
+        webDbInvoke<{ message: { id: number }; inserted: boolean }>("message_add_if_absent", { message: race, expectedEpoch: created.workspaceEpoch, expectedSessionToken: tok }),
+        webDbInvoke<{ message: { id: number }; inserted: boolean }>("message_add_if_absent", { message: race, expectedEpoch: created.workspaceEpoch, expectedSessionToken: tok }),
+      ]);
+      expect([r1.inserted, r2.inserted].filter(Boolean)).toHaveLength(1);
+      expect(r1.message.id).toBe(r2.message.id);
+      expect(mock.stats.storeGetAll).toBe(0);
+      await expect(webDbInvoke("message_add_if_absent", { message: makeMsg({ contactId: c1.id, msgId: "BAD_EP" }), expectedEpoch: "wrong", expectedSessionToken: tok })).rejects.toThrow(/变更|变化|epoch/i);
+      expect(await webDbInvoke("message_exists_by_msg_id", { msgId: "BAD_EP" })).toBe(false);
+    } finally {
+      endActiveWriteSession(tok);
+    }
+  });
+
+  it.each([300, 600])("未归属消息有 %i 条时，分批读取与整表回退都排除私聊和群聊并维持顺序", async (count) => {
+    const messages = Array.from({ length: 900 }, (_, i) =>
+      makeMsg({
+        id: i + 1,
+        msgId: String(i),
+        contactId: i >= count && i % 2 === 0 ? 1 : null,
+        groupId: i >= count && i % 2 !== 0 ? "g" : null,
+        createdAt: 900 - i,
+      }),
+    );
+    const mock = installIndexedMockIDB({
+      initialVersion: 5,
+      seed: (stores) => seedV5(stores, { indexes: ALL_MSG_INDEXES, migrated: true, messages }),
+    });
+    const rows = await webDbInvoke<{ id: number }[]>("messages_list", { contactId: null });
+    expect(rows.map((m) => m.id)).toEqual(Array.from({ length: count }, (_, i) => count - i));
+    expect(mock.stats.storeGetAll).toBe(count === 600 ? 1 : 0);
+  });
+
+  it("add 请求成功但事务尚未提交时锁屏，旧消息回滚且重开后能正常写入", async () => {
+    const stale = beginActiveWriteSession();
+    installIndexedMockIDB({ onMessageRequest: (op) => { if (op === "add") endActiveWriteSession(stale); } });
+    const insert = (expectedSessionToken: number) =>
+      webDbInvoke("message_add_if_absent", { message: makeMsg(), expectedSessionToken });
+    await expect(insert(stale)).rejects.toThrow("过时写入");
+    expect(await webDbInvoke("messages_list", { contactId: 1 })).toEqual([]);
+    const current = beginActiveWriteSession();
+    try {
+      expect(await insert(current)).toMatchObject({ inserted: true });
+    } finally {
+      endActiveWriteSession(current);
+    }
+  });
+
+  it.each(["get", "put"])("更新送达状态时在 %s 回调锁屏，事务应回滚为原状态", async (stage) => {
+    const token = beginActiveWriteSession();
+    const requests: string[] = [];
+    const mock = installIndexedMockIDB({
+      initialVersion: 5,
+      seed: (s) => seedV5(s, {
+        indexes: ALL_MSG_INDEXES, migrated: true,
+        messages: [makeMsg({ id: 1, direction: "out", status: "queued" })],
+      }),
+      onMessageRequest: (op) => {
+        requests.push(op);
+        if (op === stage) endActiveWriteSession(token);
+      },
+    });
+    try {
+      await expect(webDbInvoke("message_set_status", {
+        id: 1, status: "sent", expectedSessionToken: token,
+      })).rejects.toThrow("过时写入");
+      expect(requests).toEqual(stage === "get" ? ["get"] : ["get", "put"]);
+      expect(mock.getMap("messages").get(1)).toMatchObject({ status: "queued" });
+    } finally {
+      endActiveWriteSession(token);
+    }
+  });
+
+  it("同名旧索引若指向不兼容字段，查询和查重均安全回退", async () => {
+    installIndexedMockIDB({
+      initialVersion: 5,
+      seed: (stores) => seedV5(stores, {
+        indexes: ALL_MSG_INDEXES.map(({ name }) => ({ name, keyPath: "legacy" })),
+        migrated: true,
+        clean: "1",
+        messages: [
+          makeMsg({ id: 1 }),
+          makeMsg({ id: 2, contactId: null, groupId: "g1", msgId: "g" }),
+          makeMsg({ id: 3, contactId: null, msgId: "u", legacy: 1 }),
+        ],
+      }),
+    });
+    expect(await webDbInvoke("messages_list", { contactId: 1 })).toMatchObject([{ id: 1 }]);
+    expect(await webDbInvoke("messages_list_by_group", { groupId: "g1" })).toMatchObject([{ id: 2 }]);
+    expect(await webDbInvoke("messages_list", { contactId: null })).toMatchObject([{ id: 3 }]);
+    expect(await webDbInvoke("message_exists_by_msg_id", { msgId: "M1" })).toBe(true);
+    expect(await webDbInvoke("message_add_if_absent", { message: makeMsg() })).toMatchObject({
+      inserted: false, message: { id: 1 },
+    });
+  });
+
+  it("旧库 id=1(' Foo ') 与 id=13('Foo') 并存时严格先命中 id=1（未知/脏/部分索引均一致）", async () => {
+    const cases: Array<{
+      name: string;
+      indexes: MockIdxSpec[];
+      clean?: string;
+      existing: Array<Record<string, unknown>>;
+      incoming: Record<string, unknown>;
+      expectCleanMeta: string | undefined;
+      expectGetAllAfterFirst?: number;
+      expectScopeIdx?: "by_contact" | "by_group";
+    }> = [
+      {
+        name: "unknown-state-dm",
+        indexes: ALL_MSG_INDEXES,
+        existing: [makeMsg({ id: 1, msgId: " Foo " }), makeMsg({ id: 13, msgId: "Foo" })],
+        incoming: makeMsg({ msgId: "Foo" }),
+        expectCleanMeta: "0",
+      },
+      {
+        name: "dirty-state-dm-uses-by_contact",
+        indexes: ALL_MSG_INDEXES,
+        clean: "0",
+        existing: [makeMsg({ id: 1, msgId: " Foo " }), makeMsg({ id: 13, msgId: "Foo" })],
+        incoming: makeMsg({ msgId: "Foo" }),
+        expectCleanMeta: "0",
+        expectGetAllAfterFirst: 0,
+        expectScopeIdx: "by_contact",
+      },
+      {
+        name: "dirty-state-group-uses-by_group",
+        indexes: ALL_MSG_INDEXES,
+        clean: "0",
+        existing: [
+          makeMsg({ id: 1, contactId: null, groupId: "g1", msgId: " Foo " }),
+          makeMsg({ id: 13, contactId: null, groupId: "g1", msgId: "Foo" }),
+        ],
+        incoming: makeMsg({ contactId: null, groupId: "g1", msgId: "Foo", senderFpr: FPR_A.toUpperCase() }),
+        expectCleanMeta: "0",
+        expectGetAllAfterFirst: 0,
+        expectScopeIdx: "by_group",
+      },
+      {
+        name: "dirty-state-unassigned-missing-fields",
+        indexes: ALL_MSG_INDEXES,
+        clean: "0",
+        existing: [
+          { id: 1, direction: "in", body: "u1", msgId: " Foo ", blocks: [], signatureOk: true, status: "local", senderFpr: FPR_A, createdAt: 1 },
+          makeMsg({ id: 13, contactId: null, groupId: null, msgId: "Foo" }),
+        ],
+        incoming: makeMsg({ contactId: null, groupId: null, msgId: "Foo" }),
+        expectCleanMeta: "0",
+        expectGetAllAfterFirst: 0,
+      },
+      {
+        name: "partial-index-only-by_msg_id",
+        indexes: [{ name: "by_msg_id", keyPath: "msgId" }],
+        clean: "0",
+        existing: [makeMsg({ id: 1, msgId: " Foo " }), makeMsg({ id: 13, msgId: "Foo" })],
+        incoming: makeMsg({ msgId: "Foo" }),
+        expectCleanMeta: "0",
+      },
+    ];
+
+    for (const tc of cases) {
+      await resetWebDbConnection();
+      const mock = installIndexedMockIDB({
+        initialVersion: 5,
+        seed: (stores) => seedV5(stores, { indexes: tc.indexes, migrated: true, clean: tc.clean, messages: tc.existing }),
+      });
+      const res = await webDbInvoke<{ message: { id: number; msgId: string }; inserted: boolean }>("message_add_if_absent", { message: tc.incoming });
+      expect(res.inserted, tc.name).toBe(false);
+      expect(res.message.id, tc.name).toBe(1);
+      expect(res.message.msgId, tc.name).toBe(" Foo ");
+      expect(mock.getMap("meta").get("web_msg_id_index_clean_v1"), tc.name).toBe(tc.expectCleanMeta);
+      if (tc.expectGetAllAfterFirst !== undefined) expect(mock.stats.storeGetAll, tc.name).toBe(tc.expectGetAllAfterFirst);
+      if (tc.expectScopeIdx) expect(mock.stats.indexGetAll[tc.expectScopeIdx], tc.name).toBe(1);
+      expect(mock.stats.indexGetAll.by_msg_id ?? 0, tc.name).toBe(0);
+    }
+  });
+
+  it("旧库兼容：已规整 v5 库一次判定转纯索引、replace 脏 msgId 标记 0、v4 升级标记 0、缺索引/错误区分与回调吊销中止", async () => {
+    // 1. 已规整旧 v5 库首次未命中判定为 "1"，后续写入仅走 by_msg_id
+    const cleanV5 = installIndexedMockIDB({
+      initialVersion: 5,
+      seed: (stores) => seedV5(stores, { indexes: ALL_MSG_INDEXES, migrated: true, messages: [makeMsg({ id: 1, msgId: "C1" })] }),
+    });
+    await webDbInvoke("message_add", { message: makeMsg({ msgId: "C2" }) });
+    expect(cleanV5.getMap("meta").get("web_msg_id_index_clean_v1")).toBe("1");
+    cleanV5.resetStats();
+    await webDbInvoke("message_add", { message: makeMsg({ msgId: "C3" }) });
+    expect(cleanV5.stats).toMatchObject({ storeGetAll: 0, indexGetAll: { by_msg_id: 1 } });
+
+    // 2. commit_replacement_workspace_atomic 写入含未 trim msgId 时标记 "0" 且保留去重
+    await webDbInvoke("wipe_all");
+    await webDbInvoke("commit_replacement_workspace_atomic", {
+      identity: { name: "R", email: "", publicKey: "PUB", privateKey: "PRIV", fingerprint: FPR_A, curve: "curve25519", hasPassphrase: false, createdAt: 1 },
+      settingsEntries: [],
+      contacts: [{ name: "P", publicKey: "PK", fingerprint: FPR_B, verified: false, createdAt: 1, messages: [makeMsg({ msgId: "  RAW  ", senderFpr: FPR_B })] }],
+      expectedEpoch: "__EMPTY__",
+    });
+    expect(cleanV5.getMap("meta").get("web_msg_id_index_clean_v1")).toBe("0");
+    const cid = (await webDbInvoke<Array<{ id: number }>>("contacts_list"))[0].id;
+    cleanV5.resetStats();
+    expect((await webDbInvoke<{ inserted: boolean }>("message_add_if_absent", { message: makeMsg({ contactId: cid, msgId: "RAW", senderFpr: FPR_B }) })).inserted).toBe(false);
+    expect(cleanV5.stats.storeGetAll).toBe(0);
+    expect(cleanV5.stats.indexGetAll.by_contact).toBe(1);
+    await resetWebDbConnection();
+
+    // 3. v4->v5 迁移存活行含未 trim msgId 标记 "0"
+    const v4 = installIndexedMockIDB({
+      initialVersion: 4,
+      seed: (stores) => seedV5(stores, { indexes: ALL_MSG_INDEXES, migrated: false, messages: [makeMsg({ id: 1, msgId: " V4 " })] }),
+    });
+    expect(await webDbInvoke<unknown[]>("messages_list", { contactId: 1 })).toHaveLength(1);
+    expect(v4.getMap("meta").get("web_msg_id_index_clean_v1")).toBe("0");
+    await resetWebDbConnection();
+
+    // 4. 仅含 by_msg_id 时列表回退 getAll，存在性检查与新写入仍走 by_msg_id
+    const partial = installIndexedMockIDB({
+      initialVersion: 5,
+      seed: (stores) => seedV5(stores, { indexes: [{ name: "by_msg_id", keyPath: "msgId" }], migrated: true, clean: "1", messages: [makeMsg({ id: 1, contactId: 7, msgId: "P1" }), makeMsg({ id: 2, contactId: null, groupId: "gp", msgId: "P2" })] }),
+    });
+    expect(await webDbInvoke<unknown[]>("messages_list", { contactId: 7 })).toHaveLength(1);
+    expect(await webDbInvoke<unknown[]>("messages_list", { contactId: null })).toHaveLength(0);
+    expect(await webDbInvoke<unknown[]>("messages_list_by_group", { groupId: "gp" })).toHaveLength(1);
+    expect(partial.stats.storeGetAll).toBe(3);
+    partial.resetStats();
+    expect(await webDbInvoke("message_exists_by_msg_id", { msgId: "P1" })).toBe(true);
+    expect((await webDbInvoke<{ inserted: boolean }>("message_add_if_absent", { message: makeMsg({ contactId: 7, msgId: "P3" }) })).inserted).toBe(true);
+    expect(partial.stats).toMatchObject({ storeGetAll: 0, indexGetAll: { by_msg_id: 2 } });
+    await resetWebDbConnection();
+
+    // 5. 无 indexNames 时 NotFoundError 回退，InvalidStateError 上抛
+    installIndexedMockIDB({ initialVersion: 5, omitIndexNames: true, seed: (s) => seedV5(s, { migrated: true }), onIndexAccess: () => { throw new DOMException("missing", "NotFoundError"); } });
+    expect(await webDbInvoke("message_exists_by_msg_id", { msgId: "X" })).toBe(false);
+    await resetWebDbConnection();
+    installIndexedMockIDB({ initialVersion: 5, omitIndexNames: true, seed: (s) => seedV5(s, { migrated: true }), onIndexAccess: () => { throw new DOMException("closed", "InvalidStateError"); } });
+    await expect(webDbInvoke("message_exists_by_msg_id", { msgId: "X" })).rejects.toThrow("closed");
+    await resetWebDbConnection();
+
+    // 6. by_msg_id 与回退 by_contact 回调内吊销写会话均中止且 0 新增
+    let hook: ((s: string, i: string) => void) | null = null;
+    const rev = installIndexedMockIDB({
+      initialVersion: 5,
+      seed: (s) => seedV5(s, { indexes: ALL_MSG_INDEXES, migrated: true, clean: "1" }),
+      onIndexGetAll: (s, i) => hook?.(s, i),
+    });
+    await webDbInvoke("messages_list", { contactId: 1 });
+    for (const [cleanState, targetIdx] of [["1", "by_msg_id"], ["0", "by_contact"]] as const) {
+      rev.getMap("meta").set("web_msg_id_index_clean_v1", cleanState);
+      const tok = beginActiveWriteSession();
+      hook = (s, i) => { if (s === "messages" && i === targetIdx) endActiveWriteSession(tok); };
+      await expect(webDbInvoke("message_add_if_absent", { message: makeMsg({ msgId: `REV_${cleanState}` }), expectedEpoch: "ep-1", expectedSessionToken: tok })).rejects.toThrow();
+    }
+    hook = null;
+    expect(rev.getMap("messages").size).toBe(0);
+  });
+});

@@ -5,7 +5,7 @@
 **[简体中文](README.md)** · **[English](README.en.md)** · **[使用手册 Wiki](https://github.com/EventHorizonXT/pigeon/wiki)** · **[威胁模型 THREAT_MODEL](THREAT_MODEL.md)** · **[安全策略 SECURITY](SECURITY.md)**
 
 > **高信任本地客户端 + 自托管零信任中继 + 零服务器离线密文块**
-> 基于 OpenPGP 与抗量子混合密码（**X25519 + ML-KEM-768 / Ed25519 + ML-DSA-65**）的全平台端到端加密聊天与文件传输工具。只需 **1 个 Cloudflare Worker（免费计划可起步）** 即可承载全部私聊与多群聊，也可完全脱离服务器发送离线密文块与 `.pigeon-file`。
+> 基于 OpenPGP 与抗量子混合密码（**X25519 + ML-KEM-768 / Ed25519 + ML-DSA-65**）的全平台端到端加密聊天与文件传输工具。部署一个 Cloudflare Worker 即可承载全部私聊与多群聊，也可完全脱离服务器发送离线密文块与 `.pigeon-file`。
 
 <p align="left">
   <a href="https://deploy.workers.cloudflare.com/?url=https://github.com/EventHorizonXT/pigeon/tree/main/pigeon-relay/cloudflare">
@@ -49,13 +49,15 @@ flowchart LR
 
 ---
 
-## 3 分钟上手
+## 快速上手
 
 1. **安装本地客户端**：前往 **[GitHub Releases](https://github.com/EventHorizonXT/pigeon/releases/latest)** 下载对应平台安装包（支持通过 `SHA256SUMS.txt` 与 `gh attestation verify <文件> --repo EventHorizonXT/pigeon --signer-workflow EventHorizonXT/pigeon/.github/workflows/release.yml --deny-self-hosted-runners` 核验构建溯源）。
-2. **1 分钟部署私人中继（推荐默认）**：点击上方 **Deploy Workers Relay to Cloudflare**，在 Worker 设置中填入 `RELAY_NAME` 与加密 Secret `RELAY_SECRET`（可选 `ALLOWED_FPRS` 白名单与 R2 `BLOBS` 大对象旁路）；也可自建 Rust/Docker 中继，或完全不连服务器使用离线密文模式。
+2. **部署私人中继（推荐默认）**：点击上方 **Deploy Workers Relay to Cloudflare**，在 Worker 设置中填入 `RELAY_NAME` 与加密 Secret `RELAY_SECRET`（可选 `ALLOWED_FPRS` 白名单与 R2 `BLOBS` 大对象旁路）；也可自建 Rust/Docker 中继，或完全不连服务器使用离线密文模式。
 3. **连接并邀请好友**：在 App 侧栏点击「私人中继」填入域名与口令，复制 `pigeon://relay?...` 链接或展示本机离线生成的配网二维码（可选附带指纹与密钥束防篡改摘要）；添加联系人后通过语音或当面核对 **60 位安全码 v2** 标记「已验证」，即可开始端到端加密聊天、发图与传文件。
 
 完整图文教程、多设备历史迁移、独立审批群与常见问题详见 **[GitHub Wiki 使用手册](https://github.com/EventHorizonXT/pigeon/wiki)**。
+
+换设备时请导入同一份完整加密身份备份 `.pigeon.json`，并在两台设备使用同一私人中继。旧设备需要保持在线并明确批准历史同步。历史中的附件先以占位信息显示，聊天卡片可向在线旧设备请求取回不超过 16 MiB 的原件。单独导入 `.asc` 或 `.pgp` 会生成新的抗量子密钥，不能用于原设备历史同步。
 
 ---
 
@@ -63,7 +65,7 @@ flowchart LR
 
 - **抗量子混合加密、窗口级前向保密与分档填充**：`X25519 + ML-KEM-768`（FIPS 203）混合封装、`Ed25519 + ML-DSA-65`（FIPS 204）双签 AND 组合、向后兼容的 `PigeonSeal v2` 分档随机填充（`512 B / 2 KiB / 8 KiB`）、单设备自动周期预钥轮换 + 过期旧子私钥自动擦除、60 位安全码 v2、组织证书链（`root → admin → member`）与双签吊销。
 - **纯 Rust 内核 + 硬件/OS 密钥库 + 多身份沙箱**：原生端核心密码学驻留 `#![forbid(unsafe_code)]` 纯 Rust `pigeon-core`（XOR 随机掩码 `RamSealedSecret` 与释放清零），客户端进程启用禁用核心转储防线；数据库封装密钥托管于 Apple Keychain / Android StrongBox·TEE / Windows DPAPI / Linux Secret Service；支持 Argon2id 口令保护与同设备多身份物理隔离。
-- **零信任自托管拓扑与大文件旁路**：1 个 Cloudflare Worker 承载全部私聊、多群聊、多设备实时同步、6 位验证码历史迁移、离线队列水位监控与可选 R2 / 本地磁盘加密大对象旁路（`PGB1` 密文容器直传，>192 KiB 自动旁路，支持兼容分片一键回退与断线自动重试下载）；按需混用独立单房间审批群或零服务器离线密文块 / `.pigeon-file`。
+- **零信任自托管拓扑与大文件旁路**：一个 Cloudflare Worker 承载全部私聊、多群聊、多设备实时同步、6 位验证码历史迁移、离线队列水位监控与可选 R2 / 本地磁盘加密大对象旁路（`PGB1` 密文容器直传，>192 KiB 自动旁路，支持兼容分片一键回退与断线自动重试下载）；按需混用独立单房间审批群或零服务器离线密文块 / `.pigeon-file`。
 - **现代日常加密通讯体验**：发图本机智能压缩（WebP / 1920px，自动保护动图与透明图）、Signal 风格端到端加密已读回执（默认开启、支持双向互惠开关）、桌面/Web 零明文系统通知、双中继可选 Bark / ntfy / UnifiedPush / Webhook 零明文离线唤醒（严格 SSRF 防御 + HTTP 410 及 UnifiedPush 404 失效订阅自动清理）、移动端输入法防遮挡，以及应用内零信任防篡改更新（`gh-proxy.com` / `ghproxy.net` / GitHub 三线路自由切换 + 本机双次常量时间 SHA-256 校验）。
 
 ---
@@ -73,7 +75,7 @@ flowchart LR
 | 维度 | **密鸽 Pigeon** | **Signal** | **SimpleX** | **Matrix (Element)** | **Delta Chat** |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **账号依赖** | 零手机号/零邮箱，纯本地密钥身份 | 需手机号注册 | 零身份标识 | 需 Homeserver 账号 | 依赖既有邮箱服务器 |
-| **自托管门槛** | **极低**（1 个免费 CF Worker 或单二进制 Rust） | 极高（基本不可自托管） | 中等（需独立 VPS 部署 SMP/XFTP） | 较高（Synapse/PostgreSQL 运维） | 复用邮箱（或自建 Chatmail） |
+| **自托管门槛** | **较低**（一个 CF Worker 或单二进制 Rust） | 极高（基本不可自托管） | 中等（需独立 VPS 部署 SMP/XFTP） | 较高（Synapse/PostgreSQL 运维） | 复用邮箱（或自建 Chatmail） |
 | **零服务器离线密文** | **原生支持**（文本密文块 + `.pigeon-file`） | 不支持 | 不支持 | 不支持 | 不支持 |
 | **抗量子加密** | **X25519 + ML-KEM-768 & Ed25519 + ML-DSA-65** | PQXDH（ML-KEM-1024） | 已引入 PQ 混合封装 | 实验/演进中 | 依赖 OpenPGP/Autocrypt |
 | **前向保密取舍** | 窗口级前向保密（单设备自动周期预钥轮换 + 过期旧钥自动擦除），保住离线与多端同步 | Double Ratchet（逐条前向保密） | Double Ratchet | Megolm / Olm | 无逐条棘轮 |

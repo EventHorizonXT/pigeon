@@ -948,14 +948,17 @@
   }
 
   /* Toast 队列（错误可停驻、可关闭、不互吞） */
+  .chat-toast-dock {
+    display: none;
+  }
   .toasts {
     position: fixed;
     z-index: 60;
-    top: calc(env(safe-area-inset-top) + 74px);
-    left: 50%;
+    top: calc(env(safe-area-inset-top, 0px) + 74px);
+    left: calc(50% + (max(16px, env(safe-area-inset-left, 0px)) - max(16px, env(safe-area-inset-right, 0px))) / 2);
     transform: translateX(-50%);
     width: max-content;
-    max-width: calc(100% - 32px);
+    max-width: calc(100% - max(16px, env(safe-area-inset-left, 0px)) - max(16px, env(safe-area-inset-right, 0px)));
     display: flex;
     flex-direction: column;
     align-items: center;
@@ -963,12 +966,14 @@
     pointer-events: none;
   }
   .toast-item {
-    max-height: 32dvh;
+    max-height: min(32dvh, calc(var(--vvh, 100dvh) * 0.32));
     overflow-y: auto;
     display: flex;
-    align-items: center;
+    align-items: flex-start;
     gap: 9px;
     max-width: 100%;
+    overflow-wrap: anywhere;
+    word-break: break-word;
     background: var(--color-toast-bg);
     color: var(--color-toast-ink);
     border: 1px solid var(--border-hairline);
@@ -978,6 +983,13 @@
     line-height: 1.45;
     box-shadow: var(--shadow-popover);
     animation: open-sheet var(--dur-control) var(--ease-spring);
+  }
+  .toast-item > svg {
+    margin-top: 2px;
+  }
+  .toast-text {
+    overflow-wrap: anywhere;
+    word-break: break-word;
   }
   .toast-item[data-kind="error"] {
     background: var(--color-toast-error-bg);
@@ -992,7 +1004,9 @@
     pointer-events: auto;
     display: inline-flex;
     align-items: center;
+    justify-content: center;
     gap: 6px;
+    max-width: 100%;
     padding: 5px 12px;
     border-radius: 999px;
     border: 1px solid var(--border-control);
@@ -1010,14 +1024,18 @@
     justify-content: center;
     width: 24px;
     height: 24px;
-    margin-left: 2px;
+    margin: -2px -4px -2px 2px;
     border-radius: 6px;
     color: inherit;
     opacity: 0.85;
     flex: none;
   }
-  .toast-close:hover { opacity: 1; background: rgb(255 255 255 / 16%); }
+  @media (hover: hover) {
+    .toast-close:hover { opacity: 1; background: color-mix(in srgb, currentColor 16%, transparent); }
+  }
+  .toast-close:focus-visible { outline: 2px solid currentColor; outline-offset: -3px; opacity: 1; }
   body:has(dialog[open]) .toasts[data-toast-scope="global"], .workspace:has(dialog[open]) > .toasts, .overlay:has(dialog[open]) > .toasts { display: none; }
+  body:has(dialog[open]) .chat-toast-dock { display: none; }
 
   /* 移动端 iOS 风格分组列表设置导航（§6.4） */
   .settings-mobile-list {
@@ -2143,6 +2161,75 @@
   .settings-section { padding: 20px 0; }
   .button { padding-inline: 12px; }
   .tabs { font-size: 0.8125rem; }
+
+  /* 窄屏聊天 Toast 停靠区：进入文档流顶部，避免浮层盖住首条消息或转移至输入栏与末条消息 */
+  .chat-toast-dock {
+    display: block;
+    flex: none;
+    width: 100%;
+    min-width: 0;
+    border-bottom: 1px solid var(--border-hairline);
+    background: var(--paper);
+  }
+  .chat-toast-dock:not(:has(.toast-item, .toast-overflow-btn)) {
+    display: none;
+  }
+  .toasts[data-toast-placement="chat-dock"] {
+    position: static;
+    top: auto;
+    left: auto;
+    transform: none;
+    width: 100%;
+    max-width: 100%;
+    max-height: clamp(72px, calc((var(--vvh, 100dvh) - env(safe-area-inset-top, 0px)) * 0.28), 220px);
+    overflow-y: auto;
+    overflow-x: hidden;
+    overscroll-behavior: contain;
+    align-items: stretch;
+    gap: 6px;
+    padding: 8px var(--gutter);
+    pointer-events: auto;
+  }
+  .toasts[data-toast-placement="chat-dock"]:empty {
+    display: none;
+  }
+  .toasts[data-toast-placement="chat-dock"] .toast-item {
+    flex: none;
+    width: 100%;
+    max-width: 100%;
+    max-height: none;
+    overflow: visible;
+    padding: 9px 12px;
+    font-size: 0.8125rem;
+    line-height: 1.45;
+    box-shadow: none;
+  }
+  .toasts[data-toast-placement="chat-dock"] .toast-item > svg {
+    margin-top: 1.5px;
+  }
+  .toasts[data-toast-placement="chat-dock"] .toast-overflow-btn {
+    flex: none;
+    align-self: center;
+    box-shadow: none;
+  }
+  .toasts[data-toast-placement="chat-dock"] .toast-overflow-btn:focus-visible {
+    outline: 2px solid var(--color-clay);
+    outline-offset: 2px;
+  }
+  .chat:has(.chat-search-panel) .toasts[data-toast-placement="chat-dock"] {
+    max-height: clamp(56px, calc((var(--vvh, 100dvh) - env(safe-area-inset-top, 0px)) * 0.20), 144px);
+    gap: 4px;
+    padding-block: 5px;
+  }
+  .chat:has(.chat-search-panel) .toasts[data-toast-placement="chat-dock"] .toast-item {
+    padding: 6px 10px;
+  }
+}
+
+/* 层外覆盖：确保弹窗打开时无论视口宽度均严格隐藏停靠区与全局 Toast */
+body:has(dialog[open]) .chat-toast-dock,
+body:has(dialog[open]) .toasts[data-toast-scope="global"] {
+  display: none;
 }
 
 @media (min-width: 768px) and (max-width: 960px) {
@@ -2178,6 +2265,17 @@
 html[data-keyboard-open="true"] .composer {
   margin-bottom: 6px;
 }
+html[data-keyboard-open="true"] .toasts[data-toast-placement="chat-dock"] {
+  max-height: clamp(56px, calc((var(--vvh, 100dvh) - env(safe-area-inset-top, 0px)) * 0.27), 128px);
+  gap: 4px;
+  padding-block: 5px;
+}
+html[data-keyboard-open="true"] .toasts[data-toast-placement="chat-dock"] .toast-item {
+  padding: 6px 10px;
+}
+html[data-keyboard-open="true"] .chat:has(.chat-search-panel) .toasts[data-toast-placement="chat-dock"] {
+  max-height: clamp(56px, calc((var(--vvh, 100dvh) - env(safe-area-inset-top, 0px)) * 0.20), 96px);
+}
 
 /* 触屏端全量保障 44x44px 点击热区与防 iOS 聚焦缩放（含宽屏平板/横屏触控） */
 @media (pointer: coarse) {
@@ -2191,7 +2289,7 @@ html[data-keyboard-open="true"] .composer {
   .settings-mobile-row, .settings-nav-btn, .context-menu-item, .touch-target-row {
     min-height: 44px;
   }
-  .tabs button { min-width: 44px; }
+  .button, .quiet-action, .copy-button, .tabs button { min-width: 44px; }
   .switch-row { min-height: 48px; }
   .switch-wrap::after {
     content: "";
@@ -2219,11 +2317,27 @@ html[data-keyboard-open="true"] .composer {
     position: absolute;
     inset: -13px;
   }
-  .tag-remove-btn::after,
-  .toast-close::after {
+  .tag-remove-btn::after {
     content: "";
     position: absolute;
     inset: -10px;
+  }
+  .toast-close {
+    min-width: 44px;
+    min-height: 44px;
+    width: 44px;
+    height: 44px;
+    margin: -10px -14px -10px 0;
+    border-radius: 10px;
+  }
+  .toasts[data-toast-placement="chat-dock"] .toast-close {
+    margin: -9px -12px -9px 0;
+  }
+  html[data-keyboard-open="true"] .toasts[data-toast-placement="chat-dock"] .toast-close {
+    margin: -6px -10px -6px 0;
+  }
+  .chat:has(.chat-search-panel) .toasts[data-toast-placement="chat-dock"] .toast-close {
+    margin: -6px -10px -6px 0;
   }
 }
 
@@ -2233,10 +2347,27 @@ html[data-keyboard-open="true"] .composer {
   .sidebar-actions button { padding-block: 5px; flex-direction: row; }
   .relay-action { margin-top: 0; padding-block: 6px; }
   .page-heading { padding-block: 5px; min-height: 48px; }
+  .toasts[data-toast-placement="chat-dock"] {
+    max-height: clamp(56px, calc((var(--vvh, 100dvh) - env(safe-area-inset-top, 0px)) * 0.27), 128px);
+    gap: 4px;
+    padding-block: 5px;
+  }
+  .toasts[data-toast-placement="chat-dock"] .toast-item {
+    padding: 6px 10px;
+  }
+  .chat:has(.chat-search-panel) .toasts[data-toast-placement="chat-dock"] {
+    max-height: clamp(56px, calc((var(--vvh, 100dvh) - env(safe-area-inset-top, 0px)) * 0.20), 96px);
+  }
   .composer { padding: 6px 10px; margin-bottom: 6px; }
   .composer textarea { min-height: 28px; max-height: 16dvh; margin-bottom: 2px; }
   .partials { margin-bottom: 4px; max-height: 14%; }
   .sheet-footer { padding-block: 7px; }
+}
+
+@media (max-height: 540px) and (pointer: coarse) {
+  .toasts[data-toast-placement="chat-dock"] .toast-close {
+    margin: -6px -10px -6px 0;
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {

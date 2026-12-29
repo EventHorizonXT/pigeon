@@ -142,6 +142,16 @@ fn migrate(conn: &Connection) -> Result<(), String> {
         conn.execute_batch("ALTER TABLE messages ADD COLUMN channel TEXT;")
             .map_err(|e| e.to_string())?;
     }
+    // 消息分页游标索引（按会话 + 自增 id 升序及未归属部分索引，避免每页全表扫描）
+    conn.execute_batch(
+        r#"
+        CREATE INDEX IF NOT EXISTS idx_messages_contact_id ON messages(contact_id, id);
+        CREATE INDEX IF NOT EXISTS idx_messages_group_id ON messages(group_id, id);
+        CREATE INDEX IF NOT EXISTS idx_messages_unassigned_id ON messages(contact_id, group_id, id)
+            WHERE contact_id IS NULL AND group_id IS NULL;
+        "#,
+    )
+    .map_err(|e| e.to_string())?;
 
     // file_transfers 表（持久化加密文件传输状态，支持锁屏/重启断点恢复）
     // 以及升级冲突隔离表（R2-P1-01 / R2-P1-02：保留冲突联系人与非等价重复消息，绝不静默丢弃）
@@ -736,6 +746,19 @@ pub struct Message {
     #[serde(default)]
     pub channel: Option<String>,
     pub created_at: i64,
+}
+
+pub const DEFAULT_MESSAGE_PAGE_SIZE: u32 = 200;
+pub const MAX_MESSAGE_PAGE_SIZE: u32 = 1000;
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct MessagePageResult {
+    pub items: Vec<Message>,
+    pub next_after_id: Option<i64>,
+    pub has_more: bool,
+    pub max_id: i64,
+    pub workspace_epoch: String,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -1796,6 +1819,203 @@ pub fn messages_list_by_group(conn: &Connection, group_id: &str) -> Result<Vec<M
         out.push(r.map_err(|e| e.to_string())?);
     }
     Ok(out)
+}
+
+enum MessagePageScope<'a> {
+    Contact(i64),
+    Group(&'a str),
+    Unassigned,
+}
+
+fn read_message_page(
+    conn: &Connection,
+    scope: MessagePageScope<'_>,
+    after_id: Option<i64>,
+    max_id: Option<i64>,
+    limit: Option<u32>,
+    expected_epoch: Option<&str>,
+) -> Result<MessagePageResult, String> {
+    let page_limit = limit
+        .unwrap_or(DEFAULT_MESSAGE_PAGE_SIZE)
+        .clamp(1, MAX_MESSAGE_PAGE_SIZE) as usize;
+    let fetch_limit = (page_limit as i64) + 1;
+    let started_tx = conn.is_autocommit();
+    if started_tx {
+        conn.execute_batch("BEGIN;").map_err(|e| e.to_string())?;
+    }
+    let res = (|| -> Result<MessagePageResult, String> {
+        let workspace_epoch = check_expected_epoch(conn, expected_epoch)?;
+        let effective_max_id = match max_id {
+            Some(m) => m,
+            None => conn
+                .query_row("SELECT COALESCE(MAX(id), 0) FROM messages", [], |r| {
+                    r.get::<_, i64>(0)
+                })
+                .map_err(|e| e.to_string())?,
+        };
+        if effective_max_id < 0 || after_id.is_some_and(|a| a >= effective_max_id) {
+            return Ok(MessagePageResult {
+                items: Vec::new(),
+                next_after_id: None,
+                has_more: false,
+                max_id: effective_max_id,
+                workspace_epoch,
+            });
+        }
+        let collect = |rows: rusqlite::MappedRows<'_, fn(&Row) -> rusqlite::Result<Message>>| -> Result<Vec<Message>, String> {
+            let mut out = Vec::new();
+            for r in rows {
+                out.push(r.map_err(|e| e.to_string())?);
+            }
+            Ok(out)
+        };
+        let mut items = match (scope, after_id) {
+            (MessagePageScope::Contact(cid), Some(after)) => {
+                let mut stmt = conn
+                    .prepare(&format!(
+                        "SELECT {MSG_COLS} FROM messages WHERE contact_id = ?1 AND id > ?2 AND id <= ?3 ORDER BY id ASC LIMIT ?4"
+                    ))
+                    .map_err(|e| e.to_string())?;
+                let rows = stmt
+                    .query_map(
+                        params![cid, after, effective_max_id, fetch_limit],
+                        row_message as fn(&Row) -> rusqlite::Result<Message>,
+                    )
+                    .map_err(|e| e.to_string())?;
+                collect(rows)?
+            }
+            (MessagePageScope::Contact(cid), None) => {
+                let mut stmt = conn
+                    .prepare(&format!(
+                        "SELECT {MSG_COLS} FROM messages WHERE contact_id = ?1 AND id <= ?2 ORDER BY id ASC LIMIT ?3"
+                    ))
+                    .map_err(|e| e.to_string())?;
+                let rows = stmt
+                    .query_map(
+                        params![cid, effective_max_id, fetch_limit],
+                        row_message as fn(&Row) -> rusqlite::Result<Message>,
+                    )
+                    .map_err(|e| e.to_string())?;
+                collect(rows)?
+            }
+            (MessagePageScope::Group(gid), Some(after)) => {
+                let mut stmt = conn
+                    .prepare(&format!(
+                        "SELECT {MSG_COLS} FROM messages WHERE group_id = ?1 AND id > ?2 AND id <= ?3 ORDER BY id ASC LIMIT ?4"
+                    ))
+                    .map_err(|e| e.to_string())?;
+                let rows = stmt
+                    .query_map(
+                        params![gid, after, effective_max_id, fetch_limit],
+                        row_message as fn(&Row) -> rusqlite::Result<Message>,
+                    )
+                    .map_err(|e| e.to_string())?;
+                collect(rows)?
+            }
+            (MessagePageScope::Group(gid), None) => {
+                let mut stmt = conn
+                    .prepare(&format!(
+                        "SELECT {MSG_COLS} FROM messages WHERE group_id = ?1 AND id <= ?2 ORDER BY id ASC LIMIT ?3"
+                    ))
+                    .map_err(|e| e.to_string())?;
+                let rows = stmt
+                    .query_map(
+                        params![gid, effective_max_id, fetch_limit],
+                        row_message as fn(&Row) -> rusqlite::Result<Message>,
+                    )
+                    .map_err(|e| e.to_string())?;
+                collect(rows)?
+            }
+            (MessagePageScope::Unassigned, Some(after)) => {
+                let mut stmt = conn
+                    .prepare(&format!(
+                        "SELECT {MSG_COLS} FROM messages WHERE contact_id IS NULL AND group_id IS NULL AND id > ?1 AND id <= ?2 ORDER BY id ASC LIMIT ?3"
+                    ))
+                    .map_err(|e| e.to_string())?;
+                let rows = stmt
+                    .query_map(
+                        params![after, effective_max_id, fetch_limit],
+                        row_message as fn(&Row) -> rusqlite::Result<Message>,
+                    )
+                    .map_err(|e| e.to_string())?;
+                collect(rows)?
+            }
+            (MessagePageScope::Unassigned, None) => {
+                let mut stmt = conn
+                    .prepare(&format!(
+                        "SELECT {MSG_COLS} FROM messages WHERE contact_id IS NULL AND group_id IS NULL AND id <= ?1 ORDER BY id ASC LIMIT ?2"
+                    ))
+                    .map_err(|e| e.to_string())?;
+                let rows = stmt
+                    .query_map(
+                        params![effective_max_id, fetch_limit],
+                        row_message as fn(&Row) -> rusqlite::Result<Message>,
+                    )
+                    .map_err(|e| e.to_string())?;
+                collect(rows)?
+            }
+        };
+        let has_more = items.len() > page_limit;
+        if has_more {
+            items.truncate(page_limit);
+        }
+        let next_after_id = if has_more {
+            items.last().map(|m| m.id)
+        } else {
+            None
+        };
+        Ok(MessagePageResult {
+            items,
+            next_after_id,
+            has_more,
+            max_id: effective_max_id,
+            workspace_epoch,
+        })
+    })();
+    if started_tx {
+        match &res {
+            Ok(_) => {
+                conn.execute_batch("COMMIT;").map_err(|e| e.to_string())?;
+            }
+            Err(_) => {
+                let _ = conn.execute_batch("ROLLBACK;");
+            }
+        }
+    }
+    res
+}
+
+pub fn messages_list_page(
+    conn: &Connection,
+    contact_id: Option<i64>,
+    after_id: Option<i64>,
+    max_id: Option<i64>,
+    limit: Option<u32>,
+    expected_epoch: Option<&str>,
+) -> Result<MessagePageResult, String> {
+    let scope = match contact_id {
+        Some(cid) => MessagePageScope::Contact(cid),
+        None => MessagePageScope::Unassigned,
+    };
+    read_message_page(conn, scope, after_id, max_id, limit, expected_epoch)
+}
+
+pub fn messages_list_by_group_page(
+    conn: &Connection,
+    group_id: &str,
+    after_id: Option<i64>,
+    max_id: Option<i64>,
+    limit: Option<u32>,
+    expected_epoch: Option<&str>,
+) -> Result<MessagePageResult, String> {
+    read_message_page(
+        conn,
+        MessagePageScope::Group(group_id),
+        after_id,
+        max_id,
+        limit,
+        expected_epoch,
+    )
 }
 
 #[cfg(test)]
@@ -4044,8 +4264,15 @@ mod tests {
 
         // P1-10: 新版组装生成 .unverified，校验通过后写入元数据并移除 .unverified
         let fid = "fedcba9876543210fedcba9876543210";
-        attachment_put_chunk(&dir, fid, 0, &b64_encode(b"payload")).unwrap();
+        // 取回校验失败后重试：暂存分片不会改变旧 .bin，重新组装才会替换它。
+        attachment_put_chunk(&dir, fid, 0, &b64_encode(b"stale")).unwrap();
         attachment_assemble(&dir, fid, 1).unwrap();
+        attachment_put_chunk(&dir, fid, 0, &b64_encode(b"payload")).unwrap();
+        let before = attachment_read_chunk(&dir, fid, 0, 32).unwrap();
+        assert_eq!(b64_decode(&before.data_b64).unwrap(), b"stale");
+        attachment_assemble(&dir, fid, 1).unwrap();
+        let after = attachment_read_chunk(&dir, fid, 0, 32).unwrap();
+        assert_eq!(b64_decode(&after.data_b64).unwrap(), b"payload");
         let unverified_info = attachment_info(&dir, fid).unwrap();
         assert!(unverified_info.exists && !unverified_info.verified && !unverified_info.legacy);
 
@@ -5541,6 +5768,177 @@ mod tests {
         std::fs::write(attachments_root(&dir).join(format!("{fid_bad_unv}.bin")), b"abc").unwrap();
         std::fs::create_dir_all(attachments_root(&dir).join(format!("{fid_bad_unv}.unverified"))).unwrap();
         assert!(attachment_info(&dir, &fid_bad_unv).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn message_pagination_uses_indexes_respects_watermark_epoch_and_legacy_schema() {
+        let dir = std::env::temp_dir().join(format!(
+            "pigeon_msg_page_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("pigeon.db");
+        let conn = open(&db_path).unwrap();
+        settings_set(&conn, WORKSPACE_EPOCH_KEY, "ep-page-1").unwrap();
+
+        let mk_msg = |contact_id: Option<i64>, group_id: Option<&str>, msg_id: &str, ts: i64| Message {
+            id: 0,
+            contact_id,
+            group_id: group_id.map(|s| s.to_string()),
+            direction: "in".into(),
+            body: msg_id.into(),
+            msg_id: msg_id.into(),
+            blocks: vec![],
+            signature_ok: true,
+            status: "local".into(),
+            sender_fpr: Some("aa".repeat(20)),
+            channel: Some("relay".into()),
+            created_at: ts,
+        };
+
+        let c1 = contact_add(&conn, &Contact {
+            id: 0,
+            name: "C1".into(),
+            public_key: Some("PK1".into()),
+            fingerprint: Some("11".repeat(20)),
+            verified: false,
+            created_at: 1,
+        }).unwrap();
+        let c2 = contact_add(&conn, &Contact {
+            id: 0,
+            name: "C2".into(),
+            public_key: Some("PK2".into()),
+            fingerprint: Some("22".repeat(20)),
+            verified: false,
+            created_at: 2,
+        }).unwrap();
+
+        // 空库首页
+        let empty = messages_list_page(&conn, Some(c1.id), None, None, Some(2), Some("ep-page-1")).unwrap();
+        assert!(empty.items.is_empty());
+        assert!(!empty.has_more);
+        assert_eq!(empty.next_after_id, None);
+        assert_eq!(empty.max_id, 0);
+        assert_eq!(empty.workspace_epoch, "ep-page-1");
+
+        // 写入交错消息（故意打乱 created_at，验证分页按 id 升序稳定游标）
+        let d1 = message_add(&conn, &mk_msg(Some(c1.id), None, "D1", 500)).unwrap();
+        let _other = message_add(&conn, &mk_msg(Some(c2.id), None, "O1", 10)).unwrap();
+        let g1 = message_add(&conn, &mk_msg(None, Some("g1"), "G1", 300)).unwrap();
+        let u1 = message_add(&conn, &mk_msg(None, None, "U1", 200)).unwrap();
+        let d2 = message_add(&conn, &mk_msg(Some(c1.id), None, "D2", 100)).unwrap();
+        let g2 = message_add(&conn, &mk_msg(None, Some("g1"), "G2", 150)).unwrap();
+        let d3 = message_add(&conn, &mk_msg(Some(c1.id), None, "D3", 300)).unwrap();
+        let u2 = message_add(&conn, &mk_msg(None, None, "U2", 50)).unwrap();
+        let d4 = message_add(&conn, &mk_msg(Some(c1.id), None, "D4", 200)).unwrap();
+        let g3 = message_add(&conn, &mk_msg(None, Some("g1"), "G3", 50)).unwrap();
+        let u3 = message_add(&conn, &mk_msg(None, None, "U3", 400)).unwrap();
+        let d5 = message_add(&conn, &mk_msg(Some(c1.id), None, "D5", 50)).unwrap();
+
+        // EXPLAIN QUERY PLAN 验证三条分页查询均命中专属索引
+        let plan_for = |sql: &str| -> String {
+            let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+            let rows = stmt
+                .query_map([], |r| r.get::<_, String>(3))
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect::<Vec<_>>();
+            rows.join(" | ")
+        };
+        let dm_plan = plan_for("SELECT id FROM messages WHERE contact_id = 1 AND id > 1 AND id <= 10 ORDER BY id ASC LIMIT 3");
+        assert!(dm_plan.contains("idx_messages_contact_id"), "unexpected dm plan: {dm_plan}");
+        let grp_plan = plan_for("SELECT id FROM messages WHERE group_id = 'g1' AND id > 1 AND id <= 10 ORDER BY id ASC LIMIT 3");
+        assert!(grp_plan.contains("idx_messages_group_id"), "unexpected grp plan: {grp_plan}");
+        let un_plan = plan_for("SELECT id FROM messages WHERE contact_id IS NULL AND group_id IS NULL AND id > 1 AND id <= 10 ORDER BY id ASC LIMIT 3");
+        assert!(
+            un_plan.contains("idx_messages_unassigned_id"),
+            "unexpected unassigned plan: {un_plan}"
+        );
+
+        // DM 分页 + 高水位快照隔离新写入 + 页间删除不跳不重
+        let p1 = messages_list_page(&conn, Some(c1.id), None, None, Some(2), Some("ep-page-1")).unwrap();
+        assert_eq!(p1.items.iter().map(|m| m.id).collect::<Vec<_>>(), vec![d1.id, d2.id]);
+        assert!(p1.has_more);
+        assert_eq!(p1.next_after_id, Some(d2.id));
+        assert_eq!(p1.max_id, d5.id);
+
+        // 并发新写入 + 删除 d3（<= max_id）
+        let _d_late = message_add(&conn, &mk_msg(Some(c1.id), None, "D_LATE", 999)).unwrap();
+        message_delete_guarded(&conn, d3.id, None).unwrap();
+
+        let p2 = messages_list_page(&conn, Some(c1.id), p1.next_after_id, Some(p1.max_id), Some(2), Some(&p1.workspace_epoch)).unwrap();
+        assert_eq!(p2.items.iter().map(|m| m.id).collect::<Vec<_>>(), vec![d4.id, d5.id]);
+        assert!(!p2.has_more);
+        assert_eq!(p2.next_after_id, None);
+        assert_eq!(p2.max_id, p1.max_id);
+
+        // limit=0 钳制为 1；after_id >= max_id 返回空页；epoch 不一致拒读
+        let p_clamp = messages_list_page(&conn, Some(c1.id), None, Some(p1.max_id), Some(0), Some("ep-page-1")).unwrap();
+        assert_eq!(p_clamp.items.len(), 1);
+        assert!(p_clamp.has_more);
+        let p_past = messages_list_page(&conn, Some(c1.id), Some(p1.max_id), Some(p1.max_id), Some(10), Some("ep-page-1")).unwrap();
+        assert!(p_past.items.is_empty());
+        assert!(!p_past.has_more);
+        assert!(messages_list_page(&conn, Some(c1.id), None, None, Some(2), Some("wrong-ep"))
+            .unwrap_err()
+            .contains("WORKSPACE_EPOCH_MISMATCH"));
+
+        // 群聊分页（锁定旧高水位）
+        let gp1 = messages_list_by_group_page(&conn, "g1", None, Some(p1.max_id), Some(2), Some("ep-page-1")).unwrap();
+        assert_eq!(gp1.items.iter().map(|m| m.id).collect::<Vec<_>>(), vec![g1.id, g2.id]);
+        assert!(gp1.has_more);
+        let gp2 = messages_list_by_group_page(&conn, "g1", gp1.next_after_id, Some(gp1.max_id), Some(2), Some("ep-page-1")).unwrap();
+        assert_eq!(gp2.items.iter().map(|m| m.id).collect::<Vec<_>>(), vec![g3.id]);
+        assert!(!gp2.has_more);
+
+        // 未归属分页
+        let up1 = messages_list_page(&conn, None, None, Some(p1.max_id), Some(2), Some("ep-page-1")).unwrap();
+        assert_eq!(up1.items.iter().map(|m| m.id).collect::<Vec<_>>(), vec![u1.id, u2.id]);
+        assert!(up1.has_more);
+        let up2 = messages_list_page(&conn, None, up1.next_after_id, Some(up1.max_id), Some(2), Some("ep-page-1")).unwrap();
+        assert_eq!(up2.items.iter().map(|m| m.id).collect::<Vec<_>>(), vec![u3.id]);
+        assert!(!up2.has_more);
+
+        // 无新增分页索引的旧库 schema 仍可正常分页
+        let legacy = Connection::open_in_memory().unwrap();
+        legacy
+            .execute_batch(
+                r#"
+                CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                CREATE TABLE messages (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    contact_id INTEGER,
+                    group_id TEXT,
+                    direction TEXT NOT NULL,
+                    body TEXT NOT NULL,
+                    msg_id TEXT NOT NULL DEFAULT '',
+                    blocks TEXT NOT NULL DEFAULT '[]',
+                    signature_ok INTEGER NOT NULL DEFAULT 0,
+                    status TEXT NOT NULL DEFAULT 'local',
+                    sender_fpr TEXT,
+                    channel TEXT,
+                    created_at INTEGER NOT NULL
+                );
+                INSERT INTO settings (key, value) VALUES ('workspace_epoch_v1', 'ep-legacy');
+                INSERT INTO messages (contact_id, group_id, direction, body, msg_id, created_at)
+                VALUES (7, NULL, 'in', 'a', 'M1', 20), (NULL, 'lg', 'in', 'b', 'M2', 10), (NULL, NULL, 'in', 'c', 'M3', 5), (7, NULL, 'in', 'd', 'M4', 1);
+                "#,
+            )
+            .unwrap();
+        let l1 = messages_list_page(&legacy, Some(7), None, None, Some(1), Some("ep-legacy")).unwrap();
+        assert_eq!(l1.items.iter().map(|m| m.id).collect::<Vec<_>>(), vec![1]);
+        assert!(l1.has_more);
+        let l2 = messages_list_page(&legacy, Some(7), l1.next_after_id, Some(l1.max_id), Some(1), Some("ep-legacy")).unwrap();
+        assert_eq!(l2.items.iter().map(|m| m.id).collect::<Vec<_>>(), vec![4]);
+        assert!(!l2.has_more);
+        assert_eq!(messages_list_by_group_page(&legacy, "lg", None, None, Some(5), Some("ep-legacy")).unwrap().items.len(), 1);
+        assert_eq!(messages_list_page(&legacy, None, None, None, Some(5), Some("ep-legacy")).unwrap().items.len(), 1);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

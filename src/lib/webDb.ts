@@ -181,6 +181,7 @@ async function deleteIndexedDbByName(name: string): Promise<void> {
 }
 
 const WEB_V5_DEDUP_MIGRATED_META_KEY = "web_v5_dedup_migrated_v1";
+const WEB_MSG_ID_INDEX_CLEAN_KEY = "web_msg_id_index_clean_v1";
 const CONTACT_ID_REMAP_META_KEY = "setting:pigeon_contact_id_remap_v1";
 const CONTACTS_CONFLICTS_META_KEY = "contacts_migration_conflicts_v1";
 const MESSAGES_CONFLICTS_META_KEY = "messages_migration_conflicts_v1";
@@ -368,11 +369,13 @@ function openDb(): Promise<IDBDatabase> {
         if (!db.objectStoreNames.contains(STORE_GROUPS)) {
           db.createObjectStore(STORE_GROUPS, { keyPath: "id" });
         }
+        let createdMessagesStore = false;
         if (!db.objectStoreNames.contains(STORE_MESSAGES)) {
           const msgStore = db.createObjectStore(STORE_MESSAGES, { keyPath: "id", autoIncrement: true });
           msgStore.createIndex("by_contact", "contactId", { unique: false });
           msgStore.createIndex("by_group", "groupId", { unique: false });
           msgStore.createIndex("by_msg_id", "msgId", { unique: false });
+          createdMessagesStore = true;
         }
         if (!db.objectStoreNames.contains(STORE_PARTIALS)) {
           db.createObjectStore(STORE_PARTIALS, { keyPath: "msgId" });
@@ -391,6 +394,9 @@ function openDb(): Promise<IDBDatabase> {
         if (tx) {
           const metaStore = tx.objectStore(STORE_META);
           const gateStore = tx.objectStore(STORE_GATE);
+          if (createdMessagesStore) {
+            metaStore.put("1", WEB_MSG_ID_INDEX_CLEAN_KEY);
+          }
           const idReq = metaStore.get("identity");
           idReq.onsuccess = () => {
             const existingId = idReq.result as Identity | undefined;
@@ -785,6 +791,7 @@ async function ensureWebV5DeduplicationMigration(db: IDBDatabase): Promise<void>
       list.push(m);
       byTuple.set(key, list);
     }
+    const deletedMsgIds = new Set<number>();
     for (const rows of byTuple.values()) {
       if (rows.length <= 1) continue;
       rows.sort((a, b) => a.id - b.id);
@@ -830,12 +837,15 @@ async function ensureWebV5DeduplicationMigration(db: IDBDatabase): Promise<void>
           });
         }
         await reqPromise(msgStore.delete(dup.id));
+        deletedMsgIds.add(dup.id);
       }
     }
     if (msgConflicts.length > 0) {
       await reqPromise(metaStore.put(msgConflicts, MESSAGES_CONFLICTS_META_KEY));
     }
 
+    const hasUntrimmedSurvivor = allMsgs.some((m) => !deletedMsgIds.has(m.id) && !isMsgIdIndexClean(m));
+    await reqPromise(metaStore.put(hasUntrimmedSurvivor ? "0" : "1", WEB_MSG_ID_INDEX_CLEAN_KEY));
     await reqPromise(metaStore.put("1", WEB_V5_DEDUP_MIGRATED_META_KEY));
   } catch (err) {
     try {
@@ -940,6 +950,894 @@ function normalizeContactFpr(raw: unknown): string | null {
   if (typeof raw !== "string") return null;
   const norm = raw.replace(/\s+/g, "").toLowerCase();
   return norm ? norm : null;
+}
+
+function isMsgIdIndexClean(m: { msgId?: unknown }): boolean {
+  if (m.msgId == null) return true;
+  if (typeof m.msgId !== "string") return false;
+  const trimmed = m.msgId.trim();
+  return trimmed.length === 0 || m.msgId === trimmed;
+}
+
+function isIndexUnavailableError(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false;
+  const name = (err as { name?: unknown }).name;
+  return name === "NotFoundError" || name === "DataError";
+}
+
+const MESSAGE_INDEX_PATHS = {
+  by_contact: "contactId",
+  by_group: "groupId",
+  by_msg_id: "msgId",
+} as const;
+
+function tryGetIndex(store: IDBObjectStore, indexName: keyof typeof MESSAGE_INDEX_PATHS): IDBIndex | null {
+  if (typeof store.index !== "function") return null;
+  if (store.indexNames && typeof store.indexNames.contains === "function" && !store.indexNames.contains(indexName)) {
+    return null;
+  }
+  try {
+    const idx = store.index(indexName);
+    if (!idx || typeof idx.getAll !== "function" || idx.keyPath !== MESSAGE_INDEX_PATHS[indexName]) return null;
+    return idx;
+  } catch (err) {
+    if (isIndexUnavailableError(err)) return null;
+    throw err;
+  }
+}
+
+async function readMessagesByIndexOrAll(
+  store: IDBObjectStore,
+  indexName: keyof typeof MESSAGE_INDEX_PATHS,
+  key: IDBValidKey,
+): Promise<Message[]> {
+  const idx = tryGetIndex(store, indexName);
+  if (idx) {
+    try {
+      return await reqPromise<Message[]>(idx.getAll(key));
+    } catch (err) {
+      if (!isIndexUnavailableError(err)) throw err;
+    }
+  }
+  return reqPromise<Message[]>(store.getAll());
+}
+
+// 限制同一事务中同时排队的逐条读取数，避免大量未归属消息堆积请求和 Promise。
+const UNASSIGNED_READ_BATCH_SIZE = 256;
+const DEFAULT_MESSAGE_PAGE_SIZE = 200;
+const MAX_MESSAGE_PAGE_SIZE = 1000;
+
+interface WebMessagePageResult {
+  items: Message[];
+  nextAfterId: number | null;
+  hasMore: boolean;
+  maxId: number;
+  workspaceEpoch: string;
+}
+
+function normalizeMessagePageLimit(raw: unknown): number {
+  if (raw === undefined || raw === null) return DEFAULT_MESSAGE_PAGE_SIZE;
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n < 0) {
+    throw new Error("无效的分页大小");
+  }
+  return Math.min(MAX_MESSAGE_PAGE_SIZE, Math.max(1, Math.floor(n)));
+}
+
+function normalizeOptionalPageId(raw: unknown, label: string): number | null {
+  if (raw === undefined || raw === null) return null;
+  if (typeof raw !== "number" || !Number.isSafeInteger(raw)) {
+    throw new Error(`无效的分页游标 ${label}`);
+  }
+  return raw;
+}
+
+function buildPrimaryIdRange(afterId: number | null, maxId: number): IDBKeyRange | null {
+  if (typeof IDBKeyRange === "undefined") return null;
+  if (afterId !== null && typeof IDBKeyRange.bound === "function") {
+    return IDBKeyRange.bound(afterId, maxId, true, false);
+  }
+  if (afterId === null && typeof IDBKeyRange.upperBound === "function") {
+    return IDBKeyRange.upperBound(maxId, false);
+  }
+  return null;
+}
+
+async function readMaxMessageId(store: IDBObjectStore): Promise<number> {
+  if (typeof store.openKeyCursor === "function") {
+    const key = await new Promise<IDBValidKey | null>((resolve, reject) => {
+      const req = store.openKeyCursor(null, "prev");
+      req.onsuccess = () => resolve(req.result ? req.result.primaryKey : null);
+      req.onerror = () => reject(req.error ?? new Error("读取消息高水位游标失败"));
+    });
+    return typeof key === "number" && Number.isFinite(key) ? key : 0;
+  }
+  if (typeof store.openCursor === "function") {
+    const key = await new Promise<IDBValidKey | null>((resolve, reject) => {
+      const req = store.openCursor(null, "prev");
+      req.onsuccess = () => resolve(req.result ? req.result.primaryKey : null);
+      req.onerror = () => reject(req.error ?? new Error("读取消息高水位游标失败"));
+    });
+    return typeof key === "number" && Number.isFinite(key) ? key : 0;
+  }
+  const keys = await reqPromise<IDBValidKey[]>(store.getAllKeys());
+  let max = -Infinity;
+  for (const k of keys) {
+    if (typeof k === "number" && Number.isFinite(k) && k > max) max = k;
+  }
+  return max === -Infinity ? 0 : max;
+}
+
+function collectPageFromCursor(
+  tx: IDBTransaction,
+  openReq: () => IDBRequest<IDBCursorWithValue | null>,
+  opts: {
+    afterId: number | null;
+    maxId: number;
+    fetchLimit: number;
+    matches: (m: Message) => boolean;
+    indexKey?: IDBValidKey;
+    expectedSessionToken: number | undefined;
+  },
+): Promise<Message[]> {
+  return new Promise<Message[]>((resolve, reject) => {
+    let req: IDBRequest<IDBCursorWithValue | null>;
+    try {
+      req = openReq();
+    } catch (err) {
+      reject(err);
+      return;
+    }
+    const out: Message[] = [];
+    let canJumpPrimaryKey =
+      opts.indexKey !== undefined &&
+      opts.afterId !== null &&
+      Number.isSafeInteger(opts.afterId) &&
+      opts.afterId < Number.MAX_SAFE_INTEGER;
+    let settled = false;
+    const done = (rows: Message[]) => {
+      if (settled) return;
+      settled = true;
+      resolve(rows);
+    };
+    const fail = (err: unknown) => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    };
+    req.onerror = () => fail(req.error ?? new Error("分页游标读取失败"));
+    req.onsuccess = () => {
+      if (settled) return;
+      try {
+        assertSessionOrAbort(tx, opts.expectedSessionToken);
+      } catch (err) {
+        fail(err);
+        return;
+      }
+      const cursor = req.result;
+      if (!cursor) {
+        done(out);
+        return;
+      }
+      const pk = cursor.primaryKey;
+      if (typeof pk !== "number" || !Number.isFinite(pk)) {
+        cursor.continue();
+        return;
+      }
+      if (opts.afterId !== null && pk <= opts.afterId) {
+        if (canJumpPrimaryKey && typeof cursor.continuePrimaryKey === "function") {
+          canJumpPrimaryKey = false;
+          try {
+            cursor.continuePrimaryKey(opts.indexKey!, opts.afterId + 1);
+            return;
+          } catch {
+            // 运行环境拒绝 continuePrimaryKey 时安全退回顺序推进
+          }
+        }
+        cursor.continue();
+        return;
+      }
+      if (pk > opts.maxId) {
+        done(out);
+        return;
+      }
+      const value = cursor.value as Message | undefined;
+      if (value && opts.matches(value)) {
+        out.push(value);
+        if (out.length >= opts.fetchLimit) {
+          done(out);
+          return;
+        }
+      }
+      cursor.continue();
+    };
+  });
+}
+
+async function readUnassignedViaCursorOrFallback(
+  tx: IDBTransaction,
+  store: IDBObjectStore,
+  range: IDBKeyRange | null,
+  afterId: number | null,
+  maxId: number,
+  fetchLimit: number,
+  expectedSessionToken: number | undefined,
+): Promise<Message[]> {
+  const matches = (m: Message) => m.contactId == null && m.groupId == null;
+  if (typeof store.openCursor === "function" && range !== null) {
+    return collectPageFromCursor(tx, () => store.openCursor(range, "next"), {
+      afterId,
+      maxId,
+      fetchLimit,
+      matches,
+      expectedSessionToken,
+    });
+  }
+  const rows = await readUnassignedMessages(store);
+  assertSessionOrAbort(tx, expectedSessionToken);
+  return rows
+    .filter((m) => matches(m) && (afterId === null || m.id > afterId) && m.id <= maxId)
+    .sort((a, b) => a.id - b.id)
+    .slice(0, fetchLimit);
+}
+
+const UNASSIGNED_MAX_SCOPE_CURSORS = 512;
+const UNASSIGNED_MAX_WINDOW_SIZE = 16384;
+
+function readBoundedPrimaryKeys(
+  tx: IDBTransaction,
+  store: IDBObjectStore,
+  afterId: number | null,
+  maxId: number,
+  maxKeys: number,
+  expectedSessionToken: number | undefined,
+): Promise<number[] | null> {
+  const range = buildPrimaryIdRange(afterId, maxId);
+  if (range === null || typeof store.openKeyCursor !== "function") {
+    return Promise.resolve(null);
+  }
+  return new Promise<number[] | null>((resolve, reject) => {
+    let req: IDBRequest<IDBCursor | null>;
+    try {
+      req = store.openKeyCursor(range, "next");
+    } catch (err) {
+      if (isIndexUnavailableError(err)) {
+        resolve(null);
+        return;
+      }
+      reject(err);
+      return;
+    }
+    const keys: number[] = [];
+    let settled = false;
+    const finish = (val: number[] | null) => {
+      if (settled) return;
+      settled = true;
+      resolve(val);
+    };
+    req.onerror = () => {
+      if (isIndexUnavailableError(req.error)) {
+        finish(null);
+        return;
+      }
+      if (!settled) {
+        settled = true;
+        reject(req.error ?? new Error("读取消息主键游标失败"));
+      }
+    };
+    req.onsuccess = () => {
+      if (settled) return;
+      try {
+        assertSessionOrAbort(tx, expectedSessionToken);
+      } catch (err) {
+        settled = true;
+        reject(err);
+        return;
+      }
+      const cursor = req.result;
+      if (!cursor) {
+        finish(keys);
+        return;
+      }
+      const pk = cursor.primaryKey;
+      if (typeof pk !== "number" || !Number.isFinite(pk)) {
+        finish(null);
+        return;
+      }
+      if (afterId !== null && pk <= afterId) {
+        cursor.continue();
+        return;
+      }
+      if (pk > maxId) {
+        finish(keys);
+        return;
+      }
+      keys.push(pk);
+      if (keys.length >= maxKeys) {
+        finish(keys);
+        return;
+      }
+      cursor.continue();
+    };
+  });
+}
+
+function collectDistinctIndexKeys(
+  tx: IDBTransaction,
+  idx: IDBIndex,
+  maxScopes: number,
+  expectedSessionToken: number | undefined,
+): Promise<IDBValidKey[] | null> {
+  if (typeof idx.openKeyCursor !== "function") {
+    return Promise.resolve(null);
+  }
+  return new Promise<IDBValidKey[] | null>((resolve, reject) => {
+    let req: IDBRequest<IDBCursor | null>;
+    try {
+      req = idx.openKeyCursor(null, "nextunique");
+    } catch (err) {
+      if (isIndexUnavailableError(err)) {
+        resolve(null);
+        return;
+      }
+      reject(err);
+      return;
+    }
+    const keys: IDBValidKey[] = [];
+    let hasPrev = false;
+    let prevKey: IDBValidKey | undefined;
+    let settled = false;
+    const finish = (val: IDBValidKey[] | null) => {
+      if (settled) return;
+      settled = true;
+      resolve(val);
+    };
+    req.onerror = () => {
+      if (isIndexUnavailableError(req.error)) {
+        finish(null);
+        return;
+      }
+      if (!settled) {
+        settled = true;
+        reject(req.error ?? new Error("读取索引分组游标失败"));
+      }
+    };
+    req.onsuccess = () => {
+      if (settled) return;
+      try {
+        assertSessionOrAbort(tx, expectedSessionToken);
+      } catch (err) {
+        settled = true;
+        reject(err);
+        return;
+      }
+      const cursor = req.result;
+      if (!cursor) {
+        finish(keys);
+        return;
+      }
+      const k = cursor.key;
+      if ((typeof k !== "number" || Number.isNaN(k)) && typeof k !== "string") {
+        finish(null);
+        return;
+      }
+      // 防御不实现 nextunique 的替身，避免退化为全索引枚举
+      if (hasPrev && k === prevKey) {
+        finish(null);
+        return;
+      }
+      hasPrev = true;
+      prevKey = k;
+      keys.push(k);
+      if (keys.length > maxScopes) {
+        finish(null);
+        return;
+      }
+      cursor.continue();
+    };
+  });
+}
+
+async function collectAssignedKeysInWindow(
+  tx: IDBTransaction,
+  byContact: IDBIndex,
+  byGroup: IDBIndex,
+  contactKeys: IDBValidKey[],
+  groupKeys: IDBValidKey[],
+  lo: number,
+  hi: number,
+  expectedSessionToken: number | undefined,
+): Promise<Set<number> | null> {
+  if (typeof IDBKeyRange === "undefined" || typeof IDBKeyRange.only !== "function") {
+    return null;
+  }
+  const assigned = new Set<number>();
+  const scanScope = (idx: IDBIndex, scopeKey: IDBValidKey): Promise<boolean> =>
+    new Promise<boolean>((resolve, reject) => {
+      let req: IDBRequest<IDBCursor | null>;
+      try {
+        req = idx.openKeyCursor(IDBKeyRange.only(scopeKey), "next");
+      } catch (err) {
+        if (isIndexUnavailableError(err)) {
+          resolve(false);
+          return;
+        }
+        reject(err);
+        return;
+      }
+      let jumped = false;
+      let settled = false;
+      const finish = (ok: boolean) => {
+        if (settled) return;
+        settled = true;
+        resolve(ok);
+      };
+      req.onerror = () => {
+        if (isIndexUnavailableError(req.error)) {
+          finish(false);
+          return;
+        }
+        if (!settled) {
+          settled = true;
+          reject(req.error ?? new Error("读取已归属索引游标失败"));
+        }
+      };
+      req.onsuccess = () => {
+        if (settled) return;
+        try {
+          assertSessionOrAbort(tx, expectedSessionToken);
+        } catch (err) {
+          settled = true;
+          reject(err);
+          return;
+        }
+        const cursor = req.result;
+        if (!cursor) {
+          finish(true);
+          return;
+        }
+        const pk = cursor.primaryKey;
+        if (typeof pk !== "number" || !Number.isFinite(pk)) {
+          finish(false);
+          return;
+        }
+        if (pk < lo) {
+          if (!jumped && typeof cursor.continuePrimaryKey === "function") {
+            jumped = true;
+            try {
+              cursor.continuePrimaryKey(scopeKey, lo);
+              return;
+            } catch {
+              finish(false);
+              return;
+            }
+          }
+          finish(false);
+          return;
+        }
+        if (pk > hi) {
+          finish(true);
+          return;
+        }
+        assigned.add(pk);
+        cursor.continue();
+      };
+    });
+  for (const key of contactKeys) {
+    if (!(await scanScope(byContact, key))) return null;
+  }
+  for (const key of groupKeys) {
+    if (!(await scanScope(byGroup, key))) return null;
+  }
+  return assigned;
+}
+
+/** 分页读取未归属消息（无跨会话缓存、不反序列化已归属消息正文）：
+ * 1) 若 by_contact 与 by_group 均为空，直接走主键游标 O(fetchLimit)；
+ * 2) 常规会话数（<= 512）下使用有界主键窗口游标 + nextunique/continuePrimaryKey 仅扫描窗口内已归属主键；
+ * 3) 若会话数超限或运行环境不支持 nextunique/continuePrimaryKey，则在有界主键窗口内配合单页索引主键集合过滤（绝不枚举全范围主键）。 */
+async function readUnassignedMessagePage(
+  tx: IDBTransaction,
+  store: IDBObjectStore,
+  afterId: number | null,
+  maxId: number,
+  fetchLimit: number,
+  expectedSessionToken: number | undefined,
+): Promise<Message[]> {
+  const byContact = tryGetIndex(store, "by_contact");
+  const byGroup = tryGetIndex(store, "by_group");
+  const range = buildPrimaryIdRange(afterId, maxId);
+  if (!byContact || !byGroup || range === null) {
+    return readUnassignedViaCursorOrFallback(tx, store, range, afterId, maxId, fetchLimit, expectedSessionToken);
+  }
+
+  // 快速路径：没有任何已归属消息时直接按主键游标读取本页，零索引枚举
+  if (typeof byContact.count === "function" && typeof byGroup.count === "function") {
+    let contactCount: number | null = null;
+    let groupCount: number | null = null;
+    try {
+      const cReq = byContact.count();
+      const gReq = byGroup.count();
+      [contactCount, groupCount] = await Promise.all([
+        reqPromise<number>(cReq),
+        reqPromise<number>(gReq),
+      ]);
+    } catch (err) {
+      if (!isIndexUnavailableError(err)) throw err;
+    }
+    assertSessionOrAbort(tx, expectedSessionToken);
+    if (contactCount === 0 && groupCount === 0) {
+      return readUnassignedViaCursorOrFallback(tx, store, range, afterId, maxId, fetchLimit, expectedSessionToken);
+    }
+  }
+
+  let contactScopes: IDBValidKey[] | null = null;
+  let groupScopes: IDBValidKey[] | null = null;
+  if (typeof store.openKeyCursor === "function") {
+    contactScopes = await collectDistinctIndexKeys(tx, byContact, UNASSIGNED_MAX_SCOPE_CURSORS, expectedSessionToken);
+    if (contactScopes !== null) {
+      groupScopes = await collectDistinctIndexKeys(
+        tx,
+        byGroup,
+        UNASSIGNED_MAX_SCOPE_CURSORS - contactScopes.length,
+        expectedSessionToken,
+      );
+    }
+  }
+
+  let fallbackAssignedSet: Set<IDBValidKey> | null = null;
+  const ensureFallbackAssignedSet = async (): Promise<Set<IDBValidKey> | null> => {
+    if (fallbackAssignedSet !== null) return fallbackAssignedSet;
+    if (typeof byContact.getAllKeys !== "function" || typeof byGroup.getAllKeys !== "function") {
+      return null;
+    }
+    let contactKeys: IDBValidKey[];
+    let groupKeys: IDBValidKey[];
+    try {
+      const cReq = byContact.getAllKeys();
+      const gReq = byGroup.getAllKeys();
+      [contactKeys, groupKeys] = await Promise.all([
+        reqPromise<IDBValidKey[]>(cReq),
+        reqPromise<IDBValidKey[]>(gReq),
+      ]);
+    } catch (err) {
+      if (!isIndexUnavailableError(err)) throw err;
+      return null;
+    }
+    assertSessionOrAbort(tx, expectedSessionToken);
+    if (
+      !contactKeys.every((k) => typeof k === "number" || typeof k === "string") ||
+      !groupKeys.every((k) => typeof k === "number" || typeof k === "string")
+    ) {
+      return null;
+    }
+    const set = new Set<IDBValidKey>();
+    for (const k of contactKeys) set.add(k);
+    for (const k of groupKeys) set.add(k);
+    fallbackAssignedSet = set;
+    return set;
+  };
+
+  let useScopeCursors = contactScopes !== null && groupScopes !== null;
+  let cursorAfter = afterId;
+  let windowSize = Math.min(UNASSIGNED_MAX_WINDOW_SIZE, fetchLimit);
+  const out: Message[] = [];
+
+  while (out.length < fetchLimit) {
+    const windowKeys = await readBoundedPrimaryKeys(
+      tx,
+      store,
+      cursorAfter,
+      maxId,
+      windowSize,
+      expectedSessionToken,
+    );
+    if (windowKeys === null) {
+      return readUnassignedViaCursorOrFallback(tx, store, buildPrimaryIdRange(cursorAfter, maxId), cursorAfter, maxId, fetchLimit - out.length, expectedSessionToken).then((rest) => [...out, ...rest]);
+    }
+    if (windowKeys.length === 0) break;
+
+    const lo = windowKeys[0];
+    const hi = windowKeys[windowKeys.length - 1];
+    let assignedInWindow: Set<IDBValidKey> | null = null;
+    if (useScopeCursors) {
+      assignedInWindow = await collectAssignedKeysInWindow(
+        tx,
+        byContact,
+        byGroup,
+        contactScopes!,
+        groupScopes!,
+        lo,
+        hi,
+        expectedSessionToken,
+      );
+      if (assignedInWindow === null) {
+        useScopeCursors = false;
+      }
+    }
+    if (!useScopeCursors) {
+      assignedInWindow = await ensureFallbackAssignedSet();
+      if (assignedInWindow === null) {
+        return readUnassignedViaCursorOrFallback(
+          tx,
+          store,
+          buildPrimaryIdRange(cursorAfter, maxId),
+          cursorAfter,
+          maxId,
+          fetchLimit - out.length,
+          expectedSessionToken,
+        ).then((rest) => [...out, ...rest]);
+      }
+    }
+
+    const candidateKeys = windowKeys.filter((k) => !assignedInWindow!.has(k));
+    const beforeCount = out.length;
+    let idx = 0;
+    while (idx < candidateKeys.length && out.length < fetchLimit) {
+      const batch = candidateKeys.slice(idx, idx + (fetchLimit - out.length));
+      idx += batch.length;
+      const values = await Promise.all(batch.map((key) => reqPromise<Message | undefined>(store.get(key))));
+      assertSessionOrAbort(tx, expectedSessionToken);
+      for (const row of values) {
+        if (row != null && row.contactId == null && row.groupId == null) {
+          out.push(row);
+          if (out.length >= fetchLimit) break;
+        }
+      }
+    }
+    if (out.length >= fetchLimit || windowKeys.length < windowSize || hi >= maxId) {
+      break;
+    }
+    cursorAfter = hi;
+    const added = out.length - beforeCount;
+    if (added === 0) {
+      windowSize = Math.min(UNASSIGNED_MAX_WINDOW_SIZE, windowSize * 2);
+    } else if (added * 4 >= windowKeys.length) {
+      windowSize = Math.min(UNASSIGNED_MAX_WINDOW_SIZE, Math.max(fetchLimit - out.length, 1));
+    }
+  }
+  return out;
+}
+
+async function readScopedMessagePage(
+  tx: IDBTransaction,
+  store: IDBObjectStore,
+  indexName: "by_contact" | "by_group",
+  key: IDBValidKey,
+  matches: (m: Message) => boolean,
+  afterId: number | null,
+  maxId: number,
+  fetchLimit: number,
+  expectedSessionToken: number | undefined,
+): Promise<Message[]> {
+  const idx = tryGetIndex(store, indexName);
+  if (
+    idx &&
+    typeof idx.openCursor === "function" &&
+    typeof IDBKeyRange !== "undefined" &&
+    typeof IDBKeyRange.only === "function"
+  ) {
+    try {
+      return await collectPageFromCursor(tx, () => idx.openCursor(IDBKeyRange.only(key), "next"), {
+        afterId,
+        maxId,
+        fetchLimit,
+        matches,
+        indexKey: key,
+        expectedSessionToken,
+      });
+    } catch (err) {
+      if (!isIndexUnavailableError(err)) throw err;
+    }
+  }
+  const range = buildPrimaryIdRange(afterId, maxId);
+  if (typeof store.openCursor === "function" && range !== null) {
+    return collectPageFromCursor(tx, () => store.openCursor(range, "next"), {
+      afterId,
+      maxId,
+      fetchLimit,
+      matches,
+      expectedSessionToken,
+    });
+  }
+  const rows = await readMessagesByIndexOrAll(store, indexName, key);
+  assertSessionOrAbort(tx, expectedSessionToken);
+  return rows
+    .filter((m) => matches(m) && (afterId === null || m.id > afterId) && m.id <= maxId)
+    .sort((a, b) => a.id - b.id)
+    .slice(0, fetchLimit);
+}
+
+async function executeMessagePageQuery(
+  scope: { kind: "contact"; contactId: number } | { kind: "group"; groupId: string } | { kind: "unassigned" } | { kind: "empty" },
+  args: Record<string, unknown>,
+): Promise<WebMessagePageResult> {
+  const afterId = normalizeOptionalPageId(args.afterId, "afterId");
+  const requestedMaxId = normalizeOptionalPageId(args.maxId, "maxId");
+  const pageLimit = normalizeMessagePageLimit(args.limit);
+  const fetchLimit = pageLimit + 1;
+  const expectedEpoch = typeof args.expectedEpoch === "string" ? args.expectedEpoch : undefined;
+  const expectedSessionToken =
+    typeof args.expectedSessionToken === "number" ? args.expectedSessionToken : undefined;
+  assertActiveWriteSession(expectedSessionToken);
+  return runTx([STORE_META, STORE_MESSAGES], "readonly", async (tx) => {
+    const curEpoch = await assertExpectedEpoch(tx.objectStore(STORE_META), expectedEpoch);
+    assertSessionOrAbort(tx, expectedSessionToken);
+    const store = tx.objectStore(STORE_MESSAGES);
+    const effectiveMaxId = requestedMaxId ?? (await readMaxMessageId(store));
+    assertSessionOrAbort(tx, expectedSessionToken);
+    if (
+      scope.kind === "empty" ||
+      effectiveMaxId < 0 ||
+      (afterId !== null && afterId >= effectiveMaxId)
+    ) {
+      return {
+        items: [],
+        nextAfterId: null,
+        hasMore: false,
+        maxId: effectiveMaxId,
+        workspaceEpoch: curEpoch,
+      };
+    }
+    let fetched: Message[];
+    if (scope.kind === "unassigned") {
+      fetched = await readUnassignedMessagePage(tx, store, afterId, effectiveMaxId, fetchLimit, expectedSessionToken);
+    } else if (scope.kind === "group") {
+      fetched = await readScopedMessagePage(
+        tx,
+        store,
+        "by_group",
+        scope.groupId,
+        (m) => m.groupId === scope.groupId,
+        afterId,
+        effectiveMaxId,
+        fetchLimit,
+        expectedSessionToken,
+      );
+    } else {
+      fetched = await readScopedMessagePage(
+        tx,
+        store,
+        "by_contact",
+        scope.contactId,
+        (m) => m.contactId === scope.contactId,
+        afterId,
+        effectiveMaxId,
+        fetchLimit,
+        expectedSessionToken,
+      );
+    }
+    assertSessionOrAbort(tx, expectedSessionToken);
+    const hasMore = fetched.length > pageLimit;
+    const items = (hasMore ? fetched.slice(0, pageLimit) : fetched).map((m) => ({
+      ...m,
+      channel: m.channel ?? null,
+    }));
+    const nextAfterId = hasMore && items.length > 0 ? items[items.length - 1].id : null;
+    return { items, nextAfterId, hasMore, maxId: effectiveMaxId, workspaceEpoch: curEpoch };
+  });
+}
+
+/** IndexedDB 不索引 null/undefined。用主键差集找未归属候选，调用方再核对消息归属。 */
+async function readUnassignedMessages(store: IDBObjectStore): Promise<Message[]> {
+  const byContact = tryGetIndex(store, "by_contact");
+  const byGroup = tryGetIndex(store, "by_group");
+  if (
+    byContact &&
+    byGroup &&
+    typeof store.getAllKeys === "function" &&
+    typeof byContact.getAllKeys === "function" &&
+    typeof byGroup.getAllKeys === "function"
+  ) {
+    let allKeys: IDBValidKey[];
+    let contactKeys: IDBValidKey[];
+    let groupKeys: IDBValidKey[];
+    try {
+      const allReq = store.getAllKeys();
+      const contactReq = byContact.getAllKeys();
+      const groupReq = byGroup.getAllKeys();
+      [allKeys, contactKeys, groupKeys] = await Promise.all([
+        reqPromise<IDBValidKey[]>(allReq),
+        reqPromise<IDBValidKey[]>(contactReq),
+        reqPromise<IDBValidKey[]>(groupReq),
+      ]);
+    } catch (err) {
+      if (!isIndexUnavailableError(err)) throw err;
+      return reqPromise<Message[]>(store.getAll());
+    }
+    if (
+      allKeys.every((k) => typeof k === "number" || typeof k === "string") &&
+      contactKeys.every((k) => typeof k === "number" || typeof k === "string") &&
+      groupKeys.every((k) => typeof k === "number" || typeof k === "string")
+    ) {
+      const assigned = new Set<IDBValidKey>();
+      for (const k of contactKeys) assigned.add(k);
+      for (const k of groupKeys) assigned.add(k);
+      const candidateKeys = allKeys.filter((k) => !assigned.has(k));
+      // 如果大部分消息都未归属，单次批量读取比为每条消息创建请求更合适。
+      if (candidateKeys.length > UNASSIGNED_READ_BATCH_SIZE && candidateKeys.length > assigned.size) {
+        return reqPromise<Message[]>(store.getAll());
+      }
+      const rows: Message[] = [];
+      for (let start = 0; start < candidateKeys.length; start += UNASSIGNED_READ_BATCH_SIZE) {
+        const batch = candidateKeys.slice(start, start + UNASSIGNED_READ_BATCH_SIZE);
+        const values = await Promise.all(batch.map((key) => reqPromise<Message | undefined>(store.get(key))));
+        for (const row of values) {
+          if (row != null) rows.push(row);
+        }
+      }
+      return rows;
+    }
+  }
+  return reqPromise<Message[]>(store.getAll());
+}
+
+/** 仅在已知库内存在历史未 trim msgId（"0"）时调用：按目标会话索引缩小去重检查范围，避免全库扫描。 */
+async function readMessagesInCandidateScope(
+  store: IDBObjectStore,
+  candidate: Omit<Message, "id">,
+): Promise<Message[]> {
+  if (candidate.groupId !== null && candidate.groupId !== undefined) {
+    if (typeof candidate.groupId === "string") {
+      return readMessagesByIndexOrAll(store, "by_group", candidate.groupId);
+    }
+    return reqPromise<Message[]>(store.getAll());
+  }
+  if (candidate.contactId !== null && candidate.contactId !== undefined) {
+    if (typeof candidate.contactId === "number" && !Number.isNaN(candidate.contactId)) {
+      return readMessagesByIndexOrAll(store, "by_contact", candidate.contactId);
+    }
+    return reqPromise<Message[]>(store.getAll());
+  }
+  return readUnassignedMessages(store);
+}
+
+/** 统一消息查重（严格保持主键升序先命中语义）：
+ * - 仅当 by_msg_id 可用且 clean === "1" 时走 by_msg_id 精确查找
+ * - clean === "0"（含历史未 trim msgId）按目标会话索引/未归属差集取候选，避免提前命中较大主键的精确记录
+ * - clean 未知时对非空库做一次全量判定并持久化标记，对空库直接标记 "1"
+ * - 缺索引时安全回退 store.getAll() */
+async function findExistingMessageForDedup(
+  tx: IDBTransaction,
+  metaStore: IDBObjectStore,
+  store: IDBObjectStore,
+  candidate: Omit<Message, "id"> & { msgId: string },
+  trimmedMsgId: string,
+  expectedSessionToken: number | undefined,
+): Promise<Message | undefined> {
+  const msgIdIdx = tryGetIndex(store, "by_msg_id");
+  let candidates: Message[];
+  if (!msgIdIdx) {
+    candidates = await reqPromise<Message[]>(store.getAll());
+    assertSessionOrAbort(tx, expectedSessionToken);
+  } else {
+    const indexCleanState = await reqPromise<string | undefined>(metaStore.get(WEB_MSG_ID_INDEX_CLEAN_KEY));
+    assertSessionOrAbort(tx, expectedSessionToken);
+    if (indexCleanState === "1") {
+      candidates = await readMessagesByIndexOrAll(store, "by_msg_id", trimmedMsgId);
+      assertSessionOrAbort(tx, expectedSessionToken);
+    } else if (indexCleanState === "0") {
+      candidates = await readMessagesInCandidateScope(store, candidate);
+      assertSessionOrAbort(tx, expectedSessionToken);
+    } else {
+      let count: number | null = null;
+      if (typeof store.count === "function") {
+        count = await reqPromise<number>(store.count());
+        assertSessionOrAbort(tx, expectedSessionToken);
+      }
+      if (count === 0) {
+        await reqPromise(metaStore.put("1", WEB_MSG_ID_INDEX_CLEAN_KEY));
+        assertSessionOrAbort(tx, expectedSessionToken);
+        return undefined;
+      }
+      candidates = await reqPromise<Message[]>(store.getAll());
+      assertSessionOrAbort(tx, expectedSessionToken);
+      const nextState = candidates.some((x) => !isMsgIdIndexClean(x)) ? "0" : "1";
+      await reqPromise(metaStore.put(nextState, WEB_MSG_ID_INDEX_CLEAN_KEY));
+      assertSessionOrAbort(tx, expectedSessionToken);
+    }
+  }
+  return candidates.find((x) => isSameMessageDedupTuple(x, candidate));
 }
 
 function isSameMessageDedupTuple(a: Message, b: Omit<Message, "id"> & { msgId: string }): boolean {
@@ -1262,6 +2160,7 @@ export async function webDbInvoke<T>(cmd: string, args: Record<string, unknown> 
           await reqPromise(metaStore.put(String(item.value ?? ""), `setting:${String(item.key ?? "")}`));
         }
         await reqPromise(metaStore.put("0", FAILED_UNLOCK_COUNT_META_KEY));
+        let allMsgIdsClean = true;
         for (const c of contacts) {
           const contactId = Number(
             await reqPromise(
@@ -1275,6 +2174,9 @@ export async function webDbInvoke<T>(cmd: string, args: Record<string, unknown> 
             ),
           );
           for (const m of c.messages ?? []) {
+            if (!isMsgIdIndexClean(m)) {
+              allMsgIdsClean = false;
+            }
             await reqPromise(
               messageStore.add({
                 contactId,
@@ -1291,6 +2193,7 @@ export async function webDbInvoke<T>(cmd: string, args: Record<string, unknown> 
             );
           }
         }
+        await reqPromise(metaStore.put(allMsgIdsClean ? "1" : "0", WEB_MSG_ID_INDEX_CLEAN_KEY));
         await reqPromise(metaStore.put(nextEpoch, WORKSPACE_EPOCH_META_KEY));
         await writeGateMeta(gateStore, {
           exists: true,
@@ -1515,23 +2418,43 @@ export async function webDbInvoke<T>(cmd: string, args: Record<string, unknown> 
     }
     case "messages_list": {
       const contactId = args.contactId == null ? null : Number(args.contactId);
-      const all = await runTx([STORE_MESSAGES], "readonly", (tx) =>
-        reqPromise<Message[]>(tx.objectStore(STORE_MESSAGES).getAll()),
-      );
-      const filtered = all
+      if (contactId !== null && Number.isNaN(contactId)) {
+        return [] as unknown as T;
+      }
+      const rows = await runTx([STORE_MESSAGES], "readonly", (tx) => {
+        const store = tx.objectStore(STORE_MESSAGES);
+        return contactId === null
+          ? readUnassignedMessages(store)
+          : readMessagesByIndexOrAll(store, "by_contact", contactId);
+      });
+      const filtered = rows
         .filter((m) => (contactId === null ? m.contactId == null && m.groupId == null : m.contactId === contactId))
         .sort((a, b) => a.createdAt - b.createdAt || a.id - b.id);
       return filtered as unknown as T;
     }
+    case "messages_list_page": {
+      const contactId = args.contactId == null ? null : Number(args.contactId);
+      const scope =
+        contactId === null
+          ? ({ kind: "unassigned" } as const)
+          : Number.isNaN(contactId)
+            ? ({ kind: "empty" } as const)
+            : ({ kind: "contact", contactId } as const);
+      return (await executeMessagePageQuery(scope, args)) as unknown as T;
+    }
     case "messages_list_by_group": {
       const groupId = String(args.groupId ?? "");
-      const all = await runTx([STORE_MESSAGES], "readonly", (tx) =>
-        reqPromise<Message[]>(tx.objectStore(STORE_MESSAGES).getAll()),
+      const rows = await runTx([STORE_MESSAGES], "readonly", (tx) =>
+        readMessagesByIndexOrAll(tx.objectStore(STORE_MESSAGES), "by_group", groupId),
       );
-      const filtered = all
+      const filtered = rows
         .filter((m) => m.groupId === groupId)
         .sort((a, b) => a.createdAt - b.createdAt || a.id - b.id);
       return filtered as unknown as T;
+    }
+    case "messages_list_by_group_page": {
+      const groupId = String(args.groupId ?? "");
+      return (await executeMessagePageQuery({ kind: "group", groupId }, args)) as unknown as T;
     }
     case "message_add":
     case "message_add_if_absent": {
@@ -1564,17 +2487,25 @@ export async function webDbInvoke<T>(cmd: string, args: Record<string, unknown> 
             if (!gRow) throw new Error("目标群组已不存在，已拒绝写入孤儿消息");
           }
         }
+        const metaStore = tx.objectStore(STORE_META);
         const store = tx.objectStore(STORE_MESSAGES);
         if (trimmedMsgId) {
-          const all = await reqPromise<Message[]>(store.getAll());
-          assertSessionOrAbort(tx, expectedSessionToken);
-          const existing = all.find((x) => isSameMessageDedupTuple(x, candidate));
+          const existing = await findExistingMessageForDedup(
+            tx,
+            metaStore,
+            store,
+            candidate,
+            trimmedMsgId,
+            expectedSessionToken,
+          );
           if (existing) {
             return { message: { ...existing, channel: existing.channel ?? null }, inserted: false };
           }
         }
         assertSessionOrAbort(tx, expectedSessionToken);
         const key = await reqPromise<IDBValidKey>(store.add(raw));
+        // add 请求成功时事务仍可回滚，锁屏期间已撤销的令牌不得提交。
+        assertSessionOrAbort(tx, expectedSessionToken);
         const saved = { ...candidate, id: Number(key), channel: candidate.channel ?? null } as Message;
         return { message: saved, inserted: true };
       });
@@ -1592,6 +2523,7 @@ export async function webDbInvoke<T>(cmd: string, args: Record<string, unknown> 
         assertSessionOrAbort(tx, expectedSessionToken);
         const store = tx.objectStore(STORE_MESSAGES);
         const existing = await reqPromise<Message | undefined>(store.get(id));
+        assertSessionOrAbort(tx, expectedSessionToken);
         if (existing) {
           // 单调状态守卫：事务内禁止出站 read 回退至任意非 read（含 local），亦禁止 sent 回退至 sending/queued/partial/local
           const isDowngrade =
@@ -1601,6 +2533,7 @@ export async function webDbInvoke<T>(cmd: string, args: Record<string, unknown> 
                 (status === "sending" || status === "queued" || status === "partial" || status === "local")));
           if (!isDowngrade) {
             await reqPromise(store.put({ ...existing, status }));
+            assertSessionOrAbort(tx, expectedSessionToken);
           }
         }
       });
@@ -1637,10 +2570,10 @@ export async function webDbInvoke<T>(cmd: string, args: Record<string, unknown> 
       const msgId = String(args.msgId ?? "");
       const senderFpr = typeof args.senderFpr === "string" ? args.senderFpr.toLowerCase() : null;
       const groupId = typeof args.groupId === "string" ? args.groupId : null;
-      const all = await runTx([STORE_MESSAGES], "readonly", (tx) =>
-        reqPromise<Message[]>(tx.objectStore(STORE_MESSAGES).getAll()),
+      const rows = await runTx([STORE_MESSAGES], "readonly", (tx) =>
+        readMessagesByIndexOrAll(tx.objectStore(STORE_MESSAGES), "by_msg_id", msgId),
       );
-      const found = all.some((m) => {
+      const found = rows.some((m) => {
         if (m.msgId !== msgId) return false;
         if (senderFpr && m.senderFpr && m.senderFpr.toLowerCase() !== senderFpr) return false;
         if (groupId && m.groupId && m.groupId !== groupId) return false;

@@ -1289,63 +1289,78 @@ describe("Phase 2: SettingsView keystore backend posture badges & honest fallbac
       },
     ];
 
-    for (const item of cases) {
-      cleanup();
-      localStorage.clear();
-      activeMock = createMockTauriDb();
-      const origInvoke = activeMock.invoke.bind(activeMock);
-      activeMock.invoke = async (cmd, args) => {
-        if (cmd === "security_posture") {
-          return {
-            ramEncryptedCustody: item.backend !== "web_browser_none",
-            kdfDefault: "ARGON2ID",
-            coreDumpDisabled: item.backend !== "web_browser_none",
-            dumpableDisabled: item.backend === "linux_secret_service",
-            debuggerAttachBlocked: false,
-            mlockSupported: item.backend !== "web_browser_none",
-            backupExcluded: item.backupExcluded,
-            keystoreBackend: item.backend,
-          };
-        }
-        return origInvoke(cmd, args);
-      };
-
-      let storeRef!: ReturnType<typeof useStore>;
-      function StoreTap() {
-        storeRef = useStore();
-        return null;
+    // 复用一次真实身份创建（完整 Argon2id + OpenPGP/PQ 密钥流程），逐项卸载/重挂 SettingsView 并返回新的 security_posture 响应以隔离全部 8 种后端断言
+    let activeCase = cases[0];
+    let postureCalls = 0;
+    const origInvoke = activeMock.invoke.bind(activeMock);
+    activeMock.invoke = async (cmd, args) => {
+      if (cmd === "security_posture") {
+        postureCalls += 1;
+        return {
+          ramEncryptedCustody: activeCase.backend !== "web_browser_none",
+          kdfDefault: "ARGON2ID",
+          coreDumpDisabled: activeCase.backend !== "web_browser_none",
+          dumpableDisabled: activeCase.backend === "linux_secret_service",
+          debuggerAttachBlocked: false,
+          mlockSupported: activeCase.backend !== "web_browser_none",
+          backupExcluded: activeCase.backupExcluded,
+          keystoreBackend: activeCase.backend,
+        };
       }
+      return origInvoke(cmd, args);
+    };
 
-      render(
-        <StoreProvider>
-          <StoreTap />
-          <AppInner />
-        </StoreProvider>,
-      );
-      await waitFor(() => expect(storeRef?.ready).toBe(true));
-      await act(async () => {
-        await storeRef.createIdentity({
-          name: "PostureUser",
-          email: "posture@example.org",
-          passphrase: "PosturePass#2026",
-          curve: "curve25519",
-        });
+    let storeRef!: ReturnType<typeof useStore>;
+    function StoreTap() {
+      storeRef = useStore();
+      return null;
+    }
+
+    render(
+      <StoreProvider>
+        <StoreTap />
+        <AppInner />
+      </StoreProvider>,
+    );
+    await waitFor(() => expect(storeRef?.ready).toBe(true));
+    await act(async () => {
+      await storeRef.createIdentity({
+        name: "PostureUser",
+        email: "posture@example.org",
+        passphrase: "PosturePass#2026",
+        curve: "curve25519",
       });
+    });
+    await waitFor(() => expect(storeRef.securityPosture?.keystoreBackend).toBe(cases[0].backend));
+
+    for (const item of cases) {
+      activeCase = item;
+      const callsBefore = postureCalls;
       act(() => {
         storeRef.setView({ type: "settings" });
       });
 
-      await waitFor(() => expect(screen.getByTestId("settings-keystore-badge")).toBeTruthy());
+      await waitFor(() => {
+        expect(postureCalls, item.backend).toBeGreaterThan(callsBefore);
+        expect(storeRef.securityPosture?.keystoreBackend, item.backend).toBe(item.backend);
+        expect(screen.getByTestId("settings-keystore-badge"), item.backend).toBeTruthy();
+      });
+
       const badge = screen.getByTestId("settings-keystore-badge");
       const panel = screen.getByTestId("settings-security-posture");
-      expect(badge.getAttribute("data-tone")).toBe(item.tone);
-      expect(badge.textContent).toBe(item.badge);
-      expect(panel.textContent).toContain(item.text);
+      expect(badge.getAttribute("data-tone"), item.backend).toBe(item.tone);
+      expect(badge.textContent, item.backend).toBe(item.badge);
+      expect(panel.textContent, item.backend).toContain(item.text);
       if (item.backupExcluded) {
-        expect(panel.textContent).toContain("已排除系统云备份");
+        expect(panel.textContent, item.backend).toContain("已排除系统云备份");
       } else {
-        expect(panel.textContent).not.toContain("已排除系统云备份");
+        expect(panel.textContent, item.backend).not.toContain("已排除系统云备份");
       }
+
+      act(() => {
+        storeRef.setView(null);
+      });
+      await waitFor(() => expect(screen.queryByTestId("settings-keystore-badge"), item.backend).toBeNull());
     }
   }, 30000);
 

@@ -3099,6 +3099,14 @@ fn json_cors_response_with_retry_after(
 
 /// 启动服务（供 main 与集成测试使用；port = 0 表示随机端口）
 pub async fn serve(state: AppState, port: u16) -> Result<ServerHandle, String> {
+    serve_on(state, std::net::Ipv4Addr::UNSPECIFIED, port).await
+}
+
+pub async fn serve_on(
+    state: AppState,
+    address: std::net::Ipv4Addr,
+    port: u16,
+) -> Result<ServerHandle, String> {
     use axum::body::Body;
     use axum::extract::ws::WebSocketUpgrade;
     use axum::extract::{DefaultBodyLimit, Path as AxPath, State};
@@ -3599,7 +3607,7 @@ pub async fn serve(state: AppState, port: u16) -> Result<ServerHandle, String> {
         .layer(DefaultBodyLimit::max(body_cap))
         .with_state(state.clone());
 
-    let listener = tokio::net::TcpListener::bind(("0.0.0.0", port))
+    let listener = tokio::net::TcpListener::bind((address, port))
         .await
         .map_err(|e| e.to_string())?;
     let port = listener.local_addr().map_err(|e| e.to_string())?.port();
