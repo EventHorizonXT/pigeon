@@ -20,6 +20,8 @@ vi.mock("../lib/platform", async (original) => ({
   copyText: vi.fn().mockResolvedValue(undefined),
 }));
 
+const nextVersion = `${Number(APP_VERSION.split(".")[0]) + 1}.1.1`;
+const nextTag = `v${nextVersion}`;
 const request = vi.fn();
 const base = "https://github.com/EventHorizonXT/pigeon/releases/";
 const hash = "a".repeat(64);
@@ -88,7 +90,7 @@ it("checks on demand, shows safe notes, downloads via the system opener and dism
   click("检查更新");
   expect(await screen.findByText("已是最新版本")).toBeTruthy();
   expect(badge()).toBeNull();
-  const tag = "v27.1.1";
+  const tag = nextTag;
   request.mockResolvedValueOnce(response(tag));
   click("检查更新");
   expect(await screen.findByText(`v${APP_VERSION} → ${tag}`)).toBeTruthy();
@@ -110,7 +112,7 @@ it("checks on demand, shows safe notes, downloads via the system opener and dism
   expect(openExternalUrl).toHaveBeenCalledWith(base + "tag/" + tag);
   click("忽略此版本");
   await waitFor(() => expect(badge()).toBeNull());
-  expect(mock.db.settings.get("ignoredUpdateVersion")).toBe("27.1.1");
+  expect(mock.db.settings.get("ignoredUpdateVersion")).toBe(nextVersion);
   request.mockResolvedValueOnce(response(tag + "-fix1"));
   click("检查更新");
   expect(await screen.findByText("安全紧急修复")).toBeTruthy();
@@ -137,7 +139,7 @@ it("shows offline and rate limit feedback and allows a waiting browser version t
   request.mockResolvedValueOnce(new Response(null, { status: 429 }));
   click("检查更新");
   expect(await screen.findByText(/GitHub 请求次数/)).toBeTruthy();
-  request.mockResolvedValueOnce(response("v27.1.1"));
+  request.mockResolvedValueOnce(response(nextTag));
   click("检查更新");
   expect(await screen.findByText(/其他安装包/)).toBeTruthy();
   expect(screen.getByText(/_web_pwa.zip/)).toBeTruthy();
@@ -174,10 +176,10 @@ it("never fetches on cold locked startup with saved opt-in, checks once after un
   expect(signal.aborted).toBe(false);
   act(() => store.lock());
   expect(signal.aborted).toBe(true);
-  await act(async () => finish(response("v27.1.1")));
+  await act(async () => finish(response(nextTag)));
   expect(store.updates.release).toBeUndefined();
   expect(request).toHaveBeenCalledTimes(1);
-  request.mockResolvedValueOnce(response("v27.1.1"));
+  request.mockResolvedValueOnce(response(nextTag));
   await act(async () => store.unlock(pass));
   expect(request).toHaveBeenCalledTimes(2);
   expect(badge()).toBeTruthy();
