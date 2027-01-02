@@ -489,7 +489,22 @@ export default function HistorySyncModal() {
                 </p>
                 {!outChecking && !outSummary.attachments.unavailable && (outSummary.recordFailed > 0 || outSummary.attachments.failed > 0 || outSummary.recordPureSkipped > 0 || outSummary.attachments.skipped > 0) && (
                   <p className="tabular-nums" data-testid="history-sync-breakdown-line">
-                    明细：记录失败 {outSummary.recordFailed}（联系人 {outSummary.failedContacts} · 群组 {outSummary.failedGroups} · 消息 {outSummary.failedMessages}），记录去重/跳过 {outSummary.recordPureSkipped}（联系人 {outSummary.pureSkippedContacts} · 群组 {outSummary.pureSkippedGroups} · 消息 {outSummary.pureSkippedMessages}），原件失败 {outSummary.attachments.failed}，原件跳过 {outSummary.attachments.skipped}。
+                    明细：记录失败 {outSummary.recordFailed}（联系人 {outSummary.failedContacts} · 群组 {outSummary.failedGroups} · 消息 {outSummary.failedMessages}），记录去重/跳过 {outSummary.recordPureSkipped}（联系人 {outSummary.pureSkippedContacts} · 群组 {outSummary.pureSkippedGroups} · 消息 {outSummary.pureSkippedMessages}
+                    {outSummary.skippedIncompatibleMessages > 0
+                      ? `，含 ${outSummary.skippedIncompatibleMessages} 条旧版来源不明未确认记录`
+                      : ""}
+                    ），原件失败 {outSummary.attachments.failed}，原件跳过 {outSummary.attachments.skipped}。
+                  </p>
+                )}
+                {outSummary.skippedIncompatibleMessages > 0 && (
+                  <p
+                    className="rounded-lg bg-peach px-3 py-2 text-clay tabular-nums"
+                    data-testid="history-sync-skipped-incompatible"
+                  >
+                    接收端已安全跳过 {outSummary.skippedIncompatibleMessages} 条旧版来源不明的未确认消息（未猜测为中继，也未伪装为已送达）
+                    {outSummary.recordFailed > 0
+                      ? `；另有 ${outSummary.recordFailed} 条记录导入失败，请查看上方明细。`
+                      : "，其余合法记录已完整导入。"}
                   </p>
                 )}
                 {!outSummary.hasFailedBreakdown && (outSummary.rawSkippedContacts > 0 || outSummary.rawSkippedGroups > 0 || outSummary.rawSkippedMessages > 0) && (

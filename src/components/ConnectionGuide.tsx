@@ -29,37 +29,58 @@ export function FirstEntryPaths({
   onDeployRelay,
   onOfflineExchange,
 }: FirstEntryPathsProps) {
+  const facts = {
+    invite: [
+      "适合：已有好友发来的邀请链接",
+      "成员与审批：按链接类型（独立房间由房主管理或审批）",
+      "换机同步：私人中继需旧机在线批准，独立房间不自动同步",
+    ],
+    deploy: [
+      "适合：长期私聊与多群聊",
+      "成员：自己添加好友，群主管理群成员",
+      "换机：支持离线暂存与旧机在线批准同步",
+    ],
+    offline: [
+      "适合：零服务器一次性离线交换",
+      "成员：双方自行交换公钥与密文",
+      "换机：无需中继，自行保管密文或 .pigeon-file",
+    ],
+  } as const;
   const entries = [
     {
       id: "invite",
       testId: compact ? "sidebar-entry-invite" : "landing-entry-invite",
       icon: "link",
-      title: "收到邀请",
-      desc: "粘贴房间或中继邀请链接，直接加入加密沟通",
-      accent: false,
+      title: "我有朋友发来的邀请",
+      desc: "粘贴邀请链接，自动识别私人中继或一次性独立房间并按链接规则生效",
+      accent: true,
       onClick: onReceivedInvite,
+      facts: facts.invite,
     },
     {
       id: "deploy",
       testId: compact ? "sidebar-entry-deploy-relay" : "landing-entry-deploy-relay",
       icon: "cloud",
-      title: "我来建中继",
-      desc: "在 Cloudflare Workers 上部署私人中继",
-      accent: true,
+      title: "我来建私人中继",
+      desc: "建立长期联系人网络，支持私聊、多群、离线暂存与换机同步",
+      accent: false,
       onClick: onDeployRelay,
+      facts: facts.deploy,
     },
     {
       id: "offline",
       testId: compact ? "sidebar-entry-offline" : "landing-entry-offline",
       icon: "key",
-      title: "离线交换",
-      desc: "不连服务器，通过公钥或密文块直接沟通",
+      title: "先离线发密文",
+      desc: "无需服务器，自己交换公钥、密文块或 .pigeon-file 文件",
       accent: false,
       onClick: onOfflineExchange,
+      facts: facts.offline,
     },
   ] as const;
 
   return (
+    <>
     <div
       className={compact ? "conn-paths conn-paths--compact" : "conn-paths"}
       role="group"
@@ -80,12 +101,47 @@ export function FirstEntryPaths({
           <span className="conn-path-body">
             <span className="conn-path-title">{entry.title}</span>
             <span className="conn-path-desc">{entry.desc}</span>
+            {!compact && (
+              <span className="conn-path-facts" aria-label="模式说明">
+                {entry.facts.map((fact) => <span key={fact}>{fact}</span>)}
+              </span>
+            )}
           </span>
           <span className="conn-path-arrow" aria-hidden="true">
             <Icon name="chevronDown" size={14} className="-rotate-90" />
           </span>
         </button>
       ))}
+    </div>
+    <details className="tech-details mt-3 text-left">
+      <summary>三种聊天方式有什么区别？</summary>
+      <ModeSummary mode="relay" />
+      <ModeSummary mode="room" />
+      <ModeSummary mode="offline" />
+    </details>
+    </>
+  );
+}
+
+export const communicationModes = {
+  relay: ["长期联系人网络（私人中继，推荐）", "长期私聊与多群聊，自己添加好友、群主管理群成员。需要私人中继，可离线暂存并在旧机在线批准后同步历史。"],
+  room: ["一次性高隔离房间（独立单房间）", "房主管理成员（可开启入群审批），无需共享通讯录。每个房间单独部署，用完可删除，换机不自动同步历史。"],
+  offline: ["无服务器离线密文（离线交换）", "双方自行交换公钥，粘贴密文块或传递 .pigeon-file 文件。无需中继，换机需自行保管记录。"],
+} as const;
+
+const modeFacts = {
+  relay: ["适合场景：长期私聊与多群聊", "成员管理：自己添加好友，群主管理群成员", "中继需求：需要私人中继", "换机支持：支持离线暂存与多设备历史同步（需旧机在线批准）"],
+  room: ["适合场景：一次性高隔离房间", "成员管理：房主管理本房间成员（可开启审批）", "中继需求：每个房间独立部署", "换机支持：不自动同步历史，用完可删除"],
+  offline: ["适合场景：零服务器离线交换", "成员管理：双方自行交换公钥", "中继需求：完全不需要", "换机支持：自行保管密文块或 .pigeon-file"],
+} as const;
+
+export function ModeSummary({ mode }: { mode: keyof typeof communicationModes }) {
+  const [title, desc] = communicationModes[mode];
+  return (
+    <div className="mode-summary">
+      <strong>{title}</strong>
+      <p>{desc}</p>
+      <ul>{modeFacts[mode].map((fact) => <li key={fact}>{fact}</li>)}</ul>
     </div>
   );
 }

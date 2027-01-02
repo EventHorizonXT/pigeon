@@ -29,6 +29,8 @@ import {
 } from "./historySync";
 import { inspectKeyMaterial } from "./km";
 import { isLocalEncryptedString } from "./localCrypto";
+import { isControlMessage, isUnconfirmedOutboundControl, parseMessageAction } from "./messageActions";
+import { validateMessageAddContract } from "./messageDbContract";
 import { maxWatermark, watermarkForMessages, watermarksEqual, type ReadWatermarkMap } from "./messageOrdering";
 import type { Contact, Group, Message, MessageInsertResult } from "./types";
 
@@ -147,6 +149,7 @@ interface OutgoingHistoryRuntime {
   skippedGroups: number;
   importedMessages: number;
   skippedMessages: number;
+  skippedIncompatibleMessages: number;
   failedContacts: number;
   failedGroups: number;
   failedMessages: number;
@@ -670,6 +673,7 @@ export function createHistorySyncController(deps: HistorySyncControllerDeps): Hi
     }
 
     const snapshotMessages: HistorySyncMessage[] = [];
+    let omittedIncompatibleMessages = 0;
     for (const c of exportContacts) {
       const peerFpr = normalizeFpr(c.fingerprint);
       if (!HEX_FPR_RE.test(peerFpr)) continue;
@@ -678,11 +682,40 @@ export function createHistorySyncController(deps: HistorySyncControllerDeps): Hi
       if (!isCurrent()) return null;
       const decRows = await session.decryptMessageRows(rows);
       if (!isCurrent()) return null;
+      // I-3: 收集独立房间原消息索引，避免将指向独立房间消息的跨线路控制动作导出到私人中继历史
+      const roomOriginKeys = new Set<string>();
+      for (const m of decRows) {
+        if (m.channel === "room" && m.msgId) {
+          const sender = normalizeFpr(m.senderFpr || (m.direction === "out" ? myFpr : peerFpr));
+          if (HEX_FPR_RE.test(sender)) roomOriginKeys.add(`${sender}/${m.msgId}`);
+        }
+      }
       for (const m of decRows) {
         if (!m.msgId || !m.msgId.trim() || isLocalEncryptedString(m.body)) continue;
+        // R3-1: 正在发送中（sending）的出站消息尚未确认交付，严禁进入跨设备历史快照，防止替换/重发窗口内 A+B 并存同步
+        if (m.direction === "out" && m.status === "sending") continue;
         // P1-02: 绝不导出独立房间消息；对于当前或历史上绑定过独立房间私聊的联系人，保守排除来源不明的旧版未标记消息
         if (m.channel === "room") continue;
         if (dmRoomBound && m.channel !== "relay") continue;
+        // I-4: 过滤尚未确认交付的出站控制动作（local / sending / failed），绝不将其导入新机伪装为已生效事实；
+        // 正常入站消息（含 status === "local" 的入站原文与已收控制动作）完整保留。
+        if (isUnconfirmedOutboundControl(m)) continue;
+        if (isControlMessage(m.body)) {
+          const act = parseMessageAction(m.body);
+          if (act && roomOriginKeys.has(`${act.targetSender.toLowerCase()}/${act.targetMsgId}`)) continue;
+        }
+        // R8-4: 过滤无法满足严格写入契约的遗留未确认空通道行（如旧库升级遗留的 out+queued+channel=null），
+        // 绝不猜测为 relay、绝不伪装为 sent，并如实计入快照未包含消息计数
+        const addContract = validateMessageAddContract({
+          direction: m.direction,
+          channel: m.channel ?? null,
+          status: m.status,
+          endpointId: null,
+        });
+        if (!addContract.ok) {
+          omittedIncompatibleMessages += 1;
+          continue;
+        }
         const senderFpr = normalizeFpr(m.senderFpr || (m.direction === "out" ? myFpr : peerFpr));
         if (!HEX_FPR_RE.test(senderFpr)) continue;
         snapshotMessages.push({
@@ -707,7 +740,22 @@ export function createHistorySyncController(deps: HistorySyncControllerDeps): Hi
       if (!isCurrent()) return null;
       for (const m of decRows) {
         if (!m.msgId || !m.msgId.trim() || isLocalEncryptedString(m.body)) continue;
+        // R3-1: 群聊同样跳过在途 sending 出站消息
+        if (m.direction === "out" && m.status === "sending") continue;
         if (m.channel === "room") continue;
+        // I-4: 同样过滤群聊中尚未确认交付的出站控制动作
+        if (isUnconfirmedOutboundControl(m)) continue;
+        // R8-4: 群聊同样跳过不符合严格写入契约的遗留未确认空通道行（如 out+queued+channel=null），不猜 relay 不伪装 sent
+        const grpAddContract = validateMessageAddContract({
+          direction: m.direction,
+          channel: m.channel ?? null,
+          status: m.status,
+          endpointId: null,
+        });
+        if (!grpAddContract.ok) {
+          omittedIncompatibleMessages += 1;
+          continue;
+        }
         const senderFpr = normalizeFpr(m.senderFpr || (m.direction === "out" ? myFpr : ""));
         if (!HEX_FPR_RE.test(senderFpr)) continue;
         snapshotMessages.push({
@@ -725,7 +773,7 @@ export function createHistorySyncController(deps: HistorySyncControllerDeps): Hi
       }
     }
 
-    return packHistoryBatches(
+    const packed = packHistoryBatches(
       {
         contacts: snapshotContacts,
         groups: snapshotGroups,
@@ -737,6 +785,9 @@ export function createHistorySyncController(deps: HistorySyncControllerDeps): Hi
         toDeviceId: requesterDeviceId,
       },
     );
+    return omittedIncompatibleMessages > 0
+      ? { ...packed, omittedMessages: packed.omittedMessages + omittedIncompatibleMessages }
+      : packed;
   };
 
   const armReceiveIdleTimer = (rt: OutgoingHistoryRuntime) => {
@@ -1127,6 +1178,7 @@ export function createHistorySyncController(deps: HistorySyncControllerDeps): Hi
           let failedGroups = 0;
           let addedMessages = 0;
           let skippedMessages = 0;
+          let skippedIncompatibleMessages = 0;
           let failedMessages = 0;
           const batchSyncedMessageIds: number[] = [];
           const touchedContactFprs = new Set<string>();
@@ -1367,18 +1419,97 @@ export function createHistorySyncController(deps: HistorySyncControllerDeps): Hi
               // P1-03: 已有群组保持当前权威 members 不变，严禁将历史快照里的已退群成员并回！
             }
 
-            // 3. P1-02 & P1-10: 排除独立房间消息，使用持久化层原子去重 messageAddIfAbsent 合并消息
+            // 3. P1-02 & P1-10 & I-4 & R3-4: 排除独立房间消息、未确认交付出站控制动作、以及显式指向已知独立房间原文的跨通道控制行
             const importedByWmConvKey = new Map<string, Message[]>();
+            const batchRoomOriginKeysByPeer = new Map<string, Set<string>>();
+            const batchRoomOriginKeysByGroup = new Map<string, Set<string>>();
+            for (const cand of hp.messages ?? []) {
+              if (cand.channel !== "room" || !cand.msgId?.trim()) continue;
+              if (cand.targetType === "dm" && cand.peerFpr) {
+                const peerKey = normalizeFpr(cand.peerFpr);
+                const sender = normalizeFpr(cand.senderFpr || (cand.direction === "out" ? myFpr : peerKey));
+                if (HEX_FPR_RE.test(sender)) {
+                  let set = batchRoomOriginKeysByPeer.get(peerKey);
+                  if (!set) {
+                    set = new Set();
+                    batchRoomOriginKeysByPeer.set(peerKey, set);
+                  }
+                  set.add(`${sender}/${cand.msgId.trim()}`);
+                }
+              } else if (cand.targetType === "group" && cand.groupId) {
+                const gidKey = cand.groupId.toLowerCase();
+                const sender = normalizeFpr(cand.senderFpr || (cand.direction === "out" ? myFpr : ""));
+                if (HEX_FPR_RE.test(sender)) {
+                  let set = batchRoomOriginKeysByGroup.get(gidKey);
+                  if (!set) {
+                    set = new Set();
+                    batchRoomOriginKeysByGroup.set(gidKey, set);
+                  }
+                  set.add(`${sender}/${cand.msgId.trim()}`);
+                }
+              }
+            }
+            const localRoomOriginKeysByContactId = new Map<number, Set<string>>();
+            const localRoomOriginKeysByGroupId = new Map<string, Set<string>>();
+            const getLocalRoomOriginKeysForContact = async (contactId: number, peerFprNorm: string): Promise<Set<string>> => {
+              const cached = localRoomOriginKeysByContactId.get(contactId);
+              if (cached) return cached;
+              const set = new Set<string>();
+              const existingRows = await storage.messagesList(contactId);
+              for (const row of existingRows) {
+                if (row.channel !== "room" || !row.msgId?.trim()) continue;
+                const sender = normalizeFpr(row.senderFpr || (row.direction === "out" ? myFpr : peerFprNorm));
+                if (HEX_FPR_RE.test(sender)) set.add(`${sender}/${row.msgId.trim()}`);
+              }
+              localRoomOriginKeysByContactId.set(contactId, set);
+              return set;
+            };
+            const getLocalRoomOriginKeysForGroup = async (groupId: string): Promise<Set<string>> => {
+              const cached = localRoomOriginKeysByGroupId.get(groupId);
+              if (cached) return cached;
+              const set = new Set<string>();
+              const existingRows = await storage.messagesListByGroup(groupId);
+              for (const row of existingRows) {
+                if (row.channel !== "room" || !row.msgId?.trim()) continue;
+                const sender = normalizeFpr(row.senderFpr || (row.direction === "out" ? myFpr : ""));
+                if (HEX_FPR_RE.test(sender)) set.add(`${sender}/${row.msgId.trim()}`);
+              }
+              localRoomOriginKeysByGroupId.set(groupId, set);
+              return set;
+            };
             for (const m of hp.messages ?? []) {
               if (!isRtCurrent()) return;
               if (m.channel === "room") {
                 skippedMessages += 1;
                 continue;
               }
+              if (m.direction === "out" && m.status === "sending") {
+                skippedMessages += 1;
+                continue;
+              }
+              if (isUnconfirmedOutboundControl({ direction: m.direction, status: m.status, body: m.body })) {
+                skippedMessages += 1;
+                continue;
+              }
+              // R8-4: 兼容未升级旧机发来的旧协议批次——按条以显式写入契约预检，
+              // 遇到旧版 out+queued+channel=null 等非法遗留组合时按条安全跳过并准确计数，
+              // 绝不猜测为 relay、绝不伪装为 sent、也绝不因单条记录阻断整批导入与 ACK！
+              const incomingContract = validateMessageAddContract({
+                direction: m.direction,
+                channel: m.channel ?? null,
+                status: m.status,
+                endpointId: null,
+              });
+              if (!incomingContract.ok) {
+                skippedMessages += 1;
+                skippedIncompatibleMessages += 1;
+                continue;
+              }
               let targetContactId: number | null = null;
               let targetGroupId: string | null = null;
               let msgKey = "";
               let convKey = "";
+              const incomingControlAct = isControlMessage(m.body) ? parseMessageAction(m.body) : null;
               if (m.targetType === "dm" && m.peerFpr) {
                 // P1-02: 若接收端已将此联系人绑定独立房间私聊，则保守拒绝非显式 relay 渠道的模糊历史消息
                 if (storage.isRoomBoundDmFpr(m.peerFpr) && m.channel !== "relay") {
@@ -1390,6 +1521,17 @@ export function createHistorySyncController(deps: HistorySyncControllerDeps): Hi
                   skippedMessages += 1;
                   failedMessages += 1;
                   continue;
+                }
+                // R3-4: 禁止将显式 relay 控制行（edit/recall/reaction）导入到本地已知独立房间原文（含本地 DB 与同批载荷）
+                if (incomingControlAct && incomingControlAct.type !== "reply") {
+                  const targetKey = `${incomingControlAct.targetSender.toLowerCase()}/${incomingControlAct.targetMsgId}`;
+                  const batchSet = batchRoomOriginKeysByPeer.get(normalizeFpr(m.peerFpr));
+                  const localSet = await getLocalRoomOriginKeysForContact(peer.id, normalizeFpr(m.peerFpr));
+                  if (!isRtCurrent()) return;
+                  if (batchSet?.has(targetKey) || localSet.has(targetKey)) {
+                    skippedMessages += 1;
+                    continue;
+                  }
                 }
                 targetContactId = peer.id;
                 msgKey = String(peer.id);
@@ -1404,6 +1546,16 @@ export function createHistorySyncController(deps: HistorySyncControllerDeps): Hi
                   skippedMessages += 1;
                   failedMessages += 1;
                   continue;
+                }
+                if (incomingControlAct && incomingControlAct.type !== "reply") {
+                  const targetKey = `${incomingControlAct.targetSender.toLowerCase()}/${incomingControlAct.targetMsgId}`;
+                  const batchSet = batchRoomOriginKeysByGroup.get(grp.id.toLowerCase());
+                  const localSet = await getLocalRoomOriginKeysForGroup(grp.id);
+                  if (!isRtCurrent()) return;
+                  if (batchSet?.has(targetKey) || localSet.has(targetKey)) {
+                    skippedMessages += 1;
+                    continue;
+                  }
                 }
                 targetGroupId = grp.id;
                 msgKey = grp.id;
@@ -1524,6 +1676,7 @@ export function createHistorySyncController(deps: HistorySyncControllerDeps): Hi
           rt.failedGroups += failedGroups;
           rt.importedMessages += addedMessages;
           rt.skippedMessages += skippedMessages;
+          rt.skippedIncompatibleMessages += skippedIncompatibleMessages;
           rt.failedMessages += failedMessages;
           for (let idx = 0; idx < batchSyncedMessageIds.length; idx += 1) {
             rt.syncedMessageIds.push(batchSyncedMessageIds[idx]);
@@ -1555,6 +1708,7 @@ export function createHistorySyncController(deps: HistorySyncControllerDeps): Hi
                   failedGroups: rt.failedGroups,
                   importedMessages: rt.importedMessages,
                   skippedMessages: rt.skippedMessages,
+                  skippedIncompatibleMessages: rt.skippedIncompatibleMessages,
                   failedMessages: rt.failedMessages,
                   ...(isComplete ? { syncedMessageIds: rt.syncedMessageIds } : {}),
                   error: null,
@@ -1647,6 +1801,7 @@ export function createHistorySyncController(deps: HistorySyncControllerDeps): Hi
                   failedGroups: rt.failedGroups,
                   importedMessages: rt.importedMessages,
                   skippedMessages: rt.skippedMessages,
+                  skippedIncompatibleMessages: rt.skippedIncompatibleMessages,
                   failedMessages: rt.failedMessages,
                   ...(isComplete ? { syncedMessageIds: rt.syncedMessageIds } : {}),
                   error: null,
@@ -1722,6 +1877,7 @@ export function createHistorySyncController(deps: HistorySyncControllerDeps): Hi
       failedGroups: 0,
       importedMessages: 0,
       skippedMessages: 0,
+      skippedIncompatibleMessages: 0,
       failedMessages: 0,
       syncedMessageIds: [],
       totalContacts: 0,
@@ -1768,6 +1924,7 @@ export function createHistorySyncController(deps: HistorySyncControllerDeps): Hi
       failedGroups: 0,
       importedMessages: 0,
       skippedMessages: 0,
+      skippedIncompatibleMessages: 0,
       failedMessages: 0,
       totalContacts: 0,
       totalGroups: 0,

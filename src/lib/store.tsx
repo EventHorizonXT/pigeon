@@ -1,6 +1,35 @@
 // 全局状态与核心业务编排：身份生命周期、联系人、群组、加密发送、粘贴/网络接收
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { inTauri, isDemoMode, tauri } from "./db";
+import {
+  channelsCompatibleForControl,
+  encodeMessageAction,
+  endpointsCompatibleForControl,
+  extractEditableText,
+  hasConfirmedSupersedingControl,
+  isActionEnvelope,
+  isControlMessage,
+  isOriginalEligibleForReplaceEdit,
+  isUndecryptedMessage,
+  localMessageKey,
+  normalizeEndpointId,
+  parseMessageAction,
+  partitionHiddenKeysByConv,
+  projectConversation,
+  validateControlActionForRetry,
+  validateRemoteControlTarget,
+  type PartitionedHiddenKeys,
+} from "./messageActions";
+import {
+  changePreference,
+  emptyPreferences,
+  parseHiddenMessages,
+  parseSortPreferences,
+  planLegacyHiddenMigration,
+  serializeHiddenMessages,
+  serializeSortPreferences,
+  type ConversationPreferences,
+} from "./conversationPreferences";
 import { readConversation, readFetchMessage } from "./readConversation";
 import { useUpdater } from "./useUpdater";
 import { onWebDbVersionChange } from "./webDb";
@@ -37,6 +66,8 @@ import {
   type PartialMessage,
   type PersistedFileTransfer,
   type ProfileSummary,
+  type ReplaceDeliveryIntent,
+  type ReplaceUndeliveredOutcome,
   type ReplacementContactInput,
   type ReplacementMessageInput,
   type PendingJoinSummary,
@@ -104,6 +135,7 @@ import {
   NET_FILE_BLOCK_SIZE,
   decryptFileChunk,
   decryptFileChunkRaw,
+  ATTACHMENT_MESSAGE_PREFIX,
   deriveLocalStorageId,
   encodeAttachmentMessage,
   encryptFileChunk,
@@ -230,13 +262,21 @@ import {
   type BlobBypassPointer,
   type PackedBlobChunk,
 } from "./blobBypass";
+import { verifyAttachmentInfoMatchesDescriptor } from "./migrationChecklist";
 import { notifyNewEncryptedMessage } from "./notifications";
 import {
   MAX_READ_RECEIPT_IDS,
+  advanceReceiptWatermarkWithSentRows,
   canAdvanceToRead,
   encodeReadReceiptPayload,
+  isMessageAfterReceiptWatermark,
   looksLikeReadReceiptPayload,
+  maxReceiptWatermark,
   parseReadReceiptPayload,
+  parseReceiptWatermarksStrict,
+  receiptWatermarksEqual,
+  type ReceiptWatermark,
+  type ReceiptWatermarkMap,
 } from "./readReceipts";
 import {
   CONTACT_SYNC_CLOCK_SETTING,
@@ -404,6 +444,9 @@ const UNKNOWN_KEY = "unknown";
 const PENDING_WIPE_RETRY_KEY = "pigeon_pending_wipe_retry";
 const EMPTY_WORKSPACE_SHRED_EPOCH = "__EMPTY__";
 const COMPLETED_CHUNK_KEYS_SETTING = "completed_chunk_keys_v1";
+const CONVERSATION_PREFS = "pigeon_conversation_prefs_v1";
+const HIDDEN_MESSAGES_PREFS = "pigeon_hidden_messages_v1";
+const EMPTY_STRING_SET: ReadonlySet<string> = new Set();
 const READ_WATERMARKS_SETTING = "pigeon_read_watermarks_v1";
 const MAX_COMPLETED_CHUNK_KEYS = 512;
 const SYNC_IMG_TOMBSTONES_SETTING = "pigeon_sync_img_tombstones_v1";
@@ -535,6 +578,31 @@ interface PendingAck {
   timer: ReturnType<typeof setTimeout>;
 }
 
+export type InviteResult = {
+  taskId: string;
+  contact?: Contact;
+  error?: string;
+  generation: number;
+  socketGen: number;
+  /** 本次查钥是否实际验证了完整抗量子密钥束（bundle-v2），而非沿用通讯录旧记录的 anchor */
+  verifiedPqBundle?: boolean;
+  /** 断连、自动重连或暂未查到公钥时允许一键重试核验 */
+  retryable?: boolean;
+};
+type RelayConnectOptions = {
+  hidden?: boolean;
+  inviterFpr?: string;
+  expectedBundleHash?: string;
+  taskId?: string;
+  onInviteResult?: (result: InviteResult) => void;
+};
+type CheckedContact = { contact: Contact; name: string; generation: number; socketGen?: number };
+export type SetContactVerifiedResult = {
+  saved: boolean;
+  contact: Contact;
+  disconnectedAfterSave?: boolean;
+};
+
 interface StoreValue {
   ready: boolean;
   initState: "loading" | "error" | "ready";
@@ -551,6 +619,21 @@ interface StoreValue {
   groups: Group[];
   /** key: contactId 字符串 / "unknown" / 群 ID */
   messages: Record<string, Message[]>;
+  conversationPreferences: ConversationPreferences;
+  hiddenPrefsCorrupted: boolean;
+  sortPrefsCorrupted: boolean;
+  setConversationPreference: (field: "pinned" | "archived", key: string, enabled: boolean) => Promise<void>;
+  retryLoadConversationPreferences: () => Promise<{ hiddenOk: boolean; sortOk: boolean }>;
+  resetCorruptedPreferences: (scope: "hidden" | "sort" | "all") => Promise<void>;
+  hideLocalMessage: (msg: Message) => Promise<void>;
+  busyMessageIds?: ReadonlySet<number>;
+  replaceUndeliveredMessage: (
+    msg: Message,
+    newText: string,
+    preferredEndpointId?: string,
+    opts?: { deliveryIntent?: ReplaceDeliveryIntent },
+  ) => Promise<ReplaceUndeliveredOutcome>;
+  retryAction: (msg: Message, id: number) => Promise<void>;
   partials: PartialMessage[];
   settings: AppSettings;
   updates: ReturnType<typeof useUpdater>;
@@ -563,6 +646,15 @@ interface StoreValue {
   relayStatus: RelayStatus;
   relayServerName: string;
   relayConnGen: number;
+  relaySocketGen: number;
+  cancelInviteVerification: (taskId?: string) => void;
+  verifyRelayInviter: (opts: {
+    url?: string;
+    inviterFpr: string;
+    expectedBundleHash?: string;
+    taskId?: string;
+    onInviteResult?: (result: InviteResult) => void;
+  }) => string | null;
   relayHidden: boolean;
   relayServerHidden: boolean | null;
   relayDirectoryEnabled: boolean | null;
@@ -687,6 +779,16 @@ interface StoreValue {
       contact?: Contact;
       group?: Group;
       preferredEndpointId?: string;
+      requiredChannel?: MessageChannel;
+      requiredEndpointId?: string | null;
+      expectedRoomEndpointVersion?: string | null;
+      expectedRelaySnapshot?: {
+        client: RelayClient;
+        url: string | null;
+        connGen: number;
+        sessionGen: number;
+      } | null;
+      beforeSendCheck?: () => void;
       expectedSenderFpr?: string;
       expectedPeerFpr?: string;
       expectedSessionEpoch?: number;
@@ -718,6 +820,13 @@ interface StoreValue {
   retryIncomingFileDownload?: (storageId: string) => Promise<void>;
   pruneExpiredRetiringKeys?: (nowMs?: number) => Promise<boolean>;
   importOfflineEncryptedFile: (rawOrFile: File | string, contextContactId: number | null) => Promise<void>;
+  reexportOfflineAttachment: (
+    msg: Message,
+  ) => Promise<{
+    exportedPath: string | null;
+    deliveryKind?: "native" | "fsa" | "blob-download";
+    cancelled?: boolean;
+  }>;
   saveAttachmentFile: (
     storageId: string,
     name: string,
@@ -740,10 +849,15 @@ interface StoreValue {
     opts?: { expectedRelayUrl?: string; expectedConnGen?: number },
   ) => Promise<Contact>;
   renameContact: (id: number, name: string) => Promise<void>;
-  setContactVerified: (id: number, verified: boolean) => Promise<void>;
+  setContactVerified: (id: number, verified: boolean, checked?: CheckedContact) => Promise<SetContactVerifiedResult>;
   deleteContact: (id: number) => Promise<void>;
 
-  sendMessage: (contact: Contact, text: string, preferredEndpointId?: string) => Promise<void>;
+  sendMessage: (
+    contact: Contact,
+    text: string,
+    preferredEndpointId?: string,
+    opts?: { requiredChannel?: MessageChannel; requiredEndpointId?: string | null },
+  ) => Promise<void>;
   sendGroupMessage: (group: Group, text: string, opts?: { createdAt?: number }) => Promise<void>;
   retryMessage: (msg: Message) => Promise<void>;
   receivePaste: (text: string, contextContactId: number | null) => Promise<ReceiveReport>;
@@ -752,7 +866,7 @@ interface StoreValue {
   connectRelay: (
     url: string,
     secret?: string,
-    opts?: { hidden?: boolean; inviterFpr?: string; expectedBundleHash?: string },
+    opts?: RelayConnectOptions,
   ) => void;
   disconnectRelay: () => void;
   getRelayHiddenForUrl: (url: string) => boolean;
@@ -813,6 +927,13 @@ const ENCRYPTED_TOKENS_KEY = "session_tokens_v1";
 const RELAY_VISIBILITY_SETTING = "relayVisibilityEnc";
 const PUSH_WEBHOOK_SETTING = "pushWebhookEnc";
 const READ_RECEIPT_WATERMARKS_SETTING = "pigeon_read_receipt_watermarks_v1";
+const READ_RECEIPT_WM_DIRTY_LS_KEY = "pigeon_read_receipt_wm_dirty_v1";
+const PENDING_SENT_COMMITS_SETTING = "pigeon_pending_sent_commits_v1";
+const PENDING_SENT_COMMITS_DIRTY_SETTING = "pigeon_pending_sent_dirty_v1";
+const PENDING_SENT_COMMITS_DIRTY_LS_KEY = "pigeon_pending_sent_dirty_v1";
+const PROTECTED_DIRTY_SENDING_SETTING = "pigeon_protected_dirty_sending_v1";
+const PROTECTED_DIRTY_SENDING_LS_KEY = "pigeon_protected_dirty_sending_v1";
+const UNSENT_SENDING_PROOF_LS_KEY = "pigeon_unsent_sending_proof_v1";
 const READ_RECEIPTS_SETTING = "readReceipts";
 const DESKTOP_NOTIFICATIONS_SETTING = "desktopNotifications";
 const UPDATE_DOWNLOAD_MODE_SETTING = "updateDownloadMode";
@@ -826,37 +947,143 @@ function roomEndpointVersionKey(ep: RoomEndpoint | undefined | null): string | n
   return ep ? `${ep.url}|${ep.secret}|${ep.revision ?? 0}` : null;
 }
 
-type ReceiptWatermark = { lastReadCreatedAt: number; lastReadMsgId: number };
-type ReceiptWatermarkMap = Record<string, ReceiptWatermark>;
+type PendingSentCommitRecord = {
+  id: number;
+  msgId: string;
+  targetKey: string;
+  status: "sent" | "queued" | "read";
+  updatedAt: number;
+};
 
-function isMessageAfterReceiptWatermark(
-  msg: Pick<Message, "id" | "createdAt">,
-  wm: ReceiptWatermark | undefined,
-): boolean {
-  if (!wm || (wm.lastReadCreatedAt <= 0 && wm.lastReadMsgId <= 0)) return true;
-  if (msg.createdAt > wm.lastReadCreatedAt) return true;
-  if (msg.createdAt === wm.lastReadCreatedAt && msg.id > wm.lastReadMsgId) return true;
+function outgoingStatusRank(status: Message["status"]): number {
+  switch (status) {
+    case "sending":
+      return 0;
+    case "local":
+    case "failed":
+    case "partial":
+      return 1;
+    case "queued":
+      return 2;
+    case "sent":
+      return 3;
+    case "read":
+      return 4;
+    default:
+      return 0;
+  }
+}
+
+/** 已获服务端受理或更高投递终态（queued / sent / read），严禁被任何旧探测或回退写覆盖 */
+function isTerminalOrQueuedOutgoingStatus(status: Message["status"]): boolean {
+  return status === "queued" || status === "sent" || status === "read";
+}
+
+function isMonotonicOutgoingDowngrade(currentStatus: Message["status"], nextStatus: Message["status"]): boolean {
+  if (currentStatus === "read" && nextStatus !== "read") return true;
+  if (
+    currentStatus === "sent" &&
+    (nextStatus === "sending" ||
+      nextStatus === "queued" ||
+      nextStatus === "partial" ||
+      nextStatus === "failed" ||
+      nextStatus === "local")
+  ) {
+    return true;
+  }
+  if (
+    currentStatus === "queued" &&
+    (nextStatus === "sending" || nextStatus === "partial" || nextStatus === "failed" || nextStatus === "local")
+  ) {
+    return true;
+  }
   return false;
 }
 
-function parseReceiptWatermarks(raw: string): ReceiptWatermarkMap {
-  const out: ReceiptWatermarkMap = {};
-  try {
-    const obj = JSON.parse(raw) as unknown;
-    if (!obj || typeof obj !== "object" || Array.isArray(obj)) return out;
-    for (const [k, v] of Object.entries(obj as Record<string, unknown>)) {
-      if (!/^\d+$/.test(k) || !v || typeof v !== "object" || Array.isArray(v)) continue;
-      const rec = v as Record<string, unknown>;
-      const ts = typeof rec.lastReadCreatedAt === "number" && Number.isFinite(rec.lastReadCreatedAt) && rec.lastReadCreatedAt >= 0
-        ? Math.floor(rec.lastReadCreatedAt)
-        : 0;
-      const id = typeof rec.lastReadMsgId === "number" && Number.isFinite(rec.lastReadMsgId) && rec.lastReadMsgId >= 0
-        ? Math.floor(rec.lastReadMsgId)
-        : 0;
-      out[k] = { lastReadCreatedAt: ts, lastReadMsgId: id };
+function parsePendingSentCommitsStrict(raw: string): Map<number, PendingSentCommitRecord> {
+  const arr = JSON.parse(raw) as unknown;
+  if (!Array.isArray(arr)) {
+    throw new Error("pending_sent_commits_not_array");
+  }
+  const out = new Map<number, PendingSentCommitRecord>();
+  for (const item of arr) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) {
+      throw new Error("pending_sent_commits_invalid_item");
     }
-  } catch {
-    // 损坏时安全回退为空，由既有已读水位重建基线
+    const rec = item as Record<string, unknown>;
+    const id = typeof rec.id === "number" && Number.isSafeInteger(rec.id) && rec.id > 0 ? rec.id : 0;
+    const msgId = typeof rec.msgId === "string" ? rec.msgId.trim() : "";
+    const targetKey = typeof rec.targetKey === "string" && rec.targetKey.trim() ? rec.targetKey : "";
+    const status =
+      rec.status === "sent" || rec.status === "queued" || rec.status === "read" ? rec.status : null;
+    const updatedAt =
+      typeof rec.updatedAt === "number" && Number.isFinite(rec.updatedAt) && rec.updatedAt > 0
+        ? Math.floor(rec.updatedAt)
+        : Date.now();
+    if (!id || !targetKey || !status) {
+      throw new Error("pending_sent_commits_invalid_fields");
+    }
+    const prev = out.get(id);
+    if (!prev || outgoingStatusRank(status) >= outgoingStatusRank(prev.status)) {
+      out.set(id, { id, msgId: msgId || prev?.msgId || "", targetKey, status, updatedAt });
+    }
+  }
+  return out;
+}
+
+type ProtectedDirtySendingRow = {
+  id: number;
+  msgId: string;
+  targetKey: string;
+};
+
+function parseProtectedDirtySendingRowsStrict(raw: string): Map<number, ProtectedDirtySendingRow> {
+  const arr = JSON.parse(raw) as unknown;
+  if (!Array.isArray(arr)) {
+    throw new Error("protected_dirty_sending_not_array");
+  }
+  const out = new Map<number, ProtectedDirtySendingRow>();
+  for (const item of arr) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) {
+      throw new Error("protected_dirty_sending_invalid_item");
+    }
+    const rec = item as Record<string, unknown>;
+    const id = typeof rec.id === "number" && Number.isSafeInteger(rec.id) && rec.id > 0 ? rec.id : 0;
+    const msgId = typeof rec.msgId === "string" && rec.msgId.trim() ? rec.msgId.trim() : "";
+    const targetKey = typeof rec.targetKey === "string" && rec.targetKey.trim() ? rec.targetKey : "";
+    if (!id || !msgId || !targetKey || out.has(id)) {
+      throw new Error("protected_dirty_sending_invalid_fields");
+    }
+    out.set(id, { id, msgId, targetKey });
+  }
+  return out;
+}
+
+type UnsentSendingProofRecord = {
+  id: number;
+  msgId: string;
+  fallbackStatus: "failed" | "partial";
+};
+
+function parseUnsentSendingProofsStrict(raw: string): Map<number, UnsentSendingProofRecord> {
+  const arr = JSON.parse(raw) as unknown;
+  if (!Array.isArray(arr)) {
+    throw new Error("unsent_sending_proof_not_array");
+  }
+  const out = new Map<number, UnsentSendingProofRecord>();
+  for (const item of arr) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) {
+      throw new Error("unsent_sending_proof_invalid_item");
+    }
+    const rec = item as Record<string, unknown>;
+    const id = typeof rec.id === "number" && Number.isSafeInteger(rec.id) && rec.id > 0 ? rec.id : 0;
+    const msgId = typeof rec.msgId === "string" && rec.msgId.trim() ? rec.msgId.trim() : "";
+    const fallbackStatus =
+      rec.fallbackStatus === "failed" || rec.fallbackStatus === "partial" ? rec.fallbackStatus : null;
+    if (!id || !msgId || !fallbackStatus || out.has(id)) {
+      throw new Error("unsent_sending_proof_invalid_fields");
+    }
+    out.set(id, { id, msgId, fallbackStatus });
   }
   return out;
 }
@@ -879,6 +1106,10 @@ function clearProfileScopedLsKeys(profileId: string): void {
     if (!profileId || profileId === DEFAULT_PROFILE_ID) {
       localStorage.removeItem(PENDING_WIPE_RETRY_KEY);
       localStorage.removeItem(WORKSPACE_SYNC_LS_KEY);
+      localStorage.removeItem(PENDING_SENT_COMMITS_DIRTY_LS_KEY);
+      localStorage.removeItem(PROTECTED_DIRTY_SENDING_LS_KEY);
+      localStorage.removeItem(READ_RECEIPT_WM_DIRTY_LS_KEY);
+      localStorage.removeItem(UNSENT_SENDING_PROOF_LS_KEY);
       return;
     }
     const prefix = `pigeon:${profileId}:`;
@@ -1085,6 +1316,158 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
   const [unlocked, setUnlocked] = useState(false);
   const [contacts, setContacts] = useState<Contact[]>([]);
   const [groups, setGroups] = useState<Group[]>([]);
+  const [conversationPreferences, setConversationPreferences] = useState(emptyPreferences);
+  const preferencesRef = useRef(conversationPreferences);
+  const preferencesQueue = useRef(Promise.resolve());
+  const [hiddenPrefsCorrupted, setHiddenPrefsCorrupted] = useState(false);
+  const hiddenPrefsCorruptedRef = useRef(false);
+  const [sortPrefsCorrupted, setSortPrefsCorrupted] = useState(false);
+  const sortPrefsCorruptedRef = useRef(false);
+  const legacyHiddenNeedsMigrationRef = useRef(false);
+  const legacyHiddenBackupRef = useRef<ReadonlySet<string> | null>(null);
+  const prevPartitionedHiddenRef = useRef<PartitionedHiddenKeys | null>(null);
+  const projectionCacheRef = useRef<
+    Map<
+      string,
+      {
+        rows: Message[];
+        me: string;
+        convBucket: ReadonlySet<string> | undefined;
+        wildcard: ReadonlySet<string>;
+        hasUndecrypted: boolean;
+        hasMultipleRoomEndpoints: boolean;
+        projected: Message[];
+      }
+    >
+  >(new Map());
+  const visibleMessagesRef = useRef<Record<string, Message[]>>({});
+  const rowOpLocksRef = useRef<Map<number, symbol>>(new Map());
+  const [busyMessageIds, setBusyMessageIds] = useState<ReadonlySet<number>>(() => new Set());
+  const tryAcquireRowOpLock = useCallback((id: number): (() => void) | null => {
+    const lockMap = rowOpLocksRef.current;
+    if (lockMap.has(id)) return null;
+    const ownerToken = Symbol("row-op-lock");
+    lockMap.set(id, ownerToken);
+    setBusyMessageIds(new Set(lockMap.keys()));
+    return () => {
+      if (lockMap.get(id) === ownerToken) {
+        lockMap.delete(id);
+        if (rowOpLocksRef.current === lockMap) {
+          setBusyMessageIds(new Set(lockMap.keys()));
+        }
+      }
+    };
+  }, []);
+  const pendingSentCommitsRef = useRef<Map<number, PendingSentCommitRecord>>(new Map());
+  const pendingSentCommitsQueueRef = useRef<Promise<unknown>>(Promise.resolve());
+  const pendingSentCommitsCorruptedRef = useRef(false);
+  const pendingSentCommitsPersistFailedRef = useRef(false);
+  const pendingSentCommitsRetryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  /** R9-2: 独立持久化“尚未辨明是否已 ACK 的受保护老 sending 行”，与“上次写完成表失败”彻底分离，
+   *  确保无关消息 Z 写完成表成功绝不会清除仍在保护老消息 Y 的 DIRTY 哨兵！ */
+  const protectedDirtySendingRowsRef = useRef<Map<number, ProtectedDirtySendingRow>>(new Map());
+  const protectedDirtySendingQueueRef = useRef<Promise<unknown>>(Promise.resolve());
+  /** R10-1: 按会话隔离的在途 ACK 状态写表（queued/sent/read），在 await messageSetStatus 之前同步登记、
+   *  落盘确认或转入 pendingSentCommits 后按 ownerToken 释放；锁屏时只要非空立即同步写入 DIRTY 保护，
+   *  彻底消除 sent_ack -> messageSetStatus 挂起 -> lock -> 写失败/取消导致真实 ACK 被遗忘的竞态！ */
+  const inFlightAckStatusWritesRef = useRef<
+    Map<
+      number,
+      {
+        ownerToken: symbol;
+        profileId: string;
+        sessionEpoch: number;
+        id: number;
+        msgId: string;
+        targetKey: string;
+        status: "queued" | "sent" | "read";
+        ts: number;
+      }
+    >
+  >(new Map());
+  /** R10-1: 按 profileId 隔离的锁屏 DB DIRTY 回退待决表（严禁在锁屏或切至其他档案时清空他档条目！）：
+   *  当锁屏时 localStorage 写 DIRTY 失败且存在未落盘/在途 ACK 保护需求时，保存绑定原 lockWsEpoch 的 DB 回退 Promise
+   *  与失败哨兵，确保同档立即解锁必先等待回退落定；若回退失败/因切档代次变更中止，则在下次解锁内 fail-closed 补写
+   *  DB DIRTY="1" 后才放行，绝不抢在回退前读库将 sending 误降级为 failed！ */
+  const pendingLockDirtyFallbackByProfileRef = useRef<
+    Map<
+      string,
+      {
+        promise: Promise<boolean>;
+        failed: boolean;
+        wsEpoch: string;
+        ownerToken: symbol;
+      }
+    >
+  >(new Map());
+  const convMutationSeqRef = useRef<Map<string, number>>(new Map());
+  const bumpConvMutationSeq = useCallback((convKey: string): number => {
+    const next = (convMutationSeqRef.current.get(convKey) ?? 0) + 1;
+    convMutationSeqRef.current.set(convKey, next);
+    return next;
+  }, []);
+  const readReceiptWatermarkQueueRef = useRef<Promise<unknown>>(Promise.resolve());
+  const readReceiptWatermarksCorruptedRef = useRef(false);
+  const readReceiptWatermarkDirtyRef = useRef(false);
+  const readReceiptWatermarkRetryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  /** R6-3: 快速重试预留 sending 响应丢失且 DB 探测失败时的受管待对账表（按会话隔离），
+   *  严禁因重试次数上限静默删除，达到快速退避阈值后转入受管低频恢复并响应重连/刷新/恢复在线/页面可见触发立即重探！ */
+  const unknownSendingReconcileRef = useRef<
+    Map<
+      number,
+      {
+        targetKey: string;
+        contactId: number | null;
+        groupId: string | null;
+        id: number;
+        msgId: string;
+        fallbackStatus: Message["status"];
+        startEpoch: number;
+        wsEpoch: string;
+        writeToken: number | null;
+        attempts: number;
+        slowRecovery: boolean;
+        ownerToken: symbol;
+      }
+    >
+  >(new Map());
+  const unknownSendingReconcileTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const unknownSendingInFlightMapRef = useRef<typeof unknownSendingReconcileRef.current | null>(null);
+  const unknownSendingRetriggerPendingRef = useRef(false);
+  const retriggerUnknownSendingReconcilesRef = useRef<(() => void) | null>(null);
+  /** R9-1: 串行化未发包证明（UNSENT_SENDING_PROOF_LS_KEY）的加密写/删，并记录曾写入过未发包证明的行号，
+   *  同一消息发起下一次重试预留前必须先可靠失效旧证明，杜绝旧尝试证明回退新尝试及乱序加密覆写！ */
+  const unsentSendingProofQueueRef = useRef<Promise<unknown>>(Promise.resolve());
+  const unsentSendingProofTrackedIdsRef = useRef<Set<number>>(new Set());
+  const overlayUnknownSendingRow = useCallback((row: Message): Message => {
+    const owned = unknownSendingReconcileRef.current.get(row.id);
+    if (
+      owned &&
+      owned.msgId === row.msgId &&
+      row.direction === "out" &&
+      !isTerminalOrQueuedOutgoingStatus(row.status)
+    ) {
+      return { ...row, status: "sending" };
+    }
+    return row;
+  }, []);
+  const deferredMessageStatusRef = useRef<
+    Map<
+      number,
+      {
+        targetKey: string;
+        id: number;
+        msgId?: string;
+        status: Message["status"];
+        startEpoch: number;
+        wsEpoch: string;
+        writeToken: number | null;
+        attempts: number;
+        ownerToken: symbol;
+      }
+    >
+  >(new Map());
+  const deferredMessageStatusTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [messages, setMessages] = useState<Record<string, Message[]>>({});
   const [partials, setPartials] = useState<PartialMessage[]>([]);
   const [settings, setSettingsState] = useState<AppSettings>(DEFAULT_SETTINGS);
@@ -1099,6 +1482,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
   const [relayStatus, setRelayStatus] = useState<RelayStatus>("disconnected");
   const [relayServerName, setRelayServerName] = useState("");
   const [relayConnGen, setRelayConnGen] = useState(0);
+  const [relaySocketGen, setRelaySocketGen] = useState(0);
   const [relayHidden, setRelayHiddenState] = useState(false);
   const [relayServerHidden, setRelayServerHidden] = useState<boolean | null>(null);
   const [relayDirectoryEnabled, setRelayDirectoryEnabled] = useState<boolean | null>(null);
@@ -1120,6 +1504,21 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
     url: string;
     inviterFpr: string;
     expectedBundleHash?: string;
+  } | null>(null);
+  const inviteTaskSeqRef = useRef(0);
+  const activeInviteTaskRef = useRef<{
+    taskId: string;
+    url: string;
+    inviterFpr: string;
+    expectedBundleHash?: string;
+    sessionEpoch: number;
+    writeToken: number | null;
+    connGen: number;
+    client: RelayClient | null;
+    socketGen: number | null;
+    cancelled: boolean;
+    settled: boolean;
+    onInviteResult?: (result: InviteResult) => void;
   } | null>(null);
   const [pushWebhookUrl, setPushWebhookUrl] = useState("");
   const [pushWebhookKind, setPushWebhookKind] = useState<PushWebhookKind>("bark");
@@ -1190,6 +1589,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         relayUrl: string | null;
         createdAt: number;
         recipientBundleGens: Record<string, number>;
+        recipientPublicKeys?: Record<string, string>;
         groupMembersKey?: string;
       }
     >
@@ -1334,12 +1734,32 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
     bypassDownloadRetryTimersRef.current.clear();
     bypassDownloadQueueRef.current.length = 0;
   }, []);
-  /** 在途活跃文件传输计数：用于延迟后台自动 WFS 轮换/清理，避免与上传/下载撞车（I-4） */
+  /** 在途活跃文件传输计数与所有权集合：用于延迟后台自动 WFS 轮换/清理并按会话/ownerToken 隔离，
+   *  杜绝旧档案任务在 finally 中递减新档案计数或触发新档案 idleSeq（I-4 & R10-3） */
+  const activeFileTransferTokensRef = useRef<Set<symbol>>(new Set());
+  const fileTransferOwnersRef = useRef<Map<string, symbol>>(new Map());
   const activeFileTransfersRef = useRef<number>(0);
-  const beginActiveFileTransfer = useCallback(() => {
-    activeFileTransfersRef.current += 1;
+  const beginActiveFileTransfer = useCallback((): { tokensSet: Set<symbol>; token: symbol } => {
+    const tokensSet = activeFileTransferTokensRef.current;
+    const token = Symbol("active-file-transfer");
+    tokensSet.add(token);
+    activeFileTransfersRef.current = tokensSet.size;
+    return { tokensSet, token };
   }, []);
-  const endActiveFileTransfer = useCallback(() => {
+  const endActiveFileTransfer = useCallback((handle?: { tokensSet: Set<symbol>; token: symbol }) => {
+    if (handle) {
+      if (activeFileTransferTokensRef.current !== handle.tokensSet) {
+        handle.tokensSet.delete(handle.token);
+        return;
+      }
+      if (handle.tokensSet.delete(handle.token)) {
+        activeFileTransfersRef.current = handle.tokensSet.size;
+        if (activeFileTransfersRef.current === 0) {
+          setFileTransferIdleSeq((n) => n + 1);
+        }
+      }
+      return;
+    }
     activeFileTransfersRef.current = Math.max(0, activeFileTransfersRef.current - 1);
     if (activeFileTransfersRef.current === 0) {
       setFileTransferIdleSeq((n) => n + 1);
@@ -1464,6 +1884,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         id: number,
         status: Message["status"],
         guard?: { startEpoch: number; wsEpoch?: string; writeToken: number | null },
+        opts?: { deferOnFailure?: boolean; msgId?: string },
       ) => Promise<boolean>)
     | null
   >(null);
@@ -1618,6 +2039,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       encrypt: (plain, aadScope) => pqSession.encryptLocalStringWithSession(null, plain, aadScope),
       getMessages: () => messagesRef.current,
       applyMessageStatusInMemory: (targetKey, msgRecordId, status) => {
+        bumpConvMutationSeq(targetKey);
         messagesRef.current = {
           ...messagesRef.current,
           [targetKey]: (messagesRef.current[targetKey] ?? []).map((x) =>
@@ -2415,9 +2837,316 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
     [isLocalCryptoReady],
   );
 
+  // I-5 & R3-5 & R3-6: 将本机隐藏消息（HIDDEN_MESSAGES_PREFS）与会话排序偏好（CONVERSATION_PREFS）分离加密存储；
+  // 重读、更新、重置、旧版迁移全部串行进入同一 preferencesQueue 并按字段合并最新状态，杜绝并发覆写与失读泄漏。
+  const updatePreference = useCallback((field: keyof ConversationPreferences, key: string, enabled: boolean) => {
+    const epoch = sessionEpochRef.current;
+    const token = activeWriteTokenRef.current;
+    const wsEpoch = workspaceEpochRef.current;
+    const current = () => unlockedRef.current && isLocalCryptoReady() &&
+      sessionEpochRef.current === epoch && activeWriteTokenRef.current === token;
+    const task = preferencesQueue.current.then(async () => {
+      if (!current()) return;
+      if (field === "hidden") {
+        if (hiddenPrefsCorruptedRef.current) {
+          throw new Error("本机隐藏列表读取失败，已保护原加密数据不被覆盖；请先重试读取或明确重置");
+        }
+      } else {
+        if (sortPrefsCorruptedRef.current) {
+          throw new Error("会话排序偏好读取失败，已保护原加密数据不被覆盖；请先重试读取或明确重置");
+        }
+      }
+      const curState = preferencesRef.current;
+      if (curState[field].has(key) === enabled) return;
+      const nextFieldSet = changePreference(curState, field, key, enabled)[field];
+      if (field === "hidden") {
+        const encryptedHidden = await pqSession.encryptLocalStringWithSession(
+          null,
+          serializeHiddenMessages(nextFieldSet),
+          HIDDEN_MESSAGES_PREFS,
+        );
+        if (!current()) return;
+        await withSameSessionEpochRetry(epoch, token, wsEpoch, ep =>
+          tauri.settingsSet(HIDDEN_MESSAGES_PREFS, encryptedHidden, ep, token ?? undefined), current);
+        if (!current()) return;
+        legacyHiddenNeedsMigrationRef.current = false;
+        legacyHiddenBackupRef.current = null;
+        preferencesRef.current = { ...preferencesRef.current, hidden: nextFieldSet };
+        setConversationPreferences((prev) => ({ ...prev, hidden: nextFieldSet }));
+      } else {
+        // 向后兼容迁移保护：若旧版 CONVERSATION_PREFS 仍承载唯一一份 hidden 副本，先落盘独立 HIDDEN_MESSAGES_PREFS，再写排序偏好
+        if (legacyHiddenNeedsMigrationRef.current && !hiddenPrefsCorruptedRef.current) {
+          const encryptedHidden = await pqSession.encryptLocalStringWithSession(
+            null,
+            serializeHiddenMessages(preferencesRef.current.hidden),
+            HIDDEN_MESSAGES_PREFS,
+          );
+          if (!current()) return;
+          await withSameSessionEpochRetry(epoch, token, wsEpoch, ep =>
+            tauri.settingsSet(HIDDEN_MESSAGES_PREFS, encryptedHidden, ep, token ?? undefined), current);
+          if (!current()) return;
+          legacyHiddenNeedsMigrationRef.current = false;
+          legacyHiddenBackupRef.current = null;
+        }
+        const sortPayload = {
+          pinned: field === "pinned" ? nextFieldSet : preferencesRef.current.pinned,
+          archived: field === "archived" ? nextFieldSet : preferencesRef.current.archived,
+        };
+        // R4-7: 当独立隐藏键失读（hiddenPrefsCorrupted === true）且旧版合并键中仍有有效隐藏备份时，
+        // 仅排序写入必须保留旧版合并键中的 hidden 备份字段，绝不丢弃恢复来源，也绝不覆写损坏的独立隐藏键！
+        const preserveLegacyHidden =
+          hiddenPrefsCorruptedRef.current && legacyHiddenBackupRef.current && legacyHiddenBackupRef.current.size > 0
+            ? legacyHiddenBackupRef.current
+            : null;
+        const encryptedSort = await pqSession.encryptLocalStringWithSession(
+          null,
+          serializeSortPreferences(sortPayload, preserveLegacyHidden),
+          CONVERSATION_PREFS,
+        );
+        if (!current()) return;
+        await withSameSessionEpochRetry(epoch, token, wsEpoch, ep =>
+          tauri.settingsSet(CONVERSATION_PREFS, encryptedSort, ep, token ?? undefined), current);
+        if (!current()) return;
+        preferencesRef.current = { ...preferencesRef.current, [field]: nextFieldSet };
+        setConversationPreferences((prev) => ({ ...prev, [field]: nextFieldSet }));
+      }
+    });
+    preferencesQueue.current = task.catch(() => {});
+    return task;
+  }, [isLocalCryptoReady, withSameSessionEpochRetry]);
+
+  const retryLoadConversationPreferences = useCallback((): Promise<{ hiddenOk: boolean; sortOk: boolean }> => {
+    const epoch = sessionEpochRef.current;
+    const token = activeWriteTokenRef.current;
+    const current = () =>
+      unlockedRef.current &&
+      isLocalCryptoReady() &&
+      sessionEpochRef.current === epoch &&
+      activeWriteTokenRef.current === token;
+    const task = preferencesQueue.current.then(async (): Promise<{ hiddenOk: boolean; sortOk: boolean }> => {
+      if (!current()) return { hiddenOk: false, sortOk: false };
+      const [sortRaw, hiddenRaw] = await Promise.all([
+        tauri.settingsGet(CONVERSATION_PREFS),
+        tauri.settingsGet(HIDDEN_MESSAGES_PREFS),
+      ]);
+      if (!current()) return { hiddenOk: false, sortOk: false };
+      const hasSortEntry = sortRaw !== null && sortRaw !== undefined;
+      const hasHiddenEntry = hiddenRaw !== null && hiddenRaw !== undefined;
+      // R5-8: 全程仅操作局部变量，在所有异步读取与解密完毕并通过最终会话校验后一次性发布，绝不向共享 ref 泄漏过时档案数据！
+      let nextPinned = new Set(preferencesRef.current.pinned);
+      let nextArchived = new Set(preferencesRef.current.archived);
+      let nextHidden = new Set(preferencesRef.current.hidden);
+      let nextLegacyNeedsMigration = legacyHiddenNeedsMigrationRef.current;
+      let nextLegacyBackup: ReadonlySet<string> | null = legacyHiddenBackupRef.current;
+      let sortOk = true;
+      let hiddenOk = true;
+      let legacyHidden: Set<string> | undefined;
+
+      // R3-5: 仅 null/undefined 视作“从未设置”；已存空串 "" 或纯空白一律视为损坏（fail-closed）
+      if (hasSortEntry) {
+        if (sortRaw.trim() === "") {
+          sortOk = false;
+        } else {
+          try {
+            const plain = await pqSession.decryptLocalStringWithSession(
+              null,
+              sortRaw,
+              CONVERSATION_PREFS,
+              { allowLegacyPlaintext: false },
+            );
+            if (!current()) return { hiddenOk: false, sortOk: false };
+            const parsed = parseSortPreferences(plain);
+            nextPinned = parsed.pinned;
+            nextArchived = parsed.archived;
+            legacyHidden = parsed.legacyHidden;
+          } catch {
+            sortOk = false;
+          }
+        }
+      } else {
+        nextPinned = new Set();
+        nextArchived = new Set();
+      }
+
+      if (hasHiddenEntry) {
+        if (hiddenRaw.trim() === "") {
+          hiddenOk = false;
+        } else {
+          try {
+            const plainHidden = await pqSession.decryptLocalStringWithSession(
+              null,
+              hiddenRaw,
+              HIDDEN_MESSAGES_PREFS,
+              { allowLegacyPlaintext: false },
+            );
+            if (!current()) return { hiddenOk: false, sortOk: false };
+            nextHidden = parseHiddenMessages(plainHidden);
+          } catch {
+            hiddenOk = false;
+          }
+        }
+      }
+      // R5-8 & R6-8: 共用结构化旧组合键迁移与备份规划器（含 normalizeLocalMessageKey 严格校验）
+      const migPlan = planLegacyHiddenMigration({
+        hasSeparateHiddenEntry: hasHiddenEntry,
+        separateHiddenOk: hiddenOk,
+        sortEntryCorrupted: !sortOk,
+        hasSortEntry,
+        legacyHidden,
+      });
+      if (migPlan.status === "corrupted") {
+        hiddenOk = false;
+      } else if (migPlan.status === "backup_preserved") {
+        hiddenOk = false;
+        nextLegacyBackup = migPlan.backup;
+      } else if (migPlan.status === "migrated") {
+        nextHidden = migPlan.hidden;
+        nextLegacyNeedsMigration = migPlan.needsMigration;
+        nextLegacyBackup = migPlan.backup;
+      } else if (!hasHiddenEntry) {
+        nextHidden = migPlan.hidden;
+        nextLegacyNeedsMigration = false;
+        nextLegacyBackup = null;
+      } else if (hiddenOk) {
+        nextLegacyNeedsMigration = false;
+        nextLegacyBackup = null;
+      }
+
+      if (!current()) return { hiddenOk: false, sortOk: false };
+      legacyHiddenNeedsMigrationRef.current = nextLegacyNeedsMigration;
+      legacyHiddenBackupRef.current = nextLegacyBackup;
+      sortPrefsCorruptedRef.current = !sortOk;
+      setSortPrefsCorrupted(!sortOk);
+      hiddenPrefsCorruptedRef.current = !hiddenOk;
+      setHiddenPrefsCorrupted(!hiddenOk);
+      const latest = preferencesRef.current;
+      const merged: ConversationPreferences = {
+        pinned: sortOk ? nextPinned : latest.pinned,
+        archived: sortOk ? nextArchived : latest.archived,
+        hidden: hiddenOk ? nextHidden : latest.hidden,
+      };
+      preferencesRef.current = merged;
+      setConversationPreferences((prev) => ({
+        pinned: sortOk ? nextPinned : prev.pinned,
+        archived: sortOk ? nextArchived : prev.archived,
+        hidden: hiddenOk ? nextHidden : prev.hidden,
+      }));
+      if (hiddenOk) {
+        projectionCacheRef.current.clear();
+      }
+      return { hiddenOk, sortOk };
+    });
+    preferencesQueue.current = task.then(() => {}, () => {});
+    return task;
+  }, [isLocalCryptoReady]);
+
+  const resetCorruptedPreferences = useCallback(
+    async (scope: "hidden" | "sort" | "all"): Promise<void> => {
+      const epoch = sessionEpochRef.current;
+      const token = activeWriteTokenRef.current;
+      const wsEpoch = workspaceEpochRef.current;
+      const current = () =>
+        unlockedRef.current &&
+        isLocalCryptoReady() &&
+        sessionEpochRef.current === epoch &&
+        activeWriteTokenRef.current === token;
+      const task = preferencesQueue.current.then(async () => {
+        if (!current()) return;
+        // 附加打磨 #3: 进入队列实际执行重置前二次核验目标域仍处于失读态，防止较早排队的重置把刚恢复成功的数据清空
+        const shouldResetHidden = (scope === "hidden" || scope === "all") && hiddenPrefsCorruptedRef.current;
+        const shouldResetSort = (scope === "sort" || scope === "all") && sortPrefsCorruptedRef.current;
+        if (!shouldResetHidden && !shouldResetSort) return;
+        if (shouldResetHidden) {
+          const emptyHidden = new Set<string>();
+          const encryptedHidden = await pqSession.encryptLocalStringWithSession(
+            null,
+            serializeHiddenMessages(emptyHidden),
+            HIDDEN_MESSAGES_PREFS,
+          );
+          if (!current()) return;
+          await withSameSessionEpochRetry(epoch, token, wsEpoch, (ep) =>
+            tauri.settingsSet(HIDDEN_MESSAGES_PREFS, encryptedHidden, ep, token ?? undefined),
+            current,
+          );
+          if (!current()) return;
+          hiddenPrefsCorruptedRef.current = false;
+          setHiddenPrefsCorrupted(false);
+          legacyHiddenNeedsMigrationRef.current = false;
+          legacyHiddenBackupRef.current = null;
+          preferencesRef.current = { ...preferencesRef.current, hidden: emptyHidden };
+          setConversationPreferences((prev) => ({ ...prev, hidden: emptyHidden }));
+        }
+        if (shouldResetSort) {
+          const emptySort = { pinned: new Set<string>(), archived: new Set<string>() };
+          const preserveLegacyHidden =
+            hiddenPrefsCorruptedRef.current && legacyHiddenBackupRef.current && legacyHiddenBackupRef.current.size > 0
+              ? legacyHiddenBackupRef.current
+              : null;
+          const encryptedSort = await pqSession.encryptLocalStringWithSession(
+            null,
+            serializeSortPreferences(emptySort, preserveLegacyHidden),
+            CONVERSATION_PREFS,
+          );
+          if (!current()) return;
+          await withSameSessionEpochRetry(epoch, token, wsEpoch, (ep) =>
+            tauri.settingsSet(CONVERSATION_PREFS, encryptedSort, ep, token ?? undefined),
+            current,
+          );
+          if (!current()) return;
+          sortPrefsCorruptedRef.current = false;
+          setSortPrefsCorrupted(false);
+          preferencesRef.current = {
+            ...preferencesRef.current,
+            pinned: emptySort.pinned,
+            archived: emptySort.archived,
+          };
+          setConversationPreferences((prev) => ({
+            ...prev,
+            pinned: emptySort.pinned,
+            archived: emptySort.archived,
+          }));
+        }
+        projectionCacheRef.current.clear();
+      });
+      preferencesQueue.current = task.catch(() => {});
+      return task;
+    },
+    [isLocalCryptoReady, withSameSessionEpochRetry],
+  );
+
+  // R4-8: 本机隐藏与慢重试/替换共用同一会话隔离行锁 rowOpLocksRef，杜绝隐藏挂起与慢重试并发重现正文
+  const hideLocalMessage = useCallback(async (msg: Message) => {
+    if (hiddenPrefsCorruptedRef.current) {
+      throw new Error("本机隐藏列表读取失败，已保护原加密数据不被覆盖；请先重试读取或明确重置");
+    }
+    const releaseLock = tryAcquireRowOpLock(msg.id);
+    if (!releaseLock) {
+      throw new Error("该消息正在重试或替换中，请稍后再删除");
+    }
+    try {
+      const convKey = msg.groupId ?? String(msg.contactId);
+      const rows = messagesRef.current[convKey];
+      if (!rows?.some(row => localMessageKey(row) === localMessageKey(msg))) throw new Error("原消息已不可用");
+      await updatePreference("hidden", localMessageKey(msg), true);
+      bumpConvMutationSeq(convKey);
+    } finally {
+      releaseLock();
+    }
+  }, [bumpConvMutationSeq, tryAcquireRowOpLock, updatePreference]);
+
   /** 将单条消息以确定性 (createdAt ASC, id ASC) 顺序同步写入 ref 与 React 状态 */
   const upsertMessageInState = useCallback((key: string, msg: Message) => {
+    bumpConvMutationSeq(key);
     const prevRefList = messagesRef.current[key];
+    if (msg.direction === "in" && msg.signatureOk && (msg.groupId || msg.contactId !== null) &&
+        !isControlMessage(msg.body) && !prevRefList?.some(row => row.id === msg.id) &&
+        !sortPrefsCorruptedRef.current) {
+      const conv = msg.groupId ? `group:${msg.groupId}` : `chat:${msg.contactId}`;
+      const epoch = sessionEpochRef.current;
+      void updatePreference("archived", conv, false).catch(() => {
+        if (unlockedRef.current && epoch === sessionEpochRef.current) toast("新消息已到达，取消归档失败", "error");
+      });
+    }
     const nextRefList = upsertSortedMessage(prevRefList ?? [], msg);
     messagesRef.current = { ...messagesRef.current, [key]: nextRefList };
     setMessages((m) => ({
@@ -2425,7 +3154,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       // 连续入站时只有基线一致才能复用已排序结果，否则在 React 的实际前态上合并。
       [key]: m[key] === prevRefList ? nextRefList : upsertSortedMessage(m[key] ?? [], msg),
     }));
-  }, []);
+  }, [bumpConvMutationSeq, updatePreference, toast]);
 
   /** 串行合并持久化加密已读水位，严格受会话代次、写令牌与工作区代次围栏保护，并兼容同解锁会话内的合法工作区代次轮换 */
   const persistReadWatermarksNow = useCallback(
@@ -3657,6 +4386,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       const mergedGroupMsgs = [...mergedGroupMsgMap.values()];
       const { [groupId]: _removedRef, ...restRef } = messagesRef.current;
       messagesRef.current = restRef;
+      bumpConvMutationSeq(groupId);
       refreshStateVersionRef.current += 1;
       setMessages((m) => {
         const { [groupId]: _removed, ...rest } = m;
@@ -3685,62 +4415,1244 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
     ],
   );
 
-  const setMessageStatusLocal = useCallback(
-    (
-      key: string,
-      id: number,
-      status: Message["status"],
-      guard?: { startEpoch: number; wsEpoch?: string; writeToken: number | null },
-    ): Promise<boolean> => {
-      // I-6 & Round-7 Minor 2: 状态单调守卫——严禁出站 read 回退至任意非 read（含 local），严禁 sent 回退至 sending/queued/partial/local
-      const existingMsg = (messagesRef.current[key] ?? []).find((x) => x.id === id);
-      if (
-        existingMsg &&
-        existingMsg.direction === "out" &&
-        ((existingMsg.status === "read" && status !== "read") ||
-          (existingMsg.status === "sent" &&
-            (status === "sending" || status === "queued" || status === "partial" || status === "local")))
-      ) {
-        return Promise.resolve(true);
+  const writePendingSentDirtyMarker = useCallback((dirty: boolean, profileId?: string): boolean => {
+    try {
+      if (typeof localStorage !== "undefined") {
+        const lsKey = scopedProfileLsKey(PENDING_SENT_COMMITS_DIRTY_LS_KEY, profileId ?? activeProfileIdRef.current);
+        if (dirty) {
+          localStorage.setItem(lsKey, "1");
+          return localStorage.getItem(lsKey) === "1";
+        }
+        localStorage.removeItem(lsKey);
+        return true;
       }
-      let dbPromise: Promise<boolean>;
-      if (guard) {
+      return !dirty;
+    } catch {
+      return false;
+    }
+  }, []);
+
+  const writeReadReceiptDirtyCiphertext = useCallback(
+    (ciphertext: string | null, opts?: { profileId?: string; expectedCurrentCiphertext?: string | null }): boolean => {
+      try {
+        if (typeof localStorage !== "undefined") {
+          const targetProfile = opts?.profileId ?? activeProfileIdRef.current;
+          const lsKey = scopedProfileLsKey(READ_RECEIPT_WM_DIRTY_LS_KEY, targetProfile);
+          if (ciphertext) {
+            localStorage.setItem(lsKey, ciphertext);
+            return localStorage.getItem(lsKey) === ciphertext;
+          }
+          if (
+            opts?.expectedCurrentCiphertext !== undefined &&
+            localStorage.getItem(lsKey) !== opts.expectedCurrentCiphertext
+          ) {
+            return true;
+          }
+          localStorage.removeItem(lsKey);
+          return true;
+        }
+        return ciphertext === null;
+      } catch {
+        return false;
+      }
+    },
+    [],
+  );
+
+  const writeProtectedDirtySendingCiphertext = useCallback(
+    (ciphertext: string | null, profileId?: string): boolean => {
+      try {
+        if (typeof localStorage !== "undefined") {
+          const lsKey = scopedProfileLsKey(PROTECTED_DIRTY_SENDING_LS_KEY, profileId ?? activeProfileIdRef.current);
+          if (ciphertext) localStorage.setItem(lsKey, ciphertext);
+          else localStorage.removeItem(lsKey);
+        }
+        return true;
+      } catch {
+        return false;
+      }
+    },
+    [],
+  );
+
+  const writeUnsentSendingProofCiphertext = useCallback(
+    (ciphertext: string | null, profileId?: string): boolean => {
+      try {
+        if (typeof localStorage !== "undefined") {
+          const lsKey = scopedProfileLsKey(UNSENT_SENDING_PROOF_LS_KEY, profileId ?? activeProfileIdRef.current);
+          if (ciphertext) localStorage.setItem(lsKey, ciphertext);
+          else localStorage.removeItem(lsKey);
+        }
+        return true;
+      } catch {
+        return false;
+      }
+    },
+    [],
+  );
+
+  // R9-1: 严格按会话 FIFO 串行加密并持久化未发包证明：
+  // 1) 队列内读取最新 capturedMap 并检测加密期间是否被修改（避免 [A,B] 加密晚返回覆写 [B]）；
+  // 2) 仅在本地存储写入/删除真正成功后，才从 unsentSendingProofTrackedIdsRef 移除已不在 capturedMap 的行号！
+  const syncUnsentSendingProofsPersist = useCallback(
+    (
+      capturedMap: typeof unknownSendingReconcileRef.current,
+      startEpoch: number,
+      writeToken: number | null,
+      profileId?: string,
+    ): Promise<boolean> => {
+      const targetProfileId = profileId ?? activeProfileIdRef.current;
+      const isSameSession = () =>
+        unknownSendingReconcileRef.current === capturedMap &&
+        sessionEpochRef.current === startEpoch &&
+        activeWriteTokenRef.current === writeToken &&
+        activeProfileIdRef.current === targetProfileId &&
+        unlockedRef.current;
+      const task = unsentSendingProofQueueRef.current.then(async (): Promise<boolean> => {
+        for (let iter = 0; iter < 8; iter++) {
+          if (!isSameSession()) return false;
+          if (capturedMap.size === 0) {
+            const removed = writeUnsentSendingProofCiphertext(null, targetProfileId);
+            if (removed && isSameSession() && capturedMap.size === 0) {
+              unsentSendingProofTrackedIdsRef.current.clear();
+            }
+            return removed;
+          }
+          const entries = [...capturedMap.values()].sort((a, b) => a.id - b.id);
+          const snapshotTokens = new Map<number, symbol>(entries.map((e) => [e.id, e.ownerToken]));
+          const snapshot: UnsentSendingProofRecord[] = entries.map((e) => ({
+            id: e.id,
+            msgId: e.msgId,
+            fallbackStatus: e.fallbackStatus === "partial" ? "partial" : "failed",
+          }));
+          let cipher: string;
+          try {
+            cipher = await pqSession.encryptLocalStringWithSession(
+              null,
+              JSON.stringify(snapshot),
+              "unsent-sending-proof",
+            );
+          } catch {
+            return false;
+          }
+          if (!isSameSession()) return false;
+          let changedDuringEncrypt = capturedMap.size !== snapshotTokens.size;
+          if (!changedDuringEncrypt) {
+            for (const [id, tok] of snapshotTokens.entries()) {
+              if (capturedMap.get(id)?.ownerToken !== tok) {
+                changedDuringEncrypt = true;
+                break;
+              }
+            }
+          }
+          if (changedDuringEncrypt) {
+            continue;
+          }
+          const wrote = writeUnsentSendingProofCiphertext(cipher, targetProfileId);
+          if (wrote && isSameSession()) {
+            for (const tid of [...unsentSendingProofTrackedIdsRef.current]) {
+              if (!capturedMap.has(tid)) {
+                unsentSendingProofTrackedIdsRef.current.delete(tid);
+              }
+            }
+          }
+          return wrote;
+        }
+        return false;
+      });
+      unsentSendingProofQueueRef.current = task.then(() => {}, () => {});
+      return task;
+    },
+    [writeUnsentSendingProofCiphertext],
+  );
+
+  // R9-2: 串行持久化仍受保护的未决老 sending 行集合（DB + profile 隔离 localStorage 双份加密备份），
+  // 彻底独立于 PENDING_SENT_COMMITS_SETTING，任何无关消息 Z 写完成表成功都不能清除老消息 Y 的保护！
+  const persistProtectedDirtySendingRows = useCallback(
+    async (guard?: { startEpoch: number; wsEpoch?: string; writeToken: number | null; profileId?: string }): Promise<boolean> => {
+      const startEpoch = guard?.startEpoch ?? sessionEpochRef.current;
+      const writeToken = guard ? guard.writeToken : activeWriteTokenRef.current;
+      const wsEpoch = guard?.wsEpoch ?? workspaceEpochRef.current;
+      const targetProfileId = guard?.profileId ?? activeProfileIdRef.current;
+      const isGuardOk = () =>
+        sessionEpochRef.current === startEpoch &&
+        activeWriteTokenRef.current === writeToken &&
+        activeProfileIdRef.current === targetProfileId &&
+        unlockedRef.current &&
+        isLocalCryptoReady();
+      const task = protectedDirtySendingQueueRef.current.then(async (): Promise<boolean> => {
+        if (!isGuardOk()) return false;
+        const list = [...protectedDirtySendingRowsRef.current.values()].sort((a, b) => a.id - b.id);
+        let cipher: string | null = null;
+        if (list.length > 0) {
+          try {
+            cipher = await pqSession.encryptLocalStringWithSession(
+              null,
+              JSON.stringify(list),
+              "protected-dirty-sending",
+            );
+          } catch {
+            return false;
+          }
+          if (!isGuardOk()) return false;
+          writeProtectedDirtySendingCiphertext(cipher, targetProfileId);
+        }
+        const ok = await persistEncryptedAuxSetting(
+          PROTECTED_DIRTY_SENDING_SETTING,
+          "protected-dirty-sending",
+          list,
+          { startEpoch, wsEpoch, writeToken },
+        );
+        if (!isGuardOk()) return false;
+        if (ok && protectedDirtySendingRowsRef.current.size === 0) {
+          writeProtectedDirtySendingCiphertext(null, targetProfileId);
+        }
+        return ok;
+      });
+      protectedDirtySendingQueueRef.current = task.then(() => {}, () => {});
+      return task;
+    },
+    [isLocalCryptoReady, persistEncryptedAuxSetting, writeProtectedDirtySendingCiphertext],
+  );
+
+  // R5-5 & R6-5: 按会话隔离串行持久化 PENDING_SENT_COMMITS_SETTING，队列内读取最新 Map 全量写出；
+  // 写失败时落盘 fail-closed 脏标记（profile 隔离 localStorage + 轻量 DB 哨兵）并调度同会话退避重写，
+  // 确保锁屏/解锁后绝不把未落盘 ACK 证据对应的 sending 行静默降级为 failed 引发重复发送！
+  const persistPendingSentCommitsRef = useRef<
+    ((guard?: { startEpoch: number; wsEpoch?: string; writeToken: number | null }) => Promise<boolean>) | null
+  >(null);
+
+  const schedulePendingSentCommitsRetry = useCallback(
+    (guard: { startEpoch: number; wsEpoch?: string; writeToken: number | null }, attempt = 0) => {
+      if (pendingSentCommitsRetryTimerRef.current) return;
+      const BACKOFFS_MS = [120, 300, 800, 2000, 4000];
+      const delay = BACKOFFS_MS[Math.min(attempt, BACKOFFS_MS.length - 1)];
+      pendingSentCommitsRetryTimerRef.current = setTimeout(() => {
+        pendingSentCommitsRetryTimerRef.current = null;
         if (
           sessionEpochRef.current !== guard.startEpoch ||
           activeWriteTokenRef.current !== guard.writeToken ||
           !unlockedRef.current ||
-          guard.writeToken === null
+          !pendingSentCommitsPersistFailedRef.current
         ) {
-          return Promise.resolve(false);
+          return;
         }
-        const fallbackEp = guard.wsEpoch ?? workspaceEpochRef.current;
-        dbPromise = withSameSessionEpochRetry(guard.startEpoch, guard.writeToken, fallbackEp, (ep) =>
-          tauri.messageSetStatus(id, status, ep || undefined, guard.writeToken ?? undefined),
-        )
-          .then(() => true)
-          .catch(() => false);
-      } else {
-        const wsEpoch = workspaceEpochRef.current;
-        const writeToken = activeWriteTokenRef.current;
-        if (!unlockedRef.current || writeToken === null) return Promise.resolve(false);
-        dbPromise = tauri
-          .messageSetStatus(id, status, wsEpoch || undefined, writeToken)
-          .then(() => true)
-          .catch(() => false);
+        void persistPendingSentCommitsRef.current?.(guard).then((ok) => {
+          if (
+            !ok &&
+            attempt < 8 &&
+            sessionEpochRef.current === guard.startEpoch &&
+            activeWriteTokenRef.current === guard.writeToken &&
+            unlockedRef.current &&
+            !pendingSentCommitsCorruptedRef.current
+          ) {
+            schedulePendingSentCommitsRetry(guard, attempt + 1);
+          }
+        });
+      }, delay);
+    },
+    [],
+  );
+
+  const persistPendingSentCommits = useCallback(
+    async (guard?: { startEpoch: number; wsEpoch?: string; writeToken: number | null }): Promise<boolean> => {
+      const startEpoch = guard?.startEpoch ?? sessionEpochRef.current;
+      const writeToken = guard ? guard.writeToken : activeWriteTokenRef.current;
+      const wsEpoch = guard?.wsEpoch ?? workspaceEpochRef.current;
+      const isGuardOk = () =>
+        sessionEpochRef.current === startEpoch &&
+        activeWriteTokenRef.current === writeToken &&
+        unlockedRef.current &&
+        isLocalCryptoReady();
+      const task = pendingSentCommitsQueueRef.current.then(async (): Promise<boolean> => {
+        if (!isGuardOk()) return false;
+        // 若已有证据密文损坏，禁止自动覆写原存储，保留 fail-closed 保护态
+        if (pendingSentCommitsCorruptedRef.current) {
+          pendingSentCommitsPersistFailedRef.current = true;
+          writePendingSentDirtyMarker(true);
+          return false;
+        }
+        const list = [...pendingSentCommitsRef.current.values()];
+        const ok = await persistEncryptedAuxSetting(
+          PENDING_SENT_COMMITS_SETTING,
+          "pending-sent-commits",
+          list,
+          { startEpoch, wsEpoch, writeToken },
+        );
+        if (!isGuardOk()) return false;
+        if (!ok) {
+          pendingSentCommitsPersistFailedRef.current = true;
+          if (pendingSentCommitsRef.current.size > 0) {
+            writePendingSentDirtyMarker(true);
+            void withSameSessionEpochRetry(
+              startEpoch,
+              writeToken,
+              wsEpoch,
+              (ep) => tauri.settingsSet(PENDING_SENT_COMMITS_DIRTY_SETTING, "1", ep || undefined, writeToken ?? undefined),
+              isGuardOk,
+            ).catch(() => {});
+          }
+          schedulePendingSentCommitsRetry({ startEpoch, wsEpoch, writeToken });
+        } else {
+          pendingSentCommitsPersistFailedRef.current = false;
+          // R9-2 & R10-1: 仅当既无待保护老 sending 行、无在途 ACK 写、也无完成证据损坏时，才允许清除 DIRTY 哨兵！
+          // 否则无关消息 Z 写完成表成功绝不能清掉保护老消息 Y 或在途 ACK 的 DIRTY 哨兵！
+          if (
+            protectedDirtySendingRowsRef.current.size === 0 &&
+            inFlightAckStatusWritesRef.current.size === 0 &&
+            !pendingSentCommitsCorruptedRef.current
+          ) {
+            writePendingSentDirtyMarker(false);
+            void withSameSessionEpochRetry(
+              startEpoch,
+              writeToken,
+              wsEpoch,
+              (ep) => tauri.settingsSet(PENDING_SENT_COMMITS_DIRTY_SETTING, "0", ep || undefined, writeToken ?? undefined),
+              isGuardOk,
+            ).catch(() => {});
+          } else {
+            writePendingSentDirtyMarker(true);
+          }
+        }
+        return ok;
+      });
+      pendingSentCommitsQueueRef.current = task.then(() => {}, () => {});
+      return task;
+    },
+    [
+      isLocalCryptoReady,
+      persistEncryptedAuxSetting,
+      schedulePendingSentCommitsRetry,
+      withSameSessionEpochRetry,
+      writePendingSentDirtyMarker,
+    ],
+  );
+  persistPendingSentCommitsRef.current = persistPendingSentCommits;
+
+  const scheduleDeferredMessageStatusRetry = useCallback(() => {
+    const capturedMap = deferredMessageStatusRef.current;
+    if (capturedMap.size === 0) return;
+    if (deferredMessageStatusTimerRef.current) return;
+    const BACKOFFS_MS = [80, 200, 500, 1200, 2500];
+    let minAttempts = Infinity;
+    for (const entry of capturedMap.values()) {
+      if (entry.attempts < minAttempts) minAttempts = entry.attempts;
+    }
+    const delay = BACKOFFS_MS[Math.min(Number.isFinite(minAttempts) ? minAttempts : 0, BACKOFFS_MS.length - 1)];
+    deferredMessageStatusTimerRef.current = setTimeout(() => {
+      deferredMessageStatusTimerRef.current = null;
+      void (async () => {
+        if (deferredMessageStatusRef.current !== capturedMap) return;
+        const entries = [...capturedMap.values()];
+        let needMore = false;
+        let sentCommitsChanged = false;
+        const deleteOwnedEntry = (id: number, ownerToken: symbol) => {
+          if (capturedMap.get(id)?.ownerToken === ownerToken) {
+            capturedMap.delete(id);
+          }
+        };
+        for (const entry of entries) {
+          if (deferredMessageStatusRef.current !== capturedMap) return;
+          const alive =
+            sessionEpochRef.current === entry.startEpoch &&
+            activeWriteTokenRef.current === entry.writeToken &&
+            unlockedRef.current &&
+            entry.writeToken !== null;
+          if (!alive) {
+            deleteOwnedEntry(entry.id, entry.ownerToken);
+            continue;
+          }
+          const cur = (messagesRef.current[entry.targetKey] ?? []).find((x) => x.id === entry.id);
+          if (!cur) {
+            deleteOwnedEntry(entry.id, entry.ownerToken);
+            const rec = pendingSentCommitsRef.current.get(entry.id);
+            if (rec && (!entry.msgId || !rec.msgId || rec.msgId === entry.msgId)) {
+              pendingSentCommitsRef.current.delete(entry.id);
+              sentCommitsChanged = true;
+            }
+            continue;
+          }
+          if (
+            (cur.direction === "out" && isMonotonicOutgoingDowngrade(cur.status, entry.status)) ||
+            cur.status === entry.status
+          ) {
+            deleteOwnedEntry(entry.id, entry.ownerToken);
+            const rec = pendingSentCommitsRef.current.get(entry.id);
+            if (rec && outgoingStatusRank(cur.status) >= outgoingStatusRank(rec.status)) {
+              pendingSentCommitsRef.current.delete(entry.id);
+              sentCommitsChanged = true;
+            }
+            continue;
+          }
+          try {
+            const dbRes = await withSameSessionEpochRetry(entry.startEpoch, entry.writeToken, entry.wsEpoch, (ep) =>
+              tauri.messageSetStatus(entry.id, entry.status, ep || undefined, entry.writeToken ?? undefined),
+            );
+            const stillAlive =
+              deferredMessageStatusRef.current === capturedMap &&
+              sessionEpochRef.current === entry.startEpoch &&
+              activeWriteTokenRef.current === entry.writeToken &&
+              unlockedRef.current;
+            if (!stillAlive) {
+              deleteOwnedEntry(entry.id, entry.ownerToken);
+              continue;
+            }
+            const currentOwnerMatches = capturedMap.get(entry.id)?.ownerToken === entry.ownerToken;
+            deleteOwnedEntry(entry.id, entry.ownerToken);
+            const effectiveStatus =
+              dbRes && dbRes.updated === false && dbRes.currentStatus ? dbRes.currentStatus : entry.status;
+            if (dbRes && dbRes.updated === false && dbRes.reason === "not_found") {
+              if (pendingSentCommitsRef.current.delete(entry.id)) sentCommitsChanged = true;
+              continue;
+            }
+            // R6-5: 延迟提交回填前严格执行 owner + epoch + 单调秩 CAS，绝不覆盖等待期间已到达的更高内存状态！
+            const liveCur = (messagesRef.current[entry.targetKey] ?? []).find((x) => x.id === entry.id);
+            if (!liveCur) continue;
+            const latestDef = capturedMap.get(entry.id);
+            if (
+              !currentOwnerMatches &&
+              latestDef &&
+              outgoingStatusRank(latestDef.status) > outgoingStatusRank(effectiveStatus)
+            ) {
+              // 等待期间已有更高目标状态接管该行，跳过回填旧状态
+              continue;
+            }
+            const rec = pendingSentCommitsRef.current.get(entry.id);
+            if (rec && outgoingStatusRank(effectiveStatus) >= outgoingStatusRank(rec.status)) {
+              pendingSentCommitsRef.current.delete(entry.id);
+              sentCommitsChanged = true;
+            }
+            if (liveCur.direction === "out" && outgoingStatusRank(effectiveStatus) < outgoingStatusRank(liveCur.status)) {
+              continue;
+            }
+            bumpConvMutationSeq(entry.targetKey);
+            messagesRef.current = {
+              ...messagesRef.current,
+              [entry.targetKey]: (messagesRef.current[entry.targetKey] ?? []).map((x) => {
+                if (x.id !== entry.id) return x;
+                if (x.direction === "out" && outgoingStatusRank(effectiveStatus) < outgoingStatusRank(x.status)) {
+                  return x;
+                }
+                return { ...x, status: effectiveStatus };
+              }),
+            };
+            setMessages((m) => ({
+              ...m,
+              [entry.targetKey]: (m[entry.targetKey] ?? []).map((x) => {
+                if (x.id !== entry.id) return x;
+                if (x.direction === "out" && outgoingStatusRank(effectiveStatus) < outgoingStatusRank(x.status)) {
+                  return x;
+                }
+                return { ...x, status: effectiveStatus };
+              }),
+            }));
+            // R5-5: queued 延迟落盘完成后二次检查 earlyDelivered 并立即单调晋升为 sent
+            const effMsgId = entry.msgId || liveCur.msgId;
+            if (effectiveStatus === "queued" && effMsgId && earlyDeliveredReceiptsRef.current.delete(effMsgId)) {
+              void setMessageStatusLocalRef.current?.(
+                entry.targetKey,
+                entry.id,
+                "sent",
+                { startEpoch: entry.startEpoch, wsEpoch: entry.wsEpoch, writeToken: entry.writeToken },
+                { msgId: effMsgId },
+              );
+            }
+          } catch {
+            if (capturedMap.get(entry.id)?.ownerToken === entry.ownerToken) {
+              entry.attempts += 1;
+              if (entry.attempts < 12) {
+                needMore = true;
+              } else {
+                capturedMap.delete(entry.id);
+              }
+            }
+          }
+        }
+        if (sentCommitsChanged) {
+          void persistPendingSentCommits().catch(() => {});
+        }
+        if (needMore && deferredMessageStatusRef.current === capturedMap && capturedMap.size > 0) {
+          scheduleDeferredMessageStatusRetry();
+        }
+      })();
+    }, delay);
+  }, [bumpConvMutationSeq, persistPendingSentCommits, withSameSessionEpochRetry]);
+
+  // R4-4 & R5-3 & R5-5 & R6-5:
+  // - DB 先落盘再推进内存与 UI，所有回填均执行单调 CAS（绝不用过期 currentStatus 覆盖更高内存状态）；
+  // - 发包前预留 sending（deferOnFailure: false）写库失败绝不入队后台延迟写，杜绝孤立 sending；
+  // - ACK sent/queued/read 落盘失败经串行队列合并持久化完成证据（带稳定 msgId + 单调最高目标态 + 写失败 fail-closed 脏标记）；
+  // - queued 写库完成后二次归并期间到达的 earlyDelivered，杜绝普通消息滞留 queued。
+  const setMessageStatusLocal = useCallback(
+    async (
+      key: string,
+      id: number,
+      status: Message["status"],
+      guard?: { startEpoch: number; wsEpoch?: string; writeToken: number | null },
+      opts?: { deferOnFailure?: boolean; msgId?: string },
+    ): Promise<boolean> => {
+      const deferOnFailure = opts?.deferOnFailure !== false;
+      const checkIsDowngrade = (cur: Message | undefined): boolean =>
+        Boolean(cur && cur.direction === "out" && isMonotonicOutgoingDowngrade(cur.status, status));
+      const existingMsg = (messagesRef.current[key] ?? []).find((x) => x.id === id);
+      if (checkIsDowngrade(existingMsg)) {
+        return deferOnFailure;
       }
+      const startEpoch = guard ? guard.startEpoch : sessionEpochRef.current;
+      const writeToken = guard ? guard.writeToken : activeWriteTokenRef.current;
+      const wsEpoch = guard?.wsEpoch ?? workspaceEpochRef.current;
+      const startProfileId = activeProfileIdRef.current;
+      const capturedDeferredMap = deferredMessageStatusRef.current;
+      const capturedInFlightAckMap = inFlightAckStatusWritesRef.current;
+      const callToken = Symbol("status-write");
+      const msgIdForRecord = opts?.msgId || existingMsg?.msgId || "";
+      const isAckUpgradeStatus = status === "queued" || status === "sent" || status === "read";
+      const isGuardAlive = () =>
+        deferredMessageStatusRef.current === capturedDeferredMap &&
+        inFlightAckStatusWritesRef.current === capturedInFlightAckMap &&
+        activeProfileIdRef.current === startProfileId &&
+        sessionEpochRef.current === startEpoch &&
+        activeWriteTokenRef.current === writeToken &&
+        unlockedRef.current &&
+        writeToken !== null;
+      if (!isGuardAlive()) {
+        return false;
+      }
+      // R10-1: ACK/单调终态推进（queued/sent/read）在发起异步 messageSetStatus 之前同步登记至会话隔离的在途表；
+      // 若等待落盘期间发生锁屏，lockInternal 同步读取本表并落盘 DIRTY，杜绝真实 ACK 在锁屏边界丢失！
+      let registeredInFlightAck = false;
+      if (isAckUpgradeStatus) {
+        const prevInFlight = capturedInFlightAckMap.get(id);
+        if (!prevInFlight || outgoingStatusRank(status) >= outgoingStatusRank(prevInFlight.status)) {
+          capturedInFlightAckMap.set(id, {
+            ownerToken: callToken,
+            profileId: startProfileId,
+            sessionEpoch: startEpoch,
+            id,
+            msgId: msgIdForRecord || prevInFlight?.msgId || "",
+            targetKey: key,
+            status,
+            ts: Date.now(),
+          });
+          registeredInFlightAck = true;
+        }
+      }
+      const releaseInFlightAckOwned = () => {
+        if (registeredInFlightAck && capturedInFlightAckMap.get(id)?.ownerToken === callToken) {
+          capturedInFlightAckMap.delete(id);
+        }
+      };
+      let dbRes: Awaited<ReturnType<typeof tauri.messageSetStatus>> | null | undefined;
+      try {
+        dbRes = await withSameSessionEpochRetry(startEpoch, writeToken, wsEpoch, (ep) =>
+          tauri.messageSetStatus(id, status, ep || undefined, writeToken ?? undefined),
+        );
+      } catch {
+        if (isGuardAlive() && deferOnFailure) {
+          const prevDeferred = capturedDeferredMap.get(id);
+          const keepPrev =
+            prevDeferred !== undefined &&
+            outgoingStatusRank(prevDeferred.status) > outgoingStatusRank(status);
+          const nextDesired = keepPrev ? prevDeferred.status : status;
+          if (!keepPrev) {
+            capturedDeferredMap.set(id, {
+              targetKey: key,
+              id,
+              msgId: msgIdForRecord || prevDeferred?.msgId,
+              status: nextDesired,
+              startEpoch,
+              wsEpoch,
+              writeToken,
+              attempts: 0,
+              ownerToken: callToken,
+            });
+          }
+          if (isAckUpgradeStatus) {
+            const prevCommit = pendingSentCommitsRef.current.get(id);
+            const mergedCommitStatus =
+              prevCommit?.status === "read" || status === "read"
+                ? "read"
+                : prevCommit?.status === "sent" || status === "sent"
+                  ? "sent"
+                  : "queued";
+            pendingSentCommitsRef.current.set(id, {
+              id,
+              msgId: msgIdForRecord || prevCommit?.msgId || "",
+              targetKey: key,
+              status: mergedCommitStatus,
+              updatedAt: Date.now(),
+            });
+            // R10-1: pendingSentCommitsRef 已同步接管保护，释放 inFlightAck 后再持久落盘，零空窗且不阻塞正常收敛清脏标
+            releaseInFlightAckOwned();
+            await persistPendingSentCommits({ startEpoch, wsEpoch, writeToken }).catch(() => false);
+          } else {
+            releaseInFlightAckOwned();
+          }
+          scheduleDeferredMessageStatusRetry();
+        } else {
+          releaseInFlightAckOwned();
+        }
+        return false;
+      }
+      if (!isGuardAlive()) {
+        releaseInFlightAckOwned();
+        return false;
+      }
+      releaseInFlightAckOwned();
+      if (dbRes && dbRes.updated === false) {
+        if (dbRes.reason === "not_found") {
+          const prevDef = capturedDeferredMap.get(id);
+          if (prevDef && outgoingStatusRank(prevDef.status) <= outgoingStatusRank(status)) {
+            capturedDeferredMap.delete(id);
+          }
+          if (unknownSendingReconcileRef.current.delete(id)) {
+            void syncUnsentSendingProofsPersist(unknownSendingReconcileRef.current, startEpoch, writeToken);
+          }
+          if (protectedDirtySendingRowsRef.current.delete(id)) {
+            void persistProtectedDirtySendingRows({ startEpoch, wsEpoch, writeToken }).catch(() => {});
+            if (
+              protectedDirtySendingRowsRef.current.size === 0 &&
+              pendingSentCommitsRef.current.size === 0 &&
+              !pendingSentCommitsPersistFailedRef.current &&
+              !pendingSentCommitsCorruptedRef.current
+            ) {
+              void persistPendingSentCommits({ startEpoch, wsEpoch, writeToken }).catch(() => {});
+            }
+          }
+          if (pendingSentCommitsRef.current.delete(id)) {
+            void persistPendingSentCommits({ startEpoch, wsEpoch, writeToken }).catch(() => {});
+          }
+          return false;
+        }
+        if (dbRes.reason === "monotonic_rejected" && dbRes.currentStatus) {
+          const actualStatus = dbRes.currentStatus;
+          const prevDef = capturedDeferredMap.get(id);
+          if (prevDef && outgoingStatusRank(actualStatus) >= outgoingStatusRank(prevDef.status)) {
+            capturedDeferredMap.delete(id);
+          }
+          if (
+            isTerminalOrQueuedOutgoingStatus(actualStatus) &&
+            unknownSendingReconcileRef.current.delete(id)
+          ) {
+            void syncUnsentSendingProofsPersist(unknownSendingReconcileRef.current, startEpoch, writeToken);
+          }
+          if (actualStatus !== "sending" && protectedDirtySendingRowsRef.current.delete(id)) {
+            void persistProtectedDirtySendingRows({ startEpoch, wsEpoch, writeToken }).catch(() => {});
+            if (
+              protectedDirtySendingRowsRef.current.size === 0 &&
+              pendingSentCommitsRef.current.size === 0 &&
+              !pendingSentCommitsPersistFailedRef.current &&
+              !pendingSentCommitsCorruptedRef.current
+            ) {
+              void persistPendingSentCommits({ startEpoch, wsEpoch, writeToken }).catch(() => {});
+            }
+          }
+          const prevRec = pendingSentCommitsRef.current.get(id);
+          if (prevRec && outgoingStatusRank(actualStatus) >= outgoingStatusRank(prevRec.status)) {
+            pendingSentCommitsRef.current.delete(id);
+            void persistPendingSentCommits({ startEpoch, wsEpoch, writeToken }).catch(() => {});
+          }
+          // R6-5: 回填 DB 返回的 currentStatus 前严格单调 CAS，绝不拿较旧的 currentStatus 倒退覆盖内存中更新的更高状态！
+          const liveNow = (messagesRef.current[key] ?? []).find((x) => x.id === id);
+          if (liveNow && !(liveNow.direction === "out" && outgoingStatusRank(actualStatus) < outgoingStatusRank(liveNow.status))) {
+            bumpConvMutationSeq(key);
+            messagesRef.current = {
+              ...messagesRef.current,
+              [key]: (messagesRef.current[key] ?? []).map((x) => {
+                if (x.id !== id) return x;
+                if (x.direction === "out" && outgoingStatusRank(actualStatus) < outgoingStatusRank(x.status)) return x;
+                return { ...x, status: actualStatus };
+              }),
+            };
+            setMessages((m) => ({
+              ...m,
+              [key]: (m[key] ?? []).map((x) => {
+                if (x.id !== id) return x;
+                if (x.direction === "out" && outgoingStatusRank(actualStatus) < outgoingStatusRank(x.status)) return x;
+                return { ...x, status: actualStatus };
+              }),
+            }));
+          }
+          // 发包前预留 sending 若因 DB 已有更高状态（如 sent/queued/read）被单调拒绝，返回 false 阻止重发！
+          return deferOnFailure;
+        }
+        return false;
+      }
+      // R5-5: 仅当队列中不存在等待期间新加入的更高状态任务时才清理延迟项，绝不误删更高状态写任务！
+      const existingDef = capturedDeferredMap.get(id);
+      if (existingDef && outgoingStatusRank(status) >= outgoingStatusRank(existingDef.status)) {
+        capturedDeferredMap.delete(id);
+      }
+      if (
+        isTerminalOrQueuedOutgoingStatus(status) &&
+        unknownSendingReconcileRef.current.delete(id)
+      ) {
+        void syncUnsentSendingProofsPersist(unknownSendingReconcileRef.current, startEpoch, writeToken);
+      }
+      if (status !== "sending" && protectedDirtySendingRowsRef.current.delete(id)) {
+        void persistProtectedDirtySendingRows({ startEpoch, wsEpoch, writeToken }).catch(() => {});
+        if (
+          protectedDirtySendingRowsRef.current.size === 0 &&
+          pendingSentCommitsRef.current.size === 0 &&
+          !pendingSentCommitsPersistFailedRef.current &&
+          !pendingSentCommitsCorruptedRef.current
+        ) {
+          void persistPendingSentCommits({ startEpoch, wsEpoch, writeToken }).catch(() => {});
+        }
+      }
+      const existingRec = pendingSentCommitsRef.current.get(id);
+      if (existingRec && outgoingStatusRank(status) >= outgoingStatusRank(existingRec.status)) {
+        pendingSentCommitsRef.current.delete(id);
+        void persistPendingSentCommits({ startEpoch, wsEpoch, writeToken }).catch(() => {});
+      }
+      const latestMsg = (messagesRef.current[key] ?? []).find((x) => x.id === id);
+      if (checkIsDowngrade(latestMsg)) {
+        return deferOnFailure;
+      }
+      bumpConvMutationSeq(key);
       messagesRef.current = {
         ...messagesRef.current,
-        [key]: (messagesRef.current[key] ?? []).map((x) => (x.id === id ? { ...x, status } : x)),
+        [key]: (messagesRef.current[key] ?? []).map((x) => {
+          if (x.id !== id) return x;
+          if (x.direction === "out" && isMonotonicOutgoingDowngrade(x.status, status)) return x;
+          return { ...x, status };
+        }),
       };
       setMessages((m) => ({
         ...m,
-        [key]: (m[key] ?? []).map((x) => (x.id === id ? { ...x, status } : x)),
+        [key]: (m[key] ?? []).map((x) => {
+          if (x.id !== id) return x;
+          if (x.direction === "out" && isMonotonicOutgoingDowngrade(x.status, status)) return x;
+          return { ...x, status };
+        }),
       }));
-      return dbPromise;
+      // R5-5: 若 queued ACK 落盘期间 delivered 已到达并暂存进 earlyDelivered，立即二次归并单调晋升为 sent！
+      const effectiveMsgId = msgIdForRecord || latestMsg?.msgId || "";
+      if (status === "queued" && effectiveMsgId && earlyDeliveredReceiptsRef.current.delete(effectiveMsgId)) {
+        void setMessageStatusLocalRef.current?.(
+          key,
+          id,
+          "sent",
+          { startEpoch, wsEpoch, writeToken },
+          { msgId: effectiveMsgId },
+        );
+      }
+      return true;
     },
-    [withSameSessionEpochRetry],
+    [
+      bumpConvMutationSeq,
+      persistPendingSentCommits,
+      persistProtectedDirtySendingRows,
+      scheduleDeferredMessageStatusRetry,
+      syncUnsentSendingProofsPersist,
+      withSameSessionEpochRetry,
+    ],
   );
   setMessageStatusLocalRef.current = setMessageStatusLocal;
+
+  // R6-3 & R8-1: 快速重试预留 sending 响应丢失（含首次读成功但回退写失败、首次探测失败）的单写者受管同会话后台对账：
+  // - 期间内存保持不可重试的 sending 状态；探测/回退失败达 10 次后绝不静默删条目，而是转入受管低频恢复（15s 封顶）并仅提示一次；
+  // - 在途轮次结束时只要 capturedMap 仍非空（含在途期间新插入的 B），必保证立刻跟进或重新调度定时器，杜绝静默停摆；
+  // - 读返回后严格执行会话 + ownerToken + 行身份 + 单调秩 CAS，绝不用旧探测结果覆盖较新 ACK（queued/sent/read）！
+  const scheduleUnknownSendingReconcile = useCallback(
+    (opts?: { immediate?: boolean }) => {
+      const capturedMap = unknownSendingReconcileRef.current;
+      if (capturedMap.size === 0) return;
+      if (unknownSendingInFlightMapRef.current === capturedMap) {
+        if (opts?.immediate) {
+          unknownSendingRetriggerPendingRef.current = true;
+        }
+        return;
+      }
+      if (unknownSendingReconcileTimerRef.current) {
+        if (!opts?.immediate) return;
+        clearTimeout(unknownSendingReconcileTimerRef.current);
+        unknownSendingReconcileTimerRef.current = null;
+      }
+      const FAST_BACKOFFS_MS = [120, 300, 700, 1500, 3000];
+      const SLOW_RECOVERY_INTERVAL_MS = 15_000;
+      let minAttempts = Infinity;
+      let allSlow = true;
+      for (const e of capturedMap.values()) {
+        if (e.attempts < minAttempts) minAttempts = e.attempts;
+        if (!e.slowRecovery) allSlow = false;
+      }
+      const delay = opts?.immediate
+        ? 0
+        : allSlow
+          ? SLOW_RECOVERY_INTERVAL_MS
+          : FAST_BACKOFFS_MS[Math.min(Number.isFinite(minAttempts) ? minAttempts : 0, FAST_BACKOFFS_MS.length - 1)];
+      unknownSendingReconcileTimerRef.current = setTimeout(() => {
+        unknownSendingReconcileTimerRef.current = null;
+        void (async () => {
+          if (unknownSendingReconcileRef.current !== capturedMap) return;
+          unknownSendingInFlightMapRef.current = capturedMap;
+          const probedOwnerTokens = new Set<symbol>();
+          try {
+            const entries = [...capturedMap.values()];
+            for (const entry of entries) {
+              if (unknownSendingReconcileRef.current !== capturedMap) return;
+              probedOwnerTokens.add(entry.ownerToken);
+              const alive =
+                sessionEpochRef.current === entry.startEpoch &&
+                activeWriteTokenRef.current === entry.writeToken &&
+                unlockedRef.current &&
+                entry.writeToken !== null;
+              if (!alive) {
+                if (capturedMap.get(entry.id)?.ownerToken === entry.ownerToken) capturedMap.delete(entry.id);
+                continue;
+              }
+              try {
+                const dbRows =
+                  entry.contactId !== null
+                    ? await tauri.messagesList(entry.contactId)
+                    : entry.groupId
+                      ? await tauri.messagesListByGroup(entry.groupId)
+                      : null;
+                if (
+                  unknownSendingReconcileRef.current !== capturedMap ||
+                  sessionEpochRef.current !== entry.startEpoch ||
+                  activeWriteTokenRef.current !== entry.writeToken ||
+                  !unlockedRef.current
+                ) {
+                  return;
+                }
+                if (capturedMap.get(entry.id)?.ownerToken !== entry.ownerToken) {
+                  continue;
+                }
+                const dbRow = dbRows?.find((r) => r.id === entry.id && r.msgId === entry.msgId && r.direction === "out");
+                if (!dbRow) {
+                  if (capturedMap.get(entry.id)?.ownerToken === entry.ownerToken) {
+                    capturedMap.delete(entry.id);
+                    syncUnsentSendingProofsPersist(capturedMap, entry.startEpoch, entry.writeToken);
+                  }
+                  continue;
+                }
+                // R8-1: 读返回后先做严格内存行身份 + 单调秩 CAS：若在途期间实时 ACK 已推进至 queued/sent/read，绝不回退或覆盖！
+                const liveBeforeApply = (messagesRef.current[entry.targetKey] ?? []).find(
+                  (x) => x.id === entry.id && x.msgId === entry.msgId && x.direction === "out",
+                );
+                if (!liveBeforeApply || isTerminalOrQueuedOutgoingStatus(liveBeforeApply.status)) {
+                  if (capturedMap.get(entry.id)?.ownerToken === entry.ownerToken) {
+                    capturedMap.delete(entry.id);
+                    syncUnsentSendingProofsPersist(capturedMap, entry.startEpoch, entry.writeToken);
+                  }
+                  continue;
+                }
+                if (dbRow.status === "sending") {
+                  const reverted = await setMessageStatusLocal(
+                    entry.targetKey,
+                    entry.id,
+                    entry.fallbackStatus,
+                    { startEpoch: entry.startEpoch, wsEpoch: entry.wsEpoch, writeToken: entry.writeToken },
+                    { deferOnFailure: false, msgId: entry.msgId },
+                  );
+                  if (
+                    unknownSendingReconcileRef.current !== capturedMap ||
+                    sessionEpochRef.current !== entry.startEpoch ||
+                    activeWriteTokenRef.current !== entry.writeToken ||
+                    !unlockedRef.current
+                  ) {
+                    return;
+                  }
+                  const liveAfterRevert = (messagesRef.current[entry.targetKey] ?? []).find(
+                    (x) => x.id === entry.id && x.msgId === entry.msgId && x.direction === "out",
+                  );
+                  if (
+                    reverted ||
+                    !liveAfterRevert ||
+                    isTerminalOrQueuedOutgoingStatus(liveAfterRevert.status)
+                  ) {
+                    if (capturedMap.get(entry.id)?.ownerToken === entry.ownerToken) {
+                      capturedMap.delete(entry.id);
+                      syncUnsentSendingProofsPersist(capturedMap, entry.startEpoch, entry.writeToken);
+                    }
+                  } else if (capturedMap.get(entry.id)?.ownerToken === entry.ownerToken) {
+                    entry.attempts += 1;
+                    if (entry.attempts >= 10 && !entry.slowRecovery) {
+                      entry.slowRecovery = true;
+                      toast("部分消息状态尚未完成本地对账，将在存储恢复或重连后自动恢复", "info");
+                    }
+                  }
+                } else {
+                  // R8-1: DB 实际已是 failed / partial / sent / queued / read -> 再次复核 ownerToken + 单调秩 CAS，绝不覆盖较新终态！
+                  if (capturedMap.get(entry.id)?.ownerToken !== entry.ownerToken) continue;
+                  capturedMap.delete(entry.id);
+                  syncUnsentSendingProofsPersist(capturedMap, entry.startEpoch, entry.writeToken);
+                  const canApplyStatus = (cur: Message): boolean => {
+                    if (cur.id !== entry.id || cur.msgId !== entry.msgId || cur.direction !== "out") return false;
+                    if (isTerminalOrQueuedOutgoingStatus(cur.status)) {
+                      // 内存已达 queued/sent/read：仅允许更高或相等终态，严禁被旧 failed/partial 覆盖
+                      return outgoingStatusRank(dbRow.status) >= outgoingStatusRank(cur.status);
+                    }
+                    return (
+                      dbRow.status === "failed" ||
+                      dbRow.status === "partial" ||
+                      outgoingStatusRank(dbRow.status) >= outgoingStatusRank(cur.status)
+                    );
+                  };
+                  const liveNow = (messagesRef.current[entry.targetKey] ?? []).find((x) => x.id === entry.id);
+                  if (liveNow && canApplyStatus(liveNow)) {
+                    bumpConvMutationSeq(entry.targetKey);
+                    messagesRef.current = {
+                      ...messagesRef.current,
+                      [entry.targetKey]: (messagesRef.current[entry.targetKey] ?? []).map((x) =>
+                        canApplyStatus(x) ? { ...x, status: dbRow.status } : x,
+                      ),
+                    };
+                    setMessages((m) => ({
+                      ...m,
+                      [entry.targetKey]: (m[entry.targetKey] ?? []).map((x) =>
+                        canApplyStatus(x) ? { ...x, status: dbRow.status } : x,
+                      ),
+                    }));
+                  }
+                }
+              } catch {
+                if (capturedMap.get(entry.id)?.ownerToken === entry.ownerToken) {
+                  entry.attempts += 1;
+                  if (entry.attempts >= 10 && !entry.slowRecovery) {
+                    entry.slowRecovery = true;
+                    toast("部分消息状态尚未完成本地对账，将在存储恢复或重连后自动恢复", "info");
+                  }
+                }
+              }
+            }
+            // R8-1 轮末不变量：同解锁会话内只要 capturedMap 仍非空（包括本轮在途期间新插入的 B），
+            // 必须保证立即跟进（存在未探测新项或收到外部重探信号）或重新安排下一次定时器，严禁静默停摆！
+            const immediateFollowup = unknownSendingRetriggerPendingRef.current;
+            unknownSendingRetriggerPendingRef.current = false;
+            let hasUnprobedNewEntry = false;
+            for (const rem of capturedMap.values()) {
+              if (!probedOwnerTokens.has(rem.ownerToken)) {
+                hasUnprobedNewEntry = true;
+                break;
+              }
+            }
+            if (unknownSendingReconcileRef.current === capturedMap && capturedMap.size > 0) {
+              unknownSendingInFlightMapRef.current = null;
+              scheduleUnknownSendingReconcile({ immediate: immediateFollowup || hasUnprobedNewEntry });
+              return;
+            }
+          } finally {
+            if (unknownSendingInFlightMapRef.current === capturedMap) {
+              unknownSendingInFlightMapRef.current = null;
+            }
+          }
+        })();
+      }, delay);
+    },
+    [bumpConvMutationSeq, setMessageStatusLocal, syncUnsentSendingProofsPersist, toast],
+  );
+
+  const enqueueUnknownSendingReconcile = useCallback(
+    (
+      key: string,
+      msg: Pick<Message, "id" | "msgId" | "contactId" | "groupId" | "direction" | "status">,
+      guard: { startEpoch: number; wsEpoch: string; writeToken: number | null },
+      prevRetryStatus: Message["status"],
+    ) => {
+      if (
+        sessionEpochRef.current !== guard.startEpoch ||
+        activeWriteTokenRef.current !== guard.writeToken ||
+        !unlockedRef.current ||
+        guard.writeToken === null
+      ) {
+        return;
+      }
+      const liveNow = (messagesRef.current[key] ?? []).find(
+        (x) => x.id === msg.id && x.msgId === msg.msgId && x.direction === "out",
+      );
+      if (!liveNow || isTerminalOrQueuedOutgoingStatus(liveNow.status)) {
+        return;
+      }
+      if (liveNow.status === "failed" || liveNow.status === "partial") {
+        bumpConvMutationSeq(key);
+        messagesRef.current = {
+          ...messagesRef.current,
+          [key]: (messagesRef.current[key] ?? []).map((x) =>
+            x.id === msg.id &&
+            x.msgId === msg.msgId &&
+            x.direction === "out" &&
+            (x.status === "failed" || x.status === "partial")
+              ? { ...x, status: "sending" }
+              : x,
+          ),
+        };
+        setMessages((m) => ({
+          ...m,
+          [key]: (m[key] ?? []).map((x) =>
+            x.id === msg.id &&
+            x.msgId === msg.msgId &&
+            x.direction === "out" &&
+            (x.status === "failed" || x.status === "partial")
+              ? { ...x, status: "sending" }
+              : x,
+          ),
+        }));
+      }
+      const capturedMap = unknownSendingReconcileRef.current;
+      unsentSendingProofTrackedIdsRef.current.add(msg.id);
+      capturedMap.set(msg.id, {
+        targetKey: key,
+        contactId: msg.contactId,
+        groupId: msg.groupId,
+        id: msg.id,
+        msgId: msg.msgId,
+        fallbackStatus: prevRetryStatus,
+        startEpoch: guard.startEpoch,
+        wsEpoch: guard.wsEpoch,
+        writeToken: guard.writeToken,
+        attempts: 0,
+        slowRecovery: false,
+        ownerToken: Symbol("unknown-sending-reconcile"),
+      });
+      void syncUnsentSendingProofsPersist(capturedMap, guard.startEpoch, guard.writeToken);
+      scheduleUnknownSendingReconcile();
+    },
+    [bumpConvMutationSeq, scheduleUnknownSendingReconcile, syncUnsentSendingProofsPersist],
+  );
+
+  const retriggerUnknownSendingReconciles = useCallback(() => {
+    if (!unlockedRef.current || unknownSendingReconcileRef.current.size === 0) return;
+    scheduleUnknownSendingReconcile({ immediate: true });
+  }, [scheduleUnknownSendingReconcile]);
+  retriggerUnknownSendingReconcilesRef.current = retriggerUnknownSendingReconciles;
+
+  useEffect(() => {
+    if (!unlocked) return;
+    const onOnlineOrVisible = () => {
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+      retriggerUnknownSendingReconcilesRef.current?.();
+    };
+    if (typeof window !== "undefined") {
+      window.addEventListener("online", onOnlineOrVisible);
+    }
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", onOnlineOrVisible);
+    }
+    return () => {
+      if (typeof window !== "undefined") {
+        window.removeEventListener("online", onOnlineOrVisible);
+      }
+      if (typeof document !== "undefined") {
+        document.removeEventListener("visibilitychange", onOnlineOrVisible);
+      }
+    };
+  }, [unlocked]);
+
+  // R6-3: 快速重试发包前 sending 预留三态协议（committed / rejected / unknown）：
+  // 响应丢失（unknown）绝不盲目把内存留成 failed，而是在同解锁会话主动按 (id, msgId) 探测 DB：
+  // - 若 DB 仍为 failed/partial -> 确定未提交（rejected），保持可重试；
+  // - 若 DB 已提交 sending（本次未发包）-> 立即走 DB 先落盘路径安全回退为 prevRetryStatus（回退失败仍不误报可重试）；
+  // - 若 DB 探测也失败 -> 将内存标记为不可重试的 sending 并入队受管同会话对账，绝不让库内孤立 sending 而界面假报可重试！
+  const reserveMessageSendingStatus = useCallback(
+    async (
+      key: string,
+      msg: Pick<Message, "id" | "msgId" | "contactId" | "groupId" | "direction" | "status">,
+      guard: { startEpoch: number; wsEpoch: string; writeToken: number | null },
+      prevRetryStatus: Message["status"],
+    ): Promise<
+      | { state: "committed" }
+      | { state: "rejected"; reason: string }
+      | { state: "unknown"; reason: string }
+    > => {
+      const startProfileId = activeProfileIdRef.current;
+      const isGuardAlive = () =>
+        sessionEpochRef.current === guard.startEpoch &&
+        activeWriteTokenRef.current === guard.writeToken &&
+        activeProfileIdRef.current === startProfileId &&
+        unlockedRef.current &&
+        guard.writeToken !== null;
+      if (!isGuardAlive()) {
+        return { state: "rejected", reason: "会话已锁定或已切换，重试已中止" };
+      }
+      // R9-1: 凡仍归 unknownSendingReconcileRef 所有的行，严禁发起下一次重发尝试（防旧探测回退新尝试！）
+      if (unknownSendingReconcileRef.current.has(msg.id)) {
+        return { state: "rejected", reason: "该消息仍在后台核对本地状态，暂不可重复发送，请稍候" };
+      }
+      // R9-1: 若该行曾写入过未发包证明（或证明队列尚有未完成写），发起新发包前必须先串行可靠失效旧证明；
+      // 失效失败直接拒绝本次发包，杜绝新尝试继承旧尝试的未发包证明越过 DIRTY 保护！
+      if (unsentSendingProofTrackedIdsRef.current.has(msg.id)) {
+        const invalidated = await syncUnsentSendingProofsPersist(
+          unknownSendingReconcileRef.current,
+          guard.startEpoch,
+          guard.writeToken,
+          startProfileId,
+        );
+        if (!isGuardAlive()) {
+          return { state: "unknown", reason: "状态预留期间会话已锁定或切换，请解锁后确认" };
+        }
+        if (
+          !invalidated ||
+          unknownSendingReconcileRef.current.has(msg.id) ||
+          unsentSendingProofTrackedIdsRef.current.has(msg.id)
+        ) {
+          return {
+            state: "rejected",
+            reason: "未能可靠清理该消息上次未发包恢复记录，已拒绝重发以防状态误判，请稍后重试",
+          };
+        }
+      }
+      const existingMsg = (messagesRef.current[key] ?? []).find((x) => x.id === msg.id);
+      if (existingMsg && existingMsg.direction === "out" && isMonotonicOutgoingDowngrade(existingMsg.status, "sending")) {
+        return { state: "rejected", reason: "原消息已进入更高投递状态，无需重发" };
+      }
+      let dbRes: Awaited<ReturnType<typeof tauri.messageSetStatus>>;
+      try {
+        dbRes = await withSameSessionEpochRetry(guard.startEpoch, guard.writeToken, guard.wsEpoch, (ep) =>
+          tauri.messageSetStatus(msg.id, "sending", ep || undefined, guard.writeToken ?? undefined),
+        );
+      } catch (err) {
+        const errText = err instanceof Error ? err.message.replace(/^Error:\s*/, "") : String(err);
+        if (!isGuardAlive()) {
+          return { state: "unknown", reason: "状态预留期间会话已锁定或切换，请解锁后确认" };
+        }
+        if (/WORKSPACE_EPOCH_MISMATCH|代次已变更|会话已锁定|写会话令牌/.test(errText)) {
+          return { state: "rejected", reason: `无法更新本地消息发送状态（${errText}）` };
+        }
+        // R6-3: 未知异常/响应丢失 -> 同解锁会话主动探测 DB 真实状态！
+        try {
+          const probeRows =
+            msg.contactId !== null
+              ? await tauri.messagesList(msg.contactId)
+              : msg.groupId
+                ? await tauri.messagesListByGroup(msg.groupId)
+                : null;
+          if (!isGuardAlive()) {
+            return { state: "unknown", reason: "状态对账期间会话已锁定或切换，请解锁后确认" };
+          }
+          const dbRow = probeRows?.find((r) => r.id === msg.id && r.msgId === msg.msgId && r.direction === "out");
+          if (!dbRow) {
+            return { state: "rejected", reason: "原消息已不存在，无法重试发送" };
+          }
+          if (dbRow.status === "failed" || dbRow.status === "partial") {
+            // 探测确认 DB 未提交 sending -> 确定 rejected，原行保持可重试且绝不入队后台 sending 写！
+            return { state: "rejected", reason: `无法更新本地消息发送状态（${errText}），请稍后重试` };
+          }
+          if (dbRow.status === "sending") {
+            const liveBeforeRevert = (messagesRef.current[key] ?? []).find(
+              (x) => x.id === msg.id && x.msgId === msg.msgId && x.direction === "out",
+            );
+            if (!liveBeforeRevert) {
+              return { state: "rejected", reason: "原消息已不存在，无法重试发送" };
+            }
+            if (isTerminalOrQueuedOutgoingStatus(liveBeforeRevert.status)) {
+              return { state: "rejected", reason: "原消息已进入更高投递状态，无需重发" };
+            }
+            // R8-1: 探测确认 DB 已落盘 sending（本次未发包）-> 立即走 deferOnFailure=false 单写者路径安全回退为 prevRetryStatus；
+            // 若回退写失败，严禁落入带 12 次上限的 deferredMessageStatusRef，而是统一归口 unknownSendingReconcileRef 受管恢复！
+            const reverted = await setMessageStatusLocal(key, msg.id, prevRetryStatus, guard, {
+              deferOnFailure: false,
+              msgId: msg.msgId,
+            });
+            if (!isGuardAlive()) {
+              return { state: "unknown", reason: "状态对账期间会话已锁定或切换，请解锁后确认" };
+            }
+            if (!reverted) {
+              const liveAfterRevert = (messagesRef.current[key] ?? []).find(
+                (x) => x.id === msg.id && x.msgId === msg.msgId && x.direction === "out",
+              );
+              if (!liveAfterRevert) {
+                return { state: "rejected", reason: "原消息已不存在，无法重试发送" };
+              }
+              if (isTerminalOrQueuedOutgoingStatus(liveAfterRevert.status)) {
+                return { state: "rejected", reason: "原消息已进入更高投递状态，无需重发" };
+              }
+              enqueueUnknownSendingReconcile(key, msg, guard, prevRetryStatus);
+            }
+            return {
+              state: "unknown",
+              reason: reverted
+                ? "本地状态提交响应丢失，已核对并回退为可重试状态，请重新点击重试"
+                : "本地状态提交响应丢失，正在后台对账回退状态，请稍后再试",
+            };
+          }
+          // DB 已为 sent / queued / read -> CAS 对账至内存并拒绝重发
+          bumpConvMutationSeq(key);
+          messagesRef.current = {
+            ...messagesRef.current,
+            [key]: (messagesRef.current[key] ?? []).map((x) => {
+              if (x.id !== msg.id) return x;
+              if (x.direction === "out" && outgoingStatusRank(dbRow.status) < outgoingStatusRank(x.status)) return x;
+              return { ...x, status: dbRow.status };
+            }),
+          };
+          setMessages((m) => ({
+            ...m,
+            [key]: (m[key] ?? []).map((x) => {
+              if (x.id !== msg.id) return x;
+              if (x.direction === "out" && outgoingStatusRank(dbRow.status) < outgoingStatusRank(x.status)) return x;
+              return { ...x, status: dbRow.status };
+            }),
+          }));
+          return { state: "rejected", reason: "原消息已进入更高投递状态，无需重发" };
+        } catch {
+          // 探测也失败 -> 绝不能假报 failed 放行盲目重投！将内存切至受管 sending 待对账并归口单写者同会话后台探测恢复
+          if (isGuardAlive()) {
+            enqueueUnknownSendingReconcile(key, msg, guard, prevRetryStatus);
+          }
+          return {
+            state: "unknown",
+            reason: `无法确认本地状态是否已提交（${errText}），正在后台对账，请稍后刷新确认`,
+          };
+        }
+      }
+      if (!isGuardAlive()) {
+        return { state: "unknown", reason: "状态预留期间会话已锁定或切换，请解锁后确认" };
+      }
+      if (dbRes && dbRes.updated === false) {
+        if (dbRes.reason === "monotonic_rejected" && dbRes.currentStatus) {
+          const actualStatus = dbRes.currentStatus;
+          bumpConvMutationSeq(key);
+          messagesRef.current = {
+            ...messagesRef.current,
+            [key]: (messagesRef.current[key] ?? []).map((x) => {
+              if (x.id !== msg.id) return x;
+              if (x.direction === "out" && outgoingStatusRank(actualStatus) < outgoingStatusRank(x.status)) return x;
+              return { ...x, status: actualStatus };
+            }),
+          };
+          setMessages((m) => ({
+            ...m,
+            [key]: (m[key] ?? []).map((x) => {
+              if (x.id !== msg.id) return x;
+              if (x.direction === "out" && outgoingStatusRank(actualStatus) < outgoingStatusRank(x.status)) return x;
+              return { ...x, status: actualStatus };
+            }),
+          }));
+          return { state: "rejected", reason: "原消息已处于更高投递状态，无需重发" };
+        }
+        return { state: "rejected", reason: "原消息已不存在或状态不可重试" };
+      }
+      // 确定 committed -> 同步内存为 sending
+      bumpConvMutationSeq(key);
+      messagesRef.current = {
+        ...messagesRef.current,
+        [key]: (messagesRef.current[key] ?? []).map((x) => {
+          if (x.id !== msg.id) return x;
+          if (x.direction === "out" && isMonotonicOutgoingDowngrade(x.status, "sending")) return x;
+          return { ...x, status: "sending" };
+        }),
+      };
+      setMessages((m) => ({
+        ...m,
+        [key]: (m[key] ?? []).map((x) => {
+          if (x.id !== msg.id) return x;
+          if (x.direction === "out" && isMonotonicOutgoingDowngrade(x.status, "sending")) return x;
+          return { ...x, status: "sending" };
+        }),
+      }));
+      return { state: "committed" };
+    },
+    [
+      bumpConvMutationSeq,
+      enqueueUnknownSendingReconcile,
+      setMessageStatusLocal,
+      syncUnsentSendingProofsPersist,
+      withSameSessionEpochRetry,
+    ],
+  );
 
   const clearPendingRelayMessages = useCallback(() => {
     pendingRelayMessagesRef.current = [];
@@ -4036,6 +5948,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         const cur = sentAcksRef.current.get(msgId);
         if (!cur || cur.id !== id) return;
         sentAcksRef.current.delete(msgId);
+        pendingSyncOutMirrorsRef.current.delete(msgId);
         setMessageStatusLocal(key, id, "failed");
         toast("消息发送确认超时，可在消息气泡上点击重试或复制密文块", "error");
       }, ACK_TIMEOUT_MS);
@@ -4045,7 +5958,10 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
   );
 
   const settlePendingAck = useCallback(
-    (msgId: string, status: Message["status"], errDetail?: { code?: string; message?: string }) => {
+    (msgId: string, status: Message["status"], errDetail?: { code?: string; message?: string }): Promise<boolean> => {
+      if (status === "failed") {
+        pendingSyncOutMirrorsRef.current.delete(msgId);
+      }
       const waiter = packetAckWaitersRef.current.get(msgId);
       if (waiter) {
         clearTimeout(waiter.timer);
@@ -4063,7 +5979,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         }
       }
       const target = sentAcksRef.current.get(msgId);
-      if (!target) return;
+      if (!target) return Promise.resolve(false);
       clearTimeout(target.timer);
       sentAcksRef.current.delete(msgId);
       let effectiveStatus = status;
@@ -4074,10 +5990,10 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       // 严守状态单调性：若高速已读回执先于 sent_ack 抵达，绝不将 "read" 降级回 "queued"/"sent"
       if (effectiveStatus === "queued" || effectiveStatus === "sent") {
         const cur = (messagesRef.current[target.key] ?? []).find((x) => x.id === target.id);
-        if (cur?.status === "read") return;
-        if (effectiveStatus === "queued" && cur?.status === "sent") return;
+        if (cur?.status === "read") return Promise.resolve(true);
+        if (effectiveStatus === "queued" && cur?.status === "sent") return Promise.resolve(true);
       }
-      setMessageStatusLocal(target.key, target.id, effectiveStatus);
+      return setMessageStatusLocal(target.key, target.id, effectiveStatus, undefined, { msgId });
     },
     [setMessageStatusLocal],
   );
@@ -4141,16 +6057,30 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
     ) {
       return;
     }
-    // Round-16/17/18 Critical & Important C: 仅在原会话仍有效且期间无会话删除/待删队列变更时同步提交解密失败标记与实时消息引用，
-    // 防止旧 refresh 快照将刚删除的会话重新写回内存并永久抹掉已提交的补删记录！
+    // Round-16/17/18 Critical & Important C & R6-6 & R9-1:
+    // 1) 为全部涉及会话统一推进 convMutationSeqRef，防止并发挂起的 reconcileConversationFromDb 用旧快照覆写 refresh 新状态；
+    // 2) 对仍归 unknownSendingReconcileRef 所有的行保持不可重试的受管 sending 展示，绝不将 DB 中的 failed 暴露给 UI 绕过所有权！
+    const prevMsgKeys = Object.keys(messagesRef.current);
+    const nextMsgKeys = Object.keys(loaded.messages);
+    for (const ck of new Set([...prevMsgKeys, ...nextMsgKeys])) {
+      bumpConvMutationSeq(ck);
+    }
+    const finalLoadedMessages: Record<string, Message[]> =
+      unknownSendingReconcileRef.current.size > 0
+        ? Object.fromEntries(
+            Object.entries(loaded.messages).map(([ck, rows]) => [ck, rows.map(overlayUnknownSendingRow)]),
+          )
+        : loaded.messages;
     undecryptedMessageIdsRef.current = loaded.failedIds;
     contactsRef.current = cs;
     groupsRef.current = gs;
-    messagesRef.current = loaded.messages;
+    messagesRef.current = finalLoadedMessages;
     setContacts(cs);
     setGroups(gs);
-    setMessages(loaded.messages);
+    setMessages(finalLoadedMessages);
     setPartials(parts);
+    // R6-3: 存储刷新恢复后立即重探所有受管 unknownSendingReconcile 条目
+    retriggerUnknownSendingReconcilesRef.current?.();
     if (
       loaded.failedIds.size === 0 &&
       !hasUndecryptedMessagesOutside() &&
@@ -4349,6 +6279,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       signatureOk: boolean;
       verifiedSenderFpr: string | null;
       signedMsgId: string | null;
+      signedRoomId: string | null;
       sentAt: number;
     }> => {
       const startEpoch = sessionEpochRef.current;
@@ -4515,6 +6446,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         signatureOk: true,
         verifiedSenderFpr: normSealFrom,
         signedMsgId: r.ctx?.msgId ?? null,
+        signedRoomId: r.ctx?.roomId ?? null,
         sentAt: r.ts,
       };
     },
@@ -4547,16 +6479,16 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       const callWriteToken =
         opts?.sessionGuard?.writeToken !== undefined ? opts.sessionGuard.writeToken : activeWriteTokenRef.current;
       const callWsEpoch = opts?.sessionGuard?.wsEpoch ?? workspaceEpochRef.current;
-      const isCallCurrent = () => {
-        if (opts?.sessionGuard) return opts.sessionGuard.isCurrent();
-        return (
-          sessionEpochRef.current === callEpoch &&
-          activeWriteTokenRef.current === callWriteToken &&
-          unlockedRef.current &&
-          isLocalCryptoReady()
-        );
-      };
-      if (!isCallCurrent()) throw new Error("会话已锁定或已切换，已取消添加联系人");
+      // R3-7: 拆分“写盘前可取消守卫”与“写盘提交后同解锁会话对账守卫”：
+      // 写盘前任一取消/返回/断连均拒绝落盘；一旦 contactAdd 落盘提交，同解锁会话必须收敛内存与时钟（锁屏/切档仍严格拒绝回填）。
+      const isSameUnlockedSession = () =>
+        sessionEpochRef.current === callEpoch &&
+        activeWriteTokenRef.current === callWriteToken &&
+        unlockedRef.current &&
+        isLocalCryptoReady();
+      const isPreWriteCurrent = () =>
+        isSameUnlockedSession() && (!opts?.sessionGuard || opts.sessionGuard.isCurrent());
+      if (!isPreWriteCurrent()) throw new Error("会话已锁定或已切换，已取消添加联系人");
 
       const inspection = inspectKeyMaterial(material);
       if (inspection.kind === "empty") throw new Error("请提供联系人公钥或密钥束");
@@ -4571,18 +6503,18 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
           expectedFpr: opts?.expectedFpr,
           requirePgpSig: opts?.requirePgpSig ?? true,
         });
-        if (!isCallCurrent()) throw new Error("会话已锁定或已切换，已取消添加联系人");
+        if (!isPreWriteCurrent()) throw new Error("会话已锁定或已切换，已取消添加联系人");
         if (!res.ok || !res.pgpFpr) {
           throw new Error(res.reason ?? "密钥束完整性校验失败");
         }
         const info = await pgp.inspectPublicKey(inspection.bundle.pgp);
-        if (!isCallCurrent()) throw new Error("会话已锁定或已切换，已取消添加联系人");
+        if (!isPreWriteCurrent()) throw new Error("会话已锁定或已切换，已取消添加联系人");
         fingerprint = res.pgpFpr;
         storedKey = material.trim();
         displayName = info.name || info.keyId;
       } else {
         const info = await pgp.inspectPublicKey(inspection.pgpArmor);
-        if (!isCallCurrent()) throw new Error("会话已锁定或已切换，已取消添加联系人");
+        if (!isPreWriteCurrent()) throw new Error("会话已锁定或已切换，已取消添加联系人");
         const normFpr = normalizeFpr(info.fingerprint);
         if (opts?.expectedFpr && normalizeFpr(opts.expectedFpr) !== normFpr) {
           throw new Error("公钥派生指纹与预期指纹不匹配");
@@ -4592,11 +6524,11 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         displayName = info.name || info.keyId;
       }
 
-      // P1-07 & P1-09: 首 await 前同步获取按指纹互斥锁，每次 await 后与写库提交边界复核活跃会话
+      // P1-07 & P1-09 & R3-7: 首 await 前同步获取按指纹互斥锁；写盘前核验可取消守卫，提交后在同解锁会话内强制对账内存与时钟
       return withContactFprLock(fingerprint, async () => {
-        if (!isCallCurrent()) throw new Error("会话已锁定或已切换，已取消添加联系人");
+        if (!isPreWriteCurrent()) throw new Error("会话已锁定或已切换，已取消添加联系人");
         const fresh = await tauri.contactsList();
-        if (!isCallCurrent()) throw new Error("会话已锁定或已切换，已取消添加联系人");
+        if (!isPreWriteCurrent()) throw new Error("会话已锁定或已切换，已取消添加联系人");
         const dup = fresh.find((c) => normalizeFpr(c.fingerprint) === fingerprint);
         if (dup) {
           contactsRef.current = fresh;
@@ -4622,7 +6554,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         let updatedAt: number | null = null;
         if (shouldCommitClock) {
           const committed = await withContactClockWriteLock(async () => {
-            if (!isCallCurrent()) throw new Error("会话已锁定或已切换，已取消添加联系人");
+            if (!isPreWriteCurrent()) throw new Error("会话已锁定或已切换，已取消添加联系人");
             const prev = contactSyncClockRef.current.get(fingerprint);
             // R7-P1-01: 自动导入路径在持有指纹锁与时钟锁时发现端点创建后（含并发期间）的本地删除墓碑，立即跳过而不复活联系人或覆写墓碑
             if (
@@ -4641,7 +6573,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
               wsEpoch: callWsEpoch,
               writeToken: callWriteToken,
             });
-            if (!isCallCurrent()) throw new Error("会话已锁定或已切换，已取消添加联系人");
+            if (!isPreWriteCurrent()) throw new Error("会话已锁定或已切换，已取消添加联系人");
             const created = await tauri.contactAdd(
               {
                 name: name?.trim() || displayName,
@@ -4654,15 +6586,17 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
               callWriteToken ?? undefined,
               clockEntry,
             );
-            if (!isCallCurrent()) throw new Error("会话已锁定或已切换，已取消添加联系人");
+            // 提交后改用同解锁会话守卫：即使邀请任务在写盘期间被取消，也必须在同会话内立即对账时钟，绝不制造幽灵联系人
+            if (!isSameUnlockedSession()) throw new Error("会话已锁定或已切换，已取消添加联系人");
             setContactSyncClockMap(candidateClock);
             return { created, nextTs };
           });
+          if (!isSameUnlockedSession()) throw new Error("会话已锁定或已切换，已取消添加联系人");
           contact = committed.created;
           updatedAt = committed.nextTs;
         } else if (opts?.skipIfDeletedAtOrAfter !== undefined) {
           contact = await withContactClockWriteLock(async () => {
-            if (!isCallCurrent()) throw new Error("会话已锁定或已切换，已取消添加联系人");
+            if (!isPreWriteCurrent()) throw new Error("会话已锁定或已切换，已取消添加联系人");
             const prev = contactSyncClockRef.current.get(fingerprint);
             if (prev?.deletedAt !== undefined && prev.deletedAt >= opts.skipIfDeletedAtOrAfter!) {
               throw new ContactTombstonedSkipError();
@@ -4678,9 +6612,11 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
               callWsEpoch || undefined,
               callWriteToken ?? undefined,
             );
+            if (!isSameUnlockedSession()) throw new Error("会话已锁定或已切换，已取消添加联系人");
             contactClockVersionRef.current += 1;
             return created;
           });
+          if (!isSameUnlockedSession()) throw new Error("会话已锁定或已切换，已取消添加联系人");
         } else {
           contact = await tauri.contactAdd(
             {
@@ -4693,15 +6629,19 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
             callWsEpoch || undefined,
             callWriteToken ?? undefined,
           );
+          if (!isSameUnlockedSession()) throw new Error("会话已锁定或已切换，已取消添加联系人");
           contactClockVersionRef.current += 1;
         }
-        if (!isCallCurrent()) throw new Error("会话已锁定或已切换，已取消添加联系人");
         if (parseContactBundle(contact)) {
           contactBundleLastConfirmedAtRef.current.set(fingerprint, Date.now());
         }
         contactsRef.current = [...contactsRef.current.filter((x) => x.id !== contact.id), contact];
         setContacts(contactsRef.current);
         setMessages((m) => ({ ...m, [String(contact.id)]: m[String(contact.id)] ?? [] }));
+        // 若可取消任务在落盘提交后失效，已完成同会话内存/时钟对账，但抑制旧连接的网络同步、提示与队列重放副作用
+        if (!isPreWriteCurrent()) {
+          return contact;
+        }
         toast(`已添加联系人「${contact.name}」`, "success");
         refreshPresence();
         if (updatedAt !== null && deviceIdRef.current) {
@@ -5267,14 +7207,50 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
 
   // ---------- 接收与严格验签管线 ----------
 
-  const updateFileTransfer = useCallback((fileId: string, patch: Partial<FileTransferState> & { initial?: FileTransferState }) => {
-    setFileTransfers((prev) => {
-      const cur = prev[fileId] ?? patch.initial;
-      if (!cur) return prev;
-      const { initial: _drop, ...rest } = patch;
-      return { ...prev, [fileId]: { ...cur, ...rest } };
-    });
-  }, []);
+  const updateFileTransfer = useCallback(
+    (
+      fileId: string,
+      patch: Partial<FileTransferState> & { initial?: FileTransferState },
+      guard?: {
+        profileId: string;
+        startEpoch: number;
+        writeToken: number | null;
+        ownerToken?: symbol;
+        ownersMap?: Map<string, symbol>;
+      },
+    ) => {
+      if (guard) {
+        if (
+          !unlockedRef.current ||
+          activeProfileIdRef.current !== guard.profileId ||
+          sessionEpochRef.current !== guard.startEpoch ||
+          activeWriteTokenRef.current !== guard.writeToken
+        ) {
+          return;
+        }
+        if (guard.ownersMap && fileTransferOwnersRef.current !== guard.ownersMap) {
+          return;
+        }
+        if (guard.ownerToken) {
+          const owners = fileTransferOwnersRef.current;
+          const existingOwner = owners.get(fileId);
+          if (patch.initial) {
+            if (existingOwner && existingOwner !== guard.ownerToken) return;
+            owners.set(fileId, guard.ownerToken);
+          } else if (existingOwner && existingOwner !== guard.ownerToken) {
+            return;
+          }
+        }
+      }
+      setFileTransfers((prev) => {
+        const cur = prev[fileId] ?? patch.initial;
+        if (!cur) return prev;
+        const { initial: _drop, ...rest } = patch;
+        return { ...prev, [fileId]: { ...cur, ...rest } };
+      });
+    },
+    [],
+  );
 
   const persistIncomingTransfer = useCallback(
     async (
@@ -5981,7 +7957,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
           blobSize: 0,
         });
         if (opts?.resumeKey) autoResumedBypassKeysRef.current.add(opts.resumeKey);
-        beginActiveFileTransfer();
+        const bypassVerifyHandle = beginActiveFileTransfer();
         updateFileTransfer(storageId, {
           completedChunks: entry.receivedIndices.size,
           stage: "verifying",
@@ -6003,7 +7979,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
             error: err instanceof Error ? err.message : "校验加密大对象完整性失败",
           });
         } finally {
-          endActiveFileTransfer();
+          endActiveFileTransfer(bypassVerifyHandle);
           if (bypassDownloadsInFlightRef.current.get(storageId)?.runId === runId) {
             bypassDownloadsInFlightRef.current.delete(storageId);
           }
@@ -6066,7 +8042,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       if (opts?.resumeKey) autoResumedBypassKeysRef.current.add(opts.resumeKey);
       fileAbortersRef.current.set(storageId, abortCtrl);
       fileAbortersRef.current.set(entry.manifest.fileId, abortCtrl);
-      beginActiveFileTransfer();
+      const bypassDlHandle = beginActiveFileTransfer();
       updateFileTransfer(storageId, {
         completedChunks: entry.receivedIndices.size,
         stage: "transferring",
@@ -6196,7 +8172,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         });
       } finally {
         if (fileKeyBytes) zeroizeBytes(fileKeyBytes);
-        endActiveFileTransfer();
+        endActiveFileTransfer(bypassDlHandle);
         const isCurrentOwner = bypassDownloadsInFlightRef.current.get(storageId)?.runId === runId;
         if (isCurrentOwner) {
           bypassDownloadsInFlightRef.current.delete(storageId);
@@ -6608,6 +8584,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         expectedSessionEpoch?: number;
         expectedWriteToken?: number | null;
         channel?: MessageChannel;
+        roomEndpointId?: string | null;
         serverQueuedAt?: number | null;
         sourceRelayUrl?: string | null;
         onVerifiedMessage?: (info: { senderFpr: string; signedAt: number | null }) => void;
@@ -6752,6 +8729,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
               signatureOk: boolean;
               verifiedSenderFpr: string | null;
               signedMsgId: string | null;
+              signedRoomId?: string | null;
               sentAt: number | null;
             } | null = null;
 
@@ -6828,6 +8806,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                   signatureOk: true,
                   verifiedSenderFpr: senderFpr,
                   signedMsgId: decoded.ctx?.msgId ?? null,
+                  signedRoomId: decoded.ctx?.roomId ?? null,
                   sentAt: decoded.ctx?.ts ?? null,
                 };
               } else {
@@ -6850,6 +8829,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                         signatureOk: true,
                         verifiedSenderFpr: normalizeFpr(c.fingerprint),
                         signedMsgId: decoded.ctx?.msgId ?? null,
+                        signedRoomId: decoded.ctx?.roomId ?? null,
                         sentAt: decoded.ctx?.ts ?? null,
                       };
                       break;
@@ -7411,6 +9391,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                         status: "local",
                         senderFpr: senderNorm,
                         channel: opts.channel ?? "offline",
+                        endpointId: opts.channel === "room" ? (opts.roomEndpointId ?? null) : null,
                         createdAt: effectiveCreatedAt,
                       },
                       callWsEpoch || undefined,
@@ -8042,6 +10023,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                         status: "local",
                         senderFpr: senderNorm,
                         channel: opts.channel ?? "offline",
+                        endpointId: opts.channel === "room" ? (opts.roomEndpointId ?? null) : null,
                         createdAt: effectiveCreatedAt,
                       },
                       callWsEpoch || undefined,
@@ -8337,41 +10319,61 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                   verifiedReadReceipt = !isDuplicateReadReceipt;
                   const targetKey = String(resolved.contact.id);
                   const idSet = new Set(rcpt.msgIds);
+                  // R6-1 & R6-5: 网络传输入站回执严格按传输来源 (opts.channel, opts.roomEndpointId) 隔离匹配；
+                  // 仅手动粘贴（opts.channel 未指定）时按密码学已验签上下文 signedRoomId 推导目标线路，绝不允许跨线路或跨房间互改！
+                  let inboundChannel: Message["channel"] = opts.channel ?? null;
+                  let inboundEpId = normalizeEndpointId(opts.roomEndpointId);
+                  if (!inboundChannel) {
+                    const signedRoom = resolved.signedRoomId?.trim() || "";
+                    const myNormFpr = normalizeFpr(identityRef.current?.fingerprint);
+                    if (signedRoom && myNormFpr && signedRoom === relayDmContextId(myNormFpr, resolved.verifiedSenderFpr)) {
+                      inboundChannel = "relay";
+                      inboundEpId = null;
+                    } else if (signedRoom) {
+                      const matchedEp = roomEndpointsRef.current.find(
+                        (e) =>
+                          e.mode === "dm" &&
+                          e.contactId === resolved.contact!.id &&
+                          roomContextId(e) === signedRoom,
+                      );
+                      if (matchedEp) {
+                        inboundChannel = "room";
+                        inboundEpId = matchedEp.id;
+                      } else {
+                        inboundChannel = "offline";
+                        inboundEpId = null;
+                      }
+                    } else {
+                      inboundChannel = "offline";
+                      inboundEpId = null;
+                    }
+                  }
                   const existingList = messagesRef.current[targetKey] ?? [];
                   const toAdvance = existingList.filter(
-                    (m) => m.direction === "out" && idSet.has(m.msgId) && canAdvanceToRead(m.status),
+                    (m) =>
+                      m.direction === "out" &&
+                      idSet.has(m.msgId) &&
+                      canAdvanceToRead(m.status) &&
+                      endpointsCompatibleForControl(
+                        m,
+                        { channel: inboundChannel, endpointId: inboundEpId },
+                        false,
+                        { requireExplicitChannel: true },
+                      ),
                   );
-                  if (toAdvance.length > 0) {
-                    const advanceIds = new Set<number>();
-                    try {
-                      for (const item of toAdvance) {
-                        await tauri.messageSetStatus(
-                          item.id,
-                          "read",
-                          callWsEpoch || undefined,
-                          callWriteToken ?? undefined,
-                        );
-                        if (!isCallSessionActive()) {
-                          throw new Error("会话已锁定或已切换，中止已读回执提交");
-                        }
-                        advanceIds.add(item.id);
-                        // Round-6/7 Minor 2: 每条已读落盘后即刻同步更新 messagesRef，并在 finally 按原会话提交已成功项至 React 状态
-                        messagesRef.current = {
-                          ...messagesRef.current,
-                          [targetKey]: (messagesRef.current[targetKey] ?? []).map((m) =>
-                            m.id === item.id ? { ...m, status: "read" } : m,
-                          ),
-                        };
-                      }
-                    } finally {
-                      if (advanceIds.size > 0 && isCallSessionActive()) {
-                        setMessages((prev) => ({
-                          ...prev,
-                          [targetKey]: (prev[targetKey] ?? []).map((m) =>
-                            advanceIds.has(m.id) ? { ...m, status: "read" } : m,
-                          ),
-                        }));
-                      }
+                  for (const item of toAdvance) {
+                    if (!isCallSessionActive()) {
+                      throw new Error("会话已锁定或已切换，中止已读回执提交");
+                    }
+                    await setMessageStatusLocal(
+                      targetKey,
+                      item.id,
+                      "read",
+                      { startEpoch: callEpoch, wsEpoch: callWsEpoch, writeToken: callWriteToken },
+                      { deferOnFailure: true, msgId: item.msgId },
+                    );
+                    if (!isCallSessionActive()) {
+                      throw new Error("会话已锁定或已切换，中止已读回执提交");
                     }
                   }
                 }
@@ -8407,6 +10409,19 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
             // 未验签消息绝不进入正常私聊/群聊，强制隔离到 UNKNOWN_KEY
             const targetGroupId = resolved.signatureOk ? groupId : null;
             const targetContactId = resolved.signatureOk && !targetGroupId ? (resolved.contact?.id ?? null) : null;
+            // 仅使用解封后已验签的身份。无效、冒名或未知版本动作静默消费，绝不变成普通正文或通知。
+            const action = parseMessageAction(resolved.text);
+            if (isActionEnvelope(resolved.text) && (
+              !action || !resolved.signatureOk || !resolved.verifiedSenderFpr || !resolved.signedMsgId ||
+              ((action.type === "edit" || action.type === "recall") &&
+                action.targetSender !== normalizeFpr(resolved.verifiedSenderFpr))
+            )) {
+              await tauri.partialDelete(msgId, callWsEpoch || undefined, callWriteToken ?? undefined);
+              if (!isCallSessionActive()) throw new Error("会话已锁定或已切换");
+              setPartials(ps => ps.filter(p => p.msgId !== msgId));
+              report.controlConsumed = (report.controlConsumed ?? 0) + 1;
+              continue;
+            }
             const encryptedTextBody = await encryptMessageBody(resolved.text);
             if (!isCallSessionActive()) {
               throw new Error("会话已锁定或已切换，中止消息入库");
@@ -8430,6 +10445,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                 // 权威归属：仅使用密码学验签后的发送者指纹，绝不盲信网络外层 from（P0-3）
                 senderFpr: resolved.verifiedSenderFpr,
                 channel: opts.channel ?? "offline",
+                endpointId: opts.channel === "room" ? (opts.roomEndpointId ?? null) : null,
                 createdAt: effectiveCreatedAt,
               },
               callWsEpoch || undefined,
@@ -8452,6 +10468,10 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                   senderFpr: normalizeFpr(resolved.verifiedSenderFpr),
                   signedAt: resolved.sentAt,
                 });
+              }
+              if (action && action.type !== "reply") {
+                report.controlConsumed = (report.controlConsumed ?? 0) + 1;
+                continue;
               }
               report.addedCount++;
             } else {
@@ -8804,6 +10824,8 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
     };
     const prevList = messagesRef.current[key] ?? [];
     if (prevList.some(isSameMsg)) return;
+    // R6-6: 跨设备同步入站、同步撤回与历史导入均经此入口，必须同步推进 convMutationSeqRef 阻止旧对账快照覆盖！
+    bumpConvMutationSeq(key);
     const nextList = upsertSortedMessage(prevList, msg);
     messagesRef.current = { ...messagesRef.current, [key]: nextList };
     setMessages((m) => {
@@ -8811,7 +10833,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       if (cur.some(isSameMsg)) return m;
       return { ...m, [key]: upsertSortedMessage(cur, msg) };
     });
-  }, []);
+  }, [bumpConvMutationSeq]);
 
   /** P1-14 & Round-15/16 Important 4: 按 (originDeviceId:fileId) 从内存或持久化加密 file_transfers 恢复可续传同步小图检查点；
    *  - 若待删索引/分片未读全或命中未提交预写 WAL，返回 "deferred" 暂停恢复且严禁提前 ACK；
@@ -10009,6 +12031,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                   for (const m of liveSyncedMsgs) mergedSyncedMsgMap.set(m.id, m);
                   const mergedSyncedMsgs = [...mergedSyncedMsgMap.values()];
                   const { [String(existing.id)]: _removedRef, ...restRef } = messagesRef.current;
+                  bumpConvMutationSeq(String(existing.id));
                   messagesRef.current = restRef;
                   refreshStateVersionRef.current += 1;
                   setMessages((m) => {
@@ -10882,6 +12905,10 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
 
   const lockInternal = useCallback(
     (broadcastLock: boolean) => {
+      // R10-1: 在吊销会话与清空 refs 之前先捕获原档案代次与在途 ACK 写状态，确保正在等待的 messageSetStatus 绝不在锁屏边界丢失保护！
+      const lockProfileId = activeProfileIdRef.current;
+      const lockWsEpoch = workspaceEpochRef.current;
+      const hasInFlightAckWrites = inFlightAckStatusWritesRef.current.size > 0;
       // P0-02 & P1-02 & P0-08 & NEW8-P1-01: 先吊销活跃写会话令牌并递增会话代次、中止全部在途请求，确保任何晚到的异步回调都不会污染锁定态或新会话
       identitySessionCtrl.revokeWriteSession();
       identitySessionCtrl.bumpEpoch();
@@ -10893,11 +12920,14 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       clearPendingAcks();
       clearPendingRelayMessages();
       clearSyncRuntimeBuffers();
+      // R10-3: 锁屏时用全新 Map/Set 替换所有传输控制器、活跃句柄集与所有权表，旧档案任务 finally 绝不触碰新档案！
       for (const ctrl of fileAbortersRef.current.values()) ctrl.abort();
-      fileAbortersRef.current.clear();
+      fileAbortersRef.current = new Map();
       for (const item of outboundRelayAbortersRef.current.values()) item.abortCtrl.abort();
-      outboundRelayAbortersRef.current.clear();
+      outboundRelayAbortersRef.current = new Map();
       clearBypassDownloadScheduler();
+      activeFileTransferTokensRef.current = new Set();
+      fileTransferOwnersRef.current = new Map();
       activeFileTransfersRef.current = 0;
       earlyDeliveredReceiptsRef.current.clear();
       pendingAttachmentDeliveriesCtrl.reset();
@@ -10960,6 +12990,94 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       contactsRef.current = [];
       groupsRef.current = [];
       messagesRef.current = {};
+      preferencesQueue.current = Promise.resolve();
+      preferencesRef.current = emptyPreferences();
+      setConversationPreferences(preferencesRef.current);
+      hiddenPrefsCorruptedRef.current = false;
+      setHiddenPrefsCorrupted(false);
+      sortPrefsCorruptedRef.current = false;
+      setSortPrefsCorrupted(false);
+      legacyHiddenNeedsMigrationRef.current = false;
+      legacyHiddenBackupRef.current = null;
+      prevPartitionedHiddenRef.current = null;
+      projectionCacheRef.current.clear();
+      visibleMessagesRef.current = {};
+      rowOpLocksRef.current = new Map();
+      setBusyMessageIds(new Set());
+      // R6-5 & R9-2 & R10-1: 锁屏清空内存前，若仍有未落盘 ACK 证据、持久化失败态、受保护老 sending 行、
+      // 或正在等待 DB 落盘的在途 ACK 状态写，立即同步写入 profile 隔离 fail-closed 脏标记；
+      // 若 LS 写失败，则在 pendingLockDirtyFallbackByProfileRef 按 profileId 登记可等待的 DB 回退 Promise 与失败哨兵
+      // （绑定 lockWsEpoch 绝不污染已切换的 B 档），确保同档立即解锁必先等待回退落定或执行 fail-closed 补写！
+      if (
+        pendingSentCommitsRef.current.size > 0 ||
+        pendingSentCommitsPersistFailedRef.current ||
+        protectedDirtySendingRowsRef.current.size > 0 ||
+        hasInFlightAckWrites
+      ) {
+        const lsDirtySaved = writePendingSentDirtyMarker(true, lockProfileId);
+        if (!lsDirtySaved) {
+          const fallbackToken = Symbol("lock-dirty-fallback");
+          const entry: {
+            promise: Promise<boolean>;
+            failed: boolean;
+            wsEpoch: string;
+            ownerToken: symbol;
+          } = {
+            promise: Promise.resolve(false),
+            failed: false,
+            wsEpoch: lockWsEpoch,
+            ownerToken: fallbackToken,
+          };
+          if (lockWsEpoch) {
+            entry.promise = tauri
+              .settingsSet(PENDING_SENT_COMMITS_DIRTY_SETTING, "1", lockWsEpoch)
+              .then(() => {
+                entry.failed = false;
+                return true;
+              })
+              .catch(() => {
+                entry.failed = true;
+                return false;
+              });
+          } else {
+            entry.failed = true;
+          }
+          pendingLockDirtyFallbackByProfileRef.current.set(lockProfileId, entry);
+        }
+      }
+      pendingSentCommitsRef.current = new Map();
+      pendingSentCommitsQueueRef.current = Promise.resolve();
+      pendingSentCommitsCorruptedRef.current = false;
+      pendingSentCommitsPersistFailedRef.current = false;
+      protectedDirtySendingRowsRef.current = new Map();
+      protectedDirtySendingQueueRef.current = Promise.resolve();
+      inFlightAckStatusWritesRef.current = new Map();
+      if (pendingSentCommitsRetryTimerRef.current) {
+        clearTimeout(pendingSentCommitsRetryTimerRef.current);
+        pendingSentCommitsRetryTimerRef.current = null;
+      }
+      convMutationSeqRef.current = new Map();
+      readReceiptWatermarkQueueRef.current = Promise.resolve();
+      readReceiptWatermarksCorruptedRef.current = false;
+      readReceiptWatermarkDirtyRef.current = false;
+      if (readReceiptWatermarkRetryTimerRef.current) {
+        clearTimeout(readReceiptWatermarkRetryTimerRef.current);
+        readReceiptWatermarkRetryTimerRef.current = null;
+      }
+      unknownSendingReconcileRef.current = new Map();
+      unknownSendingInFlightMapRef.current = null;
+      unknownSendingRetriggerPendingRef.current = false;
+      unsentSendingProofQueueRef.current = Promise.resolve();
+      unsentSendingProofTrackedIdsRef.current = new Set();
+      if (unknownSendingReconcileTimerRef.current) {
+        clearTimeout(unknownSendingReconcileTimerRef.current);
+        unknownSendingReconcileTimerRef.current = null;
+      }
+      deferredMessageStatusRef.current = new Map();
+      if (deferredMessageStatusTimerRef.current) {
+        clearTimeout(deferredMessageStatusTimerRef.current);
+        deferredMessageStatusTimerRef.current = null;
+      }
       readWatermarksRef.current = {};
       readWatermarksReadyRef.current = false;
       readWatermarkPendingPersistRef.current = false;
@@ -10984,6 +13102,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       setRelayStatus("disconnected");
       setRelayError(null);
       setRelayConnGen(relayConnGenRef.current);
+      setRelaySocketGen(0);
       relaySecretRef.current = "";
       setRelaySecret("");
       setRelayHiddenState(false);
@@ -11002,6 +13121,10 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       setRelayDevices([]);
       setRelayStaleBundleInfoSynced(null);
       pendingRelayInviteRef.current = null;
+      if (activeInviteTaskRef.current) {
+        activeInviteTaskRef.current.cancelled = true;
+        activeInviteTaskRef.current = null;
+      }
       staleBundleNotifiedRef.current = null;
       pushWebhookUrlRef.current = "";
       pushWebhookKindRef.current = "bark";
@@ -11532,11 +13655,150 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
 
   // ---------- 私人中继连接（Cloudflare Workers / 经典 Rust pigeon-relay） ----------
 
+  const cancelInviteVerification = useCallback((taskId?: string) => {
+    const cur = activeInviteTaskRef.current;
+    if (!cur) return;
+    if (taskId && cur.taskId !== taskId) return;
+    cur.cancelled = true;
+    activeInviteTaskRef.current = null;
+    pendingRelayInviteRef.current = null;
+  }, []);
+
+  const executeInviteVerification = useCallback(
+    (
+      task: NonNullable<typeof activeInviteTaskRef.current>,
+      client: RelayClient,
+    ) => {
+      const sockGen = client.getConnectionGen();
+      task.socketGen = sockGen;
+      const isTaskCurrent = () =>
+        activeInviteTaskRef.current === task &&
+        !task.cancelled &&
+        !task.settled &&
+        relayClientRef.current === client &&
+        sessionEpochRef.current === task.sessionEpoch &&
+        activeWriteTokenRef.current === task.writeToken &&
+        unlockedRef.current &&
+        relayConnGenRef.current === task.connGen &&
+        client.getConnectionGen() === sockGen &&
+        client.status === "online";
+
+      const emitResult = (payload: Omit<InviteResult, "taskId" | "generation" | "socketGen">) => {
+        if (activeInviteTaskRef.current !== task || task.cancelled || task.settled) return;
+        task.settled = true;
+        task.onInviteResult?.({
+          taskId: task.taskId,
+          generation: task.connGen,
+          socketGen: sockGen,
+          ...payload,
+        });
+      };
+
+      void (async () => {
+        try {
+          const keyMaterial = await client.keyLookupOnce(task.inviterFpr);
+          if (!isTaskCurrent()) return;
+          if (!keyMaterial) throw new Error("暂未查到邀请人公钥，请稍后重试。");
+          const material = inspectKeyMaterial(keyMaterial);
+          const verifiedPqBundle = material.kind === "bundle-v2";
+          if (task.expectedBundleHash) {
+            if (!verifiedPqBundle) {
+              throw new Error("邀请人密钥缺少抗量子密钥束，与邀请摘要不符，已拒绝自动添加");
+            }
+            if (!constantTimeHexEqual(bundleInviteIdentityHash(material.bundle), task.expectedBundleHash)) {
+              throw new Error("邀请人密钥束摘要与邀请二维码/链接不一致，可能遭到中继篡改，已拒绝自动添加");
+            }
+          }
+          const friend = await addContactFromKey(keyMaterial, undefined, {
+            expectedFpr: task.inviterFpr,
+            requirePgpSig: verifiedPqBundle,
+            sessionGuard: { isCurrent: isTaskCurrent, writeToken: task.writeToken },
+          });
+          if (!isTaskCurrent()) return;
+          if (verifiedPqBundle) {
+            const saved = parseContactBundle(friend);
+            if (!saved || !constantTimeHexEqual(bundleInviteIdentityHash(material.bundle), bundleInviteIdentityHash(saved))) {
+              throw new Error("邀请人与已保存的好友密钥不一致，请重新核验");
+            }
+          }
+          emitResult({ contact: friend, verifiedPqBundle });
+          if (!task.onInviteResult) {
+            toast(
+              task.expectedBundleHash
+                ? "已通过邀请密钥束防篡改摘要核验并添加邀请人"
+                : "已按邀请指纹添加邀请人，请当面或语音核对 60 位安全码",
+              "info",
+            );
+          }
+        } catch (invErr) {
+          if (!isTaskCurrent()) return;
+          const error = `核验邀请人密钥失败：${invErr instanceof Error ? invErr.message : String(invErr)}`;
+          emitResult({ error, retryable: true });
+          if (!task.onInviteResult) toast(error, "error");
+        }
+      })();
+    },
+    [addContactFromKey, toast],
+  );
+
+  const verifyRelayInviter = useCallback(
+    (opts: {
+      url?: string;
+      inviterFpr: string;
+      expectedBundleHash?: string;
+      taskId?: string;
+      onInviteResult?: (result: InviteResult) => void;
+    }): string | null => {
+      if (!identityRef.current || !unlockedRef.current) return null;
+      const cleanInvFpr = normalizeFpr(opts.inviterFpr);
+      if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(cleanInvFpr)) return null;
+      const taskId = opts.taskId ?? `inv_${++inviteTaskSeqRef.current}`;
+      const myNormFprNow = normalizeFpr(identityRef.current.fingerprint);
+      if (cleanInvFpr === myNormFprNow) {
+        const selfMsg = "这是你自己的邀请链接，请使用好友发来的链接。";
+        opts.onInviteResult?.({
+          taskId,
+          generation: relayConnGenRef.current,
+          socketGen: relayClientRef.current?.getConnectionGen() ?? 0,
+          error: selfMsg,
+          retryable: false,
+        });
+        return null;
+      }
+      const client = relayClientRef.current;
+      if (!client || client.status !== "online") return null;
+      const targetUrl = opts.url ? normalizeRelayUrl(opts.url, { allowInsecure: allowInsecureRoomUrls }) : client.url;
+      if (targetUrl && client.url && targetUrl !== client.url) return null;
+      if (activeInviteTaskRef.current) {
+        activeInviteTaskRef.current.cancelled = true;
+      }
+      const cleanInvBh = opts.expectedBundleHash?.trim().toLowerCase() ?? "";
+      const task = {
+        taskId,
+        url: client.url,
+        inviterFpr: cleanInvFpr,
+        ...(/^[0-9a-f]{64}$/.test(cleanInvBh) ? { expectedBundleHash: cleanInvBh } : {}),
+        sessionEpoch: sessionEpochRef.current,
+        writeToken: activeWriteTokenRef.current,
+        connGen: relayConnGenRef.current,
+        client,
+        socketGen: null as number | null,
+        cancelled: false,
+        settled: false,
+        onInviteResult: opts.onInviteResult,
+      };
+      activeInviteTaskRef.current = task;
+      executeInviteVerification(task, client);
+      return taskId;
+    },
+    [allowInsecureRoomUrls, executeInviteVerification],
+  );
+
   const connectRelay = useCallback(
     (
       urlInput: string,
       secretArg?: string,
-      opts?: { hidden?: boolean; inviterFpr?: string; expectedBundleHash?: string },
+      opts?: RelayConnectOptions,
     ) => {
       if (demoMode) {
         toast("演示模式已隔离真实网络，请关闭 ?demo=1 后创建独立身份", "error");
@@ -11560,6 +13822,31 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         setRelayError(errMsg);
         toast(errMsg, "error");
         return;
+      }
+
+      // I-6: 自邀链接在切断已有中继连接之前拦截，绝不断开当前正常连接
+      const cleanInvFpr = opts?.inviterFpr ? normalizeFpr(opts.inviterFpr) : "";
+      const cleanInvBh = opts?.expectedBundleHash?.trim().toLowerCase() ?? "";
+      const myNormFprNow = normalizeFpr(identityRef.current.fingerprint);
+      if (cleanInvFpr && myNormFprNow && cleanInvFpr === myNormFprNow) {
+        const selfMsg = "这是你自己的邀请链接，请使用好友发来的链接。";
+        if (opts?.onInviteResult) {
+          opts.onInviteResult({
+            taskId: opts.taskId ?? `inv_${++inviteTaskSeqRef.current}`,
+            generation: relayConnGenRef.current,
+            socketGen: relayClientRef.current?.getConnectionGen() ?? 0,
+            error: selfMsg,
+            retryable: false,
+          });
+        } else {
+          toast(selfMsg, "error");
+        }
+        return;
+      }
+
+      if (activeInviteTaskRef.current) {
+        activeInviteTaskRef.current.cancelled = true;
+        activeInviteTaskRef.current = null;
       }
 
       const prevRelayClient = relayClientRef.current;
@@ -11586,6 +13873,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       const configSeq = ++relayConfigSeqRef.current;
       const nextConnGen = ++relayConnGenRef.current;
       setRelayConnGen(nextConnGen);
+      setRelaySocketGen(0);
       relayVisibilitySeqRef.current += 1;
       const effectiveSecret =
         secretArg !== undefined
@@ -11622,9 +13910,8 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       setRelayDevices([]);
       setRelayStaleBundleInfoSynced(null);
       staleBundleNotifiedRef.current = null;
-      const cleanInvFpr = opts?.inviterFpr ? normalizeFpr(opts.inviterFpr) : "";
-      const cleanInvBh = opts?.expectedBundleHash?.trim().toLowerCase() ?? "";
-      if (/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(cleanInvFpr)) {
+      const hasValidInviter = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(cleanInvFpr);
+      if (hasValidInviter) {
         pendingRelayInviteRef.current = {
           url,
           inviterFpr: cleanInvFpr,
@@ -11633,6 +13920,22 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       } else {
         pendingRelayInviteRef.current = null;
       }
+      const inviteTask = hasValidInviter
+        ? {
+            taskId: opts?.taskId ?? `inv_${++inviteTaskSeqRef.current}`,
+            url,
+            inviterFpr: cleanInvFpr,
+            ...(/^[0-9a-f]{64}$/.test(cleanInvBh) ? { expectedBundleHash: cleanInvBh } : {}),
+            sessionEpoch: connectEpoch,
+            writeToken: connectWriteToken,
+            connGen: nextConnGen,
+            client: null as RelayClient | null,
+            socketGen: null as number | null,
+            cancelled: false,
+            settled: false,
+            onInviteResult: opts?.onInviteResult,
+          }
+        : null;
       const client = new RelayClient({
         secret: effectiveSecret,
         allowInsecure: allowInsecureRoomUrls,
@@ -11665,68 +13968,63 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         handlers: {
           onStatus: (status, serverName) => {
             if (!isBoundClientCurrent()) return;
+            const curSockGen = client.getConnectionGen();
             setRelayStatus(status);
+            setRelaySocketGen(curSockGen);
             if (status !== "online") presenceCtrl.stop();
             if (serverName) setRelayServerName(serverName);
+            const activeTask = activeInviteTaskRef.current;
+            if (status !== "online") {
+              if (
+                activeTask &&
+                !activeTask.cancelled &&
+                !activeTask.settled &&
+                activeTask.client === client &&
+                (status === "disconnected" || (status === "connecting" && activeTask.socketGen !== null))
+              ) {
+                activeTask.settled = true;
+                activeTask.onInviteResult?.({
+                  taskId: activeTask.taskId,
+                  generation: nextConnGen,
+                  socketGen: curSockGen,
+                  error:
+                    status === "disconnected"
+                      ? "连接已断开，未能完成好友公钥核验，请点击「重试核验」。"
+                      : "核验期间连接中断，请等待重连或点击「重试核验」。",
+                  retryable: true,
+                });
+              }
+            }
             if (status === "online") {
               setRelayError(null);
               toast(`已连接 ${serverName || url}`, "success");
+              retriggerUnknownSendingReconcilesRef.current?.();
               presenceCtrl.startOnline({
                 client,
-                connGen: client.getConnectionGen(),
+                connGen: curSockGen,
                 sessionEpoch: connectEpoch,
                 writeToken: connectWriteToken,
               });
-              const pendingInv = pendingRelayInviteRef.current;
-              if (pendingInv && pendingInv.url === url) {
+              if (
+                activeTask &&
+                !activeTask.cancelled &&
+                !activeTask.settled &&
+                activeTask.client === client &&
+                activeTask.connGen === nextConnGen &&
+                activeTask.url === url
+              ) {
                 pendingRelayInviteRef.current = null;
-                const myNormFpr = identityRef.current ? normalizeFpr(identityRef.current.fingerprint) : "";
-                if (pendingInv.inviterFpr && pendingInv.inviterFpr !== myNormFpr) {
-                  void (async () => {
-                    try {
-                      const keyMaterial = await client.keyLookupOnce(pendingInv.inviterFpr);
-                      if (!isBoundClientCurrent()) return;
-                      if (!keyMaterial) {
-                        toast("已连接中继，但暂未在中继查到邀请人公钥，可稍后按指纹添加", "info");
-                        return;
-                      }
-                      if (pendingInv.expectedBundleHash) {
-                        const inspection = inspectKeyMaterial(keyMaterial);
-                        if (inspection.kind !== "bundle-v2") {
-                          toast("警告：中继返回的邀请人密钥缺少抗量子密钥束，与邀请摘要不符，已拒绝自动添加", "error");
-                          return;
-                        }
-                        const actualHash = bundleInviteIdentityHash(inspection.bundle);
-                        if (!constantTimeHexEqual(actualHash, pendingInv.expectedBundleHash)) {
-                          toast("警告：邀请人密钥束摘要与邀请二维码/链接不一致，可能遭到中继篡改，已拒绝自动添加", "error");
-                          return;
-                        }
-                        await addContactFromKey(keyMaterial, undefined, {
-                          expectedFpr: pendingInv.inviterFpr,
-                          requirePgpSig: true,
-                        });
-                        if (isBoundClientCurrent()) {
-                          toast("已通过邀请密钥束防篡改摘要核验并添加邀请人", "success");
-                        }
-                      } else {
-                        const isBundle = keyMaterial.trim().startsWith("{");
-                        await addContactFromKey(keyMaterial, undefined, {
-                          expectedFpr: pendingInv.inviterFpr,
-                          requirePgpSig: isBundle,
-                        });
-                        if (isBoundClientCurrent()) {
-                          toast("已按邀请指纹添加邀请人，请当面或语音核对 60 位安全码", "info");
-                        }
-                      }
-                    } catch (invErr) {
-                      if (isBoundClientCurrent()) {
-                        toast(
-                          `核验邀请人密钥失败：${invErr instanceof Error ? invErr.message : String(invErr)}`,
-                          "error",
-                        );
-                      }
-                    }
-                  })();
+                if (activeTask.socketGen === null) {
+                  executeInviteVerification(activeTask, client);
+                } else if (activeTask.socketGen !== curSockGen) {
+                  activeTask.settled = true;
+                  activeTask.onInviteResult?.({
+                    taskId: activeTask.taskId,
+                    generation: nextConnGen,
+                    socketGen: curSockGen,
+                    error: "核验期间连接曾中断并已重新连接，请点击「重试核验」重新验证好友公钥。",
+                    retryable: true,
+                  });
                 }
               }
               if (client.pushWakeupEnabled) {
@@ -12034,6 +14332,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                       }
                       const patchBody = (list: Message[]) =>
                         list.map((m) => (m.id === msgRecordId ? { ...m, body: fallbackBody } : m));
+                      bumpConvMutationSeq(targetKey);
                       messagesRef.current = {
                         ...messagesRef.current,
                         [targetKey]: patchBody(messagesRef.current[targetKey] ?? []),
@@ -12160,7 +14459,8 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
             let matchedQueued = false;
             let matchedSendingOrMissing = true;
             for (const msg of list) {
-              if (msg.direction === "out" && msg.msgId === msgId) {
+              // R6-1: 中继 delivered 回执仅允许匹配 channel === "relay" 的消息，禁止跨线路改写独立房间同 msgId 消息！
+              if (msg.direction === "out" && msg.msgId === msgId && msg.channel === "relay") {
                 if (msg.status === "queued") {
                   // I-6 & Round-19 Important 2: 无论单片直投（清单+片0共2包）、多片分片、PGB1 旁路，
                   // 或因解密失败仍为本地密文（无法判断是否多包附件）的消息，凡缺少持久化追踪记录一律禁止凭单条 manifest delivered 推断已送达！
@@ -12348,6 +14648,10 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
           return false;
         }
       });
+      if (inviteTask) {
+        inviteTask.client = client;
+        activeInviteTaskRef.current = inviteTask;
+      }
       try {
         client.connect(url);
       } catch (err) {
@@ -12355,11 +14659,20 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         setRelayStatus("disconnected");
         const errMsg = err instanceof Error ? err.message : String(err);
         setRelayError(errMsg);
+        if (inviteTask && activeInviteTaskRef.current === inviteTask && !inviteTask.cancelled && !inviteTask.settled) {
+          inviteTask.settled = true;
+          inviteTask.onInviteResult?.({
+            taskId: inviteTask.taskId,
+            generation: nextConnGen,
+            socketGen: client.getConnectionGen(),
+            error: `连接中继失败：${errMsg}`,
+            retryable: true,
+          });
+        }
         toast(errMsg, "error");
       }
     },
     [
-      addContactFromKey,
       allowInsecureRoomUrls,
       buildMyBundle,
       clearPendingRelayMessages,
@@ -12368,6 +14681,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       demoMode,
       emitSelfSyncPayload,
       enqueueRelaySettingsWrite,
+      executeInviteVerification,
       handleGroupState,
       handleKeyLookupResult,
       handleNetworkMessage,
@@ -12386,6 +14700,23 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
     relayConfigSeqRef.current += 1;
     relayConnGenRef.current += 1;
     setRelayConnGen(relayConnGenRef.current);
+    setRelaySocketGen(0);
+    // R3-7: 显式断开中继时，在清理活跃邀请任务前向未交付终态结果的挂起 InvitationStep 回调可重试断连错误，避免永久转圈
+    const prevInviteTask = activeInviteTaskRef.current;
+    activeInviteTaskRef.current = null;
+    if (prevInviteTask) {
+      prevInviteTask.cancelled = true;
+      if (!prevInviteTask.settled) {
+        prevInviteTask.settled = true;
+        prevInviteTask.onInviteResult?.({
+          taskId: prevInviteTask.taskId,
+          generation: prevInviteTask.connGen,
+          socketGen: prevInviteTask.socketGen ?? 0,
+          error: "中继连接已断开，未能完成好友公钥核验，请重新连接后点击「重试核验」。",
+          retryable: true,
+        });
+      }
+    }
     relayVisibilitySeqRef.current += 1;
     relayExplicitDiscoverableRef.current = null;
     const prevRelayClient = relayClientRef.current;
@@ -13050,6 +15381,9 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
           onRuntimeChange: (endpointId, runtime) => {
             if (!isMgrActive()) return;
             setRoomRuntimes((prev) => ({ ...prev, [endpointId]: runtime }));
+            if (runtime.status === "online") {
+              retriggerUnknownSendingReconcilesRef.current?.();
+            }
           },
           onRoomState: async (ep, state) => {
             if (!isMgrActive()) return;
@@ -13274,6 +15608,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         };
         if (refreshStateVersionRef.current === msgVerBeforeLoad) {
           const mergedJoinMsgs = mergeGroupMsgs(messagesRef.current[gid] ?? [], prevMsgs);
+          bumpConvMutationSeq(gid);
           messagesRef.current = { ...messagesRef.current, [gid]: mergedJoinMsgs };
           setMessages((m) => ({ ...m, [gid]: mergeGroupMsgs(m[gid] ?? [], prevMsgs) }));
         } else if (messagesRef.current[gid] === undefined) {
@@ -13281,6 +15616,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
           const freshMsgs = sortMessagesChronologically(await decryptMessageRows(await tauri.messagesListByGroup(gid)));
           if (isJoinAlive() && refreshStateVersionRef.current === freshVer) {
             const mergedFresh = mergeGroupMsgs(messagesRef.current[gid] ?? [], freshMsgs);
+            bumpConvMutationSeq(gid);
             messagesRef.current = { ...messagesRef.current, [gid]: mergedFresh };
             setMessages((m) => ({ ...m, [gid]: mergeGroupMsgs(m[gid] ?? [], freshMsgs) }));
           }
@@ -13898,6 +16234,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
             if (refreshStateVersionRef.current === prevGroupMsgsVer) {
               const loadedMsgs = prevGroupMsgs;
               const mergedMsgs = mergeById(messagesRef.current[nextGroupId!] ?? [], loadedMsgs);
+              bumpConvMutationSeq(nextGroupId!);
               messagesRef.current = { ...messagesRef.current, [nextGroupId!]: mergedMsgs };
               setMessages((m) => ({ ...m, [nextGroupId!]: mergeById(m[nextGroupId!] ?? [], loadedMsgs) }));
             } else if (messagesRef.current[nextGroupId!] === undefined) {
@@ -13911,6 +16248,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                 !wasConvDeletedSince(editStartDelGen, { contactId: null, senderFpr: "", groupId: nextGroupId! })
               ) {
                 const mergedFresh = mergeById(messagesRef.current[nextGroupId!] ?? [], freshMsgs);
+                bumpConvMutationSeq(nextGroupId!);
                 messagesRef.current = { ...messagesRef.current, [nextGroupId!]: mergedFresh };
                 setMessages((m) => ({ ...m, [nextGroupId!]: mergeById(m[nextGroupId!] ?? [], freshMsgs) }));
               }
@@ -14201,6 +16539,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                     return sortMessagesChronologically([...byId.values()]);
                   };
                   const mergedApprovalMsgs = mergeApprovalMsgs(messagesRef.current[groupId] ?? []);
+                  bumpConvMutationSeq(groupId);
                   messagesRef.current = { ...messagesRef.current, [groupId]: mergedApprovalMsgs };
                   setMessages((m) => ({ ...m, [groupId]: mergeApprovalMsgs(m[groupId] ?? []) }));
                 } else if (messagesRef.current[groupId] === undefined) {
@@ -14220,6 +16559,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                       return sortMessagesChronologically([...byId.values()]);
                     };
                     const mergedFresh = mergeFresh(messagesRef.current[groupId] ?? []);
+                    bumpConvMutationSeq(groupId);
                     messagesRef.current = { ...messagesRef.current, [groupId]: mergedFresh };
                     setMessages((m) => ({ ...m, [groupId]: mergeFresh(m[groupId] ?? []) }));
                   }
@@ -14866,14 +17206,26 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       startEpoch: number,
       assertNotCancelled?: () => void,
     ) => {
+      const unlockProfileId = activeProfileIdRef.current;
       const ensureStillActive = () => {
         if (assertNotCancelled) {
           assertNotCancelled();
         }
-        if (sessionEpochRef.current !== startEpoch) {
+        if (sessionEpochRef.current !== startEpoch || activeProfileIdRef.current !== unlockProfileId) {
           throw new UnlockCancelledError("解锁过程中会话已被锁定，工作区加载已中止");
         }
       };
+      // R10-1: 在读取 DB 设置及执行任何 sending -> failed 收敛之前，先检查同档案是否存在锁屏 DB DIRTY 回退待决项；
+      // 必先等待该 Promise 落定并复核 ensureStillActive()，绝不抢在回退前读库！
+      const lockDirtyFallback = pendingLockDirtyFallbackByProfileRef.current.get(unlockProfileId);
+      let forceDirtyFromLockFallback = false;
+      if (lockDirtyFallback) {
+        await lockDirtyFallback.promise;
+        ensureStillActive();
+        if (lockDirtyFallback.failed) {
+          forceDirtyFromLockFallback = true;
+        }
+      }
       const [
         blockSize,
         autoLockRaw,
@@ -14898,6 +17250,8 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         unverifiedImportedGroupsRaw,
         contactIdRemapRaw,
         syncImgTombstonesRaw,
+        prefsRaw,
+        hiddenPrefsRaw,
         readWatermarksRaw,
         readReceiptWatermarksRaw,
         readReceiptsRaw,
@@ -14912,6 +17266,9 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         pushWebhookEncRaw,
         pendingAttachmentDeliveriesRaw,
         pendingAttachmentDeletionsRaw,
+        pendingSentCommitsRaw,
+        pendingSentCommitsDirtyRaw,
+        protectedDirtySendingRaw,
       ] = await Promise.all([
         tauri.settingsGet("blockSize"),
         tauri.settingsGet("autoLockMins"),
@@ -14936,6 +17293,8 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         tauri.settingsGet(UNVERIFIED_IMPORTED_GROUPS_SETTING),
         tauri.settingsGet("pigeon_contact_id_remap_v1"),
         tauri.settingsGet(SYNC_IMG_TOMBSTONES_SETTING),
+        tauri.settingsGet(CONVERSATION_PREFS),
+        tauri.settingsGet(HIDDEN_MESSAGES_PREFS),
         tauri.settingsGet(READ_WATERMARKS_SETTING),
         tauri.settingsGet(READ_RECEIPT_WATERMARKS_SETTING),
         tauri.settingsGet(READ_RECEIPTS_SETTING),
@@ -14950,6 +17309,9 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         tauri.settingsGet(PUSH_WEBHOOK_SETTING),
         tauri.settingsGet(PENDING_ATTACHMENT_DELIVERIES_SETTING),
         tauri.settingsGet(PENDING_ATTACHMENT_DELETIONS_SETTING),
+        tauri.settingsGet(PENDING_SENT_COMMITS_SETTING),
+        tauri.settingsGet(PENDING_SENT_COMMITS_DIRTY_SETTING),
+        tauri.settingsGet(PROTECTED_DIRTY_SENDING_SETTING),
       ]);
       ensureStillActive();
       const loadedDeviceId = isValidDeviceId(savedDeviceIdRaw) ? savedDeviceIdRaw : generateDeviceId();
@@ -15148,6 +17510,161 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         }
       }
 
+      // 0b. R4-4 & R5-5 & R6-5: 解密恢复普通消息 ACK 落盘失败的完成证据；
+      // 若存在但为空串/解密失败/结构损坏，或存在持久化未落盘脏标记（DB 哨兵或 profile 隔离 localStorage），
+      // 置 fail-closed 保护态，严禁把库内 sending 行静默降级回 failed，也严禁覆写损坏原密文！
+      let loadedPendingSentCommits = new Map<number, PendingSentCommitRecord>();
+      let loadedPendingSentCommitsCorrupted = false;
+      let loadedPendingSentCommitsDirty = pendingSentCommitsDirtyRaw === "1" || forceDirtyFromLockFallback;
+      try {
+        if (typeof localStorage !== "undefined") {
+          const lsDirtyKey = scopedProfileLsKey(PENDING_SENT_COMMITS_DIRTY_LS_KEY, unlockProfileId);
+          if (localStorage.getItem(lsDirtyKey) === "1") {
+            loadedPendingSentCommitsDirty = true;
+          }
+        }
+      } catch {
+        // 忽略 localStorage 读取受限
+      }
+      // R10-1: 核查同档案锁屏 DB DIRTY 回退结果：
+      // - 仅当回退成功且 DB 实测已读回 "1" 时按 ownerToken CAS 清除待决项；
+      // - 若回退失败（存储异常或 A->B 切档代次中止）或读回仍未见 "1"，强制置 loadedPendingSentCommitsDirty=true
+      //   并在当前有效会话内直接补写 DB DIRTY="1"（同时重试 LS）；若补写亦失败，保留 failed=true 并 fail-closed 中止解锁！
+      if (lockDirtyFallback) {
+        if (!lockDirtyFallback.failed && pendingSentCommitsDirtyRaw === "1") {
+          if (
+            pendingLockDirtyFallbackByProfileRef.current.get(unlockProfileId)?.ownerToken ===
+            lockDirtyFallback.ownerToken
+          ) {
+            pendingLockDirtyFallbackByProfileRef.current.delete(unlockProfileId);
+          }
+        } else {
+          loadedPendingSentCommitsDirty = true;
+          writePendingSentDirtyMarker(true, unlockProfileId);
+          try {
+            await tauri.settingsSet(
+              PENDING_SENT_COMMITS_DIRTY_SETTING,
+              "1",
+              wsEpoch || undefined,
+              activeWriteTokenRef.current ?? undefined,
+            );
+            ensureStillActive();
+            if (
+              pendingLockDirtyFallbackByProfileRef.current.get(unlockProfileId)?.ownerToken ===
+              lockDirtyFallback.ownerToken
+            ) {
+              pendingLockDirtyFallbackByProfileRef.current.delete(unlockProfileId);
+            }
+          } catch (err) {
+            if (err instanceof UnlockCancelledError) throw err;
+            ensureStillActive();
+            lockDirtyFallback.failed = true;
+            throw new Error("无法持久化未完成发送的保护标记，已中止解锁以防重复发送，请检查存储空间后重试");
+          }
+        }
+      }
+      // R9-2: 恢复跨锁屏独立持久化的受保护老 sending 行集合（DB + profile 隔离 localStorage 双份并集）；
+      // 若其中任一份密文非空但解密/结构损坏，直接置 fail-closed 保护态，绝不误降级老 sending 行！
+      const priorProtectedDirtySendingRows = new Map<number, ProtectedDirtySendingRow>();
+      let hadPriorProtectedDirtySending = false;
+      if (protectedDirtySendingRaw !== null && protectedDirtySendingRaw !== undefined) {
+        if (protectedDirtySendingRaw.trim() === "") {
+          loadedPendingSentCommitsCorrupted = true;
+        } else {
+          hadPriorProtectedDirtySending = true;
+          try {
+            const plainProt = await pqSession.decryptLocalStringWithSession(
+              pqHandle,
+              protectedDirtySendingRaw,
+              "protected-dirty-sending",
+              { allowLegacyPlaintext: false },
+            );
+            ensureStillActive();
+            for (const [pid, prec] of parseProtectedDirtySendingRowsStrict(plainProt).entries()) {
+              priorProtectedDirtySendingRows.set(pid, prec);
+            }
+          } catch (err) {
+            if (err instanceof UnlockCancelledError) throw err;
+            loadedPendingSentCommitsCorrupted = true;
+          }
+        }
+      }
+      try {
+        if (typeof localStorage !== "undefined") {
+          const lsProtRaw = localStorage.getItem(
+            scopedProfileLsKey(PROTECTED_DIRTY_SENDING_LS_KEY, unlockProfileId),
+          );
+          if (lsProtRaw && lsProtRaw.trim()) {
+            hadPriorProtectedDirtySending = true;
+            const plainLsProt = await pqSession.decryptLocalStringWithSession(
+              pqHandle,
+              lsProtRaw,
+              "protected-dirty-sending",
+              { allowLegacyPlaintext: false },
+            );
+            ensureStillActive();
+            for (const [pid, prec] of parseProtectedDirtySendingRowsStrict(plainLsProt).entries()) {
+              priorProtectedDirtySendingRows.set(pid, prec);
+            }
+          }
+        }
+      } catch (err) {
+        if (err instanceof UnlockCancelledError) throw err;
+        loadedPendingSentCommitsCorrupted = true;
+      }
+      const nextProtectedDirtySendingRows = new Map<number, ProtectedDirtySendingRow>();
+      let needsPendingSentCommitsPersist = false;
+      const pendingRegularSentRetries: Array<{ targetKey: string; msgRecordId: number; msgId: string; status: "sent" | "queued" | "read" }> = [];
+      if (pendingSentCommitsRaw !== null && pendingSentCommitsRaw !== undefined) {
+        if (pendingSentCommitsRaw.trim() === "") {
+          loadedPendingSentCommitsCorrupted = true;
+        } else {
+          try {
+            const plainSentCommits = await pqSession.decryptLocalStringWithSession(
+              pqHandle,
+              pendingSentCommitsRaw,
+              "pending-sent-commits",
+              { allowLegacyPlaintext: false },
+            );
+            ensureStillActive();
+            loadedPendingSentCommits = parsePendingSentCommitsStrict(plainSentCommits);
+            for (const rec of loadedPendingSentCommits.values()) {
+              completedPendingMsgIds.add(rec.id);
+            }
+          } catch (err) {
+            if (err instanceof UnlockCancelledError) throw err;
+            loadedPendingSentCommitsCorrupted = true;
+          }
+        }
+      }
+
+      // R8-1 & R9-1: 加载仅限可证明从未发包（仅因预留 sending 响应丢失进入 unknownSending）的加密恢复证明；
+      // 整表严格校验（非法 JSON、非数组、重复 id、缺字段或非法 fallbackStatus 一律整表拒绝保守忽略，绝不逐项容忍！）。
+      let loadedUnsentSendingProofs = new Map<number, UnsentSendingProofRecord>();
+      let hadUnsentSendingProofRecord = false;
+      try {
+        if (typeof localStorage !== "undefined") {
+          const proofRaw = localStorage.getItem(
+            scopedProfileLsKey(UNSENT_SENDING_PROOF_LS_KEY, unlockProfileId),
+          );
+          if (proofRaw && proofRaw.trim()) {
+            hadUnsentSendingProofRecord = true;
+            const plainProof = await pqSession.decryptLocalStringWithSession(
+              pqHandle,
+              proofRaw,
+              "unsent-sending-proof",
+              { allowLegacyPlaintext: false },
+            );
+            ensureStillActive();
+            loadedUnsentSendingProofs = parseUnsentSendingProofsStrict(plainProof);
+          }
+        }
+      } catch (err) {
+        if (err instanceof UnlockCancelledError) throw err;
+        ensureStillActive();
+        loadedUnsentSendingProofs = new Map();
+      }
+
       // 1. 先加载全部会话消息并迁移旧明文正文，同时建立跨会话附件槽位所有权索引（NEW-P0-01, NEW9-P1-01, Round-14 Critical）
       const loadedMessages: Record<string, Message[]> = {};
       const referencedStorageIds = new Set<string>();
@@ -15164,7 +17681,15 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         }>
       >();
       let migrationWarnings = 0;
-      const pendingSendingFailRetries: Array<{ targetKey: string; msgRecordId: number }> = [];
+      const pendingSendingFailRetries: Array<{
+        targetKey: string;
+        msgRecordId: number;
+        msgId: string;
+        contactId: number | null;
+        groupId: string | null;
+        desiredStatus: "failed" | "partial";
+        fromUnsentProof: boolean;
+      }> = [];
 
       const readGuard = { epoch: wsEpoch, token: activeWriteTokenRef.current, check: ensureStillActive };
       const loadRows = async (key: number | string | null, convKey: string, listKey: string): Promise<Message[]> => {
@@ -15197,26 +17722,177 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
             list.push({ row: rawRow, convKey, listKey, idxInList, att });
             legacySlotRefs.set(curSid, list);
           }
-          const hasExplicitSentEvidence =
-            completedPendingMsgIds.has(rawRow.id) ||
+          const pendingSentRec = loadedPendingSentCommits.get(rawRow.id);
+          const pendingSentIdentityMatches = Boolean(
+            pendingSentRec &&
+              pendingSentRec.targetKey === listKey &&
+              (!pendingSentRec.msgId || pendingSentRec.msgId === rawRow.msgId),
+          );
+          if (rawRow.direction === "out" && pendingSentRec && pendingSentIdentityMatches) {
+            const needsUpgrade = outgoingStatusRank(pendingSentRec.status) > outgoingStatusRank(rawRow.status);
+            if (needsUpgrade) {
+              ensureStillActive();
+              try {
+                const stRes = await tauri.messageSetStatus(
+                  rawRow.id,
+                  pendingSentRec.status,
+                  wsEpoch || undefined,
+                  activeWriteTokenRef.current ?? undefined,
+                );
+                ensureStillActive();
+                rowStatus =
+                  stRes && stRes.updated === false && stRes.currentStatus
+                    ? stRes.currentStatus
+                    : pendingSentRec.status;
+                loadedPendingSentCommits.delete(rawRow.id);
+                needsPendingSentCommitsPersist = true;
+              } catch (err) {
+                if (err instanceof UnlockCancelledError) throw err;
+                ensureStillActive();
+                pendingRegularSentRetries.push({
+                  targetKey: listKey,
+                  msgRecordId: rawRow.id,
+                  msgId: rawRow.msgId,
+                  status: pendingSentRec.status,
+                });
+              }
+            } else {
+              loadedPendingSentCommits.delete(rawRow.id);
+              needsPendingSentCommitsPersist = true;
+            }
+          }
+          const hasRowSpecificSentEvidence =
+            (completedPendingMsgIds.has(rawRow.id) &&
+              (!pendingSentRec || pendingSentIdentityMatches)) ||
             (att !== null && att.pendingReceiptIds !== undefined && att.pendingReceiptIds.length === 0);
+          const unsentProof = loadedUnsentSendingProofs.get(rawRow.id);
+          const hasMatchingUnsentProof = Boolean(unsentProof && unsentProof.msgId === rawRow.msgId);
+          const priorProtRow = priorProtectedDirtySendingRows.get(rawRow.id);
+          const isPriorProtectedDirtyRow = Boolean(
+            priorProtRow && priorProtRow.msgId === rawRow.msgId && priorProtRow.targetKey === listKey,
+          );
+          const protectedByDirtyOrCorrupt =
+            (loadedPendingSentCommitsCorrupted || loadedPendingSentCommitsDirty || isPriorProtectedDirtyRow) &&
+            !hasMatchingUnsentProof;
+          const hasExplicitSentEvidence = hasRowSpecificSentEvidence || protectedByDirtyOrCorrupt;
           if (rawRow.direction === "out" && rawRow.status === "sending" && !hasExplicitSentEvidence) {
-            // NEW9-P1-01 & R3-P2-01 & I-2 & Round-7/8 Important A + Minor 2:
-            // 仅对无明确完成证据的中断 sending 外发消息收敛为 failed；写库成功才改内存态，失败保留 sending 交由解锁后按原会话重试
+            // NEW9-P1-01 & R3-P2-01 & I-2 & Round-7/8 Important A + Minor 2 & R8-1 & R9-1:
+            // 仅对无明确完成证据的中断 sending 外发消息（或具备可证明未发包证明且无单行完成证据的预留行）收敛为 failed/partial；
+            // 严格核对 messageSetStatus 的 updated/currentStatus，失败则保留原始 fallbackStatus 交由解锁后受管重试！
+            const targetFallbackStatus: "failed" | "partial" =
+              hasMatchingUnsentProof && unsentProof?.fallbackStatus === "partial" ? "partial" : "failed";
             ensureStillActive();
             try {
-              await tauri.messageSetStatus(
+              const fbRes = await tauri.messageSetStatus(
                 rawRow.id,
-                "failed",
+                targetFallbackStatus,
                 wsEpoch || undefined,
                 activeWriteTokenRef.current ?? undefined,
               );
               ensureStillActive();
-              rowStatus = "failed";
+              if (fbRes && fbRes.updated === false) {
+                if (fbRes.currentStatus) {
+                  rowStatus = fbRes.currentStatus;
+                } else if (fbRes.reason !== "not_found") {
+                  pendingSendingFailRetries.push({
+                    targetKey: listKey,
+                    msgRecordId: rawRow.id,
+                    msgId: rawRow.msgId,
+                    contactId: rawRow.contactId,
+                    groupId: rawRow.groupId,
+                    desiredStatus: targetFallbackStatus,
+                    fromUnsentProof: hasMatchingUnsentProof,
+                  });
+                }
+              } else {
+                rowStatus = targetFallbackStatus;
+              }
             } catch (err) {
               if (err instanceof UnlockCancelledError) throw err;
               ensureStillActive();
-              pendingSendingFailRetries.push({ targetKey: listKey, msgRecordId: rawRow.id });
+              pendingSendingFailRetries.push({
+                targetKey: listKey,
+                msgRecordId: rawRow.id,
+                msgId: rawRow.msgId,
+                contactId: rawRow.contactId,
+                groupId: rawRow.groupId,
+                desiredStatus: targetFallbackStatus,
+                fromUnsentProof: hasMatchingUnsentProof,
+              });
+            }
+          } else if (
+            rawRow.direction === "out" &&
+            rawRow.status === "sending" &&
+            !hasRowSpecificSentEvidence &&
+            protectedByDirtyOrCorrupt
+          ) {
+            // R9-2: 将依赖 DIRTY/损坏保护留在 sending 的老消息登记进独立受保护集合，
+            // 避免后续无关消息 Z 写完成表成功把老消息 Y 的保护清掉！
+            nextProtectedDirtySendingRows.set(rawRow.id, {
+              id: rawRow.id,
+              msgId: rawRow.msgId,
+              targetKey: listKey,
+            });
+          } else if (
+            rawRow.direction === "out" &&
+            rawRow.status === "local" &&
+            rawRow.channel === "offline" &&
+            att !== null &&
+            !att.syncedFromOtherDevice &&
+            !att.cancelled
+          ) {
+            // Round-8 R6-10 & NEW9-P1-01:
+            // 离线外发附件遵循显式契约以 channel="offline", status="local" 落库；
+            // 若在组装与 attachmentMarkVerified 完成前锁屏/崩溃中断，下次解锁未校验残片会被安全清理，
+            // 同时仅在探查确认本地附件不存在或未校验时将该中断离线附件收敛为 failed（已完成或探查报错保持 local）。
+            ensureStillActive();
+            try {
+              const attSid = att.storageId ?? att.fileId;
+              const attInfo = await tauri.attachmentInfo(attSid);
+              ensureStillActive();
+              if (!attInfo.exists || !attInfo.verified) {
+                try {
+                  const attFbRes = await tauri.messageSetStatus(
+                    rawRow.id,
+                    "failed",
+                    wsEpoch || undefined,
+                    activeWriteTokenRef.current ?? undefined,
+                  );
+                  ensureStillActive();
+                  if (attFbRes && attFbRes.updated === false) {
+                    if (attFbRes.currentStatus) {
+                      rowStatus = attFbRes.currentStatus;
+                    } else if (attFbRes.reason !== "not_found") {
+                      pendingSendingFailRetries.push({
+                        targetKey: listKey,
+                        msgRecordId: rawRow.id,
+                        msgId: rawRow.msgId,
+                        contactId: rawRow.contactId,
+                        groupId: rawRow.groupId,
+                        desiredStatus: "failed",
+                        fromUnsentProof: false,
+                      });
+                    }
+                  } else {
+                    rowStatus = "failed";
+                  }
+                } catch (err) {
+                  if (err instanceof UnlockCancelledError) throw err;
+                  ensureStillActive();
+                  pendingSendingFailRetries.push({
+                    targetKey: listKey,
+                    msgRecordId: rawRow.id,
+                    msgId: rawRow.msgId,
+                    contactId: rawRow.contactId,
+                    groupId: rawRow.groupId,
+                    desiredStatus: "failed",
+                    fromUnsentProof: false,
+                  });
+                }
+              }
+            } catch (err) {
+              if (err instanceof UnlockCancelledError) throw err;
+              ensureStillActive();
             }
           }
           if (wasPlain) {
@@ -15471,7 +18147,86 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       const loadedPartials = await tauri.partialList();
       ensureStillActive();
 
-      // 恢复加密会话已读水位；首次升级无记录时将既有历史基线标为已读，避免旧版本消息误亮未读
+      // I-5 & R3-5: 分离恢复排序偏好与本机隐藏列表，严格区分“首次无配置（null/undefined）”与“已存空串/密文损坏/非法成员”。
+      // 失读时绝不自动覆写原密文，隐藏失读则 fail-closed 阻断可能被隐藏的原文重现。
+      let loadedPreferences = emptyPreferences();
+      let loadedSortPrefsCorrupted = false;
+      let loadedHiddenPrefsCorrupted = false;
+      let loadedLegacyHiddenNeedsMigration = false;
+      let loadedLegacyHiddenBackup: ReadonlySet<string> | null = null;
+      let legacyHiddenFromSort: Set<string> | undefined;
+      const hasSortPrefsEntry = prefsRaw !== null && prefsRaw !== undefined;
+      const hasHiddenPrefsEntry = hiddenPrefsRaw !== null && hiddenPrefsRaw !== undefined;
+
+      if (hasSortPrefsEntry) {
+        if (prefsRaw.trim() === "") {
+          loadedSortPrefsCorrupted = true;
+        } else {
+          try {
+            const parsedSort = parseSortPreferences(
+              await pqSession.decryptLocalStringWithSession(
+                pqHandle,
+                prefsRaw,
+                CONVERSATION_PREFS,
+                { allowLegacyPlaintext: false },
+              ),
+            );
+            ensureStillActive();
+            loadedPreferences = {
+              ...loadedPreferences,
+              pinned: parsedSort.pinned,
+              archived: parsedSort.archived,
+            };
+            legacyHiddenFromSort = parsedSort.legacyHidden;
+          } catch (err) {
+            if (err instanceof UnlockCancelledError) throw err;
+            loadedSortPrefsCorrupted = true;
+          }
+          ensureStillActive();
+        }
+      }
+
+      if (hasHiddenPrefsEntry) {
+        if (hiddenPrefsRaw.trim() === "") {
+          loadedHiddenPrefsCorrupted = true;
+          if (legacyHiddenFromSort && legacyHiddenFromSort.size > 0) {
+            loadedLegacyHiddenBackup = legacyHiddenFromSort;
+          }
+        } else {
+          try {
+            const parsedHidden = parseHiddenMessages(
+              await pqSession.decryptLocalStringWithSession(
+                pqHandle,
+                hiddenPrefsRaw,
+                HIDDEN_MESSAGES_PREFS,
+                { allowLegacyPlaintext: false },
+              ),
+            );
+            ensureStillActive();
+            loadedPreferences = {
+              ...loadedPreferences,
+              hidden: parsedHidden,
+            };
+          } catch (err) {
+            if (err instanceof UnlockCancelledError) throw err;
+            loadedHiddenPrefsCorrupted = true;
+            if (legacyHiddenFromSort && legacyHiddenFromSort.size > 0) {
+              loadedLegacyHiddenBackup = legacyHiddenFromSort;
+            }
+          }
+          ensureStillActive();
+        }
+      } else if (loadedSortPrefsCorrupted && hasSortPrefsEntry) {
+        // 尚无独立隐藏键而旧版组合偏好失读：可能存在旧版隐藏记录，fail-closed 保护原文不重现
+        loadedHiddenPrefsCorrupted = true;
+      } else if (legacyHiddenFromSort && legacyHiddenFromSort.size > 0) {
+        loadedPreferences = {
+          ...loadedPreferences,
+          hidden: legacyHiddenFromSort,
+        };
+        loadedLegacyHiddenNeedsMigration = true;
+        loadedLegacyHiddenBackup = legacyHiddenFromSort;
+      }
       let nextReadWatermarks: ReadWatermarkMap = {};
       let hasSavedReadWatermarks = false;
       let readWatermarksCorrupted = false;
@@ -15538,51 +18293,179 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         nextReadWatermarks = pruned;
       }
 
-      // 恢复持久化已读回执水位（按联系人记录已发送回执的最高水位；首次升级从既有已读水位初始化，
-      // 防止重新解锁或打开历史聊天时重复向对方洪泛历史已读回执）
+      // 恢复持久化已读回执水位（R4-9 & R5-9 & R6-9 & R8-3 & R9-3:
+      // 1) 主键缺失时必须先读取并合并有效 encrypted dirty 备份，再仅对备份中尚无定界的联系人做首次迁移，
+      //    彻底杜绝初次设置写失败后收到低时间戳新消息导致 cutoff 上漂漏发！
+      // 2) 需要首次/备份落盘时在准备阶段单次加密并立刻写入 profile 隔离 dirty 备份（无二次加密与锁屏空窗）；
+      // 3) 清理损坏 dirty 键前先复核原会话与原档案，并绑定读取到的密文版本避免误删新备份！）
       let nextReadReceiptWatermarks: ReceiptWatermarkMap = {};
-      if (readReceiptWatermarksRaw) {
-        try {
-          const plainRcptWm = await pqSession.decryptLocalStringWithSession(
-            pqHandle,
-            readReceiptWatermarksRaw,
-            "read-receipt-watermarks",
-            { allowLegacyPlaintext: false },
-          );
-          ensureStillActive();
-          const parsedRcptWm = parseReceiptWatermarks(plainRcptWm);
-          for (const c of cs) {
-            const ck = String(c.id);
-            if (parsedRcptWm[ck]) {
-              nextReadReceiptWatermarks[ck] = parsedRcptWm[ck];
-            } else if (nextReadWatermarks[`chat:${c.id}`]) {
-              const rw = nextReadWatermarks[`chat:${c.id}`];
-              nextReadReceiptWatermarks[ck] = {
-                lastReadCreatedAt: rw.lastReadCreatedAt,
-                lastReadMsgId: rw.lastReadMsgId,
-              };
+      let loadedReadReceiptWatermarksCorrupted = false;
+      let needsInitialReadReceiptWatermarkPersist = false;
+      let loadedReadReceiptWatermarkDirtyBackup = false;
+      let initialReadReceiptWmCipher: string | null = null;
+      let initialReadReceiptWmPersistedToDb = false;
+      const validContactIdStrs = new Set(cs.map((c) => String(c.id)));
+      const primaryReceiptWmMissing =
+        readReceiptWatermarksRaw === null || readReceiptWatermarksRaw === undefined;
+      if (!primaryReceiptWmMissing) {
+        if (readReceiptWatermarksRaw.trim() === "") {
+          loadedReadReceiptWatermarksCorrupted = true;
+        } else {
+          try {
+            const plainRcptWm = await pqSession.decryptLocalStringWithSession(
+              pqHandle,
+              readReceiptWatermarksRaw,
+              "read-receipt-watermarks",
+              { allowLegacyPlaintext: false },
+            );
+            ensureStillActive();
+            const parsedRcptWm = parseReceiptWatermarksStrict(plainRcptWm);
+            for (const [k, v] of Object.entries(parsedRcptWm)) {
+              const cidPrefix = k.split(":")[0];
+              if (validContactIdStrs.has(cidPrefix)) {
+                nextReadReceiptWatermarks[k] = v;
+              }
             }
-          }
-        } catch (err) {
-          if (err instanceof UnlockCancelledError) throw err;
-          for (const c of cs) {
-            const rw = nextReadWatermarks[`chat:${c.id}`];
-            if (rw) {
-              nextReadReceiptWatermarks[String(c.id)] = {
-                lastReadCreatedAt: rw.lastReadCreatedAt,
-                lastReadMsgId: rw.lastReadMsgId,
-              };
-            }
+          } catch (err) {
+            if (err instanceof UnlockCancelledError) throw err;
+            loadedReadReceiptWatermarksCorrupted = true;
           }
         }
-      } else {
-        for (const c of cs) {
-          const rw = nextReadWatermarks[`chat:${c.id}`];
-          if (rw) {
-            nextReadReceiptWatermarks[String(c.id)] = {
-              lastReadCreatedAt: rw.lastReadCreatedAt,
-              lastReadMsgId: rw.lastReadMsgId,
+      }
+      // R6-9 & R9-3: 若 DB 密文未损坏，先解密并合并 profile 隔离的已加密 dirty 回执水位备份！
+      if (!loadedReadReceiptWatermarksCorrupted) {
+        let dirtyCipher: string | null = null;
+        try {
+          if (typeof localStorage !== "undefined") {
+            dirtyCipher = localStorage.getItem(
+              scopedProfileLsKey(READ_RECEIPT_WM_DIRTY_LS_KEY, unlockProfileId),
+            );
+          }
+        } catch {
+          dirtyCipher = null;
+        }
+        if (dirtyCipher && dirtyCipher.trim()) {
+          try {
+            const plainDirtyWm = await pqSession.decryptLocalStringWithSession(
+              pqHandle,
+              dirtyCipher,
+              "read-receipt-watermarks",
+              { allowLegacyPlaintext: false },
+            );
+            ensureStillActive();
+            const parsedDirtyWm = parseReceiptWatermarksStrict(plainDirtyWm);
+            for (const [k, v] of Object.entries(parsedDirtyWm)) {
+              const cidPrefix = k.split(":")[0];
+              if (validContactIdStrs.has(cidPrefix)) {
+                nextReadReceiptWatermarks[k] = maxReceiptWatermark(nextReadReceiptWatermarks[k], v) ?? v;
+              }
+            }
+            loadedReadReceiptWatermarkDirtyBackup = true;
+            needsInitialReadReceiptWatermarkPersist = true;
+          } catch (err) {
+            if (err instanceof UnlockCancelledError) throw err;
+            ensureStillActive();
+            // 损坏的本地脏副本不影响已验证 DB 水位：绑定原档案与原密文版本精准丢弃坏脏键
+            writeReadReceiptDirtyCiphertext(null, {
+              profileId: unlockProfileId,
+              expectedCurrentCiphertext: dirtyCipher,
+            });
+          }
+        }
+        // R9-3: 主键缺失时，仅对尚未在有效 dirty 备份中存在任何定界键的联系人执行首次迁移，
+        // 已从有效 dirty 备份恢复的联系人严格保留其原始 legacyCutoffRowId（绝不按新到行号上漂！）
+        if (primaryReceiptWmMissing) {
+          const hasAnyWatermarkForContact = (cKey: string): boolean => {
+            if (nextReadReceiptWatermarks[cKey]) return true;
+            const prefix = `${cKey}:`;
+            return Object.keys(nextReadReceiptWatermarks).some((k) => k.startsWith(prefix));
+          };
+          for (const c of cs) {
+            const cKey = String(c.id);
+            if (hasAnyWatermarkForContact(cKey)) continue;
+            const rw = nextReadWatermarks[`chat:${c.id}`];
+            if (rw) {
+              let maxExistingId = 0;
+              for (const row of loadedMessages[cKey] ?? []) {
+                if (Number.isSafeInteger(row.id) && row.id > maxExistingId) maxExistingId = row.id;
+              }
+              const cutoff = Math.max(
+                maxExistingId,
+                Number.isSafeInteger(rw.lastReadMsgId) && rw.lastReadMsgId > 0 ? rw.lastReadMsgId : 0,
+              );
+              nextReadReceiptWatermarks[cKey] = {
+                legacyCutoffRowId: cutoff,
+                legacyLastReadCreatedAt: rw.lastReadCreatedAt,
+                legacyLastReadMsgId: rw.lastReadMsgId,
+                lastReadCreatedAt: rw.lastReadCreatedAt,
+                lastReadMsgId: rw.lastReadMsgId,
+              };
+            }
+          }
+          needsInitialReadReceiptWatermarkPersist = true;
+        }
+        // R8-3: 升级迁移未带 legacyCutoffRowId 的旧版纯数字联系人键——
+        // 以升级时本地既有消息最大行号标定精确截断界，旧时间戳仅作用于 <= legacyCutoffRowId 的历史行，
+        // 绝不压制升级后新到的更高行号，也绝不将旧时间戳行号伪装为无缺口 contiguousRowId！
+        for (const [k, v] of Object.entries(nextReadReceiptWatermarks)) {
+          if (
+            !k.includes(":") &&
+            v.legacyCutoffRowId === undefined &&
+            v.contiguousRowId === undefined &&
+            !(v.ackedAboveRanges && v.ackedAboveRanges.length > 0)
+          ) {
+            let maxExistingId = 0;
+            for (const row of loadedMessages[k] ?? []) {
+              if (Number.isSafeInteger(row.id) && row.id > maxExistingId) maxExistingId = row.id;
+            }
+            const cutoff = Math.max(
+              maxExistingId,
+              Number.isSafeInteger(v.lastReadMsgId) && v.lastReadMsgId > 0 ? v.lastReadMsgId : 0,
+            );
+            nextReadReceiptWatermarks[k] = {
+              ...v,
+              legacyCutoffRowId: cutoff,
+              legacyLastReadCreatedAt: v.legacyLastReadCreatedAt ?? v.lastReadCreatedAt,
+              legacyLastReadMsgId: v.legacyLastReadMsgId ?? v.lastReadMsgId,
             };
+            needsInitialReadReceiptWatermarkPersist = true;
+          }
+        }
+        // R9-3 & R10-2: 允许接收任何新消息前，先在准备阶段单次加密并立刻落盘至至少一个可靠持久介质：
+        // 1) 优先写入 profile 隔离 localStorage dirty 备份（可靠介质 #1）；
+        // 2) 若 localStorage 配额满/私有模式写入失败，则在发布已解锁工作区与连接中继前，直接阻塞写入 DB 主键（可靠介质 #2）；
+        // 3) 若两处介质均失败或等待期间锁屏/取消，严格 fail-closed 中止本次解锁，绝不在无固定边界下开放新消息接收！
+        if (needsInitialReadReceiptWatermarkPersist) {
+          try {
+            initialReadReceiptWmCipher = await pqSession.encryptLocalStringWithSession(
+              pqHandle,
+              JSON.stringify(nextReadReceiptWatermarks),
+              "read-receipt-watermarks",
+            );
+          } catch (err) {
+            if (err instanceof UnlockCancelledError) throw err;
+            ensureStillActive();
+            throw new Error("无法加密持久化已读回执迁移边界，已中止解锁以防边界漂移，请重试");
+          }
+          ensureStillActive();
+          const dirtySaved = writeReadReceiptDirtyCiphertext(initialReadReceiptWmCipher, {
+            profileId: unlockProfileId,
+          });
+          if (!dirtySaved) {
+            try {
+              await tauri.settingsSet(
+                READ_RECEIPT_WATERMARKS_SETTING,
+                initialReadReceiptWmCipher,
+                wsEpoch || undefined,
+                activeWriteTokenRef.current ?? undefined,
+              );
+              ensureStillActive();
+              initialReadReceiptWmPersistedToDb = true;
+            } catch (err) {
+              if (err instanceof UnlockCancelledError) throw err;
+              ensureStillActive();
+              throw new Error("本地存储与数据库均无法保存已读回执迁移边界，已暂停进入会话以防回执漏发，请清理空间后重试");
+            }
           }
         }
       }
@@ -16392,11 +19275,31 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         loadedPushWebhookKind,
         loadedPushWebhookSyncedRelayUrl,
         loadedPrekeyLastRotatedAt,
+        unlockProfileId,
         nextReadReceiptWatermarks,
+        loadedReadReceiptWatermarksCorrupted,
+        needsInitialReadReceiptWatermarkPersist,
+        loadedReadReceiptWatermarkDirtyBackup,
+        initialReadReceiptWmCipher,
+        initialReadReceiptWmPersistedToDb,
+        loadedPendingSentCommits,
+        loadedPendingSentCommitsCorrupted,
+        loadedPendingSentCommitsDirty,
+        needsPendingSentCommitsPersist,
+        pendingRegularSentRetries,
+        nextProtectedDirtySendingRows,
+        hadPriorProtectedDirtySending,
+        hadUnsentSendingProofRecord,
+        loadedUnsentSendingProofIds: [...loadedUnsentSendingProofs.keys()],
         cs,
         gs,
         loadedMessages,
         loadedPartials,
+        loadedPreferences,
+        loadedSortPrefsCorrupted,
+        loadedHiddenPrefsCorrupted,
+        loadedLegacyHiddenNeedsMigration,
+        loadedLegacyHiddenBackup,
         nextReadWatermarks,
         needsInitialReadWatermarkPersist,
         readWatermarksCorrupted,
@@ -16487,7 +19390,15 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
               } catch (err) {
                 if (err instanceof UnlockCancelledError) throw err;
                 ensureStillActive();
-                pendingSendingFailRetries.push({ targetKey: rec.targetKey, msgRecordId: liveMsg.id });
+                pendingSendingFailRetries.push({
+                  targetKey: rec.targetKey,
+                  msgRecordId: liveMsg.id,
+                  msgId: liveMsg.msgId,
+                  contactId: liveMsg.contactId,
+                  groupId: liveMsg.groupId,
+                  desiredStatus: "failed",
+                  fromUnsentProof: false,
+                });
               }
               needsPendingAttachmentCleanup = true;
               continue;
@@ -16546,7 +19457,13 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         migrationWarnings,
       };
     },
-    [decryptMessageRowsWithStatus, deletePendingDeletionEntry, hydrateSessionTokens, verifyAssembledFileIntegrity],
+    [
+      decryptMessageRowsWithStatus,
+      deletePendingDeletionEntry,
+      hydrateSessionTokens,
+      verifyAssembledFileIntegrity,
+      writePendingSentDirtyMarker,
+    ],
   );
 
   const commitPreparedWorkspace = useCallback(
@@ -16592,6 +19509,147 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       setGroups(prep.gs);
       messagesRef.current = prep.loadedMessages;
       setMessages(prep.loadedMessages);
+      preferencesRef.current = prep.loadedPreferences;
+      setConversationPreferences(prep.loadedPreferences);
+      sortPrefsCorruptedRef.current = prep.loadedSortPrefsCorrupted;
+      setSortPrefsCorrupted(prep.loadedSortPrefsCorrupted);
+      hiddenPrefsCorruptedRef.current = prep.loadedHiddenPrefsCorrupted;
+      setHiddenPrefsCorrupted(prep.loadedHiddenPrefsCorrupted);
+      legacyHiddenNeedsMigrationRef.current = prep.loadedLegacyHiddenNeedsMigration;
+      legacyHiddenBackupRef.current = prep.loadedLegacyHiddenBackup;
+      preferencesQueue.current = Promise.resolve();
+      prevPartitionedHiddenRef.current = null;
+      projectionCacheRef.current.clear();
+      rowOpLocksRef.current = new Map();
+      setBusyMessageIds(new Set());
+      pendingSentCommitsRef.current = new Map(prep.loadedPendingSentCommits);
+      pendingSentCommitsQueueRef.current = Promise.resolve();
+      pendingSentCommitsCorruptedRef.current = prep.loadedPendingSentCommitsCorrupted;
+      pendingSentCommitsPersistFailedRef.current = false;
+      protectedDirtySendingRowsRef.current = new Map(prep.nextProtectedDirtySendingRows);
+      protectedDirtySendingQueueRef.current = Promise.resolve();
+      inFlightAckStatusWritesRef.current = new Map();
+      if (pendingSentCommitsRetryTimerRef.current) {
+        clearTimeout(pendingSentCommitsRetryTimerRef.current);
+        pendingSentCommitsRetryTimerRef.current = null;
+      }
+      convMutationSeqRef.current = new Map();
+      readReceiptWatermarkQueueRef.current = Promise.resolve();
+      readReceiptWatermarksCorruptedRef.current = prep.loadedReadReceiptWatermarksCorrupted;
+      readReceiptWatermarkDirtyRef.current =
+        !prep.initialReadReceiptWmPersistedToDb &&
+        (prep.loadedReadReceiptWatermarkDirtyBackup || prep.needsInitialReadReceiptWatermarkPersist);
+      if (readReceiptWatermarkRetryTimerRef.current) {
+        clearTimeout(readReceiptWatermarkRetryTimerRef.current);
+        readReceiptWatermarkRetryTimerRef.current = null;
+      }
+      unknownSendingReconcileRef.current = new Map();
+      unknownSendingInFlightMapRef.current = null;
+      unknownSendingRetriggerPendingRef.current = false;
+      unsentSendingProofQueueRef.current = Promise.resolve();
+      unsentSendingProofTrackedIdsRef.current = new Set();
+      if (unknownSendingReconcileTimerRef.current) {
+        clearTimeout(unknownSendingReconcileTimerRef.current);
+        unknownSendingReconcileTimerRef.current = null;
+      }
+      const unlockUnsentProofRetries = prep.pendingSendingFailRetries.filter((p) => p.fromUnsentProof);
+      const unlockRegularFailRetries = prep.pendingSendingFailRetries.filter((p) => !p.fromUnsentProof);
+      if (unlockUnsentProofRetries.length > 0) {
+        // R9-1: 解锁时未发包证明回退写失败的项归口 unknownSendingReconcileRef（保留原始 partial/failed 且立即可靠覆写仅含未决项的证明），
+        // 已收敛的旧行号加入 trackedIds 直到新证明落盘成功，防止旧尝试证明残留！
+        for (const tid of prep.loadedUnsentSendingProofIds) {
+          unsentSendingProofTrackedIdsRef.current.add(tid);
+        }
+        const capturedMap = unknownSendingReconcileRef.current;
+        for (const item of unlockUnsentProofRetries) {
+          unsentSendingProofTrackedIdsRef.current.add(item.msgRecordId);
+          capturedMap.set(item.msgRecordId, {
+            targetKey: item.targetKey,
+            contactId: item.contactId,
+            groupId: item.groupId,
+            id: item.msgRecordId,
+            msgId: item.msgId,
+            fallbackStatus: item.desiredStatus,
+            startEpoch,
+            wsEpoch,
+            writeToken,
+            attempts: 0,
+            slowRecovery: false,
+            ownerToken: Symbol("unlock-unsent-proof-retry"),
+          });
+        }
+        void syncUnsentSendingProofsPersist(capturedMap, startEpoch, writeToken, prep.unlockProfileId);
+        scheduleUnknownSendingReconcile();
+      } else if (prep.hadUnsentSendingProofRecord) {
+        const cleared = writeUnsentSendingProofCiphertext(null, prep.unlockProfileId);
+        if (!cleared) {
+          for (const tid of prep.loadedUnsentSendingProofIds) {
+            unsentSendingProofTrackedIdsRef.current.add(tid);
+          }
+        }
+      }
+      deferredMessageStatusRef.current = new Map();
+      if (deferredMessageStatusTimerRef.current) {
+        clearTimeout(deferredMessageStatusTimerRef.current);
+        deferredMessageStatusTimerRef.current = null;
+      }
+      if (prep.pendingRegularSentRetries.length > 0) {
+        for (const item of prep.pendingRegularSentRetries) {
+          deferredMessageStatusRef.current.set(item.msgRecordId, {
+            targetKey: item.targetKey,
+            id: item.msgRecordId,
+            msgId: item.msgId,
+            status: item.status,
+            startEpoch,
+            wsEpoch,
+            writeToken,
+            attempts: 0,
+            ownerToken: Symbol("unlock-sent-retry"),
+          });
+        }
+        scheduleDeferredMessageStatusRetry();
+      }
+      if (prep.nextProtectedDirtySendingRows.size > 0) {
+        // R9-2 & R9-1: 受保护老 sending 行独立持久化（DB + LS 备份）并维持 DIRTY，绝不因无关消息 Z 写成功被误清；
+        // 同时给用户清晰的非阻塞可见提示！
+        writePendingSentDirtyMarker(true);
+        void persistProtectedDirtySendingRows({
+          startEpoch,
+          wsEpoch,
+          writeToken,
+          profileId: prep.unlockProfileId,
+        }).catch(() => {});
+        toast(
+          `检测到上次会话有 ${prep.nextProtectedDirtySendingRows.size} 条未完成确认的发送中消息，已保守暂停重发以防重复投递，请等待回执或核对状态`,
+          "info",
+        );
+      } else if (prep.hadPriorProtectedDirtySending && !prep.loadedPendingSentCommitsCorrupted) {
+        void persistProtectedDirtySendingRows({
+          startEpoch,
+          wsEpoch,
+          writeToken,
+          profileId: prep.unlockProfileId,
+        }).catch(() => {});
+      }
+      if (
+        (prep.needsPendingSentCommitsPersist || prep.loadedPendingSentCommitsDirty) &&
+        !prep.loadedPendingSentCommitsCorrupted &&
+        prep.pendingRegularSentRetries.length === 0 &&
+        prep.nextProtectedDirtySendingRows.size === 0
+      ) {
+        // 仅当既无待决 ACK 重试也无任何受保护老 sending 行且证据完整时，才清理脏哨兵！
+        const anyProtectedSending = Object.values(prep.loadedMessages).some((rows) =>
+          rows.some((r) => r.direction === "out" && r.status === "sending"),
+        );
+        if (!anyProtectedSending) {
+          void persistPendingSentCommits({ startEpoch, wsEpoch, writeToken }).catch(() => {});
+        }
+      }
+      if (prep.loadedHiddenPrefsCorrupted) {
+        toast("本机隐藏列表读取失败，已保留原加密数据并暂停展示消息以防已隐藏内容重现，请在侧栏重试读取或明确重置", "error");
+      } else if (prep.loadedSortPrefsCorrupted) {
+        toast("会话置顶/归档偏好读取失败，已保留原加密数据并暂停自动保存（不影响本机隐藏记录）", "error");
+      }
       readWatermarksRef.current = { ...prep.nextReadWatermarks };
       readReceiptWatermarksRef.current = { ...prep.nextReadReceiptWatermarks };
       readWatermarksReadyRef.current = true;
@@ -16599,6 +19657,90 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       setReadWatermarksReady(true);
       if (prep.needsInitialReadWatermarkPersist) {
         persistReadWatermarksNow({ startEpoch, wsEpoch, writeToken });
+      }
+      if (
+        prep.needsInitialReadReceiptWatermarkPersist &&
+        !prep.loadedReadReceiptWatermarksCorrupted &&
+        !prep.initialReadReceiptWmPersistedToDb
+      ) {
+        const initTask = readReceiptWatermarkQueueRef.current.then(async () => {
+          if (
+            !unlockedRef.current ||
+            sessionEpochRef.current !== startEpoch ||
+            activeWriteTokenRef.current !== writeToken ||
+            activeProfileIdRef.current !== prep.unlockProfileId ||
+            readReceiptWatermarksCorruptedRef.current
+          ) {
+            return;
+          }
+          const initialSnapshotJson = JSON.stringify(prep.nextReadReceiptWatermarks);
+          const currentSnapshotJson = JSON.stringify(readReceiptWatermarksRef.current);
+          let cipherToWrite =
+            prep.initialReadReceiptWmCipher && currentSnapshotJson === initialSnapshotJson
+              ? prep.initialReadReceiptWmCipher
+              : null;
+          if (!cipherToWrite) {
+            try {
+              cipherToWrite = await pqSession.encryptLocalStringWithSession(
+                null,
+                currentSnapshotJson,
+                "read-receipt-watermarks",
+              );
+            } catch {
+              return;
+            }
+            if (
+              !unlockedRef.current ||
+              sessionEpochRef.current !== startEpoch ||
+              activeWriteTokenRef.current !== writeToken ||
+              activeProfileIdRef.current !== prep.unlockProfileId ||
+              readReceiptWatermarksCorruptedRef.current
+            ) {
+              return;
+            }
+            writeReadReceiptDirtyCiphertext(cipherToWrite, { profileId: prep.unlockProfileId });
+          }
+          let ok = false;
+          try {
+            await withSameSessionEpochRetry(
+              startEpoch,
+              writeToken,
+              wsEpoch,
+              (ep) =>
+                tauri.settingsSet(
+                  READ_RECEIPT_WATERMARKS_SETTING,
+                  cipherToWrite!,
+                  ep || undefined,
+                  writeToken ?? undefined,
+                ),
+              () =>
+                unlockedRef.current &&
+                sessionEpochRef.current === startEpoch &&
+                activeWriteTokenRef.current === writeToken &&
+                activeProfileIdRef.current === prep.unlockProfileId &&
+                !readReceiptWatermarksCorruptedRef.current,
+            );
+            ok = true;
+          } catch {
+            ok = false;
+          }
+          if (
+            sessionEpochRef.current === startEpoch &&
+            activeWriteTokenRef.current === writeToken &&
+            activeProfileIdRef.current === prep.unlockProfileId
+          ) {
+            readReceiptWatermarkDirtyRef.current = !ok;
+            if (ok) {
+              writeReadReceiptDirtyCiphertext(null, {
+                profileId: prep.unlockProfileId,
+                expectedCurrentCiphertext: cipherToWrite,
+              });
+            } else if (unlockedRef.current && !readReceiptWatermarksCorruptedRef.current) {
+              writeReadReceiptDirtyCiphertext(cipherToWrite, { profileId: prep.unlockProfileId });
+            }
+          }
+        });
+        readReceiptWatermarkQueueRef.current = initTask.catch(() => {});
       }
       if (prep.readWatermarksCorrupted) {
         toast("本地已读进度校验失败，已重置为当前最新位置", "error");
@@ -16650,15 +19792,15 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         }
         hasUnlockDeferredStatusRetry = true;
       }
-      if (prep.pendingSendingFailRetries.length > 0) {
-        for (const item of prep.pendingSendingFailRetries) {
+      if (unlockRegularFailRetries.length > 0) {
+        for (const item of unlockRegularFailRetries) {
           pendingAttachmentDeferredQueuedRef.current.set(`unlock-fail:${item.msgRecordId}`, {
             targetKey: item.targetKey,
             msgRecordId: item.msgRecordId,
             startEpoch,
             wsEpoch,
             writeToken,
-            desiredStatus: "failed",
+            desiredStatus: item.desiredStatus,
           });
         }
         hasUnlockDeferredStatusRetry = true;
@@ -16688,6 +19830,11 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       ) {
         schedulePendingAttachmentDeletionsRetry({ startEpoch, wsEpoch, writeToken });
       }
+      fileAbortersRef.current = new Map();
+      outboundRelayAbortersRef.current = new Map();
+      activeFileTransferTokensRef.current = new Set();
+      fileTransferOwnersRef.current = new Map();
+      activeFileTransfersRef.current = 0;
       setFileTransfers(prep.restoredTransfers);
       for (const imgKey of prep.readySyncImagesToFinalize) {
         const st = prep.nextIncomingSyncImages.get(imgKey);
@@ -16870,6 +20017,12 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       withFileSlotLock,
       withSameSessionEpochRetry,
       withSyncImageLock,
+      persistProtectedDirtySendingRows,
+      scheduleUnknownSendingReconcile,
+      syncUnsentSendingProofsPersist,
+      writePendingSentDirtyMarker,
+      writeReadReceiptDirtyCiphertext,
+      writeUnsentSendingProofCiphertext,
     ],
   );
 
@@ -17114,6 +20267,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         }
         const rid = pgp.getNativeSessionBinding()?.rendererId ?? "";
         const res = await tauri.profileDelete(profileId, rid);
+        pendingLockDirtyFallbackByProfileRef.current.delete(profileId);
         clearProfileScopedLsKeys(profileId);
         clearAllStoredTokens(profileId);
         activeProfileIdRef.current = res.activeProfileId;
@@ -19152,6 +22306,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
           setContactSyncClockMap(candidateClock);
           return { saved, nextTs };
         });
+        if (!isCallCurrent()) throw new Error("会话已锁定或已切换，已取消修改联系人备注");
         updated = committed.saved;
         updatedAt = committed.nextTs;
       } else {
@@ -19189,32 +22344,72 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
     withContactFprLock,
   ]);
 
-  const setContactVerified = useCallback(async (id: number, verified: boolean) => {
+  const setContactVerified = useCallback(async (id: number, verified: boolean, checked?: CheckedContact): Promise<SetContactVerifiedResult> => {
     const startEpoch = sessionEpochRef.current;
     const wsEpoch = workspaceEpochRef.current;
     const writeToken = activeWriteTokenRef.current;
-    const isCallCurrent = () =>
+    // I-7: 分离“同解锁会话守卫”与“写前在线与密钥核验守卫”
+    const isSessionActive = () =>
       sessionEpochRef.current === startEpoch &&
       activeWriteTokenRef.current === writeToken &&
       unlockedRef.current &&
       isLocalCryptoReady();
-    if (!isCallCurrent()) throw new Error("会话已锁定或已切换，已取消更新联系人核验状态");
+    const isCheckedOnlineAndValid = () => {
+      if (!checked) return true;
+      const client = relayClientRef.current;
+      if (relayConnGenRef.current !== checked.generation) return false;
+      if (checked.socketGen !== undefined && client?.getConnectionGen() !== checked.socketGen) return false;
+      if (client?.status !== "online") return false;
+      const live = contactsRef.current.find(
+        (c) => c.id === id && c.fingerprint === checked.contact.fingerprint && c.publicKey === checked.contact.publicKey,
+      );
+      if (!live) return false;
+      if (contactSecurity(live.id).revoked) return false;
+      return true;
+    };
+    const isPreWriteCurrent = () => isSessionActive() && isCheckedOnlineAndValid();
+    if (!isPreWriteCurrent()) {
+      throw new Error(
+        isSessionActive() ? "连接或好友状态已变更，请重新核验" : "会话已锁定或已切换，已取消更新联系人核验状态",
+      );
+    }
     const pre = contactsRef.current.find((x) => x.id === id) ?? (await tauri.contactsList()).find((x) => x.id === id);
     if (!pre) throw new Error("联系人不存在");
     const norm = normalizeFpr(pre.fingerprint);
-    const runUpdate = async () => {
-      if (!isCallCurrent()) throw new Error("会话已锁定或已切换，已取消更新联系人核验状态");
+    const runUpdate = async (): Promise<SetContactVerifiedResult> => {
+      if (!isPreWriteCurrent()) {
+        throw new Error(
+          isSessionActive() ? "连接或好友状态已变更，请重新核验" : "会话已锁定或已切换，已取消更新联系人核验状态",
+        );
+      }
       const cs = await tauri.contactsList();
-      if (!isCallCurrent()) throw new Error("会话已锁定或已切换，已取消更新联系人核验状态");
+      if (!isPreWriteCurrent()) {
+        throw new Error(
+          isSessionActive() ? "连接或好友状态已变更，请重新核验" : "会话已锁定或已切换，已取消更新联系人核验状态",
+        );
+      }
       const target = cs.find((x) => x.id === id);
       if (!target) throw new Error("联系人不存在");
+      if (checked) {
+        if (target.fingerprint !== checked.contact.fingerprint || target.publicKey !== checked.contact.publicKey) {
+          throw new Error("好友密钥已变更，请重新核验");
+        }
+        if (contactSecurity(target.id).revoked) {
+          throw new Error("该联系人身份已被吊销，请勿标记为已验证");
+        }
+        target.name = checked.name;
+      }
       const targetNorm = normalizeFpr(target.fingerprint);
       const shouldCommitClock = Boolean(targetNorm && normalizeFpr(identityRef.current?.fingerprint) !== targetNorm);
       let updated: Contact;
       let updatedAt: number | null = null;
       if (shouldCommitClock) {
         const committed = await withContactClockWriteLock(async () => {
-          if (!isCallCurrent()) throw new Error("会话已锁定或已切换，已取消更新联系人核验状态");
+          if (!isPreWriteCurrent()) {
+            throw new Error(
+              isSessionActive() ? "连接或好友状态已变更，请重新核验" : "会话已锁定或已切换，已取消更新联系人核验状态",
+            );
+          }
           const prev = contactSyncClockRef.current.get(targetNorm);
           const prevTs = prev ? Math.max(prev.lastUpdatedAt, prev.deletedAt ?? 0) : 0;
           const nextTs = nextMonotonicTimestamp(prevTs);
@@ -19225,27 +22420,42 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
             wsEpoch,
             writeToken,
           });
-          if (!isCallCurrent()) throw new Error("会话已锁定或已切换，已取消更新联系人核验状态");
+          if (!isPreWriteCurrent()) {
+            throw new Error(
+              isSessionActive() ? "连接或好友状态已变更，请重新核验" : "会话已锁定或已切换，已取消更新联系人核验状态",
+            );
+          }
           const saved = await tauri.contactUpdate(
             { ...target, verified },
             wsEpoch || undefined,
             writeToken ?? undefined,
             clockEntry,
           );
-          if (!isCallCurrent()) throw new Error("会话已锁定或已切换，已取消更新联系人核验状态");
+          // I-7: 写库一旦成功提交，只要仍在同一解锁会话即必须收敛时钟与内存，不因写库期间断网导致内存与持久化分裂；
+          // 若已锁屏或切档则严格拒绝回填。
+          if (!isSessionActive()) throw new Error("会话已锁定或已切换，已取消更新联系人核验状态");
           setContactSyncClockMap(candidateClock);
           return { saved, nextTs };
         });
+        // Minor I-7: 外层续体返回后立即复核会话活跃性，防锁屏/切档竞态回填
+        if (!isSessionActive()) throw new Error("会话已锁定或已切换，已取消更新联系人核验状态");
         updated = committed.saved;
         updatedAt = committed.nextTs;
       } else {
         updated = await tauri.contactUpdate({ ...target, verified }, wsEpoch || undefined, writeToken ?? undefined);
-        if (!isCallCurrent()) throw new Error("会话已锁定或已切换，已取消更新联系人核验状态");
+        if (!isSessionActive()) throw new Error("会话已锁定或已切换，已取消更新联系人核验状态");
         contactClockVersionRef.current += 1;
       }
-      contactsRef.current = contactsRef.current.map((x) => (x.id === id ? updated : x));
+      contactsRef.current = contactsRef.current.some((x) => x.id === id)
+        ? contactsRef.current.map((x) => (x.id === id ? updated : x))
+        : [...contactsRef.current, updated];
       setContacts(contactsRef.current);
-      if (targetNorm && updated.publicKey && updatedAt !== null && deviceIdRef.current) {
+      const stillOnlineSameGen =
+        !checked ||
+        (relayConnGenRef.current === checked.generation &&
+          (checked.socketGen === undefined || relayClientRef.current?.getConnectionGen() === checked.socketGen) &&
+          relayClientRef.current?.status === "online");
+      if (stillOnlineSameGen && targetNorm && updated.publicKey && updatedAt !== null && deviceIdRef.current) {
         void emitSelfSyncPayload({
           v: 1,
           kind: "pigeon-sync-contact",
@@ -19259,14 +22469,15 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
           updatedAt,
         });
       }
+      return { saved: true, contact: updated, disconnectedAfterSave: Boolean(checked && !stillOnlineSameGen) };
     };
     if (norm) {
-      await withContactFprLock(norm, runUpdate);
-    } else {
-      await runUpdate();
+      return await withContactFprLock(norm, runUpdate);
     }
+    return await runUpdate();
   }, [
     buildEncryptedContactClockEntry,
+    contactSecurity,
     emitSelfSyncPayload,
     isLocalCryptoReady,
     withContactClockWriteLock,
@@ -19515,6 +22726,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       const mergedContactMsgs = [...mergedContactMsgMap.values()];
       const { [String(id)]: _removedRef, ...restRef } = messagesRef.current;
       messagesRef.current = restRef;
+      bumpConvMutationSeq(String(id));
       refreshStateVersionRef.current += 1;
       setMessages((m) => {
         const { [String(id)]: _removed, ...rest } = m;
@@ -19955,6 +23167,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         expectedSessionEpoch: startEpoch,
         expectedWriteToken: writeToken,
         channel: "room",
+        roomEndpointId: latestEp.id,
         serverQueuedAt,
       });
     } else {
@@ -19973,6 +23186,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         expectedSessionEpoch: startEpoch,
         expectedWriteToken: writeToken,
         channel: "room",
+        roomEndpointId: latestEp.id,
         serverQueuedAt,
       });
     }
@@ -19997,6 +23211,135 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
     }
   };
 
+  // R4-4 & R5-6 & R6-6: 原子替换条件拒绝（replaced: false）时，同解锁会话内安全回读对账：
+  // 1) 发布前严格核验目标会话依然存在（未被 deleteContact/deleteGroup 删除），绝不复活已删除会话；
+  // 2) 通过按会话修订号 convMutationSeqRef（覆盖入站、跨机同步、历史导入、撤回、隐藏、状态变更与删会话）守卫并发变更；
+  // 3) 若解密期间修订号变化且指定 focusRowId，绝不合入过时快照里的 focusRowId，而是按新修订号执行有界 1 次单行重读 CAS！
+  const reconcileConversationFromDb = useCallback(
+    async (
+      convKey: string,
+      contactId: number | null,
+      groupId: string | null,
+      startEpoch: number,
+      writeToken: number | null,
+      opts?: { focusRowId?: number },
+    ): Promise<{ ok: boolean; applied: boolean; error?: string }> => {
+      const isConversationStillLive = () =>
+        contactId !== null
+          ? contactsRef.current.some((c) => c.id === contactId)
+          : groupId !== null
+            ? groupsRef.current.some((g) => g.id === groupId)
+            : false;
+      const isAlive = () =>
+        sessionEpochRef.current === startEpoch &&
+        activeWriteTokenRef.current === writeToken &&
+        unlockedRef.current &&
+        isLocalCryptoReady() &&
+        isConversationStillLive();
+      if (!isAlive()) return { ok: false, applied: false, error: "会话已锁定、切换或已删除" };
+      const focusRowId = opts?.focusRowId;
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const seqBefore = convMutationSeqRef.current.get(convKey) ?? 0;
+        try {
+          const rawRows =
+            contactId !== null
+              ? await tauri.messagesList(contactId)
+              : groupId
+                ? await tauri.messagesListByGroup(groupId)
+                : null;
+          if (!rawRows || !isAlive()) {
+            return { ok: false, applied: false, error: "会话已锁定、切换或已删除" };
+          }
+          const { rows: decRows, failedIds } = await decryptMessageRowsWithStatus(rawRows);
+          if (!isAlive()) {
+            return { ok: false, applied: false, error: "会话已锁定、切换或已删除" };
+          }
+          const seqNow = convMutationSeqRef.current.get(convKey) ?? 0;
+          if (seqNow !== seqBefore) {
+            // R5-6 & R6-6: 解密期间同会话发生并发写入（含入站同步、撤回、隐藏、删会话或同 focusRowId 变更），
+            // 严禁把过时快照里的 focusRowId 强行合入！改为有界 1 次新鲜单行重读 + 行级 CAS 发布。
+            if (focusRowId !== undefined) {
+              const singleSeqBefore = convMutationSeqRef.current.get(convKey) ?? 0;
+              const freshRawRows =
+                contactId !== null
+                  ? await tauri.messagesList(contactId)
+                  : groupId
+                    ? await tauri.messagesListByGroup(groupId)
+                    : null;
+              if (!freshRawRows || !isAlive()) {
+                return { ok: false, applied: false, error: "会话已锁定、切换或已删除" };
+              }
+              const freshTargetRaw = freshRawRows.find((r) => r.id === focusRowId);
+              let freshDecRow: Message | undefined;
+              let freshFailed = false;
+              if (freshTargetRaw) {
+                const { rows: singleDec, failedIds: singleFailedIds } = await decryptMessageRowsWithStatus([freshTargetRaw]);
+                if (!isAlive()) {
+                  return { ok: false, applied: false, error: "会话已锁定、切换或已删除" };
+                }
+                freshDecRow = singleDec[0];
+                freshFailed = singleFailedIds.includes(focusRowId);
+              }
+              if ((convMutationSeqRef.current.get(convKey) ?? 0) !== singleSeqBefore) {
+                // 单行重读期间又有更新写入 -> 放弃覆盖，让最新内存态胜出
+                return { ok: true, applied: false };
+              }
+              const prevList = messagesRef.current[convKey] ?? [];
+              let nextList: Message[];
+              const overlaidFresh = freshDecRow ? overlayUnknownSendingRow(freshDecRow) : undefined;
+              if (overlaidFresh) {
+                nextList = upsertSortedMessage(
+                  prevList.filter((r) => r.id !== focusRowId),
+                  overlaidFresh,
+                );
+                if (freshFailed) {
+                  undecryptedMessageIdsRef.current.add(focusRowId);
+                } else {
+                  undecryptedMessageIdsRef.current.delete(focusRowId);
+                }
+              } else {
+                nextList = prevList.filter((r) => r.id !== focusRowId);
+                undecryptedMessageIdsRef.current.delete(focusRowId);
+              }
+              bumpConvMutationSeq(convKey);
+              refreshStateVersionRef.current += 1;
+              messagesRef.current = { ...messagesRef.current, [convKey]: nextList };
+              setMessages((m) => {
+                if (!isConversationStillLive()) return m;
+                const base = (m[convKey] ?? []).filter((r) => r.id !== focusRowId);
+                return { ...m, [convKey]: overlaidFresh ? upsertSortedMessage(base, overlaidFresh) : base };
+              });
+              return { ok: true, applied: true };
+            }
+            if (attempt === 0) continue;
+            return { ok: true, applied: false };
+          }
+          const prevRows = messagesRef.current[convKey] ?? [];
+          for (const oldRow of prevRows) {
+            undecryptedMessageIdsRef.current.delete(oldRow.id);
+          }
+          for (const fid of failedIds) {
+            undecryptedMessageIdsRef.current.add(fid);
+          }
+          const sorted = [...decRows].map(overlayUnknownSendingRow).sort((a, b) => a.createdAt - b.createdAt || a.id - b.id);
+          bumpConvMutationSeq(convKey);
+          refreshStateVersionRef.current += 1;
+          messagesRef.current = { ...messagesRef.current, [convKey]: sorted };
+          setMessages((m) => (isConversationStillLive() ? { ...m, [convKey]: sorted } : m));
+          return { ok: true, applied: true };
+        } catch (err) {
+          return {
+            ok: false,
+            applied: false,
+            error: err instanceof Error ? err.message : String(err),
+          };
+        }
+      }
+      return { ok: true, applied: false };
+    },
+    [bumpConvMutationSeq, decryptMessageRowsWithStatus, isLocalCryptoReady],
+  );
+
   // ---------- 发送（P1-5 诚实状态 + P1-6 网络自动分块 + P0-3 上下文签名 + P1-16/18） ----------
 
   const persistOutgoing = useCallback(
@@ -20019,19 +23362,39 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       boundRelaySessionGen?: number;
       boundRelayUrl?: string | null;
       recipientBundleGens?: Record<string, number>;
+      recipientPublicKeys?: Record<string, string>;
       groupMembersKey?: string;
-    }) => {
+      atomicReplace?: {
+        oldId: number;
+        expectedMsgId: string;
+        expectedSenderFpr: string | null;
+        allowedStatuses: Message["status"][];
+      };
+      revalidateBeforeWrite?: () => void;
+      revalidateAfterCommitBeforeSend?: (committedMsg: Message) => void;
+      suppressFailureToast?: boolean;
+    }): Promise<{
+      viaRelay: boolean;
+      sendOk: boolean;
+      replaced: boolean;
+      committedInterrupted?: boolean;
+      unknownOutcome?: boolean;
+      statusPersisted?: boolean;
+      msg: Message | null;
+      rejectReason?: string;
+      sendErrorReason?: string;
+    }> => {
       const startEpoch = params.startEpoch ?? sessionEpochRef.current;
       const writeToken = params.writeToken !== undefined ? params.writeToken : activeWriteTokenRef.current;
       const wsEpoch = params.wsEpoch ?? workspaceEpochRef.current;
-      const assertSessionAndRelayCurrent = () => {
-        if (
-          sessionEpochRef.current !== startEpoch ||
-          activeWriteTokenRef.current !== writeToken ||
-          !unlockedRef.current ||
-          !identityRef.current
-        ) {
-          throw new Error("会话已锁定或已切换，发送已中止");
+      const isSameSessionNow = () =>
+        sessionEpochRef.current === startEpoch &&
+        activeWriteTokenRef.current === writeToken &&
+        unlockedRef.current &&
+        Boolean(identityRef.current);
+      const isTransportSnapshotCurrent = (): { ok: true } | { ok: false; reason: string } => {
+        if (!isSameSessionNow()) {
+          return { ok: false, reason: "会话已锁定或已切换，发送已中止" };
         }
         if (params.roomEndpointId && params.boundEndpointVersion !== undefined) {
           const liveEp = roomEndpointsRef.current.find((e) => e.id === params.roomEndpointId);
@@ -20040,24 +23403,36 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
             roomEndpointVersionKey(liveEp) !== params.boundEndpointVersion ||
             roomRuntimesRef.current[params.roomEndpointId]?.status !== "online"
           ) {
-            throw new Error("房间节点配置已变更或已断开，发送已中止，请重试");
+            return { ok: false, reason: "房间节点配置已变更或已断开，发送已中止，请重试" };
           }
         }
         if (params.viaRelay && params.boundRelayClient) {
+          const curRelayUrl = params.boundRelayClient.url
+            ? normalizeRelayUrl(params.boundRelayClient.url, { allowInsecure: true })
+            : null;
           if (
             relayClientRef.current !== params.boundRelayClient ||
             (params.boundRelaySessionGen !== undefined && relayConnGenRef.current !== params.boundRelaySessionGen) ||
             (params.boundRelayConnGen !== undefined && params.boundRelayClient.getConnectionGen() !== params.boundRelayConnGen) ||
+            (params.boundRelayUrl !== undefined && params.boundRelayUrl !== null && curRelayUrl !== params.boundRelayUrl) ||
             params.boundRelayClient.status !== "online"
           ) {
-            throw new Error("中继连接已切换或断开，发送已中止，请重试");
+            return { ok: false, reason: "中继连接已切换或断开，发送已中止，请重试" };
           }
         }
+        return { ok: true };
+      };
+      const assertSessionAndRelayCurrent = () => {
+        const tr = isTransportSnapshotCurrent();
+        if (!tr.ok) throw new Error(tr.reason);
+        // R4-6 & R4-8: 加密后、写库前（含每次代次重试）二次复核目标资格、未隐藏与群成员快照
+        params.revalidateBeforeWrite?.();
       };
       assertSessionAndRelayCurrent();
 
       const viaNetwork = params.viaRelay || !!params.roomEndpointId;
       const channel: MessageChannel = params.roomEndpointId ? "room" : params.viaRelay ? "relay" : "offline";
+      const persistedEndpointId = params.roomEndpointId ? normalizeEndpointId(params.roomEndpointId) : null;
       let drafts;
       if (params.roomEndpointId) {
         const ep = roomEndpointsRef.current.find((e) => e.id === params.roomEndpointId);
@@ -20084,35 +23459,272 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         typeof params.createdAt === "number" && Number.isSafeInteger(params.createdAt) && params.createdAt > 0
           ? params.createdAt
           : Date.now();
-      const savedMsg = await withSameSessionEpochRetry(startEpoch, writeToken, wsEpoch, (ep) =>
-        tauri.messageAdd(
-          {
-            contactId: params.contactId,
-            groupId: params.groupId,
-            direction: "out",
-            body: encOutBody,
-            msgId: params.msgId,
-            blocks: blockTexts,
-            signatureOk: true,
-            // P1-5: 网络发出前先记 "sending"，仅收到服务端 ACK 后才升为 "sent"/"queued"
-            status: viaNetwork ? "sending" : "local",
-            senderFpr: normalizeFpr(identityRef.current?.fingerprint) || null,
-            channel,
-            createdAt: effectiveCreatedAt,
+      const newRowPayload: Omit<Message, "id"> = {
+        contactId: params.contactId,
+        groupId: params.groupId,
+        direction: "out",
+        body: encOutBody,
+        msgId: params.msgId,
+        blocks: blockTexts,
+        signatureOk: true,
+        // P1-5: 网络发出前先记 "sending"，仅收到服务端 ACK 后才升为 "sent"/"queued"
+        status: viaNetwork ? "sending" : "local",
+        senderFpr: normalizeFpr(identityRef.current?.fingerprint) || null,
+        channel,
+        endpointId: persistedEndpointId,
+        createdAt: effectiveCreatedAt,
+      };
+      const convKey = params.groupId ?? String(params.contactId);
+      let savedMsg: Message;
+      if (params.atomicReplace) {
+        const rep = params.atomicReplace;
+        let replaceAttemptDispatched = false;
+        let preAttemptRejectReason: string | null = null;
+        let replaceRes: Awaited<ReturnType<typeof tauri.messageReplace>>;
+        try {
+          replaceRes = await withSameSessionEpochRetry(
+            startEpoch,
+            writeToken,
+            wsEpoch,
+            (ep) => {
+              try {
+                assertSessionAndRelayCurrent();
+              } catch (preErr) {
+                preAttemptRejectReason =
+                  preErr instanceof Error ? preErr.message.replace(/^Error:\s*/, "") : String(preErr);
+                throw preErr;
+              }
+              replaceAttemptDispatched = true;
+              return tauri.messageReplace({
+                oldId: rep.oldId,
+                expectedMsgId: rep.expectedMsgId,
+                expectedSenderFpr: rep.expectedSenderFpr,
+                allowedStatuses: rep.allowedStatuses,
+                replacement: newRowPayload,
+                expectedEpoch: ep,
+                expectedSessionToken: writeToken ?? undefined,
+                requireOwnerExists: true,
+              });
+            },
+            () => isSameSessionNow(),
+          );
+        } catch (err) {
+          pendingSyncOutMirrorsRef.current.delete(params.msgId);
+          const errText = err instanceof Error ? err.message.replace(/^Error:\s*/, "") : String(err);
+          // R5-7: 严格分离三态：
+          // 1) 明确未提交或确定回滚（[REPLACE_ROLLED_BACK] / preAttempt / 未派发 / 同会话代次冲突）-> 返回 rejected（保留用户草稿 B）；
+          // 2) 锁屏/切档 -> 立即返回 committed_interrupted（清理敏感草稿，禁止跨档回填）；
+          // 3) 同解锁会话内结果未知（如响应丢失）-> 主动查 DB 核对 A/B 存在性：确认仅 A 在返回 rejected 保稿，确认 B 已落库则对账返回已替换！
+          if (!isSameSessionNow()) {
+            return {
+              viaRelay: viaNetwork,
+              sendOk: false,
+              replaced: false,
+              committedInterrupted: true,
+              statusPersisted: false,
+              msg: null,
+              rejectReason: "替换提交期间会话已锁定或切换，请重新解锁后确认最新消息状态",
+            };
+          }
+          const isDeterministicRollback =
+            !replaceAttemptDispatched ||
+            Boolean(preAttemptRejectReason) ||
+            errText.includes("[REPLACE_ROLLED_BACK]") ||
+            /WORKSPACE_EPOCH_MISMATCH|代次已变更/.test(errText);
+          if (isDeterministicRollback) {
+            return {
+              viaRelay: viaNetwork,
+              sendOk: false,
+              replaced: false,
+              committedInterrupted: false,
+              statusPersisted: false,
+              msg: null,
+              rejectReason: preAttemptRejectReason || errText.replace(/^\[REPLACE_ROLLED_BACK\]\s*/, ""),
+            };
+          }
+          // 同解锁会话内结果未知 -> 主动按完整身份字段查询 DB 对账 A 与 B！
+          try {
+            const probeRows =
+              params.contactId !== null
+                ? await tauri.messagesList(params.contactId)
+                : params.groupId
+                  ? await tauri.messagesListByGroup(params.groupId)
+                  : null;
+            if (!isSameSessionNow()) {
+              return {
+                viaRelay: viaNetwork,
+                sendOk: false,
+                replaced: false,
+                committedInterrupted: true,
+                unknownOutcome: false,
+                statusPersisted: false,
+                msg: null,
+                rejectReason: "替换提交期间会话已锁定或切换，请重新解锁后确认最新消息状态",
+              };
+            }
+            if (probeRows) {
+              const expectedNormSender = normalizeFpr(identityRef.current?.fingerprint);
+              const foundOld = probeRows.find(
+                (r) =>
+                  r.id === rep.oldId &&
+                  r.msgId === rep.expectedMsgId &&
+                  r.direction === "out" &&
+                  (r.contactId ?? null) === (params.contactId ?? null) &&
+                  (r.groupId ?? null) === (params.groupId ?? null),
+              );
+              // R6-7: 探测新行 B 必须同时校验 conv/direction/senderFpr/channel/endpointId 全字段，绝不只按 msgId 弱匹配！
+              const foundNew = probeRows.find(
+                (r) =>
+                  r.msgId === params.msgId &&
+                  r.direction === "out" &&
+                  (r.contactId ?? null) === (params.contactId ?? null) &&
+                  (r.groupId ?? null) === (params.groupId ?? null) &&
+                  normalizeFpr(r.senderFpr) === expectedNormSender &&
+                  (r.channel ?? null) === (newRowPayload.channel ?? null) &&
+                  normalizeEndpointId(r.endpointId) === persistedEndpointId,
+              );
+              if (foundOld && !foundNew) {
+                return {
+                  viaRelay: viaNetwork,
+                  sendOk: false,
+                  replaced: false,
+                  committedInterrupted: false,
+                  unknownOutcome: false,
+                  statusPersisted: false,
+                  msg: null,
+                  rejectReason: `替换未提交（${errText}），已保留草稿可重试`,
+                };
+              }
+              if (!foundOld && foundNew) {
+                const recoveredMsg: Message = { ...foundNew, body: params.text };
+                outgoingTargetMapRef.current.delete(rep.expectedMsgId);
+                pendingSyncOutMirrorsRef.current.delete(rep.expectedMsgId);
+                bumpConvMutationSeq(convKey);
+                refreshStateVersionRef.current += 1;
+                const nextList = upsertSortedMessage(
+                  (messagesRef.current[convKey] ?? []).filter((x) => x.id !== rep.oldId),
+                  recoveredMsg,
+                );
+                messagesRef.current = { ...messagesRef.current, [convKey]: nextList };
+                setMessages((m) => ({
+                  ...m,
+                  [convKey]: upsertSortedMessage(
+                    (m[convKey] ?? []).filter((x) => x.id !== rep.oldId),
+                    recoveredMsg,
+                  ),
+                }));
+                let statusPersisted = true;
+                if (viaNetwork && recoveredMsg.status === "sending") {
+                  statusPersisted = await setMessageStatusLocal(
+                    convKey,
+                    recoveredMsg.id,
+                    "failed",
+                    { startEpoch, wsEpoch, writeToken },
+                    { msgId: recoveredMsg.msgId },
+                  );
+                }
+                return {
+                  viaRelay: viaNetwork,
+                  sendOk: !viaNetwork,
+                  replaced: true,
+                  committedInterrupted: false,
+                  unknownOutcome: false,
+                  statusPersisted,
+                  msg: recoveredMsg,
+                  sendErrorReason: viaNetwork
+                    ? `新版本已落盘但发送未完成（${errText}），可在新消息上重试`
+                    : undefined,
+                };
+              }
+            }
+          } catch {
+            // R6-7: 同解锁会话内探测失败 -> 返回 unknownOutcome=true（保草稿！），绝不混成 committedInterrupted 清空草稿
+          }
+          if (!isSameSessionNow()) {
+            return {
+              viaRelay: viaNetwork,
+              sendOk: false,
+              replaced: false,
+              committedInterrupted: true,
+              unknownOutcome: false,
+              statusPersisted: false,
+              msg: null,
+              rejectReason: "替换提交期间会话已锁定或切换，请重新解锁后确认最新消息状态",
+            };
+          }
+          return {
+            viaRelay: viaNetwork,
+            sendOk: false,
+            replaced: false,
+            committedInterrupted: false,
+            unknownOutcome: true,
+            statusPersisted: false,
+            msg: null,
+            rejectReason: `替换提交状态暂无法确认（${errText}），已保留草稿，请刷新后再决定是否重发或清除`,
+          };
+        }
+        if (!isSameSessionNow()) {
+          pendingSyncOutMirrorsRef.current.delete(params.msgId);
+          return {
+            viaRelay: viaNetwork,
+            sendOk: false,
+            replaced: false,
+            committedInterrupted: true,
+            statusPersisted: false,
+            msg: null,
+            rejectReason: "替换提交期间会话已锁定或切换，请重新解锁后确认最新消息状态",
+          };
+        }
+        if (!replaceRes.replaced || !replaceRes.message) {
+          pendingSyncOutMirrorsRef.current.delete(params.msgId);
+          // R4-4 & R5-6: 条件拒绝（replaced: false）立即回读并安全刷新目标行/会话内存态，绝不吞错假报已刷新
+          const recon = await reconcileConversationFromDb(
+            convKey,
+            params.contactId,
+            params.groupId,
+            startEpoch,
+            writeToken,
+            { focusRowId: rep.oldId },
+          );
+          const refreshedHint = recon.ok && recon.applied ? "，已为您刷新最新状态" : "（自动刷新未完成，请手动刷新确认）";
+          const rejectReason =
+            replaceRes.reason === "not_found"
+              ? `原消息已不存在或已被替换${refreshedHint}`
+              : replaceRes.reason === "status_mismatch"
+                ? `原消息状态已变化（可能已送达或正在发送中），已拒绝替换${refreshedHint}`
+                : replaceRes.reason === "owner_missing"
+                  ? "原会话已不存在，无法替换消息"
+                  : replaceRes.reason === "channel_mismatch" || replaceRes.reason === "endpoint_mismatch"
+                    ? "原消息的通道或独立房间端点归属不匹配，已拒绝跨线路替换"
+                    : "原消息校验未通过，替换未执行";
+          return {
+            viaRelay: viaNetwork,
+            sendOk: false,
+            replaced: false,
+            committedInterrupted: false,
+            statusPersisted: false,
+            msg: null,
+            rejectReason,
+          };
+        }
+        savedMsg = replaceRes.message;
+      } else {
+        savedMsg = await withSameSessionEpochRetry(
+          startEpoch,
+          writeToken,
+          wsEpoch,
+          (ep) => {
+            assertSessionAndRelayCurrent();
+            return tauri.messageAdd(newRowPayload, ep, writeToken ?? undefined);
           },
-          ep,
-          writeToken ?? undefined,
-        ),
-      );
-      // I-2: messageAdd 返回后立即重新核验原会话与写令牌，防止锁屏或切换身份后旧异步回调污染新会话内存或误发包
-      if (
-        sessionEpochRef.current !== startEpoch ||
-        activeWriteTokenRef.current !== writeToken ||
-        !unlockedRef.current ||
-        !identityRef.current
-      ) {
-        throw new Error("会话已锁定或已切换，发送已中止");
+          () => isSameSessionNow(),
+        );
+        // I-2: messageAdd 返回后立即重新核验原会话与写令牌，防止锁屏或切换身份后旧异步回调污染新会话内存或误发包
+        if (!isSameSessionNow()) {
+          throw new Error("会话已锁定或已切换，发送已中止");
+        }
       }
+
       const msg: Message = { ...savedMsg, body: params.text };
       const boundEndpointVersion =
         params.boundEndpointVersion !== undefined
@@ -20122,58 +23734,498 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
             : null;
       // P1-18 & I-5: 仅记录封包前固定的端点版本（绝不以写库后变更的新端点版本覆盖旧密文上下文），防跨线路/改址/跨 WFS 轮换重放旧密文
       outgoingTargetMapRef.current.set(params.msgId, {
-        endpointId: params.roomEndpointId ?? null,
+        endpointId: persistedEndpointId,
         endpointVersion: boundEndpointVersion,
         viaRelay: params.viaRelay,
         relayUrl: params.boundRelayUrl ?? null,
         createdAt: Date.now(),
         recipientBundleGens: params.recipientBundleGens ?? {},
+        ...(params.recipientPublicKeys ? { recipientPublicKeys: params.recipientPublicKeys } : {}),
         ...(params.groupMembersKey !== undefined ? { groupMembersKey: params.groupMembersKey } : {}),
       });
-      const key = params.groupId ?? String(params.contactId);
-      upsertMessageInState(key, msg);
+      if (params.atomicReplace) {
+        const oldId = params.atomicReplace.oldId;
+        const oldMsgId = params.atomicReplace.expectedMsgId;
+        outgoingTargetMapRef.current.delete(oldMsgId);
+        pendingSyncOutMirrorsRef.current.delete(oldMsgId);
+        bumpConvMutationSeq(convKey);
+        refreshStateVersionRef.current += 1;
+        const baseList = (messagesRef.current[convKey] ?? []).filter((x) => x.id !== oldId);
+        const nextList = upsertSortedMessage(baseList, msg);
+        messagesRef.current = { ...messagesRef.current, [convKey]: nextList };
+        setMessages((m) => ({
+          ...m,
+          [convKey]: upsertSortedMessage((m[convKey] ?? []).filter((x) => x.id !== oldId), msg),
+        }));
+      } else {
+        upsertMessageInState(convKey, msg);
+      }
 
-      if (params.roomEndpointId) {
-        const liveEpNow = roomEndpointsRef.current.find((e) => e.id === params.roomEndpointId);
-        const stillSameRoomEp =
-          params.boundEndpointVersion === undefined ||
-          (Boolean(liveEpNow) &&
-            roomEndpointVersionKey(liveEpNow) === params.boundEndpointVersion &&
-            roomRuntimesRef.current[params.roomEndpointId]?.status === "online");
-        registerPendingAck(params.msgId, key, msg.id);
-        const ok = stillSameRoomEp
-          ? (endpointManagerRef.current?.send(params.roomEndpointId, params.msgId, blockTexts) ?? false)
-          : false;
-        if (!ok) {
-          pendingSyncOutMirrorsRef.current.delete(params.msgId);
-          settlePendingAck(params.msgId, "failed");
-          toast(
-            stillSameRoomEp
-              ? "房间连接不可用，消息发送失败，可点击重试或复制密文块"
-              : "房间节点配置已变更，消息发送已中止，请重试",
-            "error",
-          );
-        }
-      } else if (params.viaRelay && params.relayTarget) {
-        // I-2: 始终通过启动时绑定的同一 RelayClient 发送，绝不将旧任务误投给已切换的新中继连接
-        const relayClientToUse = params.boundRelayClient ?? relayClientRef.current;
-        const stillSameRelay =
-          Boolean(relayClientToUse) &&
-          relayClientRef.current === relayClientToUse &&
-          (params.boundRelaySessionGen === undefined || relayConnGenRef.current === params.boundRelaySessionGen) &&
-          (params.boundRelayConnGen === undefined || relayClientToUse!.getConnectionGen() === params.boundRelayConnGen) &&
-          relayClientToUse!.status === "online";
-        registerPendingAck(params.msgId, key, msg.id);
-        const ok = stillSameRelay ? relayClientToUse!.send(params.relayTarget, params.msgId, blockTexts) : false;
-        if (!ok) {
-          pendingSyncOutMirrorsRef.current.delete(params.msgId);
-          settlePendingAck(params.msgId, "failed");
-          toast(stillSameRelay ? "中继连接不可用，消息发送失败" : "中继连接已切换或断开，消息发送失败，请重试", "error");
+      let sendOk = !viaNetwork;
+      let statusPersisted = true;
+      let sendErrorReason: string | undefined;
+
+      // R5-4: 最后一次 await（message_add / message_replace）返回之后、紧贴实际网络 send() 之前的终验：
+      // 核验会话、隐藏失读/本机隐藏、原始网络绑定快照，以及提交后控制目标/引用目标/群成员资格！
+      let postCommitAbortReason: string | null = null;
+      if (viaNetwork) {
+        const trCheck = isTransportSnapshotCurrent();
+        if (!trCheck.ok) {
+          postCommitAbortReason = trCheck.reason;
+        } else if (hiddenPrefsCorruptedRef.current || preferencesRef.current.hidden.has(localMessageKey(msg))) {
+          postCommitAbortReason = "隐藏列表失读或消息已被隐藏，已中止网络发送";
+        } else if (params.revalidateAfterCommitBeforeSend) {
+          try {
+            params.revalidateAfterCommitBeforeSend(msg);
+          } catch (postErr) {
+            postCommitAbortReason =
+              postErr instanceof Error ? postErr.message.replace(/^Error:\s*/, "") : String(postErr);
+          }
         }
       }
-      return { viaRelay: viaNetwork, msg };
+
+      if (params.roomEndpointId) {
+        registerPendingAck(params.msgId, convKey, msg.id);
+        const ok =
+          postCommitAbortReason === null
+            ? (endpointManagerRef.current?.send(params.roomEndpointId, params.msgId, blockTexts) ?? false)
+            : false;
+        sendOk = ok;
+        if (!ok) {
+          pendingSyncOutMirrorsRef.current.delete(params.msgId);
+          statusPersisted = await settlePendingAck(params.msgId, "failed");
+          sendErrorReason =
+            postCommitAbortReason || "房间连接不可用，消息发送失败，可点击重试或复制密文块";
+          if (!params.suppressFailureToast) {
+            toast(sendErrorReason, "error");
+          }
+        }
+      } else if (params.viaRelay && params.relayTarget) {
+        // I-2 & R5-4: 始终通过启动时绑定的同一 RelayClient 发送，绝不将旧任务误投给已切换的新中继连接
+        const relayClientToUse = params.boundRelayClient ?? relayClientRef.current;
+        registerPendingAck(params.msgId, convKey, msg.id);
+        const ok =
+          postCommitAbortReason === null && relayClientToUse
+            ? relayClientToUse.send(params.relayTarget, params.msgId, blockTexts)
+            : false;
+        sendOk = ok;
+        if (!ok) {
+          pendingSyncOutMirrorsRef.current.delete(params.msgId);
+          statusPersisted = await settlePendingAck(params.msgId, "failed");
+          sendErrorReason = postCommitAbortReason || "中继连接不可用，消息发送失败";
+          if (!params.suppressFailureToast) {
+            toast(sendErrorReason, "error");
+          }
+        }
+      }
+      return { viaRelay: viaNetwork, sendOk, replaced: true, statusPersisted, msg, sendErrorReason };
     },
-    [encryptMessageBody, registerPendingAck, settlePendingAck, settings.blockSize, toast, upsertMessageInState, withSameSessionEpochRetry],
+    [
+      bumpConvMutationSeq,
+      encryptMessageBody,
+      reconcileConversationFromDb,
+      registerPendingAck,
+      setMessageStatusLocal,
+      settlePendingAck,
+      settings.blockSize,
+      toast,
+      upsertMessageInState,
+      withSameSessionEpochRetry,
+    ],
+  );
+
+  // R3-4 & R4-1 & R4-3 & R5-1: 统一私聊派生操作（edit/recall/reaction/reply/replace/retry/attachment）的硬通道与多端点归属解析器
+  // 严格只凭权威原行或当前会话可信发送映射确定 (channel, endpointId)：
+  // - 彻底禁止“当前仅剩 1 个房间端点就当作原端点”的启发式猜测（移除 E1 后绝不把遗留 E1 行转给 E2）；
+  // - 彻底禁止“当前无房间就把 channel=null 猜成 relay”的启发式猜测（仅明确 forceOffline 本机重新生成允许 offline）；
+  // - 调用方参数仅允许与权威路由精确一致（只收紧不放宽），非 room 通道传 endpointId 一律报错拒绝。
+  const resolveDmDerivedRoute = useCallback(
+    (params: {
+      contact: Contact;
+      origMsg: Message;
+      actionRow?: Message;
+      callerRequiredChannel?: MessageChannel;
+      callerRequiredEndpointId?: string | null;
+      allowOffline: boolean;
+      forceOffline?: boolean;
+    }):
+      | { ok: true; channel: "room"; endpoint: RoomEndpoint; endpointId: string; endpointVersion: string | null }
+      | { ok: true; channel: "relay" }
+      | { ok: true; channel: "offline" }
+      | { ok: false; reason: string } => {
+      const {
+        contact,
+        origMsg,
+        actionRow,
+        callerRequiredChannel,
+        callerRequiredEndpointId,
+        allowOffline,
+        forceOffline = false,
+      } = params;
+      const origChannel = origMsg.channel ?? null;
+      const origEndpointId =
+        normalizeEndpointId(origMsg.endpointId) ??
+        normalizeEndpointId(outgoingTargetMapRef.current.get(origMsg.msgId)?.endpointId);
+      const normCallerEpId = normalizeEndpointId(callerRequiredEndpointId);
+      const contactEps = endpointsForContact(contact.id);
+
+      const actChan = actionRow ? (actionRow.channel ?? null) : null;
+      const actEpId = actionRow
+        ? normalizeEndpointId(actionRow.endpointId) ??
+          normalizeEndpointId(outgoingTargetMapRef.current.get(actionRow.msgId)?.endpointId)
+        : null;
+
+      if (actionRow) {
+        if (actChan && origChannel && (origChannel === "room") !== (actChan === "room")) {
+          return { ok: false, reason: "该操作的通道归属与原消息冲突，已拒绝跨线路发送" };
+        }
+        if (actChan === "relay" && origChannel === "offline") {
+          return { ok: false, reason: "该操作的通道归属与原消息冲突，已拒绝跨线路发送" };
+        }
+        if (actEpId && origChannel && origChannel !== "room") {
+          return { ok: false, reason: "该操作携带独立房间端点，但原消息不属于独立房间，已拒绝" };
+        }
+        if (actEpId && origEndpointId && actEpId !== origEndpointId) {
+          return { ok: false, reason: "该操作绑定的独立房间端点与原消息冲突，已拒绝跨端点发送" };
+        }
+      }
+
+      let targetChannel: MessageChannel;
+      if (origChannel === "room") {
+        targetChannel = "room";
+      } else if (origChannel === "relay") {
+        targetChannel = "relay";
+      } else if (origChannel === "offline") {
+        if (!allowOffline) {
+          return { ok: false, reason: "离线生成的消息不支持直接在线重试，请使用「修改并重新生成」或另发新消息" };
+        }
+        targetChannel = "offline";
+      } else {
+        // R5-1: 历史遗留无 channel 字段的行，仅允许明确的本机离线重新生成（forceOffline）；
+        // 任何在线派生操作（无论当前是否绑定独立房间）一律 fail-closed 拒绝，绝不猜测 relay！
+        if (forceOffline) {
+          if (!allowOffline) {
+            return { ok: false, reason: "当前操作不支持本机离线重新生成" };
+          }
+          targetChannel = "offline";
+        } else {
+          return {
+            ok: false,
+            reason: "历史消息未记录所属通道（独立房间或私人中继），为避免跨线路混发已拒绝在线操作；请另发新消息",
+          };
+        }
+      }
+
+      // R4-3: 严格校验调用方通道与端点参数（只允许确认/收紧，绝不允许覆盖或静默清空冲突的 requiredEndpointId！）
+      if (callerRequiredChannel && callerRequiredChannel !== targetChannel) {
+        return {
+          ok: false,
+          reason:
+            targetChannel === "room"
+              ? "原消息属于独立房间，调用方通道参数冲突，禁止改道其他通道"
+              : targetChannel === "relay"
+                ? "原消息属于私人中继，调用方通道参数冲突，禁止改道其他通道"
+                : "原消息仅在本机离线生成，调用方通道参数冲突，禁止改道网络通道",
+        };
+      }
+      if (normCallerEpId && targetChannel !== "room") {
+        return { ok: false, reason: "原消息不属于独立房间，调用方传入的独立房间端点参数冲突，已拒绝" };
+      }
+
+      if (targetChannel === "room") {
+        // R5-1: 必须凭持久化 endpointId 或当前会话原发送映射精确定位原端点；
+        // 绝不因“当前仅剩 1 个房间端点”而猜测路由（例如移除 E1 后绝不能将旧 E1 消息发往仅剩的 E2）！
+        if (!origEndpointId) {
+          return {
+            ok: false,
+            reason: "历史独立房间消息未记录原端点归属，为避免误发至其他房间已拒绝猜测路由；请另发新消息",
+          };
+        }
+        const ep = contactEps.find((e) => e.id === origEndpointId);
+        if (!ep) {
+          return { ok: false, reason: "原消息绑定的独立房间端点已不存在或已移除，禁止改道其他房间或私人中继" };
+        }
+        if (actEpId && actEpId !== ep.id) {
+          return { ok: false, reason: "该操作绑定的独立房间端点与原消息冲突，已拒绝跨端点发送" };
+        }
+        if (normCallerEpId && normCallerEpId !== ep.id) {
+          return { ok: false, reason: "调用方指定的独立房间端点与原消息所属端点不一致，已拒绝" };
+        }
+        if (roomRuntimesRef.current[ep.id]?.status !== "online") {
+          return {
+            ok: false,
+            reason: "原消息绑定的独立房间当前未连接，请先重连对应独立房间后再操作，禁止改经私人中继",
+          };
+        }
+        return {
+          ok: true,
+          channel: "room",
+          endpoint: ep,
+          endpointId: ep.id,
+          endpointVersion: roomEndpointVersionKey(ep),
+        };
+      }
+
+      if (targetChannel === "relay") {
+        if (relayStatus !== "online" || !contact.fingerprint) {
+          const anyRoomOnline = contactEps.some((e) => roomRuntimesRef.current[e.id]?.status === "online");
+          return {
+            ok: false,
+            reason: anyRoomOnline
+              ? "原消息属于私人中继，当前私人中继未连接，禁止改经独立房间发送；请先重连私人中继"
+              : "原消息属于私人中继，当前私人中继未连接，请先重连私人中继后再操作",
+          };
+        }
+        return { ok: true, channel: "relay" };
+      }
+
+      return { ok: true, channel: "offline" };
+    },
+    [endpointsForContact, relayStatus],
+  );
+
+  // R6-4: 统一出站前置/发前验证器——覆盖首次发送、快速重试、慢重试、编辑替换与实际发包前终验：
+  // 1) 对 edit/recall/reaction 与 reply 统一核验目标原文仍存在、已解密、未被已确认撤回、未被本机隐藏、通道与端点严格匹配且未被更新已确认动作取代（绝不对 atomicReplace 放行失效 reply！）；
+  // 2) 对私聊联系人或群全部收件人统一核验未吊销、成员集合未变且加密密钥/bundle 代次与本次封包快照一致。
+  const validateOutboundDeliveryPreconditions = useCallback(
+    (params: {
+      scope: { contactId: number; groupId: null } | { contactId: null; groupId: string };
+      myFpr: string;
+      text: string;
+      effectiveChannel: MessageChannel;
+      effectiveEndpointId: string | null;
+      selfRow?: Pick<Message, "id" | "msgId" | "createdAt"> | null;
+      excludeRowIds?: number[];
+      dmRecipient?: {
+        contactId: number;
+        peerFpr: string;
+        expectedPublicKey?: string | null;
+        expectedBundleGen?: number;
+      };
+      groupRecipients?: {
+        groupId: string;
+        expectedMembersKey: string;
+        requireVerifiedRelayMembership?: boolean;
+        expectedAllOtherFprs?: string[];
+        expectedActiveKeys?: Map<string, { publicKey: string; bundleGen: number }>;
+      };
+    }): { targetOriginal: Message | null } => {
+      if (!identityRef.current || identityRevoked(identityRef.current)) {
+        throw new Error("本身份已被吊销或已锁定，发送已中止");
+      }
+      // 1. 核验私聊联系人或群收件人（成员集合、吊销状态与密钥/代次快照）
+      if (params.dmRecipient) {
+        const { contactId, peerFpr, expectedPublicKey, expectedBundleGen } = params.dmRecipient;
+        const liveContact = contactsRef.current.find(
+          (c) => c.id === contactId && (!peerFpr || normalizeFpr(c.fingerprint) === peerFpr),
+        );
+        if (!liveContact || !liveContact.publicKey) {
+          throw new Error("联系人已删除或公钥不可用，发送已中止");
+        }
+        const liveSec = contactSecurity(liveContact.id);
+        if (liveSec.revoked) {
+          throw new Error(`该联系人身份已被吊销（${liveSec.revoked.reason || "安全吊销"}），发送已中止`);
+        }
+        if (expectedPublicKey !== undefined && expectedPublicKey !== null && liveContact.publicKey !== expectedPublicKey) {
+          throw new Error("联系人公钥或密钥束在发送前已变更，已取消旧密文发送，请重试");
+        }
+        if (expectedBundleGen !== undefined) {
+          const parsedB = parseContactBundle(liveContact);
+          const liveGen = parsedB ? (parsedB.gen ?? 1) : 0;
+          if (liveGen !== expectedBundleGen) {
+            throw new Error("联系人密钥代次在发送前已轮换，已取消旧密文发送，请重试");
+          }
+        }
+      }
+      if (params.groupRecipients) {
+        const {
+          groupId,
+          expectedMembersKey,
+          requireVerifiedRelayMembership,
+          expectedAllOtherFprs,
+          expectedActiveKeys,
+        } = params.groupRecipients;
+        const liveGroup = groupsRef.current.find((g) => g.id === groupId);
+        if (!liveGroup) {
+          throw new Error("群组在发送期间已退出或被删除，已中止发送");
+        }
+        if (
+          requireVerifiedRelayMembership &&
+          (liveGroup.membershipUnverified || unverifiedImportedGroupIdsRef.current.has(liveGroup.id.toLowerCase()))
+        ) {
+          throw new Error("群组成员状态尚未核验，已中止发送");
+        }
+        const liveMembersKey = [...new Set(liveGroup.members.map((f) => normalizeFpr(f)).filter(Boolean))].sort().join(",");
+        if (liveMembersKey !== expectedMembersKey) {
+          throw new Error("群成员列表在发送前已变更，已取消本次发送，请重试");
+        }
+        if (expectedActiveKeys) {
+          const checkFprs = expectedAllOtherFprs ?? [...expectedActiveKeys.keys()];
+          for (const fpr of checkFprs) {
+            const c = contactsRef.current.find((x) => normalizeFpr(x.fingerprint) === fpr);
+            const expectedKey = expectedActiveKeys.get(fpr);
+            if (!expectedKey) {
+              // 原被吊销剔除的成员若变为有效，收件人集合已变更
+              if (c && !contactSecurity(c.id).revoked) {
+                throw new Error("群成员吊销状态在发送前已变更，已取消旧密文发送，请重试");
+              }
+              continue;
+            }
+            if (!c || !c.publicKey) {
+              throw new Error("群成员公钥在发送前已失效，已取消旧密文发送，请重试");
+            }
+            if (contactSecurity(c.id).revoked) {
+              throw new Error(`群成员「${c.name}」在发送前已被吊销，已取消旧密文发送，请重试`);
+            }
+            if (c.publicKey !== expectedKey.publicKey) {
+              throw new Error(`群成员「${c.name}」的密钥束在发送前已变更，已取消旧密文发送，请重试`);
+            }
+            const parsedB = parseContactBundle(c);
+            const liveGen = parsedB ? (parsedB.gen ?? 1) : 0;
+            if (liveGen !== expectedKey.bundleGen) {
+              throw new Error(`群成员「${c.name}」的密钥代次在发送前已轮换，已取消旧密文发送，请重试`);
+            }
+          }
+        }
+      }
+
+      // 2. 核验 edit / recall / reaction 与 reply 目标原文资格、隐藏/失读、撤回、严格通道/端点匹配与较新已确认动作
+      const parsedAction = parseMessageAction(params.text);
+      if (!parsedAction) {
+        return { targetOriginal: null };
+      }
+      const convKey = params.scope.groupId ?? String(params.scope.contactId);
+      const excludeSet = new Set<number>(params.excludeRowIds ?? []);
+      if (params.selfRow) excludeSet.add(params.selfRow.id);
+      const liveRows = messagesRef.current[convKey] ?? [];
+      const rowsExcludingSelf = excludeSet.size > 0 ? liveRows.filter((r) => !excludeSet.has(r.id)) : liveRows;
+      const requireExplicit = params.effectiveChannel !== "offline";
+
+      if (parsedAction.type === "edit" || parsedAction.type === "recall" || parsedAction.type === "reaction") {
+        const recheck = validateRemoteControlTarget(
+          rowsExcludingSelf,
+          parsedAction,
+          params.myFpr,
+          params.scope,
+          undecryptedMessageIdsRef.current,
+        );
+        if (!recheck.ok) {
+          throw new Error(recheck.reason);
+        }
+        const orig = recheck.original;
+        if (hiddenPrefsCorruptedRef.current || preferencesRef.current.hidden.has(localMessageKey(orig))) {
+          throw new Error("原消息已被本机隐藏或隐藏列表失读，操作已中止");
+        }
+        if (requireExplicit && !orig.channel) {
+          throw new Error("历史消息未记录所属通道，已拒绝在线控制操作；请另发新消息");
+        }
+        if (requireExplicit && orig.channel === "room" && !normalizeEndpointId(orig.endpointId)) {
+          throw new Error("历史独立房间消息未记录原端点归属，已拒绝猜测路由；请另发新消息");
+        }
+        if (
+          !endpointsCompatibleForControl(
+            orig,
+            { channel: params.effectiveChannel, endpointId: params.effectiveEndpointId },
+            false,
+            { requireExplicitChannel: requireExplicit },
+          )
+        ) {
+          throw new Error("原消息通道或独立房间端点归属不匹配，已拒绝跨线路操作");
+        }
+        if (params.selfRow) {
+          const selfRow = params.selfRow;
+          for (const other of rowsExcludingSelf) {
+            if (other.id === orig.id) continue;
+            if (isUndecryptedMessage(other, undecryptedMessageIdsRef.current)) continue;
+            if (other.direction === "out" && other.status !== "sent" && other.status !== "queued" && other.status !== "read") continue;
+            if (!other.signatureOk || !isControlMessage(other.body)) continue;
+            if (!endpointsCompatibleForControl(orig, other)) continue;
+            const otherAct = parseMessageAction(other.body);
+            if (!otherAct || otherAct.type === "reply") continue;
+            if (
+              otherAct.targetMsgId !== parsedAction.targetMsgId ||
+              otherAct.targetSender.toLowerCase() !== parsedAction.targetSender.toLowerCase()
+            ) {
+              continue;
+            }
+            const otherActor = other.senderFpr?.toLowerCase() ?? "";
+            if (otherAct.type === "recall" && otherActor === parsedAction.targetSender.toLowerCase()) {
+              throw new Error("原消息已被撤回，旧操作已取消发送");
+            }
+            if (
+              parsedAction.type === "edit" &&
+              otherAct.type === "edit" &&
+              otherActor === params.myFpr &&
+              (other.createdAt > selfRow.createdAt || (other.createdAt === selfRow.createdAt && other.msgId >= selfRow.msgId))
+            ) {
+              throw new Error("已有更新的已确认编辑生效，旧编辑已取消发送");
+            }
+            if (
+              parsedAction.type === "reaction" &&
+              otherAct.type === "reaction" &&
+              otherAct.emoji === parsedAction.emoji &&
+              otherActor === params.myFpr &&
+              (other.createdAt > selfRow.createdAt || (other.createdAt === selfRow.createdAt && other.msgId >= selfRow.msgId))
+            ) {
+              throw new Error("已有更新的已确认表情反应生效，旧反应已取消发送");
+            }
+          }
+        }
+        return { targetOriginal: orig };
+      }
+
+      // parsedAction.type === "reply"（首次发送、慢重试、快重试、编辑替换均无例外强制校验目标原文！）
+      const targetSenderNorm = parsedAction.targetSender.toLowerCase();
+      const liveReplyOrig = rowsExcludingSelf.find(
+        (m) =>
+          (m.contactId ?? null) === params.scope.contactId &&
+          (m.groupId ?? null) === params.scope.groupId &&
+          m.msgId === parsedAction.targetMsgId &&
+          !isControlMessage(m.body) &&
+          (m.senderFpr?.toLowerCase() ?? (m.direction === "out" ? params.myFpr : "")) === targetSenderNorm,
+      );
+      if (!liveReplyOrig) {
+        throw new Error("被引用的原消息不存在或已被移除，无法发送引用回复；请取消引用改发普通消息");
+      }
+      if (isUndecryptedMessage(liveReplyOrig, undecryptedMessageIdsRef.current)) {
+        throw new Error("被引用的原消息尚未成功解密，禁止引用回复");
+      }
+      if (hiddenPrefsCorruptedRef.current || preferencesRef.current.hidden.has(localMessageKey(liveReplyOrig))) {
+        throw new Error("被引用的原消息已在本机隐藏或隐藏列表失读，禁止引用回复");
+      }
+      const replyOrigSuperseded = hasConfirmedSupersedingControl(
+        rowsExcludingSelf,
+        liveReplyOrig,
+        params.myFpr,
+        undecryptedMessageIdsRef.current,
+      );
+      if (replyOrigSuperseded.recalled || liveReplyOrig.actions?.recalled) {
+        throw new Error("被引用的原消息已撤回，无法发送或重试引用回复");
+      }
+      if (requireExplicit && !liveReplyOrig.channel) {
+        throw new Error("被引用的历史消息未记录所属通道，无法确认线路归属，请取消引用改发普通消息");
+      }
+      if (requireExplicit && liveReplyOrig.channel === "room" && !normalizeEndpointId(liveReplyOrig.endpointId)) {
+        throw new Error("被引用的历史独立房间消息未记录原端点归属，已拒绝猜测路由；请取消引用改发普通消息");
+      }
+      // 离线重新生成允许对 channel=offline 或旧 channel=null 的回复继续生成本机离线密文；在线通道一律严格匹配！
+      if (
+        requireExplicit &&
+        !endpointsCompatibleForControl(
+          liveReplyOrig,
+          { channel: params.effectiveChannel, endpointId: params.effectiveEndpointId },
+          false,
+          { requireExplicitChannel: true },
+        )
+      ) {
+        throw new Error("被引用原消息的通道或独立房间端点归属不匹配，禁止跨线路引用回复");
+      }
+      if (!requireExplicit && liveReplyOrig.channel && liveReplyOrig.channel !== "offline") {
+        throw new Error("被引用原消息属于在线通道，禁止改经离线密文回复");
+      }
+      return { targetOriginal: liveReplyOrig };
+    },
+    [contactSecurity],
   );
 
   const sendMessageInternal = useCallback(
@@ -20181,7 +24233,20 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       contact: Contact,
       text: string,
       preferredEndpointId?: string,
-      opts?: { createdAt?: number },
+      opts?: {
+        createdAt?: number;
+        requiredChannel?: MessageChannel;
+        requiredEndpointId?: string | null;
+        atomicReplace?: {
+          oldId: number;
+          expectedMsgId: string;
+          expectedSenderFpr: string | null;
+          allowedStatuses: Message["status"][];
+        };
+        revalidateBeforeWrite?: () => void;
+        revalidateAfterCommitBeforeSend?: (committedMsg: Message) => void;
+        suppressFailureToast?: boolean;
+      },
     ) => {
       if (!contact.publicKey) throw new Error("该联系人还没有公钥，无法加密");
       if (!unlocked || !identityRef.current) throw new Error("私钥未解锁");
@@ -20192,10 +24257,151 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         throw new Error(`该联系人身份已被吊销（${sec.revoked.reason || "安全吊销"}），禁止发送消息`);
       }
 
-      const boundEp = endpointForContact(contact.id, preferredEndpointId);
+      const normCallerEpId = normalizeEndpointId(opts?.requiredEndpointId);
+      if (normCallerEpId && opts?.requiredChannel && opts.requiredChannel !== "room") {
+        throw new Error("非独立房间通道禁止指定独立房间端点参数");
+      }
+
+      // I-3 & R3-2 & R3-3 & R3-4 & R4-3 & R5-1: 对所有控制动作（edit/recall/reaction）与回复（reply）强制从权威原文推导硬通道与端点约束，
+      // 拒绝未解密/不存在/已撤回/已隐藏原文及调用方通道或端点冲突（新发 reply 目标缺失绝不回退默认线路！）
+      const parsedAction = parseMessageAction(text);
+      const myNormInitial = normalizeFpr(identityRef.current.fingerprint);
+      const hasMultiRoomForContact = endpointsForContact(contact.id).length > 1;
+      let requiredChannel: MessageChannel | undefined =
+        opts?.requiredChannel ?? (normCallerEpId ? "room" : undefined);
+      let requiredEndpointId: string | null | undefined = normCallerEpId ?? opts?.requiredEndpointId;
+      let resolvedBoundEp: RoomEndpoint | undefined;
+      let controlTargetOrigSnapshot: Message | null = null;
+      let replyTargetOrigSnapshot: Message | null = null;
+
+      if (
+        parsedAction &&
+        (parsedAction.type === "edit" || parsedAction.type === "recall" || parsedAction.type === "reaction")
+      ) {
+        const convRows = messagesRef.current[String(contact.id)] ?? [];
+        const targetCheck = validateRemoteControlTarget(
+          convRows,
+          parsedAction,
+          myNormInitial,
+          { contactId: contact.id, groupId: null },
+          undecryptedMessageIdsRef.current,
+          hasMultiRoomForContact,
+        );
+        if (!targetCheck.ok) {
+          throw new Error(targetCheck.reason);
+        }
+        controlTargetOrigSnapshot = targetCheck.original;
+        const route = resolveDmDerivedRoute({
+          contact,
+          origMsg: targetCheck.original,
+          callerRequiredChannel: opts?.requiredChannel,
+          callerRequiredEndpointId: normCallerEpId,
+          allowOffline: targetCheck.original.channel === "offline",
+        });
+        if (!route.ok) {
+          throw new Error(route.reason);
+        }
+        requiredChannel = route.channel;
+        if (route.channel === "room") {
+          requiredEndpointId = route.endpointId;
+          resolvedBoundEp = route.endpoint;
+        } else {
+          requiredEndpointId = null;
+        }
+      } else if (parsedAction?.type === "reply") {
+        // R5-1 & R6-4: 无论首次发送、慢重试还是编辑替换（绝不对 atomicReplace 放行！），私聊 reply 均强制定位并核验有效未撤回目标原文！
+        const convRows = messagesRef.current[String(contact.id)] ?? [];
+        const excludeOldId = opts?.atomicReplace?.oldId;
+        const rowsForReply = excludeOldId !== undefined ? convRows.filter((m) => m.id !== excludeOldId) : convRows;
+        const targetSenderNorm = parsedAction.targetSender.toLowerCase();
+        const replyTargetOrig = rowsForReply.find(
+          (m) =>
+            m.contactId === contact.id &&
+            m.groupId === null &&
+            m.msgId === parsedAction.targetMsgId &&
+            !isControlMessage(m.body) &&
+            (m.senderFpr?.toLowerCase() ?? (m.direction === "out" ? myNormInitial : "")) === targetSenderNorm,
+        );
+        if (!replyTargetOrig) {
+          throw new Error("被引用的原消息不存在或已被移除，无法发送引用回复；请取消引用改发普通消息");
+        }
+        if (isUndecryptedMessage(replyTargetOrig, undecryptedMessageIdsRef.current)) {
+          throw new Error("原消息尚未成功解密，禁止引用回复");
+        }
+        if (hiddenPrefsCorruptedRef.current || preferencesRef.current.hidden.has(localMessageKey(replyTargetOrig))) {
+          throw new Error("被引用的原消息已在本机隐藏或隐藏列表失读，禁止引用回复");
+        }
+        const replyOrigState = hasConfirmedSupersedingControl(
+          rowsForReply,
+          replyTargetOrig,
+          myNormInitial,
+          undecryptedMessageIdsRef.current,
+        );
+        if (replyOrigState.recalled || replyTargetOrig.actions?.recalled) {
+          throw new Error("被引用的原消息已撤回，无法发送或重试引用回复");
+        }
+        replyTargetOrigSnapshot = replyTargetOrig;
+        const isOfflineReplaceReply = Boolean(opts?.atomicReplace && opts?.requiredChannel === "offline");
+        if (isOfflineReplaceReply) {
+          if (replyTargetOrig.channel && replyTargetOrig.channel !== "offline") {
+            throw new Error("被引用的原消息属于在线通道，禁止改经离线密文回复");
+          }
+          requiredChannel = "offline";
+          requiredEndpointId = null;
+        } else {
+          const route = resolveDmDerivedRoute({
+            contact,
+            origMsg: replyTargetOrig,
+            callerRequiredChannel: opts?.requiredChannel,
+            callerRequiredEndpointId: normCallerEpId,
+            allowOffline: replyTargetOrig.channel === "offline",
+            forceOffline: replyTargetOrig.channel === "offline",
+          });
+          if (!route.ok) {
+            throw new Error(
+              replyTargetOrig.channel === "room"
+                ? `原消息来自独立房间（${route.reason}），请先切回原线路或取消引用改发普通消息`
+                : replyTargetOrig.channel === "relay"
+                  ? `原消息来自私人中继（${route.reason}），请先重连私人中继或取消引用改发普通消息`
+                  : route.reason,
+            );
+          }
+          requiredChannel = route.channel;
+          if (route.channel === "room") {
+            requiredEndpointId = route.endpointId;
+            resolvedBoundEp = route.endpoint;
+          } else {
+            requiredEndpointId = null;
+          }
+        }
+      }
+
+      const boundEp =
+        resolvedBoundEp ??
+        (requiredChannel === "relay" || requiredChannel === "offline"
+          ? undefined
+          : requiredEndpointId
+            ? roomEndpointsRef.current.find((e) => e.id === requiredEndpointId && e.contactId === contact.id)
+            : endpointForContact(contact.id, preferredEndpointId));
       const boundOnline = boundEp ? roomRuntimesRef.current[boundEp.id]?.status === "online" : false;
+      if (requiredChannel === "room" && (!boundEp || !boundOnline)) {
+        throw new Error("该消息属于独立房间，当前独立房间未连接，禁止改经私人中继发送");
+      }
       const sendRoomEpVersion = boundOnline && boundEp ? roomEndpointVersionKey(boundEp) : null;
-      const legacyOnline = !boundOnline && relayStatus === "online" && !!contact.fingerprint;
+      const legacyOnline =
+        requiredChannel === "room" || requiredChannel === "offline"
+          ? false
+          : !boundOnline && relayStatus === "online" && !!contact.fingerprint;
+      if (requiredChannel === "relay" && !legacyOnline) {
+        const anyRoomOnlineForContact = roomEndpointsRef.current.some(
+          (e) => e.contactId === contact.id && roomRuntimesRef.current[e.id]?.status === "online",
+        );
+        throw new Error(
+          anyRoomOnlineForContact
+            ? "该消息属于私人中继，当前私人中继未连接，禁止改经独立房间发送"
+            : "该消息属于私人中继，当前私人中继未连接，请先重连私人中继后再操作",
+        );
+      }
       const sendStartEpoch = sessionEpochRef.current;
       const sendWsEpoch = workspaceEpochRef.current;
       const sendWriteToken = activeWriteTokenRef.current;
@@ -20206,6 +24412,39 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       const sendRelaySessionGen = legacyOnline ? relayConnGenRef.current : -1;
       const sendRelayUrl =
         sendRelayClient?.url ? normalizeRelayUrl(sendRelayClient.url, { allowInsecure: true }) : null;
+      // R4-6 & R4-8 & R5-1 & R5-4 & R6-4: 统一委托 validateOutboundDeliveryPreconditions 在加密后、写库前与提交后发包前复核
+      // 控制/回复目标（绝不对 atomicReplace 例外）、联系人吊销与加密密钥/bundle 代次快照！
+      const effectiveDmChannel: MessageChannel = boundOnline && boundEp ? "room" : legacyOnline ? "relay" : "offline";
+      const effectiveDmEpId = boundOnline && boundEp ? boundEp.id : null;
+      let capturedDmPeerPublicKey: string | null = null;
+      let capturedDmPeerBundleGen: number | undefined;
+      const revalidateDmActionTargets = (committedMsg?: Message) => {
+        void controlTargetOrigSnapshot;
+        void replyTargetOrigSnapshot;
+        validateOutboundDeliveryPreconditions({
+          scope: { contactId: contact.id, groupId: null },
+          myFpr,
+          text,
+          effectiveChannel: effectiveDmChannel,
+          effectiveEndpointId: effectiveDmEpId,
+          selfRow: committedMsg ?? null,
+          excludeRowIds: opts?.atomicReplace ? [opts.atomicReplace.oldId] : undefined,
+          dmRecipient: {
+            contactId: contact.id,
+            peerFpr,
+            ...(capturedDmPeerPublicKey !== null ? { expectedPublicKey: capturedDmPeerPublicKey } : {}),
+            ...(capturedDmPeerBundleGen !== undefined ? { expectedBundleGen: capturedDmPeerBundleGen } : {}),
+          },
+        });
+      };
+      const revalidateDmTargetAndOpts = () => {
+        revalidateDmActionTargets();
+        opts?.revalidateBeforeWrite?.();
+      };
+      const revalidateDmAfterCommitBeforeSend = (committedMsg: Message) => {
+        revalidateDmActionTargets(committedMsg);
+        opts?.revalidateAfterCommitBeforeSend?.(committedMsg);
+      };
       const assertDmSendStillBound = () => {
         if (
           sessionEpochRef.current !== sendStartEpoch ||
@@ -20236,6 +24475,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
             throw new Error("中继连接已切换或断开，请重试发送");
           }
         }
+        revalidateDmTargetAndOpts();
       };
       // I-1 / I-1a: 经私人中继发私聊前核验并合并联系人更高代次密钥束，并在 await 后严格核对同一 client/connGen
       if (legacyOnline && peerFpr) {
@@ -20269,6 +24509,8 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         throw new Error("该联系人的公钥数据无效，无法加密");
       }
       const peerBundleGen = inspection.kind === "bundle-v2" ? (inspection.bundle.gen ?? 1) : 0;
+      capturedDmPeerPublicKey = liveContact.publicKey;
+      capturedDmPeerBundleGen = peerBundleGen;
 
       let binary: Uint8Array;
       let sealV2Used = false;
@@ -20332,13 +24574,22 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
           boundRelaySessionGen: effectiveLegacyOnline ? sendRelaySessionGen : undefined,
           boundRelayUrl: effectiveLegacyOnline ? sendRelayUrl : null,
           recipientBundleGens: peerFpr ? { [peerFpr]: peerBundleGen } : {},
+          recipientPublicKeys: peerFpr && capturedDmPeerPublicKey ? { [peerFpr]: capturedDmPeerPublicKey } : {},
+          atomicReplace: opts?.atomicReplace,
+          revalidateBeforeWrite: revalidateDmTargetAndOpts,
+          revalidateAfterCommitBeforeSend: revalidateDmAfterCommitBeforeSend,
+          suppressFailureToast: opts?.suppressFailureToast,
         });
       } catch (err) {
         pendingSyncOutMirrorsRef.current.delete(msgId);
         throw err;
       }
+      if (!persistRes.replaced || !persistRes.msg) {
+        pendingSyncOutMirrorsRef.current.delete(msgId);
+        return persistRes;
+      }
       const { viaRelay, msg: savedOutMsg } = persistRes;
-      if (!viaRelay) {
+      if (!viaRelay || !persistRes.sendOk) {
         pendingSyncOutMirrorsRef.current.delete(msgId);
       } else if (effectiveLegacyOnline && peerFpr && pendingSyncOutMirrorsRef.current.has(msgId)) {
         pendingSyncOutMirrorsRef.current.set(msgId, {
@@ -20350,30 +24601,65 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         });
       }
 
-      if (viaRelay) {
+      if (viaRelay && persistRes.sendOk) {
         const peerOnline =
           (peerFpr && onlineFprs.includes(peerFpr)) ||
           (boundEp &&
             peerFpr &&
             (roomRuntimesRef.current[boundEp.id]?.onlineFprs.some((f) => normalizeFpr(f) === peerFpr) ?? false));
-        if (peerFpr && !peerOnline) {
+        if (peerFpr && !peerOnline && !opts?.suppressFailureToast) {
           toast("对方当前离线，消息将由房间节点保管，上线即送达", "info");
         }
-      } else if (!sealV2Used) {
+      } else if (!viaRelay && !sealV2Used && !opts?.suppressFailureToast) {
         toast("未连接服务器：已生成密文块，请复制发送给对方", "info");
       }
+      return persistRes;
     },
-    [contactSecurity, endpointForContact, ensureFreshContactBundlesForRelaySend, onlineFprs, persistOutgoing, refreshMyBundle, relayStatus, toast, unlocked],
+    [
+      contactSecurity,
+      endpointForContact,
+      endpointsForContact,
+      ensureFreshContactBundlesForRelaySend,
+      onlineFprs,
+      persistOutgoing,
+      refreshMyBundle,
+      relayStatus,
+      resolveDmDerivedRoute,
+      toast,
+      unlocked,
+    ],
   );
 
   const sendMessage = useCallback(
-    (contact: Contact, text: string, preferredEndpointId?: string) =>
-      sendMessageInternal(contact, text, preferredEndpointId),
+    async (
+      contact: Contact,
+      text: string,
+      preferredEndpointId?: string,
+      opts?: { requiredChannel?: MessageChannel; requiredEndpointId?: string | null },
+    ): Promise<void> => {
+      await sendMessageInternal(contact, text, preferredEndpointId, opts);
+    },
     [sendMessageInternal],
   );
 
-  const sendGroupMessage = useCallback(
-    async (group: Group, text: string, opts?: { createdAt?: number }) => {
+  const sendGroupMessageInternal = useCallback(
+    async (
+      group: Group,
+      text: string,
+      opts?: {
+        createdAt?: number;
+        forceOffline?: boolean;
+        atomicReplace?: {
+          oldId: number;
+          expectedMsgId: string;
+          expectedSenderFpr: string | null;
+          allowedStatuses: Message["status"][];
+        };
+        revalidateBeforeWrite?: () => void;
+        revalidateAfterCommitBeforeSend?: (committedMsg: Message) => void;
+        suppressFailureToast?: boolean;
+      },
+    ) => {
       if (!unlocked || !identityRef.current) throw new Error("私钥未解锁");
       if (identityRevoked(identityRef.current)) throw new Error("本身份已被吊销，无法发送消息");
 
@@ -20383,36 +24669,58 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         throw new Error("该群组已不存在或已退出，无法发送消息");
       }
 
-      const boundEp = roomEndpointsRef.current.find((e) => e.mode === "group" && e.groupId === liveGroup.id);
+      const forceOffline = Boolean(opts?.forceOffline);
+      const boundEp = forceOffline
+        ? undefined
+        : roomEndpointsRef.current.find((e) => e.mode === "group" && e.groupId === liveGroup.id);
       const boundOnline = boundEp ? roomRuntimesRef.current[boundEp.id]?.status === "online" : false;
       const groupRoomEpVersion = boundEp ? roomEndpointVersionKey(boundEp) : null;
+      const myFpr = normalizeFpr(identityRef.current.fingerprint);
+      const effectiveGroupChannel: MessageChannel = forceOffline ? "offline" : boundEp ? "room" : "relay";
 
-      if (boundEp) {
-        if (!boundOnline) throw new Error("该群聊房间未连接，请先重连房间节点");
-      } else if (relayStatus !== "online") {
-        throw new Error("群聊需要连接服务器，请先在设置中连接中继");
-      } else if (
-        liveGroup.membershipUnverified ||
-        unverifiedImportedGroupIdsRef.current.has(liveGroup.id.toLowerCase())
-      ) {
-        // P1-03: 仅来自历史导入的群组在收到中继实时 group_state 核验当前成员名单前禁止加密群发
-        throw new Error("该群组来自历史导入，尚未收到私人中继的最新成员状态，暂禁止发送；请等待重连同步最新群成员后再试");
+      // R3-2 #4 & R3-3 & R3-4 & R4-3 & R5-1 & R6-1 & R6-4: 群聊入口与私聊对称执行远程 edit/recall/reaction 与 reply 目标校验
+      // 严禁把旧群 channel=null 或缺 endpointId 的 room 行默认回退到 relay，且绝不对 atomicReplace 放行失效 reply！
+      const parsedGroupAction = parseMessageAction(text);
+      if (parsedGroupAction) {
+        validateOutboundDeliveryPreconditions({
+          scope: { contactId: null, groupId: liveGroup.id },
+          myFpr,
+          text,
+          effectiveChannel: effectiveGroupChannel,
+          effectiveEndpointId: boundEp?.id ?? null,
+          excludeRowIds: opts?.atomicReplace ? [opts.atomicReplace.oldId] : undefined,
+        });
+      }
+
+      if (!forceOffline) {
+        if (boundEp) {
+          if (!boundOnline) throw new Error("该群聊房间未连接，请先重连房间节点");
+        } else if (relayStatus !== "online") {
+          throw new Error("群聊需要连接服务器，请先在设置中连接中继");
+        } else if (
+          liveGroup.membershipUnverified ||
+          unverifiedImportedGroupIdsRef.current.has(liveGroup.id.toLowerCase())
+        ) {
+          // P1-03: 仅来自历史导入的群组在收到中继实时 group_state 核验当前成员名单前禁止加密群发
+          throw new Error("该群组来自历史导入，尚未收到私人中继的最新成员状态，暂禁止发送；请等待重连同步最新群成员后再试");
+        }
       }
 
       const groupSendEpoch = sessionEpochRef.current;
       const groupWsEpoch = workspaceEpochRef.current;
       const groupWriteToken = activeWriteTokenRef.current;
-      const groupRelayClient = !boundEp ? relayClientRef.current : null;
+      const groupRelayClient = !forceOffline && !boundEp ? relayClientRef.current : null;
       const groupRelayConnGen = groupRelayClient?.getConnectionGen() ?? -1;
-      const groupRelaySessionGen = !boundEp ? relayConnGenRef.current : -1;
+      const groupRelaySessionGen = !forceOffline && !boundEp ? relayConnGenRef.current : -1;
       const groupRelayUrl =
         groupRelayClient?.url ? normalizeRelayUrl(groupRelayClient.url, { allowInsecure: true }) : null;
 
-      const myFpr = normalizeFpr(identityRef.current.fingerprint);
       const memberSetKey = (members: string[]) =>
         [...new Set(members.map((f) => normalizeFpr(f)).filter(Boolean))].sort().join(",");
       const expectedMembersKey = memberSetKey(liveGroup.members);
-      const assertGroupMembershipStillCurrent = () => {
+      let capturedGroupAllOtherFprs: string[] | undefined;
+      let capturedGroupActiveKeys: Map<string, { publicKey: string; bundleGen: number }> | undefined;
+      const assertGroupTargetsAndMembershipCore = (committedMsg?: Message) => {
         if (
           sessionEpochRef.current !== groupSendEpoch ||
           activeWriteTokenRef.current !== groupWriteToken ||
@@ -20421,35 +24729,58 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         ) {
           throw new Error("会话已锁定或已切换，群消息发送已中止");
         }
-        if (boundEp) {
-          const liveEp = roomEndpointsRef.current.find((e) => e.id === boundEp.id);
-          if (
-            !liveEp ||
-            roomEndpointVersionKey(liveEp) !== groupRoomEpVersion ||
-            roomRuntimesRef.current[boundEp.id]?.status !== "online"
-          ) {
-            throw new Error("群聊房间节点配置已变更或已断开，群消息发送已中止，请重试");
+        if (!forceOffline) {
+          if (boundEp) {
+            const liveEp = roomEndpointsRef.current.find((e) => e.id === boundEp.id);
+            if (
+              !liveEp ||
+              roomEndpointVersionKey(liveEp) !== groupRoomEpVersion ||
+              roomRuntimesRef.current[boundEp.id]?.status !== "online"
+            ) {
+              throw new Error("群聊房间节点配置已变更或已断开，群消息发送已中止，请重试");
+            }
+          }
+          if (!boundEp) {
+            const curGroupRelayUrl = groupRelayClient?.url
+              ? normalizeRelayUrl(groupRelayClient.url, { allowInsecure: true })
+              : null;
+            if (
+              !groupRelayClient ||
+              relayClientRef.current !== groupRelayClient ||
+              relayConnGenRef.current !== groupRelaySessionGen ||
+              groupRelayClient.getConnectionGen() !== groupRelayConnGen ||
+              (groupRelayUrl !== null && curGroupRelayUrl !== groupRelayUrl) ||
+              groupRelayClient.status !== "online"
+            ) {
+              throw new Error("中继连接已切换或断开，群消息发送已中止，请重试");
+            }
           }
         }
-        if (!boundEp) {
-          if (
-            !groupRelayClient ||
-            relayClientRef.current !== groupRelayClient ||
-            relayConnGenRef.current !== groupRelaySessionGen ||
-            groupRelayClient.getConnectionGen() !== groupRelayConnGen ||
-            groupRelayClient.status !== "online"
-          ) {
-            throw new Error("中继连接已切换或断开，群消息发送已中止，请重试");
-          }
-        }
-        const cur = groupsRef.current.find((g) => g.id === liveGroup.id);
-        if (!cur) throw new Error("群组在发送期间已退出或被删除，已中止发送");
-        if (!boundEp && (cur.membershipUnverified || unverifiedImportedGroupIdsRef.current.has(cur.id.toLowerCase()))) {
-          throw new Error("群组成员状态尚未核验，已中止发送");
-        }
-        if (memberSetKey(cur.members) !== expectedMembersKey) {
-          throw new Error("群成员列表在加密期间已变更，已取消本次发送，请重试");
-        }
+        // R6-4: 统一委托 validateOutboundDeliveryPreconditions 复核群成员、吊销状态、密钥代次快照及控制/回复目标！
+        validateOutboundDeliveryPreconditions({
+          scope: { contactId: null, groupId: liveGroup.id },
+          myFpr,
+          text,
+          effectiveChannel: effectiveGroupChannel,
+          effectiveEndpointId: boundEp?.id ?? null,
+          selfRow: committedMsg ?? null,
+          excludeRowIds: opts?.atomicReplace ? [opts.atomicReplace.oldId] : undefined,
+          groupRecipients: {
+            groupId: liveGroup.id,
+            expectedMembersKey,
+            requireVerifiedRelayMembership: !forceOffline && !boundEp,
+            ...(capturedGroupAllOtherFprs ? { expectedAllOtherFprs: capturedGroupAllOtherFprs } : {}),
+            ...(capturedGroupActiveKeys ? { expectedActiveKeys: capturedGroupActiveKeys } : {}),
+          },
+        });
+      };
+      const assertGroupMembershipStillCurrent = () => {
+        assertGroupTargetsAndMembershipCore();
+        opts?.revalidateBeforeWrite?.();
+      };
+      const assertGroupAfterCommitBeforeSend = (committedMsg: Message) => {
+        assertGroupTargetsAndMembershipCore(committedMsg);
+        opts?.revalidateAfterCommitBeforeSend?.(committedMsg);
       };
 
       const otherFprs = [...new Set(liveGroup.members.map((f) => normalizeFpr(f)).filter((fpr) => fpr && fpr !== myFpr))];
@@ -20458,7 +24789,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       }
 
       // I-1 / I-1a / I-2: 经私人中继群发前核验并合并久未通信成员的更高代次密钥束，全程绑定初始会话与同一 client/connGen
-      if (!boundEp) {
+      if (!forceOffline && !boundEp) {
         if (!groupRelayClient || groupRelayClient.status !== "online") {
           throw new Error("中继连接已断开，请先重连后再发送群消息");
         }
@@ -20470,6 +24801,8 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       const pgpArmors: string[] = [];
       const activeRecipientFprs: string[] = [];
       const recipientBundleGens: Record<string, number> = {};
+      const recipientPublicKeys: Record<string, string> = {};
+      const activeRecipientKeySnap = new Map<string, { publicKey: string; bundleGen: number }>();
       let skippedRevoked = 0;
 
       for (const fpr of otherFprs) {
@@ -20489,19 +24822,26 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         }
         activeRecipientFprs.push(fpr);
         if (inspection.kind === "bundle-v2") {
+          const bGen = inspection.bundle.gen ?? 1;
           pqRecipients.push({ fpr, bundle: inspection.bundle });
           pgpArmors.push(inspection.bundle.pgp);
-          recipientBundleGens[fpr] = inspection.bundle.gen ?? 1;
+          recipientBundleGens[fpr] = bGen;
+          recipientPublicKeys[fpr] = c.publicKey;
+          activeRecipientKeySnap.set(fpr, { publicKey: c.publicKey, bundleGen: bGen });
         } else {
           pgpArmors.push(inspection.pgpArmor);
           recipientBundleGens[fpr] = 0;
+          recipientPublicKeys[fpr] = c.publicKey;
+          activeRecipientKeySnap.set(fpr, { publicKey: c.publicKey, bundleGen: 0 });
         }
       }
+      capturedGroupAllOtherFprs = otherFprs;
+      capturedGroupActiveKeys = activeRecipientKeySnap;
 
       if (activeRecipientFprs.length === 0) {
         throw new Error("群内所有其他成员均已被吊销，无法发送消息");
       }
-      if (skippedRevoked > 0) {
+      if (skippedRevoked > 0 && !opts?.suppressFailureToast) {
         toast(`已自动剔除 ${skippedRevoked} 位被吊销成员，不会向其加密内容密钥`, "info");
       }
 
@@ -20510,7 +24850,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         typeof opts?.createdAt === "number" && Number.isSafeInteger(opts.createdAt) && opts.createdAt > 0
           ? opts.createdAt
           : Date.now();
-      const roomId = boundEp ? roomContextId(boundEp) : `relay-group:${liveGroup.id}`;
+      const roomId = forceOffline ? undefined : boundEp ? roomContextId(boundEp) : `relay-group:${liveGroup.id}`;
 
       assertGroupMembershipStillCurrent();
       let binary: Uint8Array;
@@ -20524,7 +24864,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
           padBucket: settingsRef.current.padSealedMessages !== false,
         });
         binary = sealToBytes(seal);
-      } else if (boundEp) {
+      } else if (boundEp || forceOffline) {
         const encoded = pgp.encodePgpContext({
           text,
           from: myFpr,
@@ -20539,7 +24879,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       }
       assertGroupMembershipStillCurrent();
 
-      const relayGroupOnline = !boundEp && Boolean(groupRelayClient && groupRelayClient.status === "online");
+      const relayGroupOnline = !forceOffline && !boundEp && Boolean(groupRelayClient && groupRelayClient.status === "online");
       if (relayGroupOnline) {
         if (pendingSyncOutMirrorsRef.current.size >= 500) {
           const oldestKey = pendingSyncOutMirrorsRef.current.keys().next().value;
@@ -20562,26 +24902,35 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
           text,
           msgId,
           binary,
-          viaRelay: !boundEp,
-          relayTarget: !boundEp ? group.id : null,
-          roomEndpointId: boundEp ? boundEp.id : null,
-          boundEndpointVersion: boundEp ? groupRoomEpVersion : null,
+          viaRelay: !forceOffline && !boundEp,
+          relayTarget: !forceOffline && !boundEp ? group.id : null,
+          roomEndpointId: !forceOffline && boundEp ? boundEp.id : null,
+          boundEndpointVersion: !forceOffline && boundEp ? groupRoomEpVersion : null,
           createdAt: sentAt,
           startEpoch: groupSendEpoch,
           wsEpoch: groupWsEpoch,
           writeToken: groupWriteToken,
-          boundRelayClient: !boundEp ? groupRelayClient : null,
-          boundRelayConnGen: !boundEp ? groupRelayConnGen : undefined,
-          boundRelaySessionGen: !boundEp ? groupRelaySessionGen : undefined,
-          boundRelayUrl: !boundEp ? groupRelayUrl : null,
+          boundRelayClient: !forceOffline && !boundEp ? groupRelayClient : null,
+          boundRelayConnGen: !forceOffline && !boundEp ? groupRelayConnGen : undefined,
+          boundRelaySessionGen: !forceOffline && !boundEp ? groupRelaySessionGen : undefined,
+          boundRelayUrl: !forceOffline && !boundEp ? groupRelayUrl : null,
           recipientBundleGens,
+          recipientPublicKeys,
           groupMembersKey: expectedMembersKey,
+          atomicReplace: opts?.atomicReplace,
+          revalidateBeforeWrite: assertGroupMembershipStillCurrent,
+          revalidateAfterCommitBeforeSend: assertGroupAfterCommitBeforeSend,
+          suppressFailureToast: opts?.suppressFailureToast,
         });
       } catch (err) {
         pendingSyncOutMirrorsRef.current.delete(msgId);
         throw err;
       }
-      if (!persistRes.viaRelay) {
+      if (!persistRes.replaced || !persistRes.msg) {
+        pendingSyncOutMirrorsRef.current.delete(msgId);
+        return persistRes;
+      }
+      if (!persistRes.viaRelay || !persistRes.sendOk) {
         pendingSyncOutMirrorsRef.current.delete(msgId);
       } else if (relayGroupOnline && pendingSyncOutMirrorsRef.current.has(msgId)) {
         pendingSyncOutMirrorsRef.current.set(msgId, {
@@ -20592,8 +24941,273 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
           createdAt: persistRes.msg.createdAt,
         });
       }
+      return persistRes;
     },
-    [buildMyBundle, contactSecurity, ensureFreshContactBundlesForRelaySend, persistOutgoing, relayStatus, toast, unlocked],
+    [buildMyBundle, contactSecurity, ensureFreshContactBundlesForRelaySend, persistOutgoing, refreshMyBundle, relayStatus, toast, unlocked],
+  );
+
+  const sendGroupMessage = useCallback(
+    async (group: Group, text: string, opts?: { createdAt?: number }): Promise<void> => {
+      await sendGroupMessageInternal(group, text, opts);
+    },
+    [sendGroupMessageInternal],
+  );
+
+  // R3-1 & R3-2 & R3-3 & R3-4 & R4-1 & R4-4 & R4-8: 单事务原子替换未送达（failed/local）出站消息：
+  // 区分 offline_only（纯本机重新生成密文，0 帧 0 镜像）与 online_only（原通道重发）；
+  // 复用共享行锁 rowOpLocksRef 与隐藏复查；严格分离 rejected / committed_interrupted / replaced_* 状态。
+  const replaceUndeliveredMessage = useCallback(
+    async (
+      targetMsg: Message,
+      newText: string,
+      _preferredEndpointId?: string,
+      opts?: { deliveryIntent?: ReplaceDeliveryIntent },
+    ): Promise<ReplaceUndeliveredOutcome> => {
+      const trimmed = newText.trim();
+      if (!trimmed) return { outcome: "rejected", reason: "请输入新的消息内容" };
+      if (isActionEnvelope(trimmed) || trimmed.startsWith(ATTACHMENT_MESSAGE_PREFIX)) {
+        return { outcome: "rejected", reason: "请勿直接发送内部消息格式" };
+      }
+      const startEpoch = sessionEpochRef.current;
+      const writeToken = activeWriteTokenRef.current;
+      const myFpr = normalizeFpr(identityRef.current?.fingerprint);
+      const isAlive = () =>
+        sessionEpochRef.current === startEpoch &&
+        activeWriteTokenRef.current === writeToken &&
+        unlockedRef.current &&
+        Boolean(identityRef.current) &&
+        normalizeFpr(identityRef.current?.fingerprint) === myFpr;
+      if (!isAlive() || !myFpr) {
+        return { outcome: "rejected", reason: "会话已锁定或已切换，无法修改消息" };
+      }
+      if (hiddenPrefsCorruptedRef.current) {
+        return { outcome: "rejected", reason: "本机隐藏列表读取失败，暂禁止修改或替换消息" };
+      }
+      const key = targetMsg.groupId ?? String(targetMsg.contactId);
+      const liveRows = messagesRef.current[key] ?? [];
+      const raw = liveRows.find(
+        (m) => m.id === targetMsg.id && m.msgId === targetMsg.msgId && m.senderFpr === targetMsg.senderFpr,
+      );
+      if (!raw) {
+        return { outcome: "rejected", reason: "原消息已不存在或已被替换，请刷新后重试" };
+      }
+      if (preferencesRef.current.hidden.has(localMessageKey(raw))) {
+        return { outcome: "rejected", reason: "该消息已在本机隐藏，无法替换" };
+      }
+      if (isUndecryptedMessage(raw, undecryptedMessageIdsRef.current)) {
+        return { outcome: "rejected", reason: "该消息尚未成功解密，禁止修改或替换" };
+      }
+      if (unknownSendingReconcileRef.current.has(raw.id)) {
+        return { outcome: "rejected", reason: "该消息正在后台核对本地状态，暂不可替换，请稍候" };
+      }
+      if (!isOriginalEligibleForReplaceEdit(raw, undecryptedMessageIdsRef.current)) {
+        return { outcome: "rejected", reason: "原消息状态已变化或已不可修改，请刷新后重试" };
+      }
+      if (raw.senderFpr && normalizeFpr(raw.senderFpr) !== myFpr) {
+        return { outcome: "rejected", reason: "只能修改自己发送的消息" };
+      }
+      const hasMultiRoom = raw.contactId !== null && endpointsForContact(raw.contactId).length > 1;
+      const superseded = hasConfirmedSupersedingControl(liveRows, raw, myFpr, undecryptedMessageIdsRef.current, hasMultiRoom);
+      if (superseded.superseded) {
+        return { outcome: "rejected", reason: "该消息已被编辑或撤回，禁止替换旧版本" };
+      }
+      const editable = extractEditableText(raw.body);
+      if (!editable) {
+        return { outcome: "rejected", reason: "该消息类型不支持直接替换正文" };
+      }
+
+      const effectiveIntent: ReplaceDeliveryIntent =
+        opts?.deliveryIntent ??
+        (raw.status === "local" || raw.channel === "offline" ? "offline_only" : "online_only");
+
+      const releaseLock = tryAcquireRowOpLock(raw.id);
+      if (!releaseLock) {
+        return { outcome: "rejected", reason: "该消息正在重试、替换或删除中，请稍候" };
+      }
+      try {
+        // 附加打磨 #2: 失败回复信封重建纳入 try，非法文本返回结构化 rejected 而非抛未捕获异常
+        const nextWireBody = editable.replyTarget
+          ? encodeMessageAction({
+              type: "reply",
+              targetMsgId: editable.replyTarget.targetMsgId,
+              targetSender: editable.replyTarget.targetSender,
+              text: trimmed,
+            })
+          : trimmed;
+
+        // R4-1 & R5-1: 本地生成意图强制走离线生成；在线意图严禁对离线或任何 channel=null 未知来源行（含 local+null / failed+null）静默联网！
+        if (effectiveIntent === "offline_only") {
+          if (raw.channel === "room" || raw.channel === "relay") {
+            return {
+              outcome: "rejected",
+              reason: "原消息来自在线通道，不能转为离线重新生成；请先重连原线路修改并重发，或另发新消息",
+            };
+          }
+        } else {
+          if (raw.channel === "offline" || raw.channel == null) {
+            return {
+              outcome: "rejected",
+              reason:
+                raw.status === "local" || raw.channel === "offline"
+                  ? "离线或来源不明的本地消息不支持直接联网发送，请使用「修改并重新生成」或另发新消息"
+                  : "历史失败消息未记录所属通道（独立房间或私人中继），为避免跨线路混发已拒绝联网替换；请另发新消息",
+            };
+          }
+        }
+
+        const rawHiddenKey = localMessageKey(raw);
+        const revalidateReplaceStillAllowed = () => {
+          if (hiddenPrefsCorruptedRef.current || preferencesRef.current.hidden.has(rawHiddenKey)) {
+            throw new Error("原消息已被本机隐藏或隐藏列表失读，已中止替换");
+          }
+          const latestRows = messagesRef.current[key] ?? [];
+          const stillRaw = latestRows.find(
+            (m) => m.id === raw.id && m.msgId === raw.msgId && m.senderFpr === raw.senderFpr,
+          );
+          if (!stillRaw || isUndecryptedMessage(stillRaw, undecryptedMessageIdsRef.current)) {
+            throw new Error("原消息已不存在或状态已变化，已中止替换");
+          }
+          if (!isOriginalEligibleForReplaceEdit(stillRaw, undecryptedMessageIdsRef.current)) {
+            throw new Error("原消息状态已变化，已中止替换");
+          }
+          const latestMultiRoom = raw.contactId !== null && endpointsForContact(raw.contactId).length > 1;
+          if (
+            hasConfirmedSupersedingControl(
+              latestRows,
+              stillRaw,
+              myFpr,
+              undecryptedMessageIdsRef.current,
+              latestMultiRoom,
+            ).superseded
+          ) {
+            throw new Error("该消息已被编辑或撤回，已中止替换");
+          }
+        };
+
+        const atomicReplace = {
+          oldId: raw.id,
+          expectedMsgId: raw.msgId,
+          expectedSenderFpr: raw.senderFpr ?? myFpr,
+          allowedStatuses: ["failed", "local"] as Message["status"][],
+        };
+        let res: Awaited<ReturnType<typeof persistOutgoing>>;
+        if (raw.groupId) {
+          const liveGroup = groupsRef.current.find((g) => g.id === raw.groupId);
+          if (!liveGroup) return { outcome: "rejected", reason: "该群组已不存在或已退出" };
+          if (effectiveIntent === "offline_only") {
+            // R4-1: 群聊 local/offline 重新生成强制留在本机，绝不选路中继或群房间，0 帧 0 镜像
+            res = await sendGroupMessageInternal(liveGroup, nextWireBody, {
+              forceOffline: true,
+              atomicReplace,
+              revalidateBeforeWrite: revalidateReplaceStillAllowed,
+              suppressFailureToast: true,
+            });
+          } else {
+            const boundEp = roomEndpointsRef.current.find((e) => e.mode === "group" && e.groupId === liveGroup.id);
+            const rawEpId = normalizeEndpointId(raw.endpointId);
+            if (raw.channel === "room") {
+              // R5-1: 群聊独立房间原消息必须具备持久化 endpointId 且匹配当前群房间，禁止缺端点猜测
+              if (!boundEp || !rawEpId || rawEpId !== boundEp.id) {
+                return { outcome: "rejected", reason: "原消息绑定的群聊独立房间端点未知或已不存在，禁止改道其他通道；请另发新消息" };
+              }
+              if (roomRuntimesRef.current[boundEp.id]?.status !== "online") {
+                return { outcome: "rejected", reason: "原消息所属群聊房间未连接，请先重连房间节点" };
+              }
+            } else if (raw.channel === "relay") {
+              if (boundEp) {
+                return { outcome: "rejected", reason: "原消息属于私人中继群聊，禁止改经独立房间替换" };
+              }
+              if (relayStatus !== "online") {
+                return { outcome: "rejected", reason: "原消息属于私人中继群聊，请先重连私人中继后再替换重发" };
+              }
+            } else {
+              return { outcome: "rejected", reason: "无法确认原群消息所属通道，已拒绝联网替换；请另发新消息" };
+            }
+            res = await sendGroupMessageInternal(liveGroup, nextWireBody, {
+              atomicReplace,
+              revalidateBeforeWrite: revalidateReplaceStillAllowed,
+              suppressFailureToast: true,
+            });
+          }
+        } else if (raw.contactId !== null) {
+          const liveContact = contactsRef.current.find((c) => c.id === raw.contactId);
+          if (!liveContact) return { outcome: "rejected", reason: "联系人不存在" };
+          const route = resolveDmDerivedRoute({
+            contact: liveContact,
+            origMsg: raw,
+            allowOffline: effectiveIntent === "offline_only",
+            forceOffline: effectiveIntent === "offline_only",
+          });
+          if (!route.ok) {
+            return { outcome: "rejected", reason: route.reason };
+          }
+          res = await sendMessageInternal(
+            liveContact,
+            nextWireBody,
+            route.channel === "room" ? route.endpointId : undefined,
+            {
+              requiredChannel: route.channel,
+              requiredEndpointId: route.channel === "room" ? route.endpointId : null,
+              atomicReplace,
+              revalidateBeforeWrite: revalidateReplaceStillAllowed,
+              suppressFailureToast: true,
+            },
+          );
+        } else {
+          return { outcome: "rejected", reason: "原会话已不存在" };
+        }
+
+        if (res.committedInterrupted) {
+          return {
+            outcome: "committed_interrupted",
+            reason: res.rejectReason || "替换提交期间会话中断，请重新解锁后确认最新消息状态",
+          };
+        }
+        // R6-7: 同解锁会话内提交响应丢失且 DB 探测也失败 -> 返回 unknown（编辑器保留用户草稿！）
+        if (res.unknownOutcome) {
+          return {
+            outcome: "unknown",
+            reason: res.rejectReason || "替换提交状态暂无法确认，已保留草稿，请刷新后再决定是否重发或清除",
+          };
+        }
+        if (!res.replaced || !res.msg) {
+          return { outcome: "rejected", reason: res.rejectReason || "原消息状态已变化，替换未执行" };
+        }
+        if (!res.viaRelay) {
+          return { outcome: "replaced_offline", newId: res.msg.id };
+        }
+        if (res.sendOk) {
+          return { outcome: "replaced_sent", newId: res.msg.id };
+        }
+        if (res.statusPersisted === false) {
+          return {
+            outcome: "replaced_status_pending",
+            newId: res.msg.id,
+            reason: "已替换为新版本但网络发送失败，本地状态同步重试中，稍后可重试",
+          };
+        }
+        return {
+          outcome: "replaced_failed",
+          newId: res.msg.id,
+          reason: res.sendErrorReason || "已替换为新版本但当前网络发送失败，可在新消息上重试",
+        };
+      } catch (err) {
+        return {
+          outcome: "rejected",
+          reason: err instanceof Error ? err.message.replace(/^Error:\s*/, "") : String(err),
+        };
+      } finally {
+        releaseLock();
+      }
+    },
+    [
+      endpointsForContact,
+      relayStatus,
+      resolveDmDerivedRoute,
+      sendGroupMessageInternal,
+      sendMessageInternal,
+      tryAcquireRowOpLock,
+    ],
   );
 
   const retryMessage = useCallback(
@@ -20617,12 +25231,103 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       if (msg.senderFpr && normalizeFpr(msg.senderFpr) !== retrySenderFpr) {
         throw new Error("该消息不属于当前身份，已拒绝重试发送");
       }
+      if (hiddenPrefsCorruptedRef.current) {
+        throw new Error("本机隐藏列表读取失败，暂禁止重试发送消息");
+      }
+      const key = msg.groupId ?? String(msg.contactId);
+      // I-1 & R3-2 & R3-3 & R4-2 & R4-8: 重试前严格核对权威原始行仍存在、未隐藏、已解密、状态合法且未被已确认同通道/同端点动作取代
+      const liveRows = messagesRef.current[key] ?? [];
+      const liveRaw = liveRows.find(
+        (x) => x.id === msg.id && x.msgId === msg.msgId && x.senderFpr === msg.senderFpr,
+      );
+      if (!liveRaw) {
+        throw new Error("原消息已不存在或已被替换，无法重试发送");
+      }
+      if (preferencesRef.current.hidden.has(localMessageKey(liveRaw))) {
+        throw new Error("该消息已在本机隐藏，禁止重试发送");
+      }
+      if (isUndecryptedMessage(liveRaw, undecryptedMessageIdsRef.current)) {
+        throw new Error("该消息尚未成功解密，禁止重试发送或替换");
+      }
+      if (unknownSendingReconcileRef.current.has(liveRaw.id)) {
+        throw new Error("该消息仍在后台核对本地状态，暂不可重复发送，请稍候");
+      }
+      const hasMultiRoomForConv = liveRaw.contactId !== null && endpointsForContact(liveRaw.contactId).length > 1;
+      const isAttachmentRow = Boolean(parseAttachmentMessage(liveRaw.body));
+      const isControlRow = !isAttachmentRow && isControlMessage(liveRaw.body);
+      let validatedControlOriginal: Message | null = null;
+      if (!isAttachmentRow) {
+        if (liveRaw.status !== "failed" && liveRaw.status !== "partial") {
+          throw new Error("该消息当前状态无需重试或正在发送中");
+        }
+        if (isControlRow) {
+          const check = validateControlActionForRetry(
+            liveRows,
+            liveRaw,
+            retrySenderFpr,
+            undecryptedMessageIdsRef.current,
+            hasMultiRoomForConv,
+          );
+          if (!check.ok) {
+            throw new Error(check.reason);
+          }
+          validatedControlOriginal = check.original;
+        } else {
+          const superseded = hasConfirmedSupersedingControl(
+            liveRows,
+            liveRaw,
+            retrySenderFpr,
+            undecryptedMessageIdsRef.current,
+            hasMultiRoomForConv,
+          );
+          if (superseded.superseded) {
+            throw new Error("该消息已被编辑或撤回，禁止重发旧版本");
+          }
+        }
+      } else {
+        // R4-2: 附件重试独立门禁——校验未被已确认撤回，并校验状态确属 failed/partial（或离线 local 重导出 / DB 实为 failed/partial）
+        const attSuperseded = hasConfirmedSupersedingControl(
+          liveRows,
+          liveRaw,
+          retrySenderFpr,
+          undecryptedMessageIdsRef.current,
+          hasMultiRoomForConv,
+        );
+        if (attSuperseded.recalled) {
+          throw new Error("该附件消息已撤回，禁止重试发送");
+        }
+        const isOfflineLocalReexport =
+          liveRaw.status === "local" && liveRaw.channel === "offline";
+        if (liveRaw.status !== "failed" && liveRaw.status !== "partial" && !isOfflineLocalReexport) {
+          // 若内存尚未刷新但数据库实际已处于 failed/partial，向 DB 核验权威状态；否则拒绝重试已送达/发送中附件
+          const dbRows =
+            liveRaw.contactId !== null
+              ? await tauri.messagesList(liveRaw.contactId).catch(() => [])
+              : liveRaw.groupId
+                ? await tauri.messagesListByGroup(liveRaw.groupId).catch(() => [])
+                : [];
+          if (!isRetrySessionAlive()) {
+            throw new Error("会话已锁定或已切换，无法重试发送");
+          }
+          const dbRow = dbRows.find((r) => r.id === liveRaw.id && r.msgId === liveRaw.msgId);
+          if (!dbRow || (dbRow.status !== "failed" && dbRow.status !== "partial")) {
+            throw new Error("该附件消息当前状态无需重试或正在发送中");
+          }
+        }
+      }
+      const releaseRowLock = tryAcquireRowOpLock(liveRaw.id);
+      if (!releaseRowLock) {
+        throw new Error("该消息正在重试中（或正在替换/删除），请勿重复点击");
+      }
+      const origHiddenKey = localMessageKey(liveRaw);
+      msg = liveRaw;
+      try {
       // Round-21 Critical 3: 在任何 await 前同步捕获原会话联系人/群组与对端指纹，防止跨档后按数字 ID 误取新档案同号联系人！
       const initialContact = msg.contactId !== null ? contactsRef.current.find((c) => c.id === msg.contactId) : undefined;
       const initialGroup = msg.groupId ? groupsRef.current.find((g) => g.id === msg.groupId) : undefined;
       const expectedPeerFpr = initialContact ? normalizeFpr(initialContact.fingerprint) : null;
-      const key = msg.groupId ?? String(msg.contactId);
-      // P1-11 & NEW2-P1-01 & NEW2-P1-03: 支持失败/部分送达的附件消息从本机已校验加密副本流式重试发送（O(1) 内存，取消绝不删原消息）
+      // P1-11 & NEW2-P1-01 & NEW2-P1-03 & R4-2: 支持失败/部分送达的附件消息从本机已校验加密副本流式重试发送，
+      // 读取任何副本或发任何清单前先强制锁定原 (channel, endpointId) 硬线路，原端点离线或歧义时零清单/零上传/零发送/零删旧行！
       const att = parseAttachmentMessage(msg.body);
       if (att) {
         if (att.cancelled) {
@@ -20630,11 +25335,148 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         }
         if (!initialContact && !initialGroup) throw new Error("原会话已不存在，无法重试发送附件");
         if (!isLocalCryptoReady()) throw new Error("私钥未解锁，无法读取本地加密附件");
-        const sid = att.storageId ?? att.fileId;
-        const info = await tauri.attachmentInfo(sid).catch(() => ({ exists: false, size: 0, verified: false }));
-        if (!isRetrySessionAlive()) {
-          throw new Error("会话已锁定或已切换，已取消重试发送附件");
+
+        let attRequiredChannel: MessageChannel;
+        let attRequiredEndpointId: string | null = null;
+        let attExpectedRoomEpVersion: string | null = null;
+        let attExpectedRelaySnapshot: {
+          client: RelayClient;
+          url: string | null;
+          connGen: number;
+          sessionGen: number;
+        } | null = null;
+        if (initialContact) {
+          if (msg.channel === "offline") {
+            attRequiredChannel = "offline";
+            attRequiredEndpointId = null;
+          } else {
+            const attRoute = resolveDmDerivedRoute({
+              contact: initialContact,
+              origMsg: msg,
+              allowOffline: false,
+            });
+            if (!attRoute.ok) {
+              throw new Error(attRoute.reason);
+            }
+            attRequiredChannel = attRoute.channel;
+            attRequiredEndpointId = attRoute.channel === "room" ? attRoute.endpointId : null;
+            attExpectedRoomEpVersion = attRoute.channel === "room" ? attRoute.endpointVersion : null;
+          }
+        } else if (initialGroup) {
+          const boundGroupEp = roomEndpointsRef.current.find((e) => e.mode === "group" && e.groupId === initialGroup.id);
+          const origAttEpId = normalizeEndpointId(msg.endpointId);
+          if (msg.channel === "room") {
+            // R5-1 & R5-2: 群房间附件必须有持久化 endpointId 且匹配当前群房间，绝不缺端点猜测
+            if (!boundGroupEp || !origAttEpId || origAttEpId !== boundGroupEp.id) {
+              throw new Error("原附件绑定的群聊独立房间端点未知或已不存在，禁止改道私人中继或其他房间");
+            }
+            if (roomRuntimesRef.current[boundGroupEp.id]?.status !== "online") {
+              throw new Error("原附件绑定的群聊独立房间未连接，请先重连房间节点，禁止改道私人中继");
+            }
+            attRequiredChannel = "room";
+            attRequiredEndpointId = boundGroupEp.id;
+            attExpectedRoomEpVersion = roomEndpointVersionKey(boundGroupEp);
+          } else if (msg.channel === "relay") {
+            if (boundGroupEp) {
+              throw new Error("原附件属于私人中继群聊，禁止改经独立房间重发");
+            }
+            if (relayStatus !== "online") {
+              throw new Error("原附件属于私人中继群聊，当前中继未连接，请先重连后再试");
+            }
+            attRequiredChannel = "relay";
+            attRequiredEndpointId = null;
+          } else {
+            // R5-1 & R5-2: 群聊离线或未知通道附件严禁进入在线选路
+            throw new Error(
+              msg.channel === "offline"
+                ? "离线群附件不支持直接在线重试，请重新选择原文件发送"
+                : "历史群附件未记录所属通道，为避免跨线路混发已拒绝在线重试，请重新选择原文件发送",
+            );
+          }
+        } else {
+          throw new Error("原会话已不存在，无法重试发送附件");
         }
+        if (attRequiredChannel === "relay") {
+          const curClient = relayClientRef.current;
+          if (!curClient || curClient.status !== "online") {
+            throw new Error("私人中继未连接，无法重试发送附件");
+          }
+          attExpectedRelaySnapshot = {
+            client: curClient,
+            url: curClient.url ? normalizeRelayUrl(curClient.url, { allowInsecure: true }) : null,
+            connGen: curClient.getConnectionGen(),
+            sessionGen: relayConnGenRef.current,
+          };
+        }
+
+        const sid = att.storageId ?? att.fileId;
+        const origAttNormEpId = normalizeEndpointId(msg.endpointId);
+        const allowedAttStatuses: Message["status"][] =
+          msg.status === "local" ? ["local", "failed", "partial"] : ["failed", "partial"];
+        // R5-2 & R6-2: 预读前即固定端点版本/中继快照与原行身份，在预读后、清单、上传、发包与条件删旧全阶段统一复核（含原行实时状态未被推进为 sent/read）
+        const assertOriginalAttachmentStillValid = () => {
+          if (!isRetrySessionAlive()) {
+            throw new Error("会话已锁定或已切换，已取消重试发送附件");
+          }
+          if (hiddenPrefsCorruptedRef.current || preferencesRef.current.hidden.has(origHiddenKey)) {
+            throw new Error("原附件消息已被本机隐藏或隐藏列表失读，已取消重试发送");
+          }
+          const latestConvRows = messagesRef.current[key] ?? [];
+          const liveNow = latestConvRows.find(
+            (r) =>
+              r.id === msg.id &&
+              r.msgId === msg.msgId &&
+              r.senderFpr === msg.senderFpr &&
+              (r.channel ?? null) === (msg.channel ?? null) &&
+              normalizeEndpointId(r.endpointId) === origAttNormEpId,
+          );
+          if (!liveNow || isUndecryptedMessage(liveNow, undecryptedMessageIdsRef.current)) {
+            throw new Error("原附件消息已不存在或状态已变化，已中止重试");
+          }
+          // R6-2: 若原行实时状态已推进为 sent/read/queued/sending，严禁继续发包或触发删旧条件失配！
+          if (!allowedAttStatuses.includes(liveNow.status)) {
+            throw new Error("原附件消息状态已更新为已发送或发送中，已中止重复重试");
+          }
+          const liveAtt = parseAttachmentMessage(liveNow.body);
+          if (!liveAtt || liveAtt.cancelled || (liveAtt.storageId ?? liveAtt.fileId) !== sid) {
+            throw new Error("原附件槽位身份已变化或已取消，已中止重试");
+          }
+          if (
+            hasConfirmedSupersedingControl(
+              latestConvRows,
+              liveNow,
+              retrySenderFpr,
+              undecryptedMessageIdsRef.current,
+            ).recalled
+          ) {
+            throw new Error("原附件消息已撤回，已中止重试发送");
+          }
+          if (attRequiredChannel === "room" && attRequiredEndpointId) {
+            const liveEp = roomEndpointsRef.current.find((e) => e.id === attRequiredEndpointId);
+            if (
+              !liveEp ||
+              roomEndpointVersionKey(liveEp) !== attExpectedRoomEpVersion ||
+              roomRuntimesRef.current[attRequiredEndpointId]?.status !== "online"
+            ) {
+              throw new Error("原附件绑定的独立房间配置已变更或已断开，已中止重试发送");
+            }
+          } else if (attRequiredChannel === "relay" && attExpectedRelaySnapshot) {
+            const snap = attExpectedRelaySnapshot;
+            const liveUrl = snap.client.url ? normalizeRelayUrl(snap.client.url, { allowInsecure: true }) : null;
+            if (
+              relayClientRef.current !== snap.client ||
+              relayConnGenRef.current !== snap.sessionGen ||
+              snap.client.getConnectionGen() !== snap.connGen ||
+              liveUrl !== snap.url ||
+              snap.client.status !== "online"
+            ) {
+              throw new Error("私人中继连接已切换或断开，已中止重试发送附件");
+            }
+          }
+        };
+
+        const info = await tauri.attachmentInfo(sid).catch(() => ({ exists: false, size: 0, verified: false }));
+        assertOriginalAttachmentStillValid();
         if (!info.exists || info.verified === false) {
           throw new Error("本机未保留该失败附件的完整副本，请重新选择原文件发送");
         }
@@ -20785,11 +25627,9 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         let prefetchedChunk0: Uint8Array | null = null;
         try {
           // Round-21 Critical 3: 发送任何清单前先用原会话预读并解密首片（保持 O(1) 单片缓冲），确认原会话仍存活且本机密文可读后再进入 sendFile，
-          // 同时向 sendFile 显式绑定原会话代次、写令牌及发件/对端指纹，杜绝跨档或损坏密文提前泄露旧清单！
+          // 同时向 sendFile 显式绑定原会话代次、写令牌、硬线路/端点及发件/对端指纹，杜绝跨档、跨线或损坏密文提前泄露旧清单！
           prefetchedChunk0 = await streamReadChunkRaw(0);
-          if (!isRetrySessionAlive()) {
-            throw new Error("会话已锁定或已切换，已取消重试发送附件");
-          }
+          assertOriginalAttachmentStillValid();
           let consumedPrefetched0 = false;
           const streamReadChunk = async (idx: number): Promise<Uint8Array> => {
             if (!isRetrySessionAlive()) throw new Error("会话已锁定或已切换，已中止读取附件");
@@ -20803,6 +25643,11 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
             {
               contact,
               group,
+              requiredChannel: attRequiredChannel,
+              requiredEndpointId: attRequiredEndpointId,
+              expectedRoomEndpointVersion: attExpectedRoomEpVersion,
+              expectedRelaySnapshot: attExpectedRelaySnapshot,
+              beforeSendCheck: assertOriginalAttachmentStillValid,
               expectedSenderFpr: retrySenderFpr,
               ...(expectedPeerFpr ? { expectedPeerFpr } : {}),
               expectedSessionEpoch: retryStartEpoch,
@@ -20826,10 +25671,21 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
           await producerPromise.catch(() => {});
         }
 
-        // NEW2-P1-01 & NEW3-P1-01 & Round-5 Important 1:
-        // 离线取消、流式重发期间会话锁定/切身份、或新本机副本终验失败（localCopyReady === false）时，
-        // 绝不删除旧消息或回收唯一的旧已验证附件槽位！
+        // NEW2-P1-01 & NEW3-P1-01 & Round-5 Important 1 & R5-2:
+        // 离线取消、流式重发期间会话锁定/切身份、新本机副本终验失败（localCopyReady === false）、
+        // 或原行已被撤回/隐藏/改端点时，绝不删除旧消息或回收唯一的旧已验证附件槽位！
         if (!res || res.cancelled || res.localCopyReady === false || !isRetrySessionAlive()) {
+          return;
+        }
+        const canStillCleanupOldAttachmentRow = (): boolean => {
+          try {
+            assertOriginalAttachmentStillValid();
+            return true;
+          } catch {
+            return false;
+          }
+        };
+        if (!canStillCleanupOldAttachmentRow()) {
           return;
         }
 
@@ -20866,21 +25722,86 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
           await persistPendingAttachmentDeletions(retryGuard).catch(() => {});
         };
 
-        try {
-          await withSameSessionEpochRetry(retryStartEpoch, retryWriteToken, retryWsEpoch, (ep) =>
-            tauri.messageDelete(msg.id, ep || undefined, retryWriteToken ?? undefined),
-          );
-        } catch (delErr) {
+        // R5-2 & R6-2: WAL 落盘后、条件删旧前再次复核原行身份/实时状态/未撤回/未隐藏/端点版本，改用单事务条件删除 messageDeleteConditional；
+        // 若遇异常/响应丢失，同解锁会话内主动按 (id, msgId) 探测 DB：若已删则继续完成槽引用与 WAL 对账（绝不遗留孤立共享槽），若仍在则回滚 WAL 保原行，若探测失败或锁屏则保留 WAL 交解锁对账！
+        if (!canStillCleanupOldAttachmentRow()) {
           await rollbackRetryWal();
-          if (isRetrySessionAlive()) {
-            toast(
-              `新消息已发送，但删除旧消息记录失败，已保留原附件副本防断链：${delErr instanceof Error ? delErr.message : String(delErr)}`,
-              "error",
-            );
-          }
           return;
         }
-        if (!isRetrySessionAlive()) return;
+        const allowedDelStatuses: Message["status"][] = allowedAttStatuses;
+        let confirmedDeleted = false;
+        try {
+          const condDelRes = await withSameSessionEpochRetry(
+            retryStartEpoch,
+            retryWriteToken,
+            retryWsEpoch,
+            (ep) =>
+              tauri.messageDeleteConditional({
+                id: msg.id,
+                expectedMsgId: msg.msgId,
+                expectedSenderFpr: msg.senderFpr ?? retrySenderFpr,
+                allowedStatuses: allowedDelStatuses,
+                expectedContactId: msg.contactId,
+                expectedGroupId: msg.groupId,
+                expectedChannel: msg.channel ?? null,
+                expectedEndpointId: origAttNormEpId,
+                expectedEpoch: ep || undefined,
+                expectedSessionToken: retryWriteToken ?? undefined,
+              }),
+            canStillCleanupOldAttachmentRow,
+          );
+          if (!condDelRes.deleted) {
+            await rollbackRetryWal();
+            if (isRetrySessionAlive()) {
+              toast("原附件记录状态或归属已变更，已保留原记录与原已验证副本", "info");
+            }
+            return;
+          }
+          confirmedDeleted = true;
+        } catch (delErr) {
+          if (!isRetrySessionAlive()) {
+            // 锁屏/切档：保留已持久化的 WAL 供重解锁时安全对账
+            return;
+          }
+          try {
+            const probeRows =
+              msg.contactId !== null
+                ? await tauri.messagesList(msg.contactId)
+                : msg.groupId
+                  ? await tauri.messagesListByGroup(msg.groupId)
+                  : null;
+            if (!isRetrySessionAlive()) {
+              return;
+            }
+            if (probeRows) {
+              const stillInDb = probeRows.some((r) => r.id === msg.id && r.msgId === msg.msgId);
+              if (!stillInDb) {
+                // DB 探测确认旧行实际已删（仅响应丢失）-> 继续完成内存移除、WAL 结算与孤立槽回收！
+                confirmedDeleted = true;
+              } else {
+                await rollbackRetryWal();
+                toast(
+                  `新消息已发送，但删除旧消息记录失败，已保留原附件副本防断链：${delErr instanceof Error ? delErr.message : String(delErr)}`,
+                  "error",
+                );
+                return;
+              }
+            } else {
+              return;
+            }
+          } catch {
+            // 探测也失败：保留 WAL 供解锁对账，绝不误删原副本也不贸然回滚 WAL 造成孤立槽
+            if (isRetrySessionAlive()) {
+              toast(
+                `新消息已发送，旧记录删除结果待确认，已保留回收日志待对账：${delErr instanceof Error ? delErr.message : String(delErr)}`,
+                "error",
+              );
+            }
+            return;
+          }
+        }
+        if (!confirmedDeleted || !isRetrySessionAlive()) return;
+        bumpConvMutationSeq(key);
         refreshStateVersionRef.current += 1;
         const nextMessagesMap: Record<string, Message[]> = {
           ...messagesRef.current,
@@ -20944,6 +25865,132 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       if (!msg.blocks.length) {
         throw new Error("该消息不支持重试发送");
       }
+
+      // R4-6 & R4-8 & R6-4: 加密后、写库 beforeAttempt 与发包前统一复用 validateOutboundDeliveryPreconditions
+      // 复核原行未隐藏/未解密、普通消息未被取代、控制动作与失败回复（reply）的目标原文 X 仍存在且未被撤回！
+      const parsedRetryAction = parseMessageAction(msg.body);
+      const retryScope: { contactId: number; groupId: null } | { contactId: null; groupId: string } | null =
+        msg.groupId
+          ? { contactId: null, groupId: msg.groupId }
+          : msg.contactId !== null
+            ? { contactId: msg.contactId, groupId: null }
+            : null;
+      const revalidateRetryStillAllowed = (expectedCh?: MessageChannel, expectedEpId?: string | null) => {
+        if (hiddenPrefsCorruptedRef.current || preferencesRef.current.hidden.has(origHiddenKey)) {
+          throw new Error("原消息已被本机隐藏或隐藏列表失读，重试已中止");
+        }
+        const latestRows = messagesRef.current[key] ?? [];
+        const latestRaw = latestRows.find(
+          (x) => x.id === msg.id && x.msgId === msg.msgId && x.senderFpr === msg.senderFpr,
+        );
+        if (!latestRaw || isUndecryptedMessage(latestRaw, undecryptedMessageIdsRef.current)) {
+          throw new Error("原消息已不存在或状态已变化，重试已中止");
+        }
+        if (latestRaw.status !== "failed" && latestRaw.status !== "partial") {
+          throw new Error("原消息状态已变化，重试已中止");
+        }
+        const latestMultiRoom = latestRaw.contactId !== null && endpointsForContact(latestRaw.contactId).length > 1;
+        if (isControlRow) {
+          const check = validateControlActionForRetry(
+            latestRows,
+            latestRaw,
+            retrySenderFpr,
+            undecryptedMessageIdsRef.current,
+            latestMultiRoom,
+          );
+          if (!check.ok) {
+            throw new Error(check.reason);
+          }
+        } else {
+          if (
+            hasConfirmedSupersedingControl(
+              latestRows,
+              latestRaw,
+              retrySenderFpr,
+              undecryptedMessageIdsRef.current,
+              latestMultiRoom,
+            ).superseded
+          ) {
+            throw new Error("该消息已被编辑或撤回，禁止重发旧版本");
+          }
+        }
+        if (parsedRetryAction && retryScope) {
+          const chToCheck: MessageChannel = expectedCh ?? (latestRaw.channel ?? "offline");
+          const epToCheck: string | null =
+            expectedCh !== undefined ? (expectedEpId ?? null) : normalizeEndpointId(latestRaw.endpointId);
+          validateOutboundDeliveryPreconditions({
+            scope: retryScope,
+            myFpr: retrySenderFpr,
+            text: latestRaw.body,
+            effectiveChannel: chToCheck,
+            effectiveEndpointId: epToCheck,
+            selfRow: latestRaw,
+          });
+        }
+      };
+
+      // R5-4 & R6-4: 快速重试预留 sending 后、紧贴实际 send() 前的终验（统一委托 validateOutboundDeliveryPreconditions，覆盖收件人吊销/公钥/代次、控制动作与失败 reply 目标 X！）
+      const revalidateFastRetryPostReserve = (
+        expectedCh: MessageChannel,
+        expectedEpId: string | null,
+        recipientGuard?: {
+          dmRecipient?: {
+            contactId: number;
+            peerFpr: string;
+            expectedPublicKey?: string | null;
+            expectedBundleGen?: number;
+          };
+          groupRecipients?: {
+            groupId: string;
+            expectedMembersKey: string;
+            requireVerifiedRelayMembership?: boolean;
+            expectedAllOtherFprs?: string[];
+            expectedActiveKeys?: Map<string, { publicKey: string; bundleGen: number }>;
+          };
+        },
+      ) => {
+        if (!isRetrySessionAlive()) {
+          throw new Error("会话已锁定或已切换，重试已中止");
+        }
+        if (hiddenPrefsCorruptedRef.current || preferencesRef.current.hidden.has(origHiddenKey)) {
+          throw new Error("原消息已被本机隐藏或隐藏列表失读，重试已中止");
+        }
+        const latestRows = messagesRef.current[key] ?? [];
+        const latestSelf = latestRows.find(
+          (x) => x.id === msg.id && x.msgId === msg.msgId && x.senderFpr === msg.senderFpr,
+        );
+        if (!latestSelf || isUndecryptedMessage(latestSelf, undecryptedMessageIdsRef.current)) {
+          throw new Error("原消息已不存在或状态已变化，重试已中止");
+        }
+        if (retryScope) {
+          validateOutboundDeliveryPreconditions({
+            scope: retryScope,
+            myFpr: retrySenderFpr,
+            text: latestSelf.body,
+            effectiveChannel: expectedCh,
+            effectiveEndpointId: expectedEpId,
+            selfRow: latestSelf,
+            ...(recipientGuard?.dmRecipient ? { dmRecipient: recipientGuard.dmRecipient } : {}),
+            ...(recipientGuard?.groupRecipients ? { groupRecipients: recipientGuard.groupRecipients } : {}),
+          });
+        }
+        if (!isControlRow) {
+          if (
+            hasConfirmedSupersedingControl(
+              latestRows,
+              latestSelf,
+              retrySenderFpr,
+              undecryptedMessageIdsRef.current,
+            ).superseded
+          ) {
+            throw new Error("该消息已被编辑或撤回，禁止重发旧版本");
+          }
+        }
+      };
+
+      const retryGuardForStatus = { startEpoch: retryStartEpoch, wsEpoch: retryWsEpoch, writeToken: retryWriteToken };
+      const prevRetryStatus: Message["status"] = msg.status === "partial" ? "partial" : "failed";
+
       const RETRY_FAST_REUSE_TTL_MS = 5 * 60_000;
       const curRelayUrlNorm =
         relayClientRef.current?.url ? normalizeRelayUrl(relayClientRef.current.url, { allowInsecure: true }) : null;
@@ -20957,46 +26004,6 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         const parsed = parseContactBundle(c);
         return parsed ? (parsed.gen ?? 1) : 0;
       };
-      const deleteReplacedFailedMsg = async () => {
-        if (
-          sessionEpochRef.current !== retryStartEpoch ||
-          activeWriteTokenRef.current !== retryWriteToken ||
-          !unlockedRef.current
-        ) {
-          return;
-        }
-        try {
-          await withSameSessionEpochRetry(retryStartEpoch, retryWriteToken, retryWsEpoch, (ep) =>
-            tauri.messageDelete(msg.id, ep, retryWriteToken ?? undefined),
-          );
-        } catch {
-          if (
-            sessionEpochRef.current === retryStartEpoch &&
-            activeWriteTokenRef.current === retryWriteToken &&
-            unlockedRef.current
-          ) {
-            toast("新消息已重发，但清理旧失败记录失败，请手动删除旧记录", "info");
-          }
-          return;
-        }
-        if (
-          sessionEpochRef.current !== retryStartEpoch ||
-          activeWriteTokenRef.current !== retryWriteToken ||
-          !unlockedRef.current
-        ) {
-          return;
-        }
-        refreshStateVersionRef.current += 1;
-        messagesRef.current = {
-          ...messagesRef.current,
-          [key]: (messagesRef.current[key] ?? []).filter((x) => x.id !== msg.id),
-        };
-        setMessages((m) => ({
-          ...m,
-          [key]: (m[key] ?? []).filter((x) => x.id !== msg.id),
-        }));
-      };
-
       if (msg.groupId) {
         const liveGroup = groupsRef.current.find((g) => g.id === msg.groupId);
         if (!liveGroup) throw new Error("该群组已不存在或已退出，无法重发");
@@ -21005,42 +26012,142 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         const curMembersKey = [...new Set(liveGroup.members.map((f) => normalizeFpr(f)).filter(Boolean))].sort().join(",");
         const myNormFpr = normalizeFpr(identityRef.current?.fingerprint);
         const otherFprs = [...new Set(liveGroup.members.map((f) => normalizeFpr(f)).filter((f) => f && f !== myNormFpr))];
+        const currentPublicKeyForFpr = (fpr: string): string | null => {
+          const norm = normalizeFpr(fpr);
+          const c = contactsRef.current.find((x) => normalizeFpr(x.fingerprint) === norm);
+          return c?.publicKey ?? null;
+        };
         const allGensMatch = Boolean(
           origTarget &&
             origTarget.groupMembersKey === curMembersKey &&
-            otherFprs.every((fpr) => origTarget.recipientBundleGens[fpr] === currentBundleGenForFpr(fpr)),
+            otherFprs.every((fpr) => {
+              if (origTarget.recipientBundleGens[fpr] !== currentBundleGenForFpr(fpr)) return false;
+              const expectedPk = origTarget.recipientPublicKeys?.[fpr];
+              if (expectedPk && currentPublicKeyForFpr(fpr) !== expectedPk) return false;
+              return true;
+            }),
         );
+        const fastGroupActiveKeys = new Map<string, { publicKey: string; bundleGen: number }>();
+        if (origTarget) {
+          for (const fpr of otherFprs) {
+            const gen = origTarget.recipientBundleGens[fpr];
+            const pk = origTarget.recipientPublicKeys?.[fpr] ?? currentPublicKeyForFpr(fpr);
+            if (typeof gen === "number" && gen >= 0 && pk) {
+              fastGroupActiveKeys.set(fpr, { publicKey: pk, bundleGen: gen });
+            }
+          }
+        }
+        const expectedGroupChannel: MessageChannel = ep ? "room" : "relay";
+        const expectedGroupEpId = ep?.id ?? null;
+        // R4-3 & R5-1 & R6-1: 群重试同步校验通道非空且与当前群通道及独立房间端点归属严格一致（禁止 channel=null 或缺端点猜测）
+        if (!msg.channel) {
+          throw new Error("历史群消息未记录所属通道，为避免跨线路混发已拒绝在线重试；请另发新消息");
+        }
+        if (
+          !endpointsCompatibleForControl(
+            msg,
+            { channel: expectedGroupChannel, endpointId: expectedGroupEpId },
+            false,
+            { requireExplicitChannel: true },
+          )
+        ) {
+          throw new Error("该群消息的通道或端点归属与当前群通道不一致，已拒绝跨线路重试");
+        }
+        if (
+          validatedControlOriginal &&
+          (!validatedControlOriginal.channel ||
+            !endpointsCompatibleForControl(
+              validatedControlOriginal,
+              { channel: expectedGroupChannel, endpointId: expectedGroupEpId },
+              false,
+              { requireExplicitChannel: true },
+            ))
+        ) {
+          throw new Error("原群消息的通道或端点归属与当前群通道不一致，已拒绝跨线路重试");
+        }
 
         if (ep) {
           if (roomRuntimesRef.current[ep.id]?.status !== "online") throw new Error("群聊房间未连接");
+          const pinnedEpVer = endpointVersionFor(ep);
           // I-5: 独立房间群聊重试同样强制校验 5 分钟新鲜窗口与端点版本，防止跨轮换/端点变更复用旧密文
           const canFastReuseRoom = Boolean(
             msg.blocks.length > 0 &&
               origTarget &&
               origTarget.endpointId === ep.id &&
-              origTarget.endpointVersion === endpointVersionFor(ep) &&
+              origTarget.endpointVersion === pinnedEpVer &&
               Date.now() - origTarget.createdAt < RETRY_FAST_REUSE_TTL_MS &&
               allGensMatch,
           );
           if (canFastReuseRoom) {
-            setMessageStatusLocal(key, msg.id, "sending");
+            revalidateRetryStillAllowed("room", ep.id);
+            // R5-3 & R6-3: 发包前预留 sending 采用三态协议（committed / rejected / unknown），响应丢失主动 DB 探测对账！
+            const reserveRes = await reserveMessageSendingStatus(key, msg, retryGuardForStatus, prevRetryStatus);
+            if (reserveRes.state !== "committed") {
+              throw new Error(reserveRes.reason);
+            }
+            // R5-4 & R6-4: sending 写返回后紧贴 send() 复核端点版本、在线态与统一验证器（群成员、吊销、公钥、代次与目标资格）
+            let postErr: string | null = null;
+            try {
+              revalidateFastRetryPostReserve("room", ep.id, {
+                groupRecipients: {
+                  groupId: liveGroup.id,
+                  expectedMembersKey: curMembersKey,
+                  requireVerifiedRelayMembership: false,
+                  expectedAllOtherFprs: otherFprs,
+                  expectedActiveKeys: fastGroupActiveKeys,
+                },
+              });
+              const liveEpNow = roomEndpointsRef.current.find((e) => e.id === ep.id);
+              if (
+                !liveEpNow ||
+                endpointVersionFor(liveEpNow) !== pinnedEpVer ||
+                roomRuntimesRef.current[ep.id]?.status !== "online"
+              ) {
+                throw new Error("群聊房间节点配置已变更或已断开，重试已中止");
+              }
+            } catch (e) {
+              postErr = e instanceof Error ? e.message.replace(/^Error:\s*/, "") : String(e);
+            }
+            if (postErr !== null) {
+              await setMessageStatusLocal(key, msg.id, prevRetryStatus, retryGuardForStatus, { msgId: msg.msgId });
+              throw new Error(postErr);
+            }
             registerPendingAck(msg.msgId, key, msg.id);
             const ok = endpointManagerRef.current?.send(ep.id, msg.msgId, msg.blocks) ?? false;
             if (!ok) {
-              settlePendingAck(msg.msgId, "failed");
+              await settlePendingAck(msg.msgId, "failed");
               throw new Error("重发失败，连接不可用");
             }
             return;
           }
-          await sendGroupMessage(liveGroup, msg.body, { createdAt: msg.createdAt });
-          await deleteReplacedFailedMsg();
+          const repRes = await sendGroupMessageInternal(liveGroup, msg.body, {
+            createdAt: msg.createdAt,
+            atomicReplace: {
+              oldId: msg.id,
+              expectedMsgId: msg.msgId,
+              expectedSenderFpr: msg.senderFpr ?? retrySenderFpr,
+              allowedStatuses: [msg.status],
+            },
+            revalidateBeforeWrite: revalidateRetryStillAllowed,
+          });
+          if (!repRes.replaced) {
+            throw new Error(repRes.rejectReason || "原消息状态已变化，无法重发");
+          }
+          if (!repRes.sendOk) {
+            throw new Error(repRes.sendErrorReason || "重发失败，连接不可用");
+          }
           return;
         }
 
         if (relayStatus !== "online") throw new Error("中继未连接");
-        // I-5: 私人中继群聊重试仅在同中继、同成员、同封装代次且在 5 分钟新鲜窗口内才复用旧密文；否则重新拉钥封装并去重替换旧记录
+        const boundRelayGrpClient = relayClientRef.current;
+        const boundRelayGrpSessionGen = relayConnGenRef.current;
+        const boundRelayGrpSocketGen = boundRelayGrpClient?.getConnectionGen() ?? -1;
+        // I-5: 私人中继群聊重试仅在同中继、同成员、同封装代次且在 5 分钟新鲜窗口内才复用旧密文；否则重新拉钥封装并原子替换旧记录
         const canFastReuseRelayGroup = Boolean(
           msg.blocks.length > 0 &&
+            boundRelayGrpClient &&
+            boundRelayGrpClient.status === "online" &&
             origTarget &&
             origTarget.viaRelay &&
             !origTarget.endpointId &&
@@ -21052,50 +26159,129 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
             !liveGroup.membershipUnverified &&
             !unverifiedImportedGroupIdsRef.current.has(liveGroup.id.toLowerCase()),
         );
-        if (canFastReuseRelayGroup) {
-          setMessageStatusLocal(key, msg.id, "sending");
+        if (canFastReuseRelayGroup && boundRelayGrpClient) {
+          revalidateRetryStillAllowed("relay", null);
+          // I-2: 快速重试前重建同一 msgId 的待镜像记录（若首错已清理），确保同身份第二台设备只镜像收到一次
+          if (pendingSyncOutMirrorsRef.current.size >= 500) {
+            const oldestKey = pendingSyncOutMirrorsRef.current.keys().next().value;
+            if (oldestKey) pendingSyncOutMirrorsRef.current.delete(oldestKey);
+          }
+          pendingSyncOutMirrorsRef.current.set(msg.msgId, {
+            targetType: "group",
+            groupId: msg.groupId,
+            msgId: msg.msgId,
+            text: msg.body,
+            createdAt: msg.createdAt,
+          });
+          // R5-3 & R6-3: 发包前预留 sending 采用三态协议（committed / rejected / unknown），响应丢失主动 DB 探测对账！
+          const reserveRes = await reserveMessageSendingStatus(key, msg, retryGuardForStatus, prevRetryStatus);
+          if (reserveRes.state !== "committed") {
+            pendingSyncOutMirrorsRef.current.delete(msg.msgId);
+            throw new Error(reserveRes.reason);
+          }
+          // R5-4 & R6-4: sending 写返回后紧贴 send() 复核精确中继实例/代次/URL 与统一验证器（群成员、吊销、公钥、代次与目标资格）
+          let postErr: string | null = null;
+          try {
+            revalidateFastRetryPostReserve("relay", null, {
+              groupRecipients: {
+                groupId: liveGroup.id,
+                expectedMembersKey: curMembersKey,
+                requireVerifiedRelayMembership: true,
+                expectedAllOtherFprs: otherFprs,
+                expectedActiveKeys: fastGroupActiveKeys,
+              },
+            });
+            const liveUrlNow = boundRelayGrpClient.url
+              ? normalizeRelayUrl(boundRelayGrpClient.url, { allowInsecure: true })
+              : null;
+            if (
+              relayClientRef.current !== boundRelayGrpClient ||
+              relayConnGenRef.current !== boundRelayGrpSessionGen ||
+              boundRelayGrpClient.getConnectionGen() !== boundRelayGrpSocketGen ||
+              liveUrlNow !== curRelayUrlNorm ||
+              boundRelayGrpClient.status !== "online"
+            ) {
+              throw new Error("私人中继连接已切换或断开，重试已中止");
+            }
+          } catch (e) {
+            postErr = e instanceof Error ? e.message.replace(/^Error:\s*/, "") : String(e);
+          }
+          if (postErr !== null) {
+            pendingSyncOutMirrorsRef.current.delete(msg.msgId);
+            await setMessageStatusLocal(key, msg.id, prevRetryStatus, retryGuardForStatus, { msgId: msg.msgId });
+            throw new Error(postErr);
+          }
           registerPendingAck(msg.msgId, key, msg.id);
-          const ok = relayClientRef.current?.send(msg.groupId, msg.msgId, msg.blocks) ?? false;
+          const ok = boundRelayGrpClient.send(msg.groupId, msg.msgId, msg.blocks);
           if (!ok) {
-            settlePendingAck(msg.msgId, "failed");
-            throw new Error("重发失败");
+            pendingSyncOutMirrorsRef.current.delete(msg.msgId);
+            await settlePendingAck(msg.msgId, "failed");
+            throw new Error("重发失败：私人中继连接不可用，请检查网络或重新连接中继");
           }
           return;
         }
-        await sendGroupMessage(liveGroup, msg.body, { createdAt: msg.createdAt });
-        await deleteReplacedFailedMsg();
+        const repRes = await sendGroupMessageInternal(liveGroup, msg.body, {
+          createdAt: msg.createdAt,
+          atomicReplace: {
+            oldId: msg.id,
+            expectedMsgId: msg.msgId,
+            expectedSenderFpr: msg.senderFpr ?? retrySenderFpr,
+            allowedStatuses: [msg.status],
+          },
+          revalidateBeforeWrite: revalidateRetryStillAllowed,
+        });
+        if (!repRes.replaced) {
+          throw new Error(repRes.rejectReason || "原消息状态已变化，无法重发");
+        }
+        if (!repRes.sendOk) {
+          throw new Error(repRes.sendErrorReason || "重发失败：私人中继连接不可用");
+        }
         return;
       }
 
       if (msg.contactId !== null) {
         const contact = contactsRef.current.find((x) => x.id === msg.contactId);
-        const origTarget = outgoingTargetMapRef.current.get(msg.msgId);
-        const ep = endpointForContact(msg.contactId);
-        const epOnline = Boolean(ep && roomRuntimesRef.current[ep.id]?.status === "online");
-        const relayOnline = Boolean(relayStatus === "online" && contact?.fingerprint);
-
-        if (!epOnline && !relayOnline) {
-          throw new Error("当前没有可用的在线通道，请先重连或复制密文块手动发送");
-        }
-        if (contact && contactSecurity(contact.id).revoked) {
+        if (!contact) throw new Error("联系人不存在，无法重试发送");
+        if (contactSecurity(contact.id).revoked) {
           throw new Error("该联系人身份已被吊销，禁止重发消息");
         }
+        const origTarget = outgoingTargetMapRef.current.get(msg.msgId);
+        // R3-4 & R5-1: 对所有私聊非附件重试（文本、回复、反应、编辑、撤回）统一强制硬通道与持久化端点绑定
+        const route = resolveDmDerivedRoute({
+          contact,
+          origMsg: validatedControlOriginal ?? msg,
+          ...(isControlRow ? { actionRow: msg } : {}),
+          allowOffline: false,
+        });
+        if (!route.ok) {
+          throw new Error(route.reason);
+        }
+        const ep = route.channel === "room" ? route.endpoint : undefined;
+        const epOnline = route.channel === "room";
+        const relayOnline = route.channel === "relay";
 
-        const peerFpr = normalizeFpr(contact?.fingerprint);
+        const peerFpr = normalizeFpr(contact.fingerprint);
+        const peerExpectedPk = (peerFpr ? origTarget?.recipientPublicKeys?.[peerFpr] : undefined) ?? contact.publicKey;
         const peerGenUnchanged = Boolean(
           origTarget &&
             peerFpr &&
-            origTarget.recipientBundleGens[peerFpr] === currentBundleGenForFpr(peerFpr),
+            origTarget.recipientBundleGens[peerFpr] === currentBundleGenForFpr(peerFpr) &&
+            (!origTarget.recipientPublicKeys?.[peerFpr] || origTarget.recipientPublicKeys[peerFpr] === contact.publicKey),
         );
 
-        // P1-18 & I-5: 若重试目标线路、端点版本、中继地址或对端封装代次变更（或超出 5 分钟新鲜窗口可能已跨 WFS 轮换），重新拉钥封装并替换旧气泡
+        const pinnedDmEpVer = ep ? endpointVersionFor(ep) : null;
+        const boundRelayDmClient = relayOnline ? relayClientRef.current : null;
+        const boundRelayDmSessionGen = relayConnGenRef.current;
+        const boundRelayDmSocketGen = boundRelayDmClient?.getConnectionGen() ?? -1;
+
+        // P1-18 & I-5: 若重试目标线路、端点版本、中继地址或对端封装代次变更（或超出 5 分钟新鲜窗口可能已跨 WFS 轮换），重新拉钥封装并原子替换旧气泡
         const sameRoomRoute = Boolean(
           msg.blocks.length > 0 &&
             epOnline &&
             ep &&
             origTarget &&
             origTarget.endpointId === ep.id &&
-            origTarget.endpointVersion === endpointVersionFor(ep) &&
+            origTarget.endpointVersion === pinnedDmEpVer &&
             Date.now() - origTarget.createdAt < RETRY_FAST_REUSE_TTL_MS &&
             peerGenUnchanged,
         );
@@ -21103,6 +26289,8 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
           msg.blocks.length > 0 &&
             !epOnline &&
             relayOnline &&
+            boundRelayDmClient &&
+            boundRelayDmClient.status === "online" &&
             origTarget &&
             origTarget.viaRelay &&
             !origTarget.endpointId &&
@@ -21114,49 +26302,153 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         );
 
         if (sameRoomRoute && ep) {
-          setMessageStatusLocal(key, msg.id, "sending");
+          revalidateRetryStillAllowed("room", ep.id);
+          // R5-3 & R6-3: 发包前预留 sending 采用三态协议（committed / rejected / unknown），响应丢失主动 DB 探测对账！
+          const reserveRes = await reserveMessageSendingStatus(key, msg, retryGuardForStatus, prevRetryStatus);
+          if (reserveRes.state !== "committed") {
+            throw new Error(reserveRes.reason);
+          }
+          // R5-4 & R6-4: sending 写返回后紧贴 send() 复核精确端点版本/在线态与统一验证器（联系人吊销、公钥、代次与目标资格）
+          let postErr: string | null = null;
+          try {
+            revalidateFastRetryPostReserve("room", ep.id, {
+              dmRecipient: {
+                contactId: contact.id,
+                peerFpr,
+                expectedPublicKey: peerExpectedPk,
+                expectedBundleGen: origTarget!.recipientBundleGens[peerFpr],
+              },
+            });
+            const liveEpNow = roomEndpointsRef.current.find((e) => e.id === ep.id && e.contactId === contact.id);
+            if (
+              !liveEpNow ||
+              endpointVersionFor(liveEpNow) !== pinnedDmEpVer ||
+              roomRuntimesRef.current[ep.id]?.status !== "online"
+            ) {
+              throw new Error("独立房间节点配置已变更或已断开，重试已中止");
+            }
+          } catch (e) {
+            postErr = e instanceof Error ? e.message.replace(/^Error:\s*/, "") : String(e);
+          }
+          if (postErr !== null) {
+            await setMessageStatusLocal(key, msg.id, prevRetryStatus, retryGuardForStatus, { msgId: msg.msgId });
+            throw new Error(postErr);
+          }
           registerPendingAck(msg.msgId, key, msg.id);
           const ok = endpointManagerRef.current?.send(ep.id, msg.msgId, msg.blocks) ?? false;
           if (!ok) {
-            settlePendingAck(msg.msgId, "failed");
-            throw new Error("重发失败");
+            await settlePendingAck(msg.msgId, "failed");
+            throw new Error("重发失败：独立房间连接不可用，请重连房间后再试");
           }
           return;
         }
-        if (sameRelayRoute && contact?.fingerprint) {
-          setMessageStatusLocal(key, msg.id, "sending");
+        if (sameRelayRoute && contact.fingerprint && boundRelayDmClient) {
+          revalidateRetryStillAllowed("relay", null);
+          // I-2: 私聊快速重试前重建同一 msgId 的待镜像记录（若首错已清理），确保同身份第二台设备只镜像收到一次
+          if (pendingSyncOutMirrorsRef.current.size >= 500) {
+            const oldestKey = pendingSyncOutMirrorsRef.current.keys().next().value;
+            if (oldestKey) pendingSyncOutMirrorsRef.current.delete(oldestKey);
+          }
+          pendingSyncOutMirrorsRef.current.set(msg.msgId, {
+            targetType: "dm",
+            peerFpr,
+            msgId: msg.msgId,
+            text: msg.body,
+            createdAt: msg.createdAt,
+          });
+          // R5-3 & R6-3: 发包前预留 sending 采用三态协议（committed / rejected / unknown），响应丢失主动 DB 探测对账！
+          const reserveRes = await reserveMessageSendingStatus(key, msg, retryGuardForStatus, prevRetryStatus);
+          if (reserveRes.state !== "committed") {
+            pendingSyncOutMirrorsRef.current.delete(msg.msgId);
+            throw new Error(reserveRes.reason);
+          }
+          // R5-4 & R6-4: sending 写返回后紧贴 send() 复核精确中继实例/代次/URL 与统一验证器（联系人吊销、公钥、代次与目标资格）
+          let postErr: string | null = null;
+          try {
+            revalidateFastRetryPostReserve("relay", null, {
+              dmRecipient: {
+                contactId: contact.id,
+                peerFpr,
+                expectedPublicKey: peerExpectedPk,
+                expectedBundleGen: origTarget!.recipientBundleGens[peerFpr],
+              },
+            });
+            const liveUrlNow = boundRelayDmClient.url
+              ? normalizeRelayUrl(boundRelayDmClient.url, { allowInsecure: true })
+              : null;
+            if (
+              relayClientRef.current !== boundRelayDmClient ||
+              relayConnGenRef.current !== boundRelayDmSessionGen ||
+              boundRelayDmClient.getConnectionGen() !== boundRelayDmSocketGen ||
+              liveUrlNow !== curRelayUrlNorm ||
+              boundRelayDmClient.status !== "online"
+            ) {
+              throw new Error("私人中继连接已切换或断开，重试已中止");
+            }
+          } catch (e) {
+            postErr = e instanceof Error ? e.message.replace(/^Error:\s*/, "") : String(e);
+          }
+          if (postErr !== null) {
+            pendingSyncOutMirrorsRef.current.delete(msg.msgId);
+            await setMessageStatusLocal(key, msg.id, prevRetryStatus, retryGuardForStatus, { msgId: msg.msgId });
+            throw new Error(postErr);
+          }
           registerPendingAck(msg.msgId, key, msg.id);
-          const ok = relayClientRef.current?.send(normalizeFpr(contact.fingerprint), msg.msgId, msg.blocks) ?? false;
+          const ok = boundRelayDmClient.send(peerFpr, msg.msgId, msg.blocks);
           if (!ok) {
-            settlePendingAck(msg.msgId, "failed");
-            throw new Error("重发失败");
+            pendingSyncOutMirrorsRef.current.delete(msg.msgId);
+            await settlePendingAck(msg.msgId, "failed");
+            throw new Error("重发失败：私人中继连接不可用，请检查网络或重新连接中继");
           }
           return;
         }
 
-        if (!contact) throw new Error("联系人不存在，无法重新签名重发");
-        await sendMessageInternal(contact, msg.body, epOnline && ep ? ep.id : undefined, {
-          createdAt: msg.createdAt,
-        });
-        await deleteReplacedFailedMsg();
+        const repRes = await sendMessageInternal(
+          contact,
+          msg.body,
+          route.channel === "room" ? route.endpointId : undefined,
+          {
+            createdAt: msg.createdAt,
+            requiredChannel: route.channel,
+            requiredEndpointId: route.channel === "room" ? route.endpointId : null,
+            atomicReplace: {
+              oldId: msg.id,
+              expectedMsgId: msg.msgId,
+              expectedSenderFpr: msg.senderFpr ?? retrySenderFpr,
+              allowedStatuses: [msg.status],
+            },
+            revalidateBeforeWrite: revalidateRetryStillAllowed,
+          },
+        );
+        if (!repRes.replaced) {
+          throw new Error(repRes.rejectReason || "原消息状态已变化，无法重发");
+        }
+        if (!repRes.sendOk) {
+          throw new Error(repRes.sendErrorReason || "重发失败，请检查网络连接后再试");
+        }
         return;
+      }
+      } finally {
+        releaseRowLock();
       }
     },
     [
       collectLiveReferencedStorageIds,
       contactSecurity,
-      endpointForContact,
+      endpointsForContact,
       hasUndecryptedMessagesOutside,
       isEntryPreCommitted,
       persistPendingAttachmentDeletions,
       registerPendingAck,
       relayStatus,
+      resolveDmDerivedRoute,
       schedulePendingAttachmentDeletionsRetry,
-      sendGroupMessage,
+      sendGroupMessageInternal,
       sendMessageInternal,
       setMessageStatusLocal,
       settlePendingAck,
       toast,
+      tryAcquireRowOpLock,
       withDeletingSlotInFlight,
       withFileSlotLock,
       withSameSessionEpochRetry,
@@ -21360,6 +26652,16 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         contact?: Contact;
         group?: Group;
         preferredEndpointId?: string;
+        requiredChannel?: MessageChannel;
+        requiredEndpointId?: string | null;
+        expectedRoomEndpointVersion?: string | null;
+        expectedRelaySnapshot?: {
+          client: RelayClient;
+          url: string | null;
+          connGen: number;
+          sessionGen: number;
+        } | null;
+        beforeSendCheck?: () => void;
         expectedSenderFpr?: string;
         expectedPeerFpr?: string;
         expectedSessionEpoch?: number;
@@ -21388,8 +26690,25 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
     }> => {
       if (!unlocked || !identityRef.current || !isLocalCryptoReady()) throw new Error("私钥未解锁");
       if (identityRevoked(identityRef.current)) throw new Error("本身份已被吊销，无法发送文件");
-      const { contact, group, preferredEndpointId, expectedSenderFpr, expectedPeerFpr, expectedSessionEpoch, expectedWriteToken } = target;
+      const {
+        contact,
+        group,
+        preferredEndpointId,
+        requiredChannel,
+        requiredEndpointId,
+        expectedRoomEndpointVersion,
+        expectedRelaySnapshot,
+        beforeSendCheck,
+        expectedSenderFpr,
+        expectedPeerFpr,
+        expectedSessionEpoch,
+        expectedWriteToken,
+      } = target;
       if (!contact && !group) throw new Error("未指定文件接收对象");
+      const normRequiredEpId = normalizeEndpointId(requiredEndpointId);
+      if (normRequiredEpId && requiredChannel && requiredChannel !== "room") {
+        throw new Error("非独立房间通道禁止指定独立房间端点参数");
+      }
       if (
         (expectedSessionEpoch !== undefined && sessionEpochRef.current !== expectedSessionEpoch) ||
         (expectedWriteToken !== undefined && activeWriteTokenRef.current !== expectedWriteToken)
@@ -21404,6 +26723,18 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       const startEpoch = sessionEpochRef.current;
       const wsEpoch = workspaceEpochRef.current;
       const writeToken = activeWriteTokenRef.current;
+      const startProfileId = activeProfileIdRef.current;
+      const capturedFileAborters = fileAbortersRef.current;
+      const capturedOutboundRelayAborters = outboundRelayAbortersRef.current;
+      const capturedTransferOwners = fileTransferOwnersRef.current;
+      const transferOwnerToken = Symbol("send-file-transfer");
+      const isSameSendSession = () =>
+        sessionEpochRef.current === startEpoch &&
+        activeWriteTokenRef.current === writeToken &&
+        activeProfileIdRef.current === startProfileId &&
+        unlockedRef.current &&
+        Boolean(identityRef.current) &&
+        normalizeFpr(identityRef.current?.fingerprint) === myFpr;
       const isStreamInput = "streamReadChunk" in file;
       const source: Blob | Uint8Array | null = isStreamInput ? null : "data" in file ? file.data : file;
       const safeName = sanitizeFileName(file.name);
@@ -21418,6 +26749,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
 
       // 解析加密目标与网络线路
       let boundEp: RoomEndpoint | undefined;
+      let boundRoomEpVersion: string | null = null;
       let boundOnline = false;
       let legacyOnline = false;
       let relayTarget: string | null = null;
@@ -21453,6 +26785,22 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         if (!client || client.status !== "online") {
           throw new Error("中继连接已断开，请先重连后再发送文件");
         }
+        if (expectedRelaySnapshot) {
+          const curUrl = client.url ? normalizeRelayUrl(client.url, { allowInsecure: true }) : null;
+          if (
+            client !== expectedRelaySnapshot.client ||
+            relayConnGenRef.current !== expectedRelaySnapshot.sessionGen ||
+            client.getConnectionGen() !== expectedRelaySnapshot.connGen ||
+            curUrl !== expectedRelaySnapshot.url
+          ) {
+            throw new Error("中继连接在预读期间已切换或重连，文件发送已中止，请重试");
+          }
+          boundRelayClient = expectedRelaySnapshot.client;
+          boundRelayUrl = expectedRelaySnapshot.url;
+          boundRelayConnGen = expectedRelaySnapshot.connGen;
+          boundRelaySessionGen = expectedRelaySnapshot.sessionGen;
+          return;
+        }
         boundRelayClient = client;
         boundRelayUrl = client.url ? normalizeRelayUrl(client.url, { allowInsecure: true }) : null;
         boundRelayConnGen = client.getConnectionGen();
@@ -21486,6 +26834,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         }
       };
 
+      let fileRecipientCheckFn: (() => void) | null = null;
       if (contact) {
         const peerFpr = normalizeFpr(expectedPeerFpr || contact.fingerprint);
         // I-3: 按数字 ID 与指纹联合核对联系人，严禁在跨身份后将旧指纹与新身份中同 ID 的不同联系人混用
@@ -21495,20 +26844,49 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         if (!initialMatchedContact) {
           throw new Error("当前会话联系人已变更或不存在，文件发送已中止");
         }
-        boundEp = endpointForContact(initialMatchedContact.id, preferredEndpointId);
-        boundOnline = boundEp ? roomRuntimesRef.current[boundEp.id]?.status === "online" : false;
-        legacyOnline = !boundOnline && relayStatus === "online" && !!peerFpr;
+        // R4-2: 强制执行附件硬通道与独立房间端点约束（禁止 room↔relay 或 E1↔E2 跨线改道）
+        const contactEps = endpointsForContact(initialMatchedContact.id);
+        if (requiredChannel === "offline") {
+          boundEp = undefined;
+          boundOnline = false;
+          legacyOnline = false;
+        } else if (requiredChannel === "relay") {
+          boundEp = undefined;
+          boundOnline = false;
+          legacyOnline = relayStatus === "online" && !!peerFpr;
+          if (!legacyOnline) {
+            throw new Error("原附件属于私人中继，当前私人中继未连接，禁止改经独立房间或离线发送");
+          }
+        } else if (requiredChannel === "room" || normRequiredEpId) {
+          // R5-1 & R5-2: 附件硬房间路由必须提供精确 endpointId（绝不按仅剩 1 个房间猜测），且若调用方已固定初始版本 v，严禁被新版本 v' 覆盖！
+          if (!normRequiredEpId) {
+            throw new Error("历史独立房间附件未记录原端点归属，已拒绝猜测路由");
+          }
+          boundEp = contactEps.find((e) => e.id === normRequiredEpId);
+          boundOnline = boundEp ? roomRuntimesRef.current[boundEp.id]?.status === "online" : false;
+          if (!boundEp || !boundOnline) {
+            throw new Error("原附件绑定的独立房间当前未连接或已不存在，禁止改道私人中继或其他房间");
+          }
+          const currentVer = roomEndpointVersionKey(boundEp);
+          if (expectedRoomEndpointVersion !== undefined && expectedRoomEndpointVersion !== null && currentVer !== expectedRoomEndpointVersion) {
+            throw new Error("原附件绑定的独立房间配置版本在预读期间已变更，已中止重试发送");
+          }
+          boundRoomEpVersion = expectedRoomEndpointVersion ?? currentVer;
+          legacyOnline = false;
+        } else {
+          boundEp = endpointForContact(initialMatchedContact.id, preferredEndpointId);
+          boundOnline = boundEp ? roomRuntimesRef.current[boundEp.id]?.status === "online" : false;
+          if (boundOnline && boundEp) {
+            boundRoomEpVersion = roomEndpointVersionKey(boundEp);
+          }
+          legacyOnline = !boundOnline && relayStatus === "online" && !!peerFpr;
+        }
         if (legacyOnline) {
           bindRelayTransportSnapshot();
           // I-1: 经私人中继发文件前刷新联系人更高代次密钥束
           if (peerFpr) {
             await ensureFreshContactBundlesForRelaySend([peerFpr], boundRelayClient);
-            if (
-              sessionEpochRef.current !== startEpoch ||
-              activeWriteTokenRef.current !== writeToken ||
-              !unlockedRef.current ||
-              !identityRef.current
-            ) {
+            if (!isSameSendSession()) {
               throw new Error("会话已锁定或已切换，文件发送已中止");
             }
             assertBoundRelayUnchanged();
@@ -21535,8 +26913,38 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         if (inspection.kind === "bundle-v2") {
           pqRecipients = [{ fpr: peerFpr, bundle: inspection.bundle }];
           pgpArmors = [inspection.bundle.pgp];
+          fileRecipientCheckFn = () => {
+            validateOutboundDeliveryPreconditions({
+              scope: { contactId: liveContact.id, groupId: null },
+              myFpr,
+              text: "",
+              effectiveChannel: boundOnline && boundEp ? "room" : legacyOnline ? "relay" : "offline",
+              effectiveEndpointId: boundOnline && boundEp ? boundEp.id : null,
+              dmRecipient: {
+                contactId: liveContact.id,
+                peerFpr,
+                expectedPublicKey: liveContact.publicKey,
+                expectedBundleGen: inspection.bundle.gen ?? 1,
+              },
+            });
+          };
         } else {
           pgpArmors = [inspection.pgpArmor];
+          fileRecipientCheckFn = () => {
+            validateOutboundDeliveryPreconditions({
+              scope: { contactId: liveContact.id, groupId: null },
+              myFpr,
+              text: "",
+              effectiveChannel: boundOnline && boundEp ? "room" : legacyOnline ? "relay" : "offline",
+              effectiveEndpointId: boundOnline && boundEp ? boundEp.id : null,
+              dmRecipient: {
+                contactId: liveContact.id,
+                peerFpr,
+                expectedPublicKey: liveContact.publicKey,
+                expectedBundleGen: 0,
+              },
+            });
+          };
         }
         relayTarget = legacyOnline ? peerFpr : null;
         roomId =
@@ -21553,10 +26961,34 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         }
         boundEp = roomEndpointsRef.current.find((e) => e.mode === "group" && e.groupId === liveGroup.id);
         boundOnline = boundEp ? roomRuntimesRef.current[boundEp.id]?.status === "online" : false;
+        // R4-2 & R5-2: 群附件硬通道、端点与初始配置版本校验（禁止 offline 进入在线选路，禁止新版本 v' 覆盖初始版本 v）
+        if (requiredChannel === "offline") {
+          throw new Error("离线群附件不支持进入在线文件发送通道");
+        }
+        if (requiredChannel === "room" || normRequiredEpId) {
+          if (!normRequiredEpId || !boundEp || boundEp.id !== normRequiredEpId) {
+            throw new Error("原附件绑定的群聊独立房间端点未知或已不存在，禁止改道其他通道");
+          }
+          if (!boundOnline) {
+            throw new Error("原附件绑定的群聊独立房间未连接，请先重连房间节点");
+          }
+        } else if (requiredChannel === "relay") {
+          if (boundEp) {
+            throw new Error("原附件属于私人中继群聊，禁止改经独立房间发送");
+          }
+          if (relayStatus !== "online") {
+            throw new Error("原附件属于私人中继群聊，当前中继未连接，请先重连后再试");
+          }
+        }
         if (boundEp) {
           if (!boundOnline) {
             throw new Error("该群聊房间未连接，请先重连房间节点");
           }
+          const currentGrpVer = roomEndpointVersionKey(boundEp);
+          if (expectedRoomEndpointVersion !== undefined && expectedRoomEndpointVersion !== null && currentGrpVer !== expectedRoomEndpointVersion) {
+            throw new Error("群聊房间配置版本在预读期间已变更，已中止重试发送");
+          }
+          boundRoomEpVersion = expectedRoomEndpointVersion ?? currentGrpVer;
         } else if (relayStatus !== "online") {
           throw new Error("群聊发送文件需要连接服务器");
         } else if (
@@ -21577,17 +27009,13 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
           bindRelayTransportSnapshot();
           // I-1: 经私人中继群发文件前刷新全部成员更高代次密钥束
           await ensureFreshContactBundlesForRelaySend(otherFprs, boundRelayClient);
-          if (
-            sessionEpochRef.current !== startEpoch ||
-            activeWriteTokenRef.current !== writeToken ||
-            !unlockedRef.current ||
-            !identityRef.current
-          ) {
+          if (!isSameSendSession()) {
             throw new Error("会话已锁定或已切换，文件发送已中止");
           }
           assertBoundRelayUnchanged();
           assertLiveGroupStillMatches();
         }
+        const groupFileActiveKeys = new Map<string, { publicKey: string; bundleGen: number }>();
         for (const fpr of otherFprs) {
           const c = contactsRef.current.find((x) => normalizeFpr(x.fingerprint) === fpr);
           if (!c || !c.publicKey) {
@@ -21602,13 +27030,34 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
           if (inspection.kind === "bundle-v2") {
             pqRecipients.push({ fpr, bundle: inspection.bundle });
             pgpArmors.push(inspection.bundle.pgp);
+            groupFileActiveKeys.set(fpr, { publicKey: c.publicKey, bundleGen: inspection.bundle.gen ?? 1 });
           } else {
             pgpArmors.push(inspection.pgpArmor);
+            groupFileActiveKeys.set(fpr, { publicKey: c.publicKey, bundleGen: 0 });
           }
         }
         if (activeRecipientFprs.length === 0) {
           throw new Error("群内无有效可加密成员");
         }
+        const pinnedGroupId = liveGroup.id;
+        const pinnedGroupMembersKey = expectedGroupMembersKey!;
+        const pinnedOtherFprs = [...otherFprs];
+        fileRecipientCheckFn = () => {
+          validateOutboundDeliveryPreconditions({
+            scope: { contactId: null, groupId: pinnedGroupId },
+            myFpr,
+            text: "",
+            effectiveChannel: boundOnline && boundEp ? "room" : legacyOnline ? "relay" : "offline",
+            effectiveEndpointId: boundOnline && boundEp ? boundEp.id : null,
+            groupRecipients: {
+              groupId: pinnedGroupId,
+              expectedMembersKey: pinnedGroupMembersKey,
+              requireVerifiedRelayMembership: legacyOnline && !boundEp,
+              expectedAllOtherFprs: pinnedOtherFprs,
+              expectedActiveKeys: groupFileActiveKeys,
+            },
+          });
+        };
         relayTarget = !boundEp ? liveGroup.id : null;
         roomId = boundEp ? roomContextId(boundEp) : `relay-group:${liveGroup.id}`;
       }
@@ -21617,7 +27066,9 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       const offlineFileName = `${safeName}.pigeon-file`;
       const estimatedOfflineBytes = Math.ceil(size * 1.45) + totalChunks * 128 + 16_384;
 
-      // P0-09 & P1-13: 离线文件发送前先打开流式保存通道（含浏览器内存回退预检）；若用户取消保存对话框，直接返回且不伪造成功消息
+      // P0-09 & P1-13 & R10-3: 离线文件发送前先打开流式保存通道（含浏览器内存回退预检）；
+      // 选择器返回后第一时间复核原会话与原档案——若挂起期间已锁屏或切换档案，立即 abort writer 并静默返回，
+      // 严禁继续注册 abort controller、beginActiveFileTransfer 或向新档案共享 fileTransfers 写入旧档案文件名！
       let exportWriter: Awaited<ReturnType<typeof openStreamingExport>> = null;
       if (!viaNetwork && opts.autoDownloadOffline !== false) {
         exportWriter = await openStreamingExport(
@@ -21628,10 +27079,22 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         if (!exportWriter) {
           return { fileId, storageId, offlineFileName, exportedPath: null, cancelled: true };
         }
+        if (!isSameSendSession()) {
+          await exportWriter.abort().catch(() => {});
+          exportWriter = null;
+          return { fileId, storageId, offlineFileName, exportedPath: null, cancelled: true };
+        }
       } else if (!viaNetwork && opts.autoDownloadOffline === false && estimatedOfflineBytes > MAX_MEMORY_FALLBACK_EXPORT_BYTES) {
         throw new Error(
           `离线内存导出超出安全上限（${Math.round(MAX_MEMORY_FALLBACK_EXPORT_BYTES / 1024 / 1024)} MiB），请使用流式落盘导出`,
         );
+      }
+      if (!isSameSendSession()) {
+        if (exportWriter) {
+          await exportWriter.abort().catch(() => {});
+          exportWriter = null;
+        }
+        return { fileId, storageId, offlineFileName, exportedPath: null, cancelled: true };
       }
 
       const netLimits =
@@ -21673,11 +27136,22 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         return out;
       };
 
+      const sendTransferGuard = {
+        profileId: startProfileId,
+        startEpoch,
+        writeToken,
+        ownerToken: transferOwnerToken,
+        ownersMap: capturedTransferOwners,
+      };
+      const updateSendTransfer = (patch: Partial<FileTransferState> & { initial?: FileTransferState }) => {
+        updateFileTransfer(storageId, patch, sendTransferGuard);
+      };
+
       const abortCtrl = new AbortController();
-      fileAbortersRef.current.set(storageId, abortCtrl);
-      fileAbortersRef.current.set(fileId, abortCtrl);
+      capturedFileAborters.set(storageId, abortCtrl);
+      capturedFileAborters.set(fileId, abortCtrl);
       if (boundRelayClient) {
-        outboundRelayAbortersRef.current.set(storageId, {
+        capturedOutboundRelayAborters.set(storageId, {
           client: boundRelayClient,
           abortCtrl,
           markRelaySwitched: () => {
@@ -21685,26 +27159,38 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
           },
         });
       }
-      beginActiveFileTransfer();
+      const activeTransferHandle = beginActiveFileTransfer();
       let allPacketsAcked = false;
       const checkAborted = () => {
         if (
-          sessionEpochRef.current !== startEpoch ||
-          activeWriteTokenRef.current !== writeToken ||
+          !isSameSendSession() ||
           !isLocalCryptoReady() ||
           tombstonedStorageIdsRef.current.has(storageId)
         ) {
           throw new Error("已取消上传");
         }
         if (!allPacketsAcked) {
+          beforeSendCheck?.();
+          // R6-2: 在 messageAdd 之后及每次发包/上传前同步复核全部收件人/群成员的身份集合、吊销状态与加密密钥/bundle 代次！
+          fileRecipientCheckFn?.();
           assertBoundRelayUnchanged();
+          if (boundOnline && boundEp) {
+            const liveEp = roomEndpointsRef.current.find((e) => e.id === boundEp.id);
+            if (
+              !liveEp ||
+              (boundRoomEpVersion !== null && roomEndpointVersionKey(liveEp) !== boundRoomEpVersion) ||
+              roomRuntimesRef.current[boundEp.id]?.status !== "online"
+            ) {
+              throw new Error("房间节点配置已变更或已断开，文件上传已中止");
+            }
+          }
         }
         if (abortCtrl.signal.aborted) {
           throw new Error("已取消上传");
         }
       };
 
-      updateFileTransfer(storageId, {
+      updateSendTransfer({
         initial: {
           fileId,
           storageId,
@@ -21735,10 +27221,12 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         // I-6: 末包刚获服务端 ACK 即刻解除传输层断线/换线绑定并同步收口 tracker.sending=false，
         // 确保后续任何时刻（含 0ms 后立刻断线或流式终验期间）disconnectRelay 绝不误清追踪器或降级已受理消息
         allPacketsAcked = true;
-        outboundRelayAbortersRef.current.delete(storageId);
+        if (capturedOutboundRelayAborters.get(storageId)?.abortCtrl === abortCtrl) {
+          capturedOutboundRelayAborters.delete(storageId);
+        }
         if (verifiedLocalReady) {
-          if (fileAbortersRef.current.get(storageId) === abortCtrl) fileAbortersRef.current.delete(storageId);
-          if (fileAbortersRef.current.get(fileId) === abortCtrl) fileAbortersRef.current.delete(fileId);
+          if (capturedFileAborters.get(storageId) === abortCtrl) capturedFileAborters.delete(storageId);
+          if (capturedFileAborters.get(fileId) === abortCtrl) capturedFileAborters.delete(fileId);
         }
         const tr = pendingAttachmentDeliveryRef.current.get(storageId);
         if (tr && tr.sending) {
@@ -21830,6 +27318,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
           totalChunks,
           ...(opts.caption?.trim() ? { caption: opts.caption.trim() } : {}),
           ...(exportWriter?.deliveryKind ? { deliveryKind: exportWriter.deliveryKind } : {}),
+          ...(!viaNetwork ? { exportCompleted: false } : {}),
         };
         const descBody = encodeAttachmentMessage(attachmentDesc);
 
@@ -21851,6 +27340,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                 status: "sending",
                 senderFpr: myFpr,
                 channel: boundOnline && boundEp ? "room" : legacyOnline ? "relay" : "offline",
+                endpointId: boundOnline && boundEp ? boundEp.id : null,
                 createdAt: fileSentAt,
               },
               ep,
@@ -21863,7 +27353,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
           upsertMessageInState(msgKey, msg);
         }
 
-        updateFileTransfer(storageId, { stage: "transferring", status: "sending" });
+        updateSendTransfer({ stage: "transferring", status: "sending" });
 
         // 可选加密大对象旁路（CF R2 / Rust 磁盘）：仅对大于单片 192 KiB 的多片文件且开启设置时启用，
         // 既避免小文件额外 HTTP 往返并保持对旧版客户端小图/小文件的天然互通，又对大文件节省中继离线队列配额；
@@ -21999,9 +27489,10 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                 msgId: manifestMsgId,
                 blocks: viaNetwork ? [] : manifestBlocks,
                 signatureOk: true,
-                status: "sending",
+                status: viaNetwork ? "sending" : "local",
                 senderFpr: myFpr,
                 channel: boundOnline && boundEp ? "room" : legacyOnline ? "relay" : "offline",
+                endpointId: boundOnline && boundEp ? boundEp.id : null,
                 createdAt: fileSentAt,
               },
               ep,
@@ -22111,10 +27602,17 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         const QUEUE_FULL_WAIT_BUDGET_MS = 45_000;
 
         const assertTransportStillOnline = () => {
+          beforeSendCheck?.();
           if (boundOnline && boundEp) {
+            const liveEp = roomEndpointsRef.current.find((e) => e.id === boundEp.id);
             const rt = roomRuntimesRef.current[boundEp.id];
-            if (!rt || rt.status !== "online") {
-              throw new Error("房间连接已断开，文件上传中断");
+            if (
+              !liveEp ||
+              (boundRoomEpVersion !== null && roomEndpointVersionKey(liveEp) !== boundRoomEpVersion) ||
+              !rt ||
+              rt.status !== "online"
+            ) {
+              throw new Error("房间节点配置已变更或已断开，文件上传中断");
             }
           } else if (legacyOnline && relayTarget) {
             assertBoundRelayUnchanged();
@@ -22340,15 +27838,16 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
               }
             }
 
-            updateFileTransfer(storageId, { completedChunks: idx + 1, stage: "transferring", status: "sending" });
+            updateSendTransfer({ completedChunks: idx + 1, stage: "transferring", status: "sending" });
           }
         } else {
-          updateFileTransfer(storageId, { completedChunks: totalChunks, stage: "transferring", status: "sending" });
+          updateSendTransfer({ completedChunks: totalChunks, stage: "transferring", status: "sending" });
         }
 
         const isFinalizeSessionAlive = () =>
           sessionEpochRef.current === startEpoch &&
           activeWriteTokenRef.current === writeToken &&
+          activeProfileIdRef.current === startProfileId &&
           unlockedRef.current;
 
         // P1-10 & P1-12 & I-4 & Round-5 Important 1:
@@ -22361,7 +27860,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
               throw new Error("流式重发附件内容摘要与原始描述符不一致");
             }
             checkAborted();
-            updateFileTransfer(storageId, { stage: "verifying", status: "sending" });
+            updateSendTransfer({ stage: "verifying", status: "sending" });
             await withSameSessionEpochRetry(startEpoch, writeToken, wsEpoch, (ep) =>
               tauri.attachmentAssemble(storageId, totalChunks, ep, writeToken ?? undefined),
             );
@@ -22412,14 +27911,18 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
             if (parentAliveForNotice) {
               const localErrMsg =
                 localVerifyErr instanceof Error ? localVerifyErr.message : "本机新副本复核失败";
-              updateFileTransfer(storageId, {
+              updateSendTransfer({
                 completedChunks: totalChunks,
                 stage: "error",
                 status: "error",
                 error: `文件已发送至中继，但本机新副本复核失败（已保留原副本）：${localErrMsg}`,
               });
               toast("文件已发送至中继，但本机新副本保存复核失败，已保留原消息与原副本", "info");
-            } else {
+            } else if (
+              isSameSendSession() &&
+              fileTransferOwnersRef.current === capturedTransferOwners &&
+              capturedTransferOwners.get(storageId) === transferOwnerToken
+            ) {
               setFileTransfers((prev) => {
                 if (!(storageId in prev)) return prev;
                 const next = { ...prev };
@@ -22438,12 +27941,18 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
           // 若流式终验期间联系人/群聊已被删除，立即清理自身残余追踪器与传输卡片并早退，严禁进入首次登记淘汰其他有效路由！
           const curLiveMsgAtEntry = (messagesRef.current[msgKey] ?? []).find((x) => x.id === msg!.id);
           if (!curLiveMsgAtEntry || tombstonedStorageIdsRef.current.has(storageId)) {
-            setFileTransfers((prev) => {
-              if (!(storageId in prev)) return prev;
-              const next = { ...prev };
-              delete next[storageId];
-              return next;
-            });
+            if (
+              isSameSendSession() &&
+              fileTransferOwnersRef.current === capturedTransferOwners &&
+              capturedTransferOwners.get(storageId) === transferOwnerToken
+            ) {
+              setFileTransfers((prev) => {
+                if (!(storageId in prev)) return prev;
+                const next = { ...prev };
+                delete next[storageId];
+                return next;
+              });
+            }
             const liveOrphan = pendingAttachmentDeliveryRef.current.get(storageId);
             if (liveOrphan && liveOrphan.msgRecordId === msg!.id) {
               await clearPendingAttachmentDelivery(storageId, {
@@ -22458,7 +27967,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
           // I-6: 最后一包已获服务端 ACK——确保传输层断线/换线中止绑定已解除
           markAllPacketsAckedNow();
           if (!postAckLocalVerifyFailed) {
-            updateFileTransfer(storageId, { completedChunks: totalChunks, stage: "ready", status: "ready", error: null });
+            updateSendTransfer({ completedChunks: totalChunks, stage: "ready", status: "ready", error: null });
           }
           // M-1 & M-1a & Round-5/6 Important 2 + Minor 4:
           // 仅凭显式已达 sent/read 或显式 completedAwaitingSentCommit 标志判定已收齐，绝不因追踪器缺失反推已送达
@@ -22804,26 +28313,75 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
           return { fileId, storageId, localCopyReady: verifiedLocalReady };
         }
 
-        // P1-13 & P1-30 & NEW4-P2-01: 离线导出传入精确独立字节数完成校验落盘；deliveryKind 已随初始消息原子持久化，无二次写体失步风险
+        // P1-13 & P1-30 & NEW4-P2-01 & R8-5 & Section 3:
+        // 离线导出初始落库显式写入 exportCompleted: false；只有当 exportWriter.finish() 真正成功返回
+        // 且当前仍在同一解锁会话与同一档案时，才将描述符持久更新为 exportCompleted: true！
+        // autoDownloadOffline === false（仅内存装配 offlineBlob、未调用外部导出 finish）时保持 exportCompleted: false，
+        // 绝不将仅内存组装的 Blob 误报为已完成外部文件导出！
         let exportedPath: string | null = null;
         let deliveryKind: "native" | "fsa" | "blob-download" | undefined;
+        let externalExportFinished = false;
         if (exportWriter) {
-          deliveryKind = exportWriter.deliveryKind;
+          const writerKind = exportWriter.deliveryKind;
           exportedPath = await exportWriter.finish(exportedBytes);
+          deliveryKind = writerKind;
+          externalExportFinished = true;
           exportWriter = null;
           checkAborted();
-          toast(
-            deliveryKind === "blob-download"
-              ? `已触发浏览器下载加密文件「${offlineFileName}」，请确认浏览器已保存完成`
-              : `已生成并导出加密文件「${offlineFileName}」，发送给对方即可离线解密`,
-            "info",
-          );
         }
-        updateFileTransfer(storageId, { completedChunks: totalChunks, stage: "ready", status: "ready", error: null });
-        setMessageStatusLocal(msgKey, msg!.id, "local");
         const offlineBlob = collectOfflineBlob
           ? new Blob(offlineParts, { type: "application/x-ndjson;charset=utf-8" })
           : undefined;
+        let exportCompletionPersisted = false;
+        if (externalExportFinished && isFinalizeSessionAlive() && msgRecordId !== null && attachmentDesc) {
+          const completedDesc: AttachmentDescriptor = {
+            ...attachmentDesc,
+            ...(deliveryKind ? { deliveryKind } : {}),
+            exportCompleted: true,
+          };
+          const completedBody = encodeAttachmentMessage(completedDesc);
+          try {
+            const encCompletedBody = await encryptMessageBody(completedBody);
+            if (isFinalizeSessionAlive()) {
+              await withSameSessionEpochRetry(startEpoch, writeToken, wsEpoch, (ep) =>
+                tauri.messageUpdateBody(msgRecordId!, encCompletedBody, ep),
+              );
+              if (isFinalizeSessionAlive()) {
+                exportCompletionPersisted = true;
+                bumpConvMutationSeq(msgKey);
+                const patchCompleted = (list: Message[]) =>
+                  list.map((m) => (m.id === msgRecordId ? { ...m, body: completedBody } : m));
+                messagesRef.current = {
+                  ...messagesRef.current,
+                  [msgKey]: patchCompleted(messagesRef.current[msgKey] ?? []),
+                };
+                setMessages((prev) => ({
+                  ...prev,
+                  [msgKey]: patchCompleted(prev[msgKey] ?? []),
+                }));
+              }
+            }
+          } catch {
+            // fail-closed: 持久化完成标志失败时保持 exportCompleted: false，不误报导出已完成
+          }
+        }
+        if (externalExportFinished && deliveryKind && isFinalizeSessionAlive()) {
+          if (exportCompletionPersisted) {
+            toast(
+              deliveryKind === "blob-download"
+                ? `已触发浏览器下载加密文件「${offlineFileName}」，请确认浏览器保存完成`
+                : `已生成并导出加密文件「${offlineFileName}」，发送给对方即可离线解密`,
+              "info",
+            );
+          } else {
+            toast(
+              "外部加密文件已导出，但本地状态记录更新失败，状态仍显示待确认（无需重复导出）",
+              "error",
+            );
+          }
+        }
+        updateSendTransfer({ completedChunks: totalChunks, stage: "ready", status: "ready", error: null });
+        await setMessageStatusLocal(msgKey, msg!.id, "local", { startEpoch, wsEpoch, writeToken });
         return { fileId, storageId, offlineBlob, offlineFileName, exportedPath, deliveryKind };
       } catch (err) {
         if (exportWriter) {
@@ -22834,11 +28392,9 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         if (allPacketsAcked) {
           return { fileId, storageId, localCopyReady: verifiedLocalReady };
         }
-        void clearPendingAttachmentDelivery(storageId);
-        const isSameSendSession = () =>
-          sessionEpochRef.current === startEpoch &&
-          activeWriteTokenRef.current === writeToken &&
-          unlockedRef.current;
+        if (isSameSendSession()) {
+          void clearPendingAttachmentDelivery(storageId);
+        }
         const userOrSessionCancelled =
           !isSameSendSession() || tombstonedStorageIdsRef.current.has(storageId);
         const relaySwitched = !userOrSessionCancelled && isRelayBindingBroken();
@@ -22850,8 +28406,22 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
             : err instanceof Error
               ? err.message
               : String(err);
+        // R9-5: 已建行、已通过 attachmentMarkVerified 终验且非显式取消的离线导出，外部写入/finish() 失败绝不删除已校验本机副本，
+        // 也绝不把 status="local" 降级为 failed！保留 local + exportCompleted:false + 已校验本机副本并允许直接点击「重新导出」！
+        const preserveVerifiedOfflineCopy =
+          !viaNetwork && !cancelled && verifiedLocalReady && msgRecordId !== null;
         if (isSameSendSession()) {
-          updateFileTransfer(storageId, { stage: "error", status: cancelled ? "cancelled" : "error", error: msgErr });
+          if (preserveVerifiedOfflineCopy) {
+            updateSendTransfer({
+              completedChunks: totalChunks,
+              stage: "ready",
+              status: "ready",
+              error: null,
+            });
+            toast("本机副本已保存，但外部文件导出失败，可点击消息上的“重新导出”重试", "error");
+            throw err;
+          }
+          updateSendTransfer({ stage: "error", status: cancelled ? "cancelled" : "error", error: msgErr });
           let cancelledBodyPersisted = false;
           if (msgRecordId !== null) {
             // M-1: 用户主动取消已创建气泡的外发附件时，将 cancelled: true 持久化写回描述符，且每次异步返回后都严格复核原会话与写令牌，防止跨身份误改同数字 ID 消息
@@ -22867,6 +28437,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
                   if (isSameSendSession()) {
                     const patchBody = (list: Message[]) =>
                       list.map((m) => (m.id === msgRecordId ? { ...m, body: cancelledBody } : m));
+                    bumpConvMutationSeq(msgKey);
                     messagesRef.current = {
                       ...messagesRef.current,
                       [msgKey]: patchBody(messagesRef.current[msgKey] ?? []),
@@ -22882,7 +28453,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
               }
             }
             if (isSameSendSession()) {
-              setMessageStatusLocal(
+              await setMessageStatusLocal(
                 msgKey,
                 msgRecordId,
                 !cancelled && viaNetwork && sentPacketCount > 0 ? "partial" : "failed",
@@ -22904,10 +28475,24 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         }
         throw relaySwitched || cancelled ? new Error(msgErr) : err;
       } finally {
-        endActiveFileTransfer();
-        outboundRelayAbortersRef.current.delete(storageId);
-        fileAbortersRef.current.delete(storageId);
-        fileAbortersRef.current.delete(fileId);
+        if (exportWriter) {
+          const strayWriter = exportWriter;
+          exportWriter = null;
+          void strayWriter.abort().catch(() => {});
+        }
+        endActiveFileTransfer(activeTransferHandle);
+        if (capturedOutboundRelayAborters.get(storageId)?.abortCtrl === abortCtrl) {
+          capturedOutboundRelayAborters.delete(storageId);
+        }
+        if (capturedFileAborters.get(storageId) === abortCtrl) {
+          capturedFileAborters.delete(storageId);
+        }
+        if (capturedFileAborters.get(fileId) === abortCtrl) {
+          capturedFileAborters.delete(fileId);
+        }
+        if (capturedTransferOwners.get(storageId) === transferOwnerToken) {
+          capturedTransferOwners.delete(storageId);
+        }
       }
     },
     [
@@ -22944,8 +28529,9 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       const writeToken = activeWriteTokenRef.current;
       const importAbort = new AbortController();
       const abortKey = `import_${randomMsgId()}`;
-      fileAbortersRef.current.set(abortKey, importAbort);
-      beginActiveFileTransfer();
+      const capturedImportAborters = fileAbortersRef.current;
+      capturedImportAborters.set(abortKey, importAbort);
+      const importTransferHandle = beginActiveFileTransfer();
 
       let targetState: IncomingFileEntry | null = null;
       let alreadyCompleted = false;
@@ -23242,6 +28828,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
               await restoreResumableCheckpointLocked(true);
               return { rolledBack: false, completedConcurrently: false };
             }
+            bumpConvMutationSeq(added.key);
             refreshStateVersionRef.current += 1;
             messagesRef.current = {
               ...messagesRef.current,
@@ -23428,9 +29015,9 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         }
         throw wasUserCancelled ? new Error("已取消导入") : err;
       } finally {
-        endActiveFileTransfer();
-        if (fileAbortersRef.current.get(abortKey) === importAbort) {
-          fileAbortersRef.current.delete(abortKey);
+        endActiveFileTransfer(importTransferHandle);
+        if (capturedImportAborters.get(abortKey) === importAbort) {
+          capturedImportAborters.delete(abortKey);
         }
         if (targetState) {
           const st = targetState as IncomingFileEntry;
@@ -23544,6 +29131,441 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
       return res.path;
     },
     [],
+  );
+
+  // R8-5 & R9-4 & R9-6 & Section 3:
+  // 从已校验本机副本流式重新导出离线 .pigeon-file：
+  // 1) 固定原行身份、联系人/群成员集合与公钥/bundle 代次，在文件选择返回、清单写出、每片加密输出与 finish() 前全部复核动态资格（含撤回/隐藏/吊销/换钥/退群/成员变更）；
+  // 2) openStreamingExport 取得 writer 后立刻纳入外层 try/finally 保护（生成 fileKey 与构造清单异常同样正确 abort 清理，且绝不删源副本）；
+  // 3) finish() 返回及 messageUpdateBody 返回后与所有成功/失败 toast 前严格校验原会话与原档案，杜绝跨档泄露文件名或误导提示！
+  const reexportOfflineAttachment = useCallback(
+    async (
+      msg: Message,
+    ): Promise<{
+      exportedPath: string | null;
+      deliveryKind?: "native" | "fsa" | "blob-download";
+      cancelled?: boolean;
+    }> => {
+      const startProfileId = activeProfileIdRef.current;
+      const startEpoch = sessionEpochRef.current;
+      const wsEpoch = workspaceEpochRef.current;
+      const writeToken = activeWriteTokenRef.current;
+      const initialMyFpr = normalizeFpr(identityRef.current?.fingerprint);
+      const isStillSameSession = () =>
+        unlockedRef.current &&
+        activeProfileIdRef.current === startProfileId &&
+        sessionEpochRef.current === startEpoch &&
+        activeWriteTokenRef.current === writeToken &&
+        writeToken !== null &&
+        Boolean(identityRef.current) &&
+        normalizeFpr(identityRef.current?.fingerprint) === initialMyFpr;
+      let exportWriter: Awaited<ReturnType<typeof openStreamingExport>> = null;
+      let fileKey: Uint8Array | null = null;
+      try {
+        if (!isStillSameSession() || !identityRef.current || !initialMyFpr) {
+          throw new Error("私钥未解锁，无法重新导出离线密文文件");
+        }
+        if (identityRevoked(identityRef.current)) {
+          throw new Error("当前身份已吊销，无法重新导出离线密文文件");
+        }
+        if (hiddenPrefsCorruptedRef.current) {
+          throw new Error("本机隐藏列表读取失败，暂禁止重新导出离线密文文件");
+        }
+        const convKey = msg.groupId ? msg.groupId : msg.contactId !== null ? String(msg.contactId) : null;
+        if (!convKey) throw new Error("无法确定附件所属会话");
+        const initialRows = messagesRef.current[convKey] ?? [];
+        const liveMsg = initialRows.find(
+          (m) => m.id === msg.id && m.msgId === msg.msgId && m.senderFpr === msg.senderFpr,
+        );
+        if (!liveMsg || liveMsg.direction !== "out" || liveMsg.status !== "local" || liveMsg.channel !== "offline") {
+          throw new Error("仅支持对本机离线已校验附件消息重新导出");
+        }
+        const origHiddenKey = localMessageKey(liveMsg);
+        if (preferencesRef.current.hidden.has(origHiddenKey)) {
+          throw new Error("该离线附件消息已在本机隐藏，无法重新导出");
+        }
+        if (isUndecryptedMessage(liveMsg, undecryptedMessageIdsRef.current)) {
+          throw new Error("加密消息暂无法解密，不能重新导出");
+        }
+        if (
+          hasConfirmedSupersedingControl(initialRows, liveMsg, initialMyFpr, undecryptedMessageIdsRef.current).recalled
+        ) {
+          throw new Error("该离线附件消息已撤回，无法重新导出");
+        }
+        const att = parseAttachmentMessage(liveMsg.body);
+        if (!att || att.cancelled || att.syncedFromOtherDevice) {
+          throw new Error("该附件消息不支持离线重新导出");
+        }
+        const storageId = att.storageId ?? att.fileId;
+        const info = await tauri.attachmentInfo(storageId);
+        if (!isStillSameSession()) throw new Error("会话已锁定或已切换，重新导出已中止");
+        if (verifyAttachmentInfoMatchesDescriptor(info, att).status !== "verified") {
+          throw new Error("本机已校验附件副本不可用，无法重新导出");
+        }
+
+        const myFpr = initialMyFpr;
+        const pqRecipients: Array<{ fpr: string; bundle: BundleV2 }> = [];
+        const pgpArmors: string[] = [];
+        const activeRecipientFprs: string[] = [];
+        let roomId = "";
+        let pinnedDmRecipient:
+          | {
+              contactId: number;
+              peerFpr: string;
+              expectedPublicKey: string;
+              expectedBundleGen: number;
+            }
+          | undefined;
+        let pinnedGroupRecipients:
+          | {
+              groupId: string;
+              expectedMembersKey: string;
+              requireVerifiedRelayMembership: boolean;
+              expectedAllOtherFprs: string[];
+              expectedActiveKeys: Map<string, { publicKey: string; bundleGen: number }>;
+            }
+          | undefined;
+
+        if (liveMsg.groupId) {
+          const grp = groupsRef.current.find((g) => g.id === liveMsg.groupId);
+          if (!grp) throw new Error("所属群组不存在，无法重新导出");
+          const expectedMembersKey = [...new Set(grp.members.map((f) => normalizeFpr(f)).filter(Boolean))]
+            .sort()
+            .join(",");
+          const expectedAllOtherFprs = [
+            ...new Set(grp.members.map((f) => normalizeFpr(f)).filter((f) => f && f !== myFpr)),
+          ];
+          const expectedActiveKeys = new Map<string, { publicKey: string; bundleGen: number }>();
+          for (const memberFpr of expectedAllOtherFprs) {
+            const memberContact = contactsRef.current.find((c) => normalizeFpr(c.fingerprint) === memberFpr);
+            if (!memberContact || !memberContact.publicKey) {
+              throw new Error("群成员公钥缺失，无法重新加密导出");
+            }
+            if (contactSecurity(memberContact.id).revoked) {
+              throw new Error(`群成员「${memberContact.name}」已被吊销，无法重新导出`);
+            }
+            const insp = inspectKeyMaterial(memberContact.publicKey);
+            const pgpArm = extractPgpPublicKey(memberContact.publicKey);
+            if (!pgpArm) throw new Error(`群成员「${memberContact.name}」公钥损坏`);
+            activeRecipientFprs.push(memberFpr);
+            pgpArmors.push(pgpArm);
+            if (insp.kind === "bundle-v2") {
+              pqRecipients.push({ fpr: memberFpr, bundle: insp.bundle });
+              expectedActiveKeys.set(memberFpr, {
+                publicKey: memberContact.publicKey,
+                bundleGen: insp.bundle.gen ?? 1,
+              });
+            } else {
+              expectedActiveKeys.set(memberFpr, {
+                publicKey: memberContact.publicKey,
+                bundleGen: 0,
+              });
+            }
+          }
+          if (activeRecipientFprs.length === 0) throw new Error("群内无有效接收成员，无法重新导出");
+          pinnedGroupRecipients = {
+            groupId: grp.id,
+            expectedMembersKey,
+            requireVerifiedRelayMembership: false,
+            expectedAllOtherFprs,
+            expectedActiveKeys,
+          };
+          roomId = `relay-group:${grp.id}`;
+        } else if (liveMsg.contactId !== null) {
+          const contact = contactsRef.current.find((c) => c.id === liveMsg.contactId);
+          if (!contact || !contact.publicKey || !contact.fingerprint) {
+            throw new Error("联系人不存在或公钥缺失，无法重新导出");
+          }
+          if (contactSecurity(contact.id).revoked) {
+            throw new Error("该联系人身份已被吊销，无法重新导出");
+          }
+          const peerFpr = normalizeFpr(contact.fingerprint);
+          const insp = inspectKeyMaterial(contact.publicKey);
+          const pgpArm = extractPgpPublicKey(contact.publicKey);
+          if (!pgpArm) throw new Error("联系人公钥损坏，无法重新导出");
+          activeRecipientFprs.push(peerFpr);
+          pgpArmors.push(pgpArm);
+          if (insp.kind === "bundle-v2") {
+            pqRecipients.push({ fpr: peerFpr, bundle: insp.bundle });
+          }
+          pinnedDmRecipient = {
+            contactId: contact.id,
+            peerFpr,
+            expectedPublicKey: contact.publicKey,
+            expectedBundleGen: insp.kind === "bundle-v2" ? (insp.bundle.gen ?? 1) : 0,
+          };
+          roomId = relayDmContextId(myFpr, peerFpr);
+        } else {
+          throw new Error("无法确定接收目标，无法重新导出");
+        }
+
+        const assertReexportStillEligible = () => {
+          if (!isStillSameSession()) {
+            throw new Error("会话已锁定或已切换，重新导出已中止");
+          }
+          if (hiddenPrefsCorruptedRef.current) {
+            throw new Error("本机隐藏列表读取失败，重新导出已中止");
+          }
+          const curRows = messagesRef.current[convKey] ?? [];
+          const curRow = curRows.find(
+            (m) => m.id === liveMsg.id && m.msgId === liveMsg.msgId && m.senderFpr === liveMsg.senderFpr,
+          );
+          if (!curRow || curRow.direction !== "out" || curRow.status !== "local" || curRow.channel !== "offline") {
+            throw new Error("原离线附件消息已不存在或状态已变更，重新导出已中止");
+          }
+          if (
+            preferencesRef.current.hidden.has(origHiddenKey) ||
+            preferencesRef.current.hidden.has(localMessageKey(curRow))
+          ) {
+            throw new Error("原离线附件消息已在本机隐藏，重新导出已中止");
+          }
+          if (isUndecryptedMessage(curRow, undecryptedMessageIdsRef.current)) {
+            throw new Error("原离线附件消息暂无法解密，重新导出已中止");
+          }
+          const curAtt = parseAttachmentMessage(curRow.body);
+          if (
+            !curAtt ||
+            curAtt.cancelled ||
+            curAtt.syncedFromOtherDevice ||
+            (curAtt.storageId ?? curAtt.fileId) !== storageId
+          ) {
+            throw new Error("原离线附件描述符已失效或已取消，重新导出已中止");
+          }
+          if (
+            hasConfirmedSupersedingControl(curRows, curRow, myFpr, undecryptedMessageIdsRef.current).recalled
+          ) {
+            throw new Error("原离线附件消息已撤回，重新导出已中止");
+          }
+          validateOutboundDeliveryPreconditions({
+            scope: liveMsg.groupId
+              ? { contactId: null, groupId: liveMsg.groupId }
+              : { contactId: liveMsg.contactId!, groupId: null },
+            myFpr,
+            text: "",
+            effectiveChannel: "offline",
+            effectiveEndpointId: null,
+            ...(pinnedDmRecipient ? { dmRecipient: pinnedDmRecipient } : {}),
+            ...(pinnedGroupRecipients ? { groupRecipients: pinnedGroupRecipients } : {}),
+          });
+        };
+
+        assertReexportStillEligible();
+
+        const safeName = sanitizeFileName(att.name);
+        const offlineFileName = `${safeName}.pigeon-file`;
+        const estimatedOfflineBytes = Math.ceil(att.size * 1.45) + att.totalChunks * 128 + 16_384;
+        exportWriter = await openStreamingExport(
+          offlineFileName,
+          "application/x-ndjson;charset=utf-8",
+          estimatedOfflineBytes,
+        );
+        if (!exportWriter) {
+          return { exportedPath: null, cancelled: true };
+        }
+        // R9-4: 文件选择器返回后立刻复核会话、原行可见性/未撤回与全部收件人资格（吊销/换钥/删人/成员变更即中止并 abort）
+        assertReexportStillEligible();
+
+        fileKey = generateFileKey();
+        const exportEncoder = new TextEncoder();
+        let exportedBytes = 0;
+        const manifestMsgId = randomMsgId();
+        const manifestSentAt = Date.now();
+        const manifest: FileManifestPayload = {
+          kind: "pigeon-file-manifest",
+          v: 1,
+          fileId: att.fileId,
+          name: safeName,
+          mime: att.mime,
+          size: att.size,
+          chunkSize: FILE_CHUNK_SIZE,
+          totalChunks: att.totalChunks,
+          sha256: att.sha256,
+          fileKeyB64: b64(fileKey),
+          ...(att.caption ? { caption: att.caption } : {}),
+        };
+
+        let manifestBinary: Uint8Array;
+        if (pqMetaRef.current && pqSession.isPqUnlocked() && pqRecipients.length === activeRecipientFprs.length) {
+          const myBundle = myBundleRef.current ?? (await refreshMyBundle());
+          assertReexportStillEligible();
+          const seal = await pqSession.sealV2WithActive(JSON.stringify(manifest), myFpr, pqRecipients, {
+            bundle: myBundle,
+            ctx: { roomId, msgId: manifestMsgId, recipients: activeRecipientFprs },
+            nowMs: manifestSentAt,
+            padBucket: settingsRef.current.padSealedMessages !== false,
+          });
+          manifestBinary = sealToBytes(seal);
+        } else {
+          const encoded = pgp.encodePgpContext({
+            text: JSON.stringify(manifest),
+            from: myFpr,
+            roomId,
+            msgId: manifestMsgId,
+            recipients: activeRecipientFprs,
+            ts: manifestSentAt,
+          });
+          manifestBinary =
+            pgpArmors.length === 1
+              ? await pgp.encryptFor(encoded, pgpArmors[0])
+              : await pgp.encryptForMany(encoded, pgpArmors);
+        }
+        assertReexportStillEligible();
+        const manifestBlocks = splitMessageForNetwork(
+          manifestBinary,
+          { maxBlocks: 120, maxBlockBytes: 7800, maxBodyBytes: 900_000 },
+          { preferredChunkSize: NET_FILE_BLOCK_SIZE, msgId: manifestMsgId },
+        ).map((b) => b.text);
+        const headerText = formatOfflineStreamHeader(manifestBlocks);
+        exportedBytes += exportEncoder.encode(headerText).byteLength;
+        await exportWriter.writeText(headerText);
+
+        let leftoverBuf = new Uint8Array(0);
+        let chunkIdx = 0;
+        const emitChunk = async (plainSlice: Uint8Array) => {
+          assertReexportStillEligible();
+          const enc = encryptFileChunk({
+            fileKey: fileKey!,
+            fileId: att.fileId,
+            idx: chunkIdx,
+            totalChunks: att.totalChunks,
+            fileSha256: att.sha256,
+            plaintext: plainSlice,
+          });
+          chunkIdx += 1;
+          const line = formatOfflineStreamChunk({ idx: chunkIdx - 1, nonceB64: enc.nonceB64, ctB64: enc.ctB64 });
+          exportedBytes += exportEncoder.encode(line).byteLength;
+          await exportWriter!.writeText(line);
+        };
+        await streamDecryptLocalAttachment(
+          storageId,
+          null,
+          async (offset, length) => {
+            assertReexportStillEligible();
+            const res = await tauri.attachmentReadChunk(storageId, offset, length);
+            assertReexportStillEligible();
+            return {
+              bytes: res.dataB64 ? unb64(res.dataB64) : new Uint8Array(0),
+              totalSize: res.totalSize,
+              eof: res.eof,
+            };
+          },
+          async (plain) => {
+            const combined = new Uint8Array(leftoverBuf.byteLength + plain.byteLength);
+            combined.set(leftoverBuf, 0);
+            combined.set(plain, leftoverBuf.byteLength);
+            let off = 0;
+            while (combined.byteLength - off >= FILE_CHUNK_SIZE) {
+              await emitChunk(combined.slice(off, off + FILE_CHUNK_SIZE));
+              off += FILE_CHUNK_SIZE;
+            }
+            leftoverBuf = combined.slice(off);
+          },
+          {
+            requireEncrypted: true,
+            expectedPlainSize: att.size,
+            expectedSha256: att.sha256,
+            decryptFrame: (s, i, frameBytes, dOpts) =>
+              pqSession.decryptLocalAttachmentChunkWithSession(null, s, i, frameBytes, dOpts),
+          },
+        );
+        if (leftoverBuf.byteLength > 0 || chunkIdx === 0) {
+          await emitChunk(leftoverBuf);
+        }
+        // R9-4: finish() 最终落盘提交前再次复核全部收件人资格与原行可见性/未撤回，变化即零 finish 中止！
+        assertReexportStillEligible();
+
+        const deliveryKind = exportWriter.deliveryKind;
+        const exportedPath = await exportWriter.finish(exportedBytes);
+        exportWriter = null;
+        if (!isStillSameSession()) {
+          return { exportedPath, deliveryKind };
+        }
+        const stillSameRow = (messagesRef.current[convKey] ?? []).find(
+          (m) => m.id === liveMsg.id && m.msgId === liveMsg.msgId && m.senderFpr === liveMsg.senderFpr,
+        );
+        let completionPersisted = false;
+        if (stillSameRow) {
+          const completedBody = encodeAttachmentMessage({
+            ...att,
+            deliveryKind,
+            exportCompleted: true,
+          });
+          try {
+            const encCompletedBody = await encryptMessageBody(completedBody);
+            if (!isStillSameSession()) {
+              return { exportedPath, deliveryKind };
+            }
+            await withSameSessionEpochRetry(startEpoch, writeToken, wsEpoch, (ep) =>
+              tauri.messageUpdateBody(liveMsg.id, encCompletedBody, ep),
+            );
+            if (!isStillSameSession()) {
+              return { exportedPath, deliveryKind };
+            }
+            completionPersisted = true;
+            bumpConvMutationSeq(convKey);
+            const patch = (list: Message[]) =>
+              list.map((m) => (m.id === liveMsg.id && m.msgId === liveMsg.msgId ? { ...m, body: completedBody } : m));
+            messagesRef.current = {
+              ...messagesRef.current,
+              [convKey]: patch(messagesRef.current[convKey] ?? []),
+            };
+            setMessages((prev) => ({
+              ...prev,
+              [convKey]: patch(prev[convKey] ?? []),
+            }));
+          } catch {
+            // R9-6: 外部已成功落盘但本地状态记录写回失败时，仅在同会话同档案下明确提示状态未更新，不误导用户！
+            if (!isStillSameSession()) {
+              return { exportedPath, deliveryKind };
+            }
+            toast(
+              "外部加密文件已导出，但本地状态记录更新失败，状态仍显示待确认（无需重复导出）",
+              "error",
+            );
+            return { exportedPath, deliveryKind };
+          }
+        }
+        if (!isStillSameSession()) {
+          return { exportedPath, deliveryKind };
+        }
+        if (completionPersisted) {
+          toast(
+            deliveryKind === "blob-download"
+              ? `已触发浏览器下载加密文件「${offlineFileName}」，请确认浏览器保存完成`
+              : `已生成并导出加密文件「${offlineFileName}」，发送给对方即可离线解密`,
+            "info",
+          );
+        }
+        return { exportedPath, deliveryKind };
+      } catch (err) {
+        if (exportWriter) {
+          await exportWriter.abort().catch(() => {});
+          exportWriter = null;
+        }
+        // R9-6: 严格校验仍处于原解锁会话与原档案才发送失败 toast，绝不向切换后的新档案泄露旧文件名或错误！
+        if (isStillSameSession()) {
+          const errMsg = err instanceof Error ? err.message.replace(/^Error:\s*/, "") : String(err);
+          toast(errMsg || "离线密文文件重新导出失败，本机已校验副本已保留", "error");
+        }
+        throw err;
+      } finally {
+        if (fileKey) zeroizeBytes(fileKey);
+        if (exportWriter) {
+          const stray = exportWriter;
+          exportWriter = null;
+          void stray.abort().catch(() => {});
+        }
+      }
+    },
+    [
+      bumpConvMutationSeq,
+      contactSecurity,
+      encryptMessageBody,
+      refreshMyBundle,
+      toast,
+      validateOutboundDeliveryPreconditions,
+      withSameSessionEpochRetry,
+    ],
   );
 
   const loadAttachmentPreviewUrl = useCallback(
@@ -23687,163 +29709,524 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
   );
 
   // Signal 风格端到端加密已读回执发送：仅私聊、可见活跃窗口、600ms 去抖批量发送、不产生聊天记录或自同步镜像
+  // R3-8 & R4-9:
+  // 1) 严格按每条入站消息自身的权威 (channel, endpointId) 分桶（relay 桶 / room:<epId> 桶，禁止跨线或跨房间混发）；
+  // 2) 每桶发包前核验实时投影、隐藏、撤回、可见性、活动会话、吊销状态与精确端点版本（roomEndpointVersionKey）；
+  // 3) 仅推进每桶连续已成功处理前缀的水位，任意块失败/4 轮收缩耗尽/异常即中止该桶后续块，并在 finally 统一结算已成功的连续前缀水位！
   const sendReadReceiptBatch = useCallback(
     async (contactId: number, rawMsgIds: string[]) => {
-      if (
-        !unlockedRef.current ||
-        settingsRef.current.readReceipts === false ||
-        !identityRef.current ||
-        identityRevoked(identityRef.current) ||
-        currentViewRef.current?.type !== "chat" ||
-        currentViewRef.current.contactId !== contactId ||
-        (typeof document !== "undefined" && document.visibilityState !== "visible")
-      ) {
-        return;
-      }
+      const startEpoch = sessionEpochRef.current;
+      const startWsEpoch = workspaceEpochRef.current;
+      const startWriteToken = activeWriteTokenRef.current;
+      const startProfileId = activeProfileIdRef.current;
+      const isReceiptContextStillValid = (): boolean =>
+        Boolean(
+          unlockedRef.current &&
+            sessionEpochRef.current === startEpoch &&
+            activeWriteTokenRef.current === startWriteToken &&
+            !hiddenPrefsCorruptedRef.current &&
+            settingsRef.current.readReceipts !== false &&
+            identityRef.current &&
+            !identityRevoked(identityRef.current) &&
+            currentViewRef.current?.type === "chat" &&
+            currentViewRef.current.contactId === contactId &&
+            (typeof document === "undefined" || document.visibilityState === "visible"),
+        );
+      if (!isReceiptContextStillValid()) return;
+
+      type ReceiptBucket =
+        | { bucketKey: string; channel: "relay"; endpointId: null }
+        | { bucketKey: string; channel: "room"; endpointId: string };
+
+      const resolveBucketForInbound = (m: Message): ReceiptBucket | null => {
+        if (m.channel === "relay") {
+          return { bucketKey: `${contactId}:relay`, channel: "relay", endpointId: null };
+        }
+        if (m.channel === "room") {
+          // R5-1: 独立房间入站回执必须具备持久化 endpointId，绝不按“当前仅剩 1 个房间”猜测路由至 E2！
+          const epId = normalizeEndpointId(m.endpointId);
+          if (!epId) return null;
+          return { bucketKey: `${contactId}:room:${epId}`, channel: "room", endpointId: epId };
+        }
+        // R5-1: 离线粘贴（offline）与历史未标记通道（null）均不猜测网络通道，避免跨线泄漏已读回执
+        return null;
+      };
+
+      const computeLiveEligibleForBucket = (
+        candidateIds: string[],
+        targetBucketKey: string,
+      ): Message[] => {
+        if (!identityRef.current || hiddenPrefsCorruptedRef.current) return [];
+        const meNow = normalizeFpr(identityRef.current.fingerprint);
+        const liveVisible = projectConversation(
+          messagesRef.current[String(contactId)] ?? [],
+          meNow,
+          preferencesRef.current.hidden,
+          undecryptedMessageIdsRef.current,
+        );
+        const eligibleByMsgId = new Map<string, Message>();
+        for (const m of liveVisible) {
+          if (
+            m.direction === "in" &&
+            m.signatureOk &&
+            m.msgId &&
+            !m.actions?.recalled &&
+            !m.actions?.undecrypted &&
+            !isControlMessage(m.body) &&
+            !sentReadReceiptMsgIdsRef.current.has(`${contactId}:${m.msgId}`) &&
+            !preferencesRef.current.hidden.has(localMessageKey(m))
+          ) {
+            const b = resolveBucketForInbound(m);
+            if (b && b.bucketKey === targetBucketKey) {
+              eligibleByMsgId.set(m.msgId, m);
+            }
+          }
+        }
+        const seen = new Set<string>();
+        const out: Message[] = [];
+        for (const id of candidateIds) {
+          const hit = eligibleByMsgId.get(id);
+          if (hit && !seen.has(id)) {
+            seen.add(id);
+            out.push(hit);
+          }
+        }
+        out.sort((a, b) => a.id - b.id);
+        return out;
+      };
+
       const contact = contactsRef.current.find((c) => c.id === contactId);
       if (!contact || !contact.publicKey || !contact.fingerprint) return;
-      const sec = contactSecurity(contact.id);
-      if (sec.revoked) return;
-      const boundEp = endpointForContact(contact.id);
-      const boundOnline = boundEp ? roomRuntimesRef.current[boundEp.id]?.status === "online" : false;
-      const relayOnline = !boundOnline && relayStatusRef.current === "online";
-      if (!boundOnline && !relayOnline) return;
+      if (contactSecurity(contact.id).revoked) return;
 
-      const myFpr = normalizeFpr(identityRef.current.fingerprint);
+      const myFpr = normalizeFpr(identityRef.current!.fingerprint);
       const peerFpr = normalizeFpr(contact.fingerprint);
       const inspection = inspectKeyMaterial(contact.publicKey);
       if (inspection.kind === "invalid" || inspection.kind === "empty") return;
 
-      const startEpoch = sessionEpochRef.current;
-      const startWsEpoch = workspaceEpochRef.current;
-      const startWriteToken = activeWriteTokenRef.current;
-      const sentIds: string[] = [];
-      for (let i = 0; i < rawMsgIds.length; i += MAX_READ_RECEIPT_IDS) {
-        const chunkIds = rawMsgIds.slice(i, i + MAX_READ_RECEIPT_IDS);
-        const receiptMsgId = randomMsgId();
-        const payload = encodeReadReceiptPayload(chunkIds, Date.now());
-        const roomId =
-          boundOnline && boundEp ? roomContextId(boundEp) : relayDmContextId(myFpr, peerFpr);
-        let binary: Uint8Array;
-        try {
-          if (pqMetaRef.current && pqSession.isPqUnlocked() && inspection.kind === "bundle-v2") {
-            const myBundle = myBundleRef.current ?? (await refreshMyBundle());
-            const seal = await pqSession.sealV2WithActive(
-              payload,
-              myFpr,
-              [{ fpr: peerFpr, bundle: inspection.bundle }],
-              {
-                bundle: myBundle,
-                ctx: { roomId, msgId: receiptMsgId, recipients: [peerFpr] },
-                nowMs: Date.now(),
-                padBucket: settingsRef.current.padSealedMessages !== false,
-              },
-            );
-            binary = sealToBytes(seal);
-          } else {
-            const pgpArmor = extractPgpPublicKey(contact.publicKey);
-            if (!pgpArmor) return;
-            const encoded = pgp.encodePgpContext({
-              text: payload,
-              from: myFpr,
-              roomId,
-              msgId: receiptMsgId,
-              recipients: [peerFpr],
-              ts: Date.now(),
-            });
-            binary = await pgp.encryptFor(encoded, pgpArmor);
-          }
-        } catch {
-          return;
-        }
+      // 按每条入站消息自身的权威 (channel, endpointId) 分桶（时间升序）
+      const initialVisible = projectConversation(
+        messagesRef.current[String(contactId)] ?? [],
+        myFpr,
+        preferencesRef.current.hidden,
+        undecryptedMessageIdsRef.current,
+      );
+      const candidateSet = new Set(rawMsgIds);
+      const bucketMap = new Map<string, { bucket: ReceiptBucket; msgs: Message[] }>();
+      for (const m of initialVisible) {
         if (
-          !unlockedRef.current ||
-          sessionEpochRef.current !== startEpoch ||
-          !settingsRef.current.readReceipts
+          m.direction !== "in" ||
+          !m.signatureOk ||
+          !m.msgId ||
+          !candidateSet.has(m.msgId) ||
+          m.actions?.recalled ||
+          m.actions?.undecrypted ||
+          isControlMessage(m.body) ||
+          sentReadReceiptMsgIdsRef.current.has(`${contactId}:${m.msgId}`) ||
+          preferencesRef.current.hidden.has(localMessageKey(m))
         ) {
-          return;
+          continue;
         }
-        const netLimits =
-          boundOnline && boundEp
-            ? (roomRuntimesRef.current[boundEp.id]?.limits ?? boundEp.limits ?? DEFAULT_NET_LIMITS)
-            : DEFAULT_RELAY_BLOCK_LIMITS;
-        const blocks = splitMessageForNetwork(binary, netLimits, {
-          preferredChunkSize: settingsRef.current.blockSize || DEFAULT_SETTINGS.blockSize,
-          msgId: receiptMsgId,
-        }).map((b) => b.text);
-        let sent = false;
-        if (boundOnline && boundEp && endpointManagerRef.current) {
-          sent = endpointManagerRef.current.send(boundEp.id, receiptMsgId, blocks);
-        } else if (relayOnline && relayClientRef.current) {
-          sent = relayClientRef.current.send(peerFpr, receiptMsgId, blocks);
+        const bucket = resolveBucketForInbound(m);
+        if (!bucket) continue;
+        let entry = bucketMap.get(bucket.bucketKey);
+        if (!entry) {
+          entry = { bucket, msgs: [] };
+          bucketMap.set(bucket.bucketKey, entry);
         }
-        if (sent) {
-          for (const id of chunkIds) {
-            sentReadReceiptMsgIdsRef.current.add(`${contactId}:${id}`);
-            sentIds.push(id);
-          }
-        }
+        entry.msgs.push(m);
       }
+      if (bucketMap.size === 0) return;
 
-      if (sentIds.length > 0 && unlockedRef.current && sessionEpochRef.current === startEpoch) {
-        const sentSet = new Set(sentIds);
-        const list = messagesRef.current[String(contactId)] ?? [];
-        let maxTs = readReceiptWatermarksRef.current[String(contactId)]?.lastReadCreatedAt ?? 0;
-        let maxId = readReceiptWatermarksRef.current[String(contactId)]?.lastReadMsgId ?? 0;
-        for (const m of list) {
-          if (m.direction === "in" && m.msgId && sentSet.has(m.msgId)) {
-            if (m.createdAt > maxTs || (m.createdAt === maxTs && m.id > maxId)) {
-              maxTs = m.createdAt;
-              maxId = m.id;
+      const MAX_REENCRYPT_ATTEMPTS = 4;
+      const bucketNewWatermarks = new Map<string, ReceiptWatermark>();
+      let sawAnyFailureOrIncomplete = false;
+
+      try {
+        for (const { bucket, msgs } of bucketMap.values()) {
+          if (!isReceiptContextStillValid()) break;
+          // R6-9: 严格按本地 DB 单调行号 id 升序分块推进连续前缀，绝不因时间戳倒序跳过合法迟到消息！
+          msgs.sort((a, b) => a.id - b.id);
+
+          let boundEp: RoomEndpoint | undefined;
+          let boundEpVersion: string | null = null;
+          let boundRelayClient: RelayClient | null = null;
+          let boundRelaySessionGen = -1;
+          let boundRelaySocketGen = -1;
+
+          if (bucket.channel === "room") {
+            boundEp = roomEndpointsRef.current.find(
+              (e) => e.id === bucket.endpointId && e.mode === "dm" && e.contactId === contactId,
+            );
+            if (!boundEp || roomRuntimesRef.current[boundEp.id]?.status !== "online") {
+              continue;
+            }
+            boundEpVersion = roomEndpointVersionKey(boundEp);
+          } else {
+            if (relayStatusRef.current !== "online") continue;
+            boundRelayClient = relayClientRef.current;
+            if (!boundRelayClient || boundRelayClient.status !== "online") continue;
+            boundRelaySessionGen = relayConnGenRef.current;
+            boundRelaySocketGen = boundRelayClient.getConnectionGen();
+          }
+
+          const isBucketRouteStillValid = (): boolean => {
+            const liveContact = contactsRef.current.find(
+              (c) => c.id === contactId && normalizeFpr(c.fingerprint) === peerFpr,
+            );
+            if (!liveContact || contactSecurity(liveContact.id).revoked) return false;
+            if (bucket.channel === "room" && boundEp) {
+              const liveEp = roomEndpointsRef.current.find(
+                (e) => e.id === boundEp!.id && e.mode === "dm" && e.contactId === contactId,
+              );
+              return Boolean(
+                liveEp &&
+                  roomEndpointVersionKey(liveEp) === boundEpVersion &&
+                  roomRuntimesRef.current[boundEp.id]?.status === "online",
+              );
+            }
+            if (bucket.channel === "relay") {
+              return Boolean(
+                boundRelayClient &&
+                  relayClientRef.current === boundRelayClient &&
+                  relayConnGenRef.current === boundRelaySessionGen &&
+                  boundRelayClient.getConnectionGen() === boundRelaySocketGen &&
+                  boundRelayClient.status === "online",
+              );
+            }
+            return false;
+          };
+
+          let bucketPrefixWm: ReceiptWatermark | undefined = readReceiptWatermarksRef.current[bucket.bucketKey];
+          for (let i = 0; i < msgs.length; i += MAX_READ_RECEIPT_IDS) {
+            if (!isReceiptContextStillValid() || !isBucketRouteStillValid()) {
+              sawAnyFailureOrIncomplete = true;
+              break;
+            }
+            const slice = msgs.slice(i, i + MAX_READ_RECEIPT_IDS);
+            let chunkMsgs = computeLiveEligibleForBucket(
+              slice.map((m) => m.msgId),
+              bucket.bucketKey,
+            );
+            if (chunkMsgs.length === 0) continue;
+
+            let chunkCommitted = false;
+            let chunkSentMsgs: Message[] = [];
+            for (let attempt = 0; attempt < MAX_REENCRYPT_ATTEMPTS; attempt++) {
+              if (!isReceiptContextStillValid() || !isBucketRouteStillValid()) {
+                sawAnyFailureOrIncomplete = true;
+                break;
+              }
+              const chunkIds = chunkMsgs.map((m) => m.msgId);
+              const receiptMsgId = randomMsgId();
+              const payload = encodeReadReceiptPayload(chunkIds, Date.now());
+              const roomId =
+                bucket.channel === "room" && boundEp
+                  ? roomContextId(boundEp)
+                  : relayDmContextId(myFpr, peerFpr);
+              let binary: Uint8Array;
+              try {
+                if (pqMetaRef.current && pqSession.isPqUnlocked() && inspection.kind === "bundle-v2") {
+                  const myBundle = myBundleRef.current ?? (await refreshMyBundle());
+                  const seal = await pqSession.sealV2WithActive(
+                    payload,
+                    myFpr,
+                    [{ fpr: peerFpr, bundle: inspection.bundle }],
+                    {
+                      bundle: myBundle,
+                      ctx: { roomId, msgId: receiptMsgId, recipients: [peerFpr] },
+                      nowMs: Date.now(),
+                      padBucket: settingsRef.current.padSealedMessages !== false,
+                    },
+                  );
+                  binary = sealToBytes(seal);
+                } else {
+                  const pgpArmor = extractPgpPublicKey(contact.publicKey);
+                  if (!pgpArmor) {
+                    sawAnyFailureOrIncomplete = true;
+                    break;
+                  }
+                  const encoded = pgp.encodePgpContext({
+                    text: payload,
+                    from: myFpr,
+                    roomId,
+                    msgId: receiptMsgId,
+                    recipients: [peerFpr],
+                    ts: Date.now(),
+                  });
+                  binary = await pgp.encryptFor(encoded, pgpArmor);
+                }
+              } catch {
+                // 加密异常仅中止本桶后续批次；finally 仍会落盘前面已成功批次的连续前缀水位！
+                sawAnyFailureOrIncomplete = true;
+                break;
+              }
+
+              // 发包前最终复核：解锁、代次、回执开关、隐藏失读、活动会话、页面可见性、端点版本与实时合格 ID 集合
+              if (!isReceiptContextStillValid() || !isBucketRouteStillValid()) {
+                sawAnyFailureOrIncomplete = true;
+                break;
+              }
+              const verifiedNow = computeLiveEligibleForBucket(chunkIds, bucket.bucketKey);
+              if (verifiedNow.length === 0) {
+                chunkCommitted = true;
+                break;
+              }
+              const unchanged =
+                verifiedNow.length === chunkMsgs.length &&
+                verifiedNow.every((m, idx) => m.msgId === chunkMsgs[idx].msgId);
+              if (!unchanged) {
+                chunkMsgs = verifiedNow;
+                if (attempt === MAX_REENCRYPT_ATTEMPTS - 1) {
+                  // R4-9: 连续 4 轮收缩耗尽且仍有剩余未发合格 ID -> 绝不发送过期包，且阻断水位推进！
+                  sawAnyFailureOrIncomplete = true;
+                  break;
+                }
+                continue;
+              }
+
+              const netLimits =
+                bucket.channel === "room" && boundEp
+                  ? (roomRuntimesRef.current[boundEp.id]?.limits ?? boundEp.limits ?? DEFAULT_NET_LIMITS)
+                  : DEFAULT_RELAY_BLOCK_LIMITS;
+              const blocks = splitMessageForNetwork(binary, netLimits, {
+                preferredChunkSize: settingsRef.current.blockSize || DEFAULT_SETTINGS.blockSize,
+                msgId: receiptMsgId,
+              }).map((b) => b.text);
+              let sent = false;
+              if (bucket.channel === "room" && boundEp && endpointManagerRef.current) {
+                sent = endpointManagerRef.current.send(boundEp.id, receiptMsgId, blocks);
+              } else if (bucket.channel === "relay" && boundRelayClient) {
+                sent = boundRelayClient.send(peerFpr, receiptMsgId, blocks);
+              }
+              if (sent) {
+                for (const m of verifiedNow) {
+                  sentReadReceiptMsgIdsRef.current.add(`${contactId}:${m.msgId}`);
+                }
+                chunkSentMsgs = verifiedNow;
+                chunkCommitted = true;
+              } else {
+                sawAnyFailureOrIncomplete = true;
+              }
+              break;
+            }
+
+            // R4-9 & R6-9: 任意批次未完整提交（send===false / 4轮耗尽 / 异常 / 上下文失效）立即停止该桶后续批次，绝不越过缺口推进连续行号水位！
+            if (!chunkCommitted) {
+              break;
+            }
+            if (chunkSentMsgs.length > 0) {
+              // R6-9: 严格按 id 升序且仅在 nextId === current + 1 时推进 contiguousRowId；
+              // 跨过间隙的已发 ID 无损合并入 ackedAboveRanges，待缺口 ID 到达并发送后自动头部吸收！
+              bucketPrefixWm = advanceReceiptWatermarkWithSentRows(bucketPrefixWm, chunkSentMsgs);
+              bucketNewWatermarks.set(bucket.bucketKey, bucketPrefixWm);
             }
           }
         }
-        const prevWm = readReceiptWatermarksRef.current[String(contactId)];
-        if (!prevWm || maxTs > prevWm.lastReadCreatedAt || (maxTs === prevWm.lastReadCreatedAt && maxId > prevWm.lastReadMsgId)) {
-          const nextMap: ReceiptWatermarkMap = {
-            ...readReceiptWatermarksRef.current,
-            [String(contactId)]: { lastReadCreatedAt: maxTs, lastReadMsgId: maxId },
-          };
-          readReceiptWatermarksRef.current = nextMap;
-          void persistEncryptedAuxSetting(
-            READ_RECEIPT_WATERMARKS_SETTING,
-            "read-receipt-watermarks",
-            nextMap,
-            { startEpoch, wsEpoch: startWsEpoch, writeToken: startWriteToken },
-          ).catch(() => {});
+      } finally {
+        // R5-9 & R6-9: 按会话串行队列单调合并落盘已发出的连续行号前缀水位；
+        // 即使中途隐藏域失读（hiddenPrefsCorrupted=true）也必须结算已发出的前缀；
+        // 写 DB 失败时将已加密密文写入 profile 隔离恢复槽并调度同会话退避重写（即使无新批次或直接锁屏，重解锁后也可完整恢复不回退不漏发）；
+        // 若既有回执水位损坏（readReceiptWatermarksCorruptedRef=true），保留原存储密文不自动覆写！
+        const sameSessionNow =
+          unlockedRef.current &&
+          sessionEpochRef.current === startEpoch &&
+          activeWriteTokenRef.current === startWriteToken;
+        if (
+          sameSessionNow &&
+          (bucketNewWatermarks.size > 0 || sawAnyFailureOrIncomplete || readReceiptWatermarkDirtyRef.current)
+        ) {
+          // 同步推进内存水位（单调取 max 并合并区间）
+          let memoryAdvanced = false;
+          const nextMem: ReceiptWatermarkMap = { ...readReceiptWatermarksRef.current };
+          for (const [bKey, wm] of bucketNewWatermarks.entries()) {
+            const merged = maxReceiptWatermark(nextMem[bKey], wm);
+            if (merged && !receiptWatermarksEqual(nextMem[bKey], merged)) {
+              nextMem[bKey] = merged;
+              memoryAdvanced = true;
+            }
+          }
+          if (memoryAdvanced) {
+            readReceiptWatermarksRef.current = nextMem;
+          }
+          const shouldPersistEmptyBaseline =
+            sawAnyFailureOrIncomplete && Object.keys(readReceiptWatermarksRef.current).length === 0;
+          if (
+            !readReceiptWatermarksCorruptedRef.current &&
+            (memoryAdvanced || readReceiptWatermarkDirtyRef.current || shouldPersistEmptyBaseline)
+          ) {
+            const flushOnceInQueue = (): Promise<boolean> => {
+              const t = readReceiptWatermarkQueueRef.current.then(async (): Promise<boolean> => {
+                if (
+                  !unlockedRef.current ||
+                  sessionEpochRef.current !== startEpoch ||
+                  activeWriteTokenRef.current !== startWriteToken ||
+                  readReceiptWatermarksCorruptedRef.current ||
+                  !isLocalCryptoReady()
+                ) {
+                  return false;
+                }
+                const latestSnapshot: ReceiptWatermarkMap = { ...readReceiptWatermarksRef.current };
+                let encryptedCipher: string;
+                try {
+                  encryptedCipher = await pqSession.encryptLocalStringWithSession(
+                    null,
+                    JSON.stringify(latestSnapshot),
+                    "read-receipt-watermarks",
+                  );
+                } catch {
+                  return false;
+                }
+                if (
+                  !unlockedRef.current ||
+                  sessionEpochRef.current !== startEpoch ||
+                  activeWriteTokenRef.current !== startWriteToken ||
+                  readReceiptWatermarksCorruptedRef.current
+                ) {
+                  return false;
+                }
+                try {
+                  await withSameSessionEpochRetry(
+                    startEpoch,
+                    startWriteToken,
+                    startWsEpoch,
+                    (ep) =>
+                      tauri.settingsSet(
+                        READ_RECEIPT_WATERMARKS_SETTING,
+                        encryptedCipher,
+                        ep || undefined,
+                        startWriteToken ?? undefined,
+                      ),
+                    () =>
+                      unlockedRef.current &&
+                      sessionEpochRef.current === startEpoch &&
+                      activeWriteTokenRef.current === startWriteToken &&
+                      !readReceiptWatermarksCorruptedRef.current,
+                  );
+                  if (
+                    unlockedRef.current &&
+                    sessionEpochRef.current === startEpoch &&
+                    activeWriteTokenRef.current === startWriteToken &&
+                    activeProfileIdRef.current === startProfileId
+                  ) {
+                    readReceiptWatermarkDirtyRef.current = false;
+                    writeReadReceiptDirtyCiphertext(null, {
+                      profileId: startProfileId,
+                      expectedCurrentCiphertext: encryptedCipher,
+                    });
+                  }
+                  return true;
+                } catch {
+                  if (
+                    unlockedRef.current &&
+                    sessionEpochRef.current === startEpoch &&
+                    activeWriteTokenRef.current === startWriteToken &&
+                    activeProfileIdRef.current === startProfileId &&
+                    !readReceiptWatermarksCorruptedRef.current
+                  ) {
+                    readReceiptWatermarkDirtyRef.current = true;
+                    writeReadReceiptDirtyCiphertext(encryptedCipher, { profileId: startProfileId });
+                  }
+                  return false;
+                }
+              });
+              readReceiptWatermarkQueueRef.current = t.catch(() => {});
+              return t;
+            };
+            const scheduleDirtyWmRetry = (attempt = 0) => {
+              if (readReceiptWatermarkRetryTimerRef.current) return;
+              const BACKOFFS_MS = [120, 300, 800, 2000, 4000];
+              const delay = BACKOFFS_MS[Math.min(attempt, BACKOFFS_MS.length - 1)];
+              readReceiptWatermarkRetryTimerRef.current = setTimeout(() => {
+                readReceiptWatermarkRetryTimerRef.current = null;
+                if (
+                  !unlockedRef.current ||
+                  sessionEpochRef.current !== startEpoch ||
+                  activeWriteTokenRef.current !== startWriteToken ||
+                  !readReceiptWatermarkDirtyRef.current ||
+                  readReceiptWatermarksCorruptedRef.current
+                ) {
+                  return;
+                }
+                void flushOnceInQueue().then((ok) => {
+                  if (!ok && attempt < 8) {
+                    scheduleDirtyWmRetry(attempt + 1);
+                  }
+                });
+              }, delay);
+            };
+            const flushedOk = await flushOnceInQueue();
+            if (!flushedOk && readReceiptWatermarkDirtyRef.current) {
+              scheduleDirtyWmRetry(0);
+            }
+          }
         }
       }
     },
-    [contactSecurity, endpointForContact, persistEncryptedAuxSetting, refreshMyBundle],
+    [contactSecurity, isLocalCryptoReady, refreshMyBundle, withSameSessionEpochRetry, writeReadReceiptDirtyCiphertext],
   );
 
   useEffect(() => {
-    if (!unlocked || settings.readReceipts === false || view?.type !== "chat") return;
+    if (!unlocked || hiddenPrefsCorrupted || settings.readReceipts === false || view?.type !== "chat") return;
     const contactId = view.contactId;
     let active = true;
     const schedule = () => {
-      if (!active) return;
+      if (!active || hiddenPrefsCorruptedRef.current) return;
       if (typeof document !== "undefined" && document.visibilityState !== "visible") return;
-      const list = messagesRef.current[String(contactId)] ?? [];
-      const wm = readReceiptWatermarksRef.current[String(contactId)];
+      // M-8 & R4-9 & R5-1: 从投影后的可见会话排队已读回执，严格按持久化 (channel, endpointId) 分桶（禁止按剩余房间数猜测）
+      const meNow = normalizeFpr(identityRef.current?.fingerprint);
+      const list = projectConversation(
+        messagesRef.current[String(contactId)] ?? [],
+        meNow,
+        preferencesRef.current.hidden,
+        undecryptedMessageIdsRef.current,
+      );
+      const legacyWm = readReceiptWatermarksRef.current[String(contactId)];
+      // R8-2: 按桶缓存与旧版基线的合并结果，避免为同桶每一条消息重复排序整份稀疏区间
+      const mergedWmByBucket = new Map<string, ReceiptWatermark | undefined>();
       let queued = false;
       for (const m of list) {
         if (
-          m.direction === "in" &&
-          m.signatureOk &&
-          m.msgId &&
-          !historySyncedMsgIdsRef.current.has(m.id) &&
-          !sentReadReceiptMsgIdsRef.current.has(`${contactId}:${m.msgId}`) &&
-          isMessageAfterReceiptWatermark(m, wm)
+          m.direction !== "in" ||
+          !m.signatureOk ||
+          !m.msgId ||
+          m.actions?.recalled ||
+          m.actions?.undecrypted ||
+          isControlMessage(m.body) ||
+          preferencesRef.current.hidden.has(localMessageKey(m)) ||
+          historySyncedMsgIdsRef.current.has(m.id) ||
+          sentReadReceiptMsgIdsRef.current.has(`${contactId}:${m.msgId}`)
         ) {
-          let set = pendingReadReceiptsRef.current.get(contactId);
-          if (!set) {
-            set = new Set();
-            pendingReadReceiptsRef.current.set(contactId, set);
-          }
-          set.add(m.msgId);
-          queued = true;
+          continue;
         }
+        let bucketKey: string | null = null;
+        let bucketRouteOnline = false;
+        if (m.channel === "relay") {
+          bucketKey = `${contactId}:relay`;
+          bucketRouteOnline = relayStatusRef.current === "online";
+        } else if (m.channel === "room") {
+          const epId = normalizeEndpointId(m.endpointId);
+          if (epId) {
+            bucketKey = `${contactId}:room:${epId}`;
+            bucketRouteOnline = roomRuntimesRef.current[epId]?.status === "online";
+          }
+        }
+        if (!bucketKey || !bucketRouteOnline) continue;
+        let wm: ReceiptWatermark | undefined;
+        if (mergedWmByBucket.has(bucketKey)) {
+          wm = mergedWmByBucket.get(bucketKey);
+        } else {
+          wm = maxReceiptWatermark(readReceiptWatermarksRef.current[bucketKey], legacyWm);
+          mergedWmByBucket.set(bucketKey, wm);
+        }
+        if (!isMessageAfterReceiptWatermark(m, wm)) continue;
+        let set = pendingReadReceiptsRef.current.get(contactId);
+        if (!set) {
+          set = new Set();
+          pendingReadReceiptsRef.current.set(contactId, set);
+        }
+        set.add(m.msgId);
+        queued = true;
       }
       if (!queued) return;
       if (readReceiptTimerRef.current) clearTimeout(readReceiptTimerRef.current);
@@ -23876,7 +30259,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         document.removeEventListener("visibilitychange", onVisibility);
       }
     };
-  }, [unlocked, settings.readReceipts, view, messages, relayStatus, roomRuntimes, sendReadReceiptBatch]);
+  }, [unlocked, hiddenPrefsCorrupted, settings.readReceipts, view, messages, conversationPreferences.hidden, relayStatus, roomEndpoints, roomRuntimes, endpointsForContact, sendReadReceiptBatch]);
 
   // 解锁/重连私人中继（含 RelayClient 内部自动重连）后，自动恢复未完成的入站 PGB1 加密大对象旁路下载（I-2 & I-3）
   useEffect(() => {
@@ -24028,6 +30411,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
         throw new Error(`数据清空未完全成功：${msg}`);
       }
 
+      pendingLockDirtyFallbackByProfileRef.current.delete(activeProfileIdRef.current);
       clearProfileScopedLsKeys(activeProfileIdRef.current);
       void syncActiveProfileMeta({
         label: activeProfileIdRef.current === DEFAULT_PROFILE_ID ? "默认身份" : undefined,
@@ -24093,6 +30477,80 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
     }
   }, [unlocked, identity, prekeyMetaVersion]);
 
+  // M-7 & I-5: 按会话维度缓存投影结果并保持隐藏桶结构共享（未受影响会话即使已有隐藏行也复用原 Set 与投影引用）；
+  // 若本机隐藏偏好失读（hiddenPrefsCorrupted），fail-closed 遮蔽聊天/搜索/预览层，防已隐藏原文静默重现。
+  const partitionedHidden = useMemo(() => {
+    const next = partitionHiddenKeysByConv(conversationPreferences.hidden, prevPartitionedHiddenRef.current);
+    prevPartitionedHiddenRef.current = next;
+    return next;
+  }, [conversationPreferences.hidden]);
+  const visibleMessages = useMemo(() => {
+    if (!unlocked || hiddenPrefsCorrupted) {
+      projectionCacheRef.current.clear();
+      const empty: Record<string, Message[]> = {};
+      visibleMessagesRef.current = empty;
+      return empty;
+    }
+    const me = normalizeFpr(identity?.fingerprint);
+    const cache = projectionCacheRef.current;
+    const undecryptedIds = undecryptedMessageIdsRef.current;
+    const dmRoomCountByKey = new Map<string, number>();
+    for (const ep of roomEndpoints) {
+      if (ep.mode === "dm" && ep.contactId != null) {
+        const ck = String(ep.contactId);
+        dmRoomCountByKey.set(ck, (dmRoomCountByKey.get(ck) ?? 0) + 1);
+      }
+    }
+    const out: Record<string, Message[]> = {};
+    const liveKeys = new Set<string>();
+    for (const [key, rows] of Object.entries(messages)) {
+      liveKeys.add(key);
+      const convBucket = partitionedHidden.byConv.get(key);
+      // 附加打磨 #3: 无未解密行时 O(1) 短路，避免全表扫描
+      const hasUndecrypted = undecryptedIds.size > 0 && rows.some((r) => undecryptedIds.has(r.id));
+      const hasMultipleRoomEndpoints = (dmRoomCountByKey.get(key) ?? 0) > 1;
+      const cached = cache.get(key);
+      if (
+        cached &&
+        cached.rows === rows &&
+        cached.me === me &&
+        cached.convBucket === convBucket &&
+        cached.wildcard === partitionedHidden.wildcard &&
+        cached.hasUndecrypted === hasUndecrypted &&
+        cached.hasMultipleRoomEndpoints === hasMultipleRoomEndpoints
+      ) {
+        out[key] = cached.projected;
+      } else {
+        let convHidden: ReadonlySet<string> = EMPTY_STRING_SET;
+        if (convBucket && partitionedHidden.wildcard.size === 0) {
+          convHidden = convBucket;
+        } else if (!convBucket && partitionedHidden.wildcard.size > 0) {
+          convHidden = partitionedHidden.wildcard;
+        } else if (convBucket && partitionedHidden.wildcard.size > 0) {
+          const merged = new Set(convBucket);
+          for (const w of partitionedHidden.wildcard) merged.add(w);
+          convHidden = merged;
+        }
+        const projected = projectConversation(rows, me, convHidden, undecryptedIds, hasMultipleRoomEndpoints);
+        cache.set(key, {
+          rows,
+          me,
+          convBucket,
+          wildcard: partitionedHidden.wildcard,
+          hasUndecrypted,
+          hasMultipleRoomEndpoints,
+          projected,
+        });
+        out[key] = projected;
+      }
+    }
+    for (const cachedKey of [...cache.keys()]) {
+      if (!liveKeys.has(cachedKey)) cache.delete(cachedKey);
+    }
+    visibleMessagesRef.current = out;
+    return out;
+  }, [messages, unlocked, hiddenPrefsCorrupted, identity?.fingerprint, partitionedHidden, roomEndpoints]);
+
   const value: StoreValue = {
     updates,
     ready,
@@ -24108,7 +30566,51 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
     unlocked,
     contacts,
     groups,
-    messages,
+    messages: visibleMessages,
+    conversationPreferences,
+    hiddenPrefsCorrupted,
+    sortPrefsCorrupted,
+    setConversationPreference: updatePreference,
+    retryLoadConversationPreferences,
+    resetCorruptedPreferences,
+    hideLocalMessage,
+    busyMessageIds,
+    replaceUndeliveredMessage,
+    retryAction: async (message, id) => {
+      const myFpr = normalizeFpr(identityRef.current?.fingerprint);
+      if (!unlockedRef.current || !myFpr) throw new Error("会话已锁定或已切换，无法重试操作");
+      if (isUndecryptedMessage(message, undecryptedMessageIdsRef.current)) {
+        throw new Error("原消息尚未成功解密，禁止重试操作");
+      }
+      const key = message.groupId ?? String(message.contactId);
+      const liveRows = messagesRef.current[key] ?? [];
+      const row = liveRows.find((m) => m.id === id);
+      if (!row || isUndecryptedMessage(row, undecryptedMessageIdsRef.current) || !isControlMessage(row.body)) {
+        throw new Error("原操作已不存在或已失效");
+      }
+      // R4-6: 允许对 failed 或 partial（部分成员未送达）控制动作执行安全重试
+      if (row.status !== "failed" && row.status !== "partial") throw new Error("该操作当前状态无需重试");
+      const parsedAct = parseMessageAction(row.body);
+      const expectedTargetSender = normalizeFpr(message.senderFpr ?? (message.direction === "out" ? myFpr : ""));
+      if (
+        !parsedAct ||
+        parsedAct.type === "reply" ||
+        parsedAct.targetMsgId !== message.msgId ||
+        parsedAct.targetSender.toLowerCase() !== expectedTargetSender
+      ) {
+        throw new Error("原操作与目标消息不匹配，已拒绝重试");
+      }
+      const hasMultiRoom = message.contactId !== null && endpointsForContact(message.contactId).length > 1;
+      const check = validateControlActionForRetry(
+        liveRows,
+        row,
+        myFpr,
+        undecryptedMessageIdsRef.current,
+        hasMultiRoom,
+      );
+      if (!check.ok) throw new Error(check.reason);
+      return await retryMessage(row);
+    },
     partials,
     settings,
     view,
@@ -24120,6 +30622,9 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
     relayStatus,
     relayServerName,
     relayConnGen,
+    relaySocketGen,
+    cancelInviteVerification,
+    verifyRelayInviter,
     relayHidden,
     relayServerHidden,
     relayDirectoryEnabled,
@@ -24217,6 +30722,7 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
     retryIncomingFileDownload,
     pruneExpiredRetiringKeys,
     importOfflineEncryptedFile,
+    reexportOfflineAttachment,
     saveAttachmentFile,
     loadAttachmentPreviewUrl,
     addContactFromKey,
@@ -24227,7 +30733,13 @@ export function StoreProvider({ children, roomFetch, roomSocketFactory, allowIns
     deleteContact,
     sendMessage,
     sendGroupMessage,
-    retryMessage,
+    retryMessage: async (message) => {
+      // I-1: 严格回查权威原始行，绝不用已失效的 UI 副本兜底
+      const raw = messagesRef.current[message.groupId ?? String(message.contactId)]?.find(m =>
+        m.id === message.id && m.msgId === message.msgId && m.senderFpr === message.senderFpr);
+      if (!raw) throw new Error("原消息已不存在或已被替换，无法重试发送");
+      return await retryMessage(raw);
+    },
     receivePaste,
     clearPartial,
     connectRelay,

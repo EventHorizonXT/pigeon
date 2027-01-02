@@ -430,7 +430,7 @@ describe("Apple HIG UI/UX 升级回归测试", () => {
     fireEvent.keyDown(window, { key: "n", metaKey: true });
     expect(screen.getByRole("dialog", { name: "新建房间" })).toBeTruthy();
     fireEvent.keyDown(window, { key: "j", metaKey: true, shiftKey: true });
-    expect(screen.queryByRole("dialog", { name: "加入加密房间" })).toBeNull();
+    expect(screen.queryByRole("dialog", { name: "接受邀请" })).toBeNull();
 
     // ⇧⌘L 最高优先级：即使打开弹窗仍可立即锁屏
     fireEvent.keyDown(window, { key: "l", metaKey: true, shiftKey: true });

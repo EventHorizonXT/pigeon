@@ -1,3 +1,4 @@
+import PassphraseStrength from "./PassphraseStrength";
 // 首次启动引导：创建身份（强制访问口令 + 可选数据保护）或导入已有私钥/完整备份（支持选文件）
 import React, { useEffect, useRef, useState } from "react";
 import { useStore } from "../lib/store";
@@ -97,6 +98,7 @@ export default function Onboarding() {
   const [curve, setCurve] = useState<CurveId>("curve25519");
   const [wipePass, setWipePass] = useState("");
   const [wipePass2, setWipePass2] = useState("");
+  const [wipeRiskAccepted, setWipeRiskAccepted] = useState(false);
   const [autoWipeOnFailures, setAutoWipeOnFailures] = useState(false);
 
   // 导入
@@ -113,10 +115,11 @@ export default function Onboarding() {
     if (!name.trim()) return setError("请输入昵称");
     if (passphrase.length < 6) return setError("访问口令至少需要 6 位字符");
     if (passphrase !== passphrase2) return setError("两次输入的访问口令不一致");
-    if (wipePass) {
+    if (wipePass || wipePass2) {
       if (wipePass.length < 6) return setError("备用抹除口令至少需要 6 位字符");
       if (wipePass !== wipePass2) return setError("两次输入的备用抹除口令不一致");
       if (wipePass === passphrase) return setError("备用抹除口令不能与访问口令相同");
+      if (!wipeRiskAccepted) return setError("请先勾选确认备用抹除口令的永久销毁风险");
     }
     setBusy(true);
     setError("");
@@ -312,9 +315,6 @@ export default function Onboarding() {
                   <Field label="昵称">
                     <input required autoComplete="nickname" className={inputCls} value={name} onChange={(e) => setName(e.target.value)} placeholder="你的名字" />
                   </Field>
-                  <Field label="邮箱（可选，仅用于标识密钥）">
-                    <input type="email" autoComplete="email" className={inputCls} value={email} onChange={(e) => setEmail(e.target.value)} placeholder="you@example.com" />
-                  </Field>
                   <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                     <Field label="访问口令（至少 6 位）">
                       <input
@@ -341,6 +341,7 @@ export default function Onboarding() {
                       />
                     </Field>
                   </div>
+                  <PassphraseStrength value={passphrase} />
                   <p className="hint -mt-2">每次打开密鸽都需要输入访问口令，解锁前不会加载本机记录与会话。</p>
                   {passphrase.length > 0 && passphrase.length < 6 && (
                     <p className="error -mt-2">请设置至少 6 位字符的访问口令（当前 {passphrase.length} 位）</p>
@@ -349,8 +350,12 @@ export default function Onboarding() {
                     <p className="error -mt-2">两次输入的访问口令不一致</p>
                   )}
                   <details className="deploy-details rounded-xl border border-line bg-linen/60 px-3.5 py-2.5">
-                    <summary>更多安全与高级选项（可选）</summary>
+                    <summary>高级安全选项（默认已采用抗量子混合加密）</summary>
                     <div className="mt-3 flex flex-col gap-3">
+                      <p className="hint">默认设置可降低今天的密文在未来被量子计算机解开的风险。一般无需调整。</p>
+                      <Field label="邮箱（可选，仅用于标识密钥）">
+                        <input type="email" autoComplete="email" className={inputCls} value={email} onChange={(e) => setEmail(e.target.value)} placeholder="you@example.com" />
+                      </Field>
                       <Field label="椭圆曲线" hint="默认 Curve25519，绝大多数场景无需修改">
                         <select className={inputCls} value={curve} onChange={(e) => setCurve(e.target.value as CurveId)}>
                           <option value="curve25519">Curve25519（推荐）</option>
@@ -358,7 +363,7 @@ export default function Onboarding() {
                         </select>
                       </Field>
                       <p className="hint">
-                        可额外设置一组备用抹除口令。在锁屏页输入此备用口令时，将立即不可逆地销毁本机私钥、全部消息、联系人与附件文件，且无法恢复。
+                        访问口令用于解锁。备用抹除口令仅供紧急销毁数据，不能用来找回访问口令。在锁屏页输入此备用口令时，将立即不可逆地销毁本机私钥、全部消息、联系人与附件文件，且无法恢复。
                       </p>
                       <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                         <Field label="备用抹除口令（可选）">
@@ -367,7 +372,10 @@ export default function Onboarding() {
                             autoComplete="off"
                             className={inputCls}
                             value={wipePass}
-                            onChange={(e) => setWipePass(e.target.value)}
+                            onChange={(e) => {
+                              setWipePass(e.target.value);
+                              if (!e.target.value && !wipePass2) setWipeRiskAccepted(false);
+                            }}
                             placeholder="至少 6 位，勿与主口令相同"
                           />
                         </Field>
@@ -377,12 +385,26 @@ export default function Onboarding() {
                             autoComplete="off"
                             className={inputCls}
                             value={wipePass2}
-                            onChange={(e) => setWipePass2(e.target.value)}
+                            onChange={(e) => {
+                              setWipePass2(e.target.value);
+                              if (!wipePass && !e.target.value) setWipeRiskAccepted(false);
+                            }}
                             placeholder="再次输入备用口令"
                           />
                         </Field>
                       </div>
-                      <label className="flex cursor-pointer items-center gap-2 text-[13px] text-body">
+                      {(wipePass || wipePass2) && (
+                        <label className="confirm-checkbox-row flex items-center gap-2 text-sm text-danger">
+                          <input
+                            type="checkbox"
+                            checked={wipeRiskAccepted}
+                            disabled={busy}
+                            onChange={(e) => setWipeRiskAccepted(e.target.checked)}
+                          />
+                          我已了解，输入备用抹除口令会永久销毁本机数据
+                        </label>
+                      )}
+                      <label className="touch-target-row flex cursor-pointer items-center gap-2 text-[13px] text-body">
                         <input
                           type="checkbox"
                           checked={autoWipeOnFailures}
@@ -509,6 +531,7 @@ export default function Onboarding() {
                           placeholder="留空则沿用原私钥口令"
                         />
                       </Field>
+                      {newLocalPass && <PassphraseStrength value={newLocalPass} />}
                       {!importPass && !newLocalPass && (
                         <label className="flex cursor-pointer items-start gap-2 rounded-xl border border-line bg-linen/60 px-3 py-2 text-xs text-body">
                           <input

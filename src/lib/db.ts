@@ -10,7 +10,7 @@ import {
   lockIdentityAsync as lockPgpSessionAsync,
   syncNativeFloorFromReset,
 } from "./pgp";
-import { assertActiveWriteSession } from "./sessionFence";
+import { assertActiveWriteSession, assertRequiredWriteSession } from "./sessionFence";
 import { webDbInvoke } from "./webDb";
 import type {
   AttachmentInfo,
@@ -23,7 +23,10 @@ import type {
   IdentityGateStatus,
   IdentityGuardResult,
   Message,
+  MessageDeleteResult,
   MessageInsertResult,
+  MessageReplaceResult,
+  MessageStatusUpdateResult,
   PartialMessage,
   PersistedFileTransfer,
   ProfileDeleteResult,
@@ -276,7 +279,7 @@ export const tauri = {
     call<MessagePageResult>("messages_list_by_group_page", buildMessagePageArgs({ groupId }, opts)),
   messageAdd: (message: Omit<Message, "id">, expectedEpoch?: string, expectedSessionToken?: number) =>
     call<Message>("message_add", {
-      message: { id: 0, channel: null, ...message },
+      message: { id: 0, channel: null, endpointId: null, ...message },
       ...(expectedEpoch !== undefined ? { expectedEpoch } : {}),
       ...(expectedSessionToken !== undefined ? { expectedSessionToken } : {}),
     }),
@@ -287,18 +290,45 @@ export const tauri = {
     opts?: { requireOwnerExists?: boolean },
   ) =>
     call<MessageInsertResult>("message_add_if_absent", {
-      message: { id: 0, channel: null, ...message },
+      message: { id: 0, channel: null, endpointId: null, ...message },
       ...(expectedEpoch !== undefined ? { expectedEpoch } : {}),
       ...(expectedSessionToken !== undefined ? { expectedSessionToken } : {}),
       ...(opts?.requireOwnerExists ? { requireOwnerExists: true } : {}),
     }),
+  messageReplace: (params: {
+    oldId: number;
+    expectedMsgId: string;
+    expectedSenderFpr?: string | null;
+    allowedStatuses: Message["status"][];
+    replacement: Omit<Message, "id">;
+    expectedEpoch?: string;
+    expectedSessionToken?: number;
+    requireOwnerExists?: boolean;
+  }) => {
+    // R6-10: 非原生路径破坏性操作无条件强制要求活跃写会话令牌（不再因当前无活跃会话而放过）
+    if (!inTauri()) {
+      assertRequiredWriteSession(params.expectedSessionToken);
+    }
+    const binding = getNativeSessionBinding();
+    return call<MessageReplaceResult>("message_replace", {
+      oldId: params.oldId,
+      expectedMsgId: params.expectedMsgId,
+      ...(params.expectedSenderFpr !== undefined ? { expectedSenderFpr: params.expectedSenderFpr } : {}),
+      allowedStatuses: params.allowedStatuses,
+      replacement: { id: 0, channel: null, endpointId: null, ...params.replacement },
+      ...(params.expectedEpoch !== undefined ? { expectedEpoch: params.expectedEpoch } : {}),
+      ...(params.expectedSessionToken !== undefined ? { expectedSessionToken: params.expectedSessionToken } : {}),
+      ...(binding ? { rendererId: binding.rendererId, lockGen: binding.lockGen } : {}),
+      requireOwnerExists: true,
+    });
+  },
   messageSetStatus: (
     id: number,
     status: Message["status"],
     expectedEpoch?: string,
     expectedSessionToken?: number,
   ) =>
-    call<void>("message_set_status", {
+    call<MessageStatusUpdateResult>("message_set_status", {
       id,
       status,
       ...(expectedEpoch !== undefined ? { expectedEpoch } : {}),
@@ -315,6 +345,37 @@ export const tauri = {
       ...(expectedEpoch !== undefined ? { expectedEpoch } : {}),
       ...(expectedSessionToken !== undefined ? { expectedSessionToken } : {}),
     }),
+  messageDeleteConditional: (params: {
+    id: number;
+    expectedMsgId: string;
+    expectedSenderFpr: string;
+    allowedStatuses: Message["status"][];
+    expectedContactId: number | null;
+    expectedGroupId: string | null;
+    expectedChannel: Message["channel"];
+    expectedEndpointId: string | null;
+    expectedEpoch?: string;
+    expectedSessionToken?: number;
+  }) => {
+    // R6-10: 非原生路径破坏性操作无条件强制要求活跃写会话令牌（不再因当前无活跃会话而放过）
+    if (!inTauri()) {
+      assertRequiredWriteSession(params.expectedSessionToken);
+    }
+    const binding = getNativeSessionBinding();
+    return call<MessageDeleteResult>("message_delete_conditional", {
+      id: params.id,
+      expectedMsgId: params.expectedMsgId,
+      expectedSenderFpr: params.expectedSenderFpr,
+      allowedStatuses: params.allowedStatuses,
+      expectedContactId: params.expectedContactId,
+      expectedGroupId: params.expectedGroupId,
+      expectedChannel: params.expectedChannel ?? null,
+      expectedEndpointId: params.expectedEndpointId ?? null,
+      ...(params.expectedEpoch !== undefined ? { expectedEpoch: params.expectedEpoch } : {}),
+      ...(params.expectedSessionToken !== undefined ? { expectedSessionToken: params.expectedSessionToken } : {}),
+      ...(binding ? { rendererId: binding.rendererId, lockGen: binding.lockGen } : {}),
+    });
+  },
   messageExists: (msgId: string, senderFpr?: string | null, groupId?: string | null) =>
     call<boolean>("message_exists_by_msg_id", {
       msgId,

@@ -224,6 +224,8 @@ describe("密鸽交互", () => {
     fireEvent.change(screen.getByLabelText("当前访问口令"), { target: { value: "main-pass-1" } });
     fireEvent.change(screen.getByLabelText("备用抹除口令（至少 6 位）"), { target: { value: "erase-pass-9" } });
     fireEvent.change(screen.getByLabelText("确认备用抹除口令"), { target: { value: "erase-pass-9" } });
+    expect(screen.getByRole("button", { name: "保存备用抹除口令" }).hasAttribute("disabled")).toBe(true);
+    fireEvent.click(screen.getByLabelText(/我已了解，输入备用抹除口令/));
     fireEvent.click(screen.getByRole("button", { name: "保存备用抹除口令" }));
     await waitFor(() => expect(setWipePassphrase).toHaveBeenCalledWith("main-pass-1", "erase-pass-9"));
 

@@ -153,11 +153,11 @@ function MainArea({
         <p className="prose-copy">
           {contacts.length || groups.length || roomEndpoints.length
             ? "选择一段会话，继续你们的加密通信。"
-            : "选择最适合你的开始方式，所有消息始终端到端加密。"}
+            : "从邀请开始，或选择自己的聊天方式。消息始终端到端加密。"}
         </p>
         {contacts.length || groups.length || roomEndpoints.length ? (
           <div className="mt-6 flex flex-wrap justify-center gap-3">
-            <button type="button" className="button primary" onClick={onJoin}><Icon name="link" size={16} />加入加密房间</button>
+            <button type="button" className="button primary" onClick={onJoin}><Icon name="link" size={16} />接受邀请</button>
             <button type="button" className="button secondary" onClick={onAddContact}><Icon name="userPlus" size={16} />添加联系人</button>
           </div>
         ) : (
@@ -210,6 +210,24 @@ export function AppInner() {
   const [serverSubOpen, setServerSubOpen] = useState(false);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const searchInputRef = useRef<HTMLInputElement>(null);
+  const panelRef = useRef<Panel>(panel);
+  panelRef.current = panel;
+  const serverSubOpenRef = useRef(serverSubOpen);
+  serverSubOpenRef.current = serverSubOpen;
+  const historySyncOpenRef = useRef(historySyncOpen);
+  historySyncOpenRef.current = historySyncOpen;
+
+  // 设置页的换机任务流通过单一事件栈打开连接弹窗；M-3: 已有活动任务/草稿或历史同步时不粗暴覆盖
+  useEffect(() => {
+    const onOpenServerModal = (event: Event) => {
+      if (panelRef.current !== null || serverSubOpenRef.current || historySyncOpenRef.current) return;
+      const tab = (event as CustomEvent<{ tab?: "connect" | "deploy" }>).detail?.tab;
+      setServerSubOpen(false);
+      setPanel({ server: tab === "deploy" ? "deploy" : "connect" });
+    };
+    window.addEventListener("pigeon:open-server-modal", onOpenServerModal);
+    return () => window.removeEventListener("pigeon:open-server-modal", onOpenServerModal);
+  }, []);
 
   // 未读已读水位（真实环境由 Store 加密持久化；无 Store 持久化字段的模拟单测自动降级至组件内存水位）
   const [fallbackWatermarks, setFallbackWatermarks] = useState<ReadWatermarkMap>({});
@@ -274,6 +292,12 @@ export function AppInner() {
   };
   const openServerFromChild = () => setServerSubOpen(true);
   const closeServerFromChild = () => setServerSubOpen(false);
+  // M-3: 区分“返回原表单草稿”与“开始聊天”——从父 Sheet 进入中继核验后开始聊天，显式退出整个父任务栈
+  const startChatAndExitStack = (contactId: number) => {
+    setServerSubOpen(false);
+    setPanel(null);
+    setView({ type: "chat", contactId });
+  };
 
   useBackNavigationBridge({
     onRootBackPrompt: () => toast("再按一次返回桌面", "info"),
@@ -715,13 +739,19 @@ export function AppInner() {
               initialTab={serverSubOpen ? "connect" : panel && typeof panel === "object" && "server" in panel ? panel.server : "connect"}
               suspended={historySyncOpen}
               onClose={serverSubOpen ? closeServerFromChild : close}
+              onStartChat={startChatAndExitStack}
               returnTo={serverSubOpen ? (panel === "create" ? "新建房间" : "添加联系人") : undefined}
               onOpenDirectory={addDirectory}
               onOpenFingerprintLookup={addLookup}
             />
           )}
           {panel && typeof panel === "object" && "join" in panel && (
-            <JoinRoomModal suspended={historySyncOpen} initial={panel.join} onClose={close} />
+            <JoinRoomModal
+              suspended={historySyncOpen}
+              initial={panel.join}
+              onClose={close}
+              onStartChat={startChatAndExitStack}
+            />
           )}
           <HistorySyncModal />
         </div>

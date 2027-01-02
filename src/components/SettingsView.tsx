@@ -1,3 +1,4 @@
+import PassphraseStrength from "./PassphraseStrength";
 // 设置页：Apple HIG 5 分组架构（身份与备份 / 锁定与数据保护 / 设备与多端同步 / 高级密码学与传输 / 版本与危险操作）
 import React, { useEffect, useId, useRef, useState } from "react";
 import { useStore } from "../lib/store";
@@ -132,12 +133,12 @@ function Section({ title, danger = false, children }: { title: string; danger?: 
 
 export default function SettingsView({ initialTab }: { initialTab?: SettingsTab } = {}) {
   const {
-    identity, settings, setSetting, changePass, wipeData, toast, lock, unlocked,
+    identity, settings, setSetting, changePass, wipeData, toast, lock, unlocked, hiddenPrefsCorrupted,
     pqFpr, pqAnchor, prekeyGen = 1, prekeyLastRotatedAt = 0, retiringPrekeyCount = 0, myOrg, rotateKeys, selfRevoke, revokeContact, createOrg, issueCertTo, contacts, exportFullBackup,
     wipeProtection, setWipePassphrase, clearWipePassphrase, setFailedWipeLimit,
-    deviceId, deviceName, relayStatus, relayDeviceSyncEnabled, relayDeviceCount, relayDevices,
+    deviceId, deviceName, relayStatus, relayConnGen = 0, relayDeviceSyncEnabled, relayDeviceCount, relayDevices,
     relayStaleBundleInfo,
-    refreshRelayDevices, renameRelayDevice, revokeRelayDevice, requestHistorySync,
+    refreshRelayDevices, renameRelayDevice, revokeRelayDevice, requestHistorySync, outgoingHistorySync = null,
     messages = {}, fileTransfers = {},
     pushWebhookUrl = "", pushWebhookKind = "bark", pushWakeupSupported = false, pushWakeupEnabledOnServer = false,
     savePushWebhook,
@@ -197,6 +198,7 @@ export default function SettingsView({ initialTab }: { initialTab?: SettingsTab 
   const [changingPass, setChangingPass] = useState(false);
   const [confirmRemovePass, setConfirmRemovePass] = useState(false);
   const [confirmWipe, setConfirmWipe] = useState(false);
+  const [wipeRiskAccepted, setWipeRiskAccepted] = useState(false);
   const [editingWipePass, setEditingWipePass] = useState(false);
   const [wipeMainPass, setWipeMainPass] = useState("");
   const [wipeNewPass, setWipeNewPass] = useState("");
@@ -397,6 +399,7 @@ export default function SettingsView({ initialTab }: { initialTab?: SettingsTab 
     if (wipeNewPass.length < 6) return setWipePassError("备用抹除口令至少需要 6 位字符");
     if (wipeNewPass !== wipeNewPass2) return setWipePassError("两次输入的备用抹除口令不一致");
     if (wipeNewPass === wipeMainPass) return setWipePassError("备用抹除口令不能与访问口令相同");
+    if (!wipeRiskAccepted) return setWipePassError("请确认已了解备用抹除口令的风险");
     setSavingWipePass(true);
     try {
       await setWipePassphrase(wipeMainPass, wipeNewPass);
@@ -586,6 +589,7 @@ export default function SettingsView({ initialTab }: { initialTab?: SettingsTab 
                           onChange={(e) => setBackupPass(e.target.value)}
                         />
                       </Field>
+                      <PassphraseStrength value={backupPass} />
                       <button type="button" className={primaryBtnCls} onClick={submitFullBackup} disabled={backupPass.length < 6}>
                         加密并导出
                       </button>
@@ -877,6 +881,7 @@ export default function SettingsView({ initialTab }: { initialTab?: SettingsTab 
                         <input type="password" autoComplete="new-password" readOnly={securityBusy} className={inputCls} value={newPass2} onChange={(e) => setNewPass2(e.target.value)} />
                       </Field>
                     </div>
+                    <PassphraseStrength value={newPass} />
                   </div>
                   <button type="submit" className={removePass ? "button secondary text-danger" : primaryBtnCls} disabled={!canChangePass}>
                     {changingPass && <Spinner />}
@@ -968,7 +973,7 @@ export default function SettingsView({ initialTab }: { initialTab?: SettingsTab 
                           </span>
                         </div>
                         <p className="mt-1 text-[0.75rem] leading-5 text-muted">
-                          在锁屏页输入此备用口令时，将立即不可逆地销毁本机私钥、全部消息、联系人与附件文件，且无法恢复。
+                          普通访问口令用于解锁。备用抹除口令不能解锁或找回数据，请勿在锁屏页试用。在锁屏页输入此备用口令时，将立即不可逆地销毁本机私钥、全部消息、联系人与附件文件，且无法恢复。
                         </p>
                       </div>
                       {identity.hasPassphrase && (
@@ -977,6 +982,7 @@ export default function SettingsView({ initialTab }: { initialTab?: SettingsTab 
                             type="button"
                             className={secondaryBtnCls}
                             onClick={() => {
+                              setWipeRiskAccepted(false);
                               setEditingWipePass((v) => !v);
                               setWipePassError("");
                               setWipeMainPass("");
@@ -1056,9 +1062,14 @@ export default function SettingsView({ initialTab }: { initialTab?: SettingsTab 
                             />
                           </Field>
                         </div>
+                        <label className="confirm-checkbox-row flex items-center gap-2 text-sm text-danger">
+                          <input type="checkbox" checked={wipeRiskAccepted} disabled={savingWipePass}
+                            onChange={event => setWipeRiskAccepted(event.target.checked)} />
+                          我已了解，输入备用抹除口令会永久销毁本机数据
+                        </label>
                         {wipePassError && <p role="alert" className="error">{wipePassError}</p>}
                         <div className="flex flex-wrap gap-2">
-                          <button type="submit" className={secondaryBtnCls} disabled={securityBusy || !wipeMainPass || wipeNewPass.length < 6}>
+                          <button type="submit" className={secondaryBtnCls} disabled={securityBusy || !wipeMainPass || wipeNewPass.length < 6 || !wipeRiskAccepted}>
                             {savingWipePass && <Spinner />}
                             {savingWipePass ? "保存中…" : "保存备用抹除口令"}
                           </button>
@@ -1377,12 +1388,44 @@ export default function SettingsView({ initialTab }: { initialTab?: SettingsTab 
                     handoff={migrationHandoff}
                     onDismissHandoff={clearMigrationHandoff}
                     relayStatus={relayStatus}
+                    relayConnGen={relayConnGen}
                     relayDeviceSyncEnabled={relayDeviceSyncEnabled}
                     relayDevices={safeRelayDevices}
                     currentDeviceId={deviceId}
+                    outgoingHistorySync={outgoingHistorySync}
                     messagesByConv={messages}
                     fileTransfers={fileTransfers}
+                    hiddenPrefsCorrupted={hiddenPrefsCorrupted}
                     enabled={inSettingsDetail && activeTab === "devices"}
+                    onOpenRelay={() => window.dispatchEvent(new CustomEvent("pigeon:open-server-modal", { detail: { tab: "connect" } }))}
+                    onRefreshDevices={async () => {
+                      setLoadingDevices(true);
+                      try {
+                        await refreshRelayDevices();
+                      } catch (e) {
+                        toast(String(e).replace(/^Error:\s*/, ""), "error");
+                      } finally {
+                        setLoadingDevices(false);
+                      }
+                    }}
+                    onRequestHistorySync={async (device) => {
+                      const label = device.deviceName.trim() || `设备 ${device.deviceId.slice(0, 8)}`;
+                      try {
+                        return Boolean(await requestHistorySync(device.deviceId, label));
+                      } catch (e) {
+                        toast(String(e).replace(/^Error:\s*/, ""), "error");
+                        return false;
+                      }
+                    }}
+                    onOpenTransferCenter={() => {
+                      selectTab("devices");
+                      if (isCompactViewport) setMobileInDetail(true);
+                      requestAnimationFrame(() => {
+                        const section = transferCenterRef.current;
+                        section?.focus({ preventScroll: true });
+                        section?.scrollIntoView?.({ behavior: preferredScrollBehavior(), block: "start" });
+                      });
+                    }}
                   />
 
                   <div className="protection-card space-y-3">
@@ -1541,12 +1584,15 @@ export default function SettingsView({ initialTab }: { initialTab?: SettingsTab 
               hidden={activeTab !== "advanced"}
             >
               <Section title="抗量子密钥与信任">
-                <p className="hint mb-3">抗量子混合加密 X25519 + ML-KEM-768，双签名 Ed25519 + ML-DSA-65</p>
+                <p className="hint mb-3">使用新版密鸽的双方会同时获得两层加密保护，降低聊天内容在未来被量子计算机解开的风险。</p>
                 {identity.revokedAt ? (
                   <div className="mb-3 rounded-xl bg-blush px-3.5 py-2.5 text-[0.8125rem] text-danger">
                     本身份已于 {new Date(identity.revokedAt).toLocaleString("zh-CN")} 吊销，所有发送功能已禁用。
                   </div>
                 ) : null}
+                <details className="tech-details mb-3">
+                  <summary>查看技术细节</summary>
+                <p className="hint mb-3">抗量子混合加密 X25519 + ML-KEM-768，双签名 Ed25519 + ML-DSA-65</p>
                 <div className="mb-3 space-y-2.5">
                   <div>
                     <div className="mb-1 flex items-center justify-between">
@@ -1575,9 +1621,11 @@ export default function SettingsView({ initialTab }: { initialTab?: SettingsTab 
                   </p>
                 </div>
 
+                </details>
                 {/* 窗口级前向保密（自动周期轮换 + 到期擦除）与流量长度填充 */}
                 <div className="protection-card space-y-3 mb-3">
-                  <div className="text-[0.875rem] font-semibold text-ink">窗口级前向保密与流量填充</div>
+                  <div className="text-[0.875rem] font-semibold text-ink">定期更换加密密钥</div>
+                  <p className="hint">自动更换收信密钥并在宽限期后清除旧密钥，可减少密钥泄露时受影响的历史消息。好友的安全码不会改变。</p>
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                     <label className="flex flex-col gap-1 text-xs text-body">
                       <span className="font-medium text-ink">自动轮换封装预钥周期</span>
@@ -1627,9 +1675,12 @@ export default function SettingsView({ initialTab }: { initialTab?: SettingsTab 
                       </select>
                     </label>
                   </div>
+                  <details className="tech-details">
+                    <summary>查看技术细节</summary>
                   <p className="text-[0.75rem] leading-5 text-muted tabular-nums">
                     旧封装预钥在宽限期内最多同时保留最近 <strong>8 个历史代次</strong>（当前已保留 {retiringPrekeyCount} / 8 个）；若在宽限期内密集手动轮换超过 8 次，最旧代次将被提前淘汰。
                   </p>
+                  </details>
                   {relayDeviceCount > 1 ? (
                     <p className="text-[0.75rem] leading-5 text-clay">
                       检测到多设备同步（{relayDeviceCount} 台设备），为避免其他设备无法解密新消息，自动周期轮换已暂停；请手动滚动后导出加密备份同步至其他设备（已过期旧预钥仍会到期自动擦除）。
@@ -1641,8 +1692,8 @@ export default function SettingsView({ initialTab }: { initialTab?: SettingsTab 
                   )}
                   <div className="border-t border-line pt-3">
                     <Switch
-                      label="PigeonSeal v2 分档随机填充（512 B / 2 KiB / 8 KiB）"
-                      description="在密文内层按固定档位填充随机字节，掩蔽短消息与已读回执的真实长度（100% 向后兼容旧版客户端）。"
+                      label="隐藏短消息的真实长度"
+                      description="让旁观者更难从流量大小猜出消息或已读回执的长度，会稍微增加流量。"
                       checked={settings.padSealedMessages !== false}
                       onChange={async (next) => {
                         try {
@@ -1653,6 +1704,10 @@ export default function SettingsView({ initialTab }: { initialTab?: SettingsTab 
                         }
                       }}
                     />
+                    <details className="tech-details">
+                      <summary>查看技术细节</summary>
+                      PigeonSeal v2 分档随机填充（512 B / 2 KiB / 8 KiB），兼容旧版客户端。
+                    </details>
                   </div>
                 </div>
 
@@ -1713,6 +1768,9 @@ export default function SettingsView({ initialTab }: { initialTab?: SettingsTab 
 
                 {/* 组织与信任链 */}
                 <div className="mt-5 border-t border-line pt-4">
+                  <p className="hint">团队管理员可以为同事证明身份。个人使用时，只需与好友核对安全码。</p>
+                  <details className="tech-details">
+                    <summary>查看技术细节与组织管理</summary>
                   <div className="mb-2 flex items-center gap-2">
                     <span className="text-[0.875rem] font-semibold text-ink">组织与信任链（上下级）</span>
                     {myOrg && (
@@ -1773,6 +1831,7 @@ export default function SettingsView({ initialTab }: { initialTab?: SettingsTab 
                   <p className="mt-2 text-[0.75rem] leading-5 text-muted">
                     证书链从根管理员（root）到管理员（admin）再到成员（member），均由 Ed25519 和 ML-DSA 双签绑定。同级之间请当面比对安全码。
                   </p>
+                  </details>
                 </div>
 
                 {/* 吊销他人（二次确认防误操作） */}

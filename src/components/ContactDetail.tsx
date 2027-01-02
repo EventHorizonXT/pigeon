@@ -135,6 +135,9 @@ export default function ContactDetail({
             (sec.chain?.ok ? "bg-sage text-safe" : "bg-linen text-body")
           }
         >
+          <p>{sec.chain?.ok ? "对方的组织身份已通过核验。请仍与本人比对安全码。" : "暂时无法通过组织确认对方身份，请当面或语音核对安全码。"}</p>
+          <details className="tech-details">
+            <summary>查看技术细节</summary>
           {sec.chain?.ok ? (
             <>
               <span className="font-semibold">组织信任链有效：</span>
@@ -146,6 +149,7 @@ export default function ContactDetail({
               {sec.chain?.reason ? `（${sec.chain.reason}）` : ""}同级信任请当面比对安全码。
             </>
           )}
+          </details>
         </div>
       )}
 
@@ -178,17 +182,6 @@ export default function ContactDetail({
         </button>
       </div>
 
-      {/* 指纹 */}
-      <div className="mt-5">
-        <div className="mb-1.5 flex items-center justify-between">
-          <span className="text-[0.8125rem] font-medium text-body">公钥指纹</span>
-          {contact.fingerprint && <CopyButton text={contact.fingerprint} label="复制" />}
-        </div>
-        <div className="rounded-lg bg-surface px-3.5 py-3 font-mono text-[0.8125rem] leading-6 tracking-wide text-body ring-1 ring-line">
-          {fingerprintGroups(contact.fingerprint)}
-        </div>
-      </div>
-
       {/* 安全码 */}
       {safety && (
         <div className="mt-4">
@@ -200,6 +193,19 @@ export default function ContactDetail({
           </div>
         </div>
       )}
+
+      <details className="tech-details mt-4">
+        <summary>查看技术细节与公钥</summary>
+      {/* 指纹 */}
+      <div className="mt-5">
+        <div className="mb-1.5 flex items-center justify-between">
+          <span className="text-[0.8125rem] font-medium text-body">公钥指纹</span>
+          {contact.fingerprint && <CopyButton text={contact.fingerprint} label="复制" />}
+        </div>
+        <div className="rounded-lg bg-surface px-3.5 py-3 font-mono text-[0.8125rem] leading-6 tracking-wide text-body ring-1 ring-line">
+          {fingerprintGroups(contact.fingerprint)}
+        </div>
+      </div>
 
       {/* 公钥内容 */}
       {contact.publicKey ? (
@@ -217,6 +223,7 @@ export default function ContactDetail({
           还没有对方的公钥，无法给对方发送加密消息。
         </div>
       )}
+      </details>
     </>
   );
 

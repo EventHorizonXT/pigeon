@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { beginActiveWriteSession, endActiveWriteSession } from "../lib/sessionFence";
 import { resetWebDbConnection, webDbInvoke } from "../lib/webDb";
 import { isDemoMode } from "../lib/db";
+import type { Message } from "../lib/types";
 
 /** 轻量内存 IndexedDB 驱动，完整模拟 objectStore / transaction.oncomplete / autoIncrement 语义 */
 function installMockIndexedDB() {
@@ -535,6 +536,7 @@ describe("Web/PWA IndexedDB 持久化存储（P0-1 & P1-13）", () => {
         signatureOk: true,
         status: "sending",
         senderFpr: "f".repeat(40),
+        channel: "relay",
         createdAt: 101,
       },
       expectedEpoch: created.workspaceEpoch,
@@ -801,6 +803,155 @@ describe("Web/PWA IndexedDB 持久化存储（P0-1 & P1-13）", () => {
     expect(rollbackOk.name).toBe("OrigName");
     expect(rollbackOk.members).toEqual([creatorFpr]);
   });
+
+  it("R3-1 & R3-4: Web IndexedDB message_replace executes atomically in one transaction and persists endpointId", async () => {
+    installMockIndexedDB();
+    const tok = beginActiveWriteSession();
+    try {
+      const created = await webDbInvoke<{ workspaceEpoch: string }>("identity_create_if_empty", {
+        identity: {
+          name: "Alice",
+          email: "",
+          publicKey: "PUB",
+          privateKey: "PRIV",
+          fingerprint: "aa".repeat(20),
+          curve: "curve25519",
+          hasPassphrase: true,
+          pqKeys: null,
+          revokedAt: null,
+          createdAt: 100,
+        },
+      });
+      const c = await webDbInvoke<{ id: number }>("contact_add", {
+        contact: {
+          name: "Bob",
+          publicKey: "PK_BOB",
+          fingerprint: "bb".repeat(20),
+          verified: true,
+          createdAt: 100,
+        },
+        expectedEpoch: created.workspaceEpoch,
+        expectedSessionToken: tok,
+      });
+      const old = await webDbInvoke<{ id: number; endpointId: string | null }>("message_add", {
+        message: {
+          contactId: c.id,
+          groupId: null,
+          direction: "out",
+          body: "draft-A",
+          msgId: "WEB_MSG_A",
+          blocks: ["BLK_A"],
+          signatureOk: true,
+          status: "failed",
+          senderFpr: "aa".repeat(20),
+          channel: "room",
+          endpointId: "ep-web-room-2",
+          createdAt: 1000,
+        },
+        expectedEpoch: created.workspaceEpoch,
+        expectedSessionToken: tok,
+      });
+      expect(old.endpointId).toBe("ep-web-room-2");
+
+      const replacement = {
+        contactId: c.id,
+        groupId: null,
+        direction: "out",
+        body: "draft-B",
+        msgId: "WEB_MSG_B",
+        blocks: ["BLK_B"],
+        signatureOk: true,
+        status: "sending",
+        senderFpr: "aa".repeat(20),
+        channel: "room",
+        endpointId: "ep-web-room-2",
+        createdAt: 1001,
+      };
+
+      // Wrong epoch rejects without deleting A or writing B
+      await expect(
+        webDbInvoke("message_replace", {
+          oldId: old.id,
+          expectedMsgId: "WEB_MSG_A",
+          expectedSenderFpr: "aa".repeat(20),
+          allowedStatuses: ["failed", "local"],
+          replacement,
+          expectedEpoch: "wrong-epoch",
+          expectedSessionToken: tok,
+          requireOwnerExists: true,
+        }),
+      ).rejects.toThrow(/WORKSPACE_EPOCH_MISMATCH/);
+
+      // Forbidden allowedStatuses rejects
+      await expect(
+        webDbInvoke("message_replace", {
+          oldId: old.id,
+          expectedMsgId: "WEB_MSG_A",
+          expectedSenderFpr: "aa".repeat(20),
+          allowedStatuses: ["sent"],
+          replacement,
+          expectedEpoch: created.workspaceEpoch,
+          expectedSessionToken: tok,
+          requireOwnerExists: true,
+        }),
+      ).rejects.toThrow(/无效的替换允许状态/);
+
+      // msgId mismatch returns replaced: false cleanly and leaves A intact
+      const badMsgId = await webDbInvoke<{ replaced: boolean; reason: string | null }>("message_replace", {
+        oldId: old.id,
+        expectedMsgId: "OTHER_ID",
+        expectedSenderFpr: "aa".repeat(20),
+        allowedStatuses: ["failed", "local"],
+        replacement,
+        expectedEpoch: created.workspaceEpoch,
+        expectedSessionToken: tok,
+        requireOwnerExists: true,
+      });
+      expect(badMsgId.replaced).toBe(false);
+      expect(badMsgId.reason).toBe("msg_id_mismatch");
+
+      // Valid atomic replace removes A and inserts B with endpointId in ONE tx
+      const ok = await webDbInvoke<{ replaced: boolean; message: { id: number; msgId: string; endpointId: string | null } | null }>(
+        "message_replace",
+        {
+          oldId: old.id,
+          expectedMsgId: "WEB_MSG_A",
+          expectedSenderFpr: "AA".repeat(20),
+          allowedStatuses: ["failed", "local"],
+          replacement,
+          expectedEpoch: created.workspaceEpoch,
+          expectedSessionToken: tok,
+          requireOwnerExists: true,
+        },
+      );
+      expect(ok.replaced).toBe(true);
+      expect(ok.message?.msgId).toBe("WEB_MSG_B");
+      expect(ok.message?.endpointId).toBe("ep-web-room-2");
+
+      const list = await webDbInvoke<Array<{ id: number; msgId: string; endpointId: string | null }>>("messages_list", {
+        contactId: c.id,
+      });
+      expect(list).toHaveLength(1);
+      expect(list[0].msgId).toBe("WEB_MSG_B");
+      expect(list[0].endpointId).toBe("ep-web-room-2");
+
+      // Subsequent replace on sending row B rejects with status_mismatch
+      const sendingRej = await webDbInvoke<{ replaced: boolean; reason: string | null }>("message_replace", {
+        oldId: ok.message!.id,
+        expectedMsgId: "WEB_MSG_B",
+        expectedSenderFpr: "aa".repeat(20),
+        allowedStatuses: ["failed", "local"],
+        replacement: { ...replacement, msgId: "WEB_MSG_C" },
+        expectedEpoch: created.workspaceEpoch,
+        expectedSessionToken: tok,
+        requireOwnerExists: true,
+      });
+      expect(sendingRej.replaced).toBe(false);
+      expect(sendingRej.reason).toBe("status_mismatch");
+    } finally {
+      endActiveWriteSession(tok);
+    }
+  });
 });
 
 interface MockIdxSpec {
@@ -859,7 +1010,9 @@ function installIndexedMockIDB(opts?: {
   omitIndexNames?: boolean;
   onIndexAccess?: (store: string, idx: string) => void;
   onIndexGetAll?: (store: string, idx: string) => void;
-  onMessageRequest?: (action: "get" | "add" | "put") => void;
+  onMessageRequest?: (action: "get" | "add" | "put" | "delete") => void;
+  onBeforeMessageAdd?: (value: Record<string, unknown>) => void;
+  onBeforeTxComplete?: (mode: IDBTransactionMode) => Error | null | void;
 }) {
   const dbs = new Map<string, { version: number; stores: Map<string, MockStoreState> }>();
   const rwQueues = new Map<string, Promise<void>>();
@@ -973,13 +1126,16 @@ function installIndexedMockIDB(opts?: {
             return key;
           }, () => { if (s === "messages") opts?.onMessageRequest?.("put"); }),
           add: (v: Record<string, unknown>) => run(() => {
+            if (s === "messages") opts?.onBeforeMessageAdd?.(v);
             const copy = structuredClone(v);
             let key = st.keyPath ? (copy[st.keyPath] as IDBValidKey | undefined) : undefined;
             if (key === undefined && st.autoIncrement) { key = ++st.seq; if (st.keyPath) copy[st.keyPath] = key; }
             st.data.set(key as IDBValidKey, copy);
             return key as IDBValidKey;
           }, () => { if (s === "messages") opts?.onMessageRequest?.("add"); }),
-          delete: (k: IDBValidKey) => run(() => { st.data.delete(k); return undefined; }),
+          delete: (k: IDBValidKey) => run(() => { st.data.delete(k); return undefined; }, () => {
+            if (s === "messages") opts?.onMessageRequest?.("delete");
+          }),
           clear: () => run(() => { st.data.clear(); return undefined; }),
         };
       },
@@ -987,7 +1143,16 @@ function installIndexedMockIDB(opts?: {
     const poll = () => {
       if (aborted || settled) return;
       if (pending.size > 0) void Promise.all([...pending]).then(() => setTimeout(poll, 0));
-      else finish("complete");
+      else {
+        const failErr = opts?.onBeforeTxComplete?.(mode);
+        if (failErr) {
+          aborted = true;
+          tx.error = failErr as unknown as DOMException;
+          finish("abort");
+          return;
+        }
+        finish("complete");
+      }
     };
     if (mode !== "versionchange") void ready.then(() => setTimeout(poll, 1));
     return { tx, waitIdle: async () => { while (pending.size > 0) await Promise.all([...pending]); } };
@@ -1397,5 +1562,922 @@ describe("Web IndexedDB 按索引读取与去重优化（P0）", () => {
     }
     hook = null;
     expect(rev.getMap("messages").size).toBe(0);
+  });
+
+  it("R4-5: message_replace 事务回滚（delete 后吊销令牌 / add 抛错 / tx 完成失败）与完整 B 契约校验", async () => {
+    let activeTok: number | null = null;
+    let revokeOnDelete = false;
+    let throwOnAdd = false;
+    let failNextRwComplete = false;
+
+    const mock = installIndexedMockIDB({
+      initialVersion: 5,
+      seed: (stores) => {
+        seedV5(stores, { indexes: ALL_MSG_INDEXES, migrated: true, clean: "1" });
+        const contacts = stores.get("contacts") ?? { keyPath: "id", autoIncrement: true, seq: 1, data: new Map(), indexes: new Map() };
+        contacts.data.set(1, { id: 1, name: "Bob", publicKey: "PK_B", fingerprint: FPR_B, verified: true, createdAt: 1 });
+        contacts.seq = 1;
+        stores.set("contacts", contacts);
+      },
+      onMessageRequest: (action) => {
+        if (action === "delete" && revokeOnDelete && activeTok !== null) {
+          revokeOnDelete = false;
+          endActiveWriteSession(activeTok);
+        }
+      },
+      onBeforeMessageAdd: () => {
+        if (throwOnAdd) {
+          throwOnAdd = false;
+          throw new DOMException("QuotaExceeded", "QuotaExceededError");
+        }
+      },
+      onBeforeTxComplete: (mode) => {
+        if (mode === "readwrite" && failNextRwComplete) {
+          failNextRwComplete = false;
+          return new DOMException("CommitAbort", "AbortError");
+        }
+        return null;
+      },
+    });
+
+    const tok1 = beginActiveWriteSession();
+    activeTok = tok1;
+    try {
+      const oldA = await webDbInvoke<{ id: number; msgId: string }>("message_add", {
+        message: makeMsg({
+          contactId: 1,
+          direction: "out",
+          body: "old-A",
+          msgId: "WEB_TX_A",
+          status: "failed",
+          senderFpr: FPR_A,
+          channel: "room",
+          endpointId: "ep-1",
+        }),
+        expectedEpoch: "ep-1",
+        expectedSessionToken: tok1,
+      });
+
+      const validB = makeMsg({
+        contactId: 1,
+        direction: "out",
+        body: "new-B",
+        msgId: "WEB_TX_B",
+        status: "sending",
+        senderFpr: FPR_A,
+        channel: "room",
+        endpointId: "ep-1",
+      });
+
+      // 1. B 契约拒绝：非法状态 sent / 空 msgId / 复用 old.msgId / 非 room 带 endpointId / 异身份 / 改 endpointId / 缺 owner
+      await expect(
+        webDbInvoke("message_replace", {
+          oldId: oldA.id,
+          expectedMsgId: "WEB_TX_A",
+          expectedSenderFpr: FPR_A,
+          allowedStatuses: ["failed"],
+          replacement: { ...validB, status: "sent" },
+          expectedEpoch: "ep-1",
+          expectedSessionToken: tok1,
+        }),
+      ).rejects.toThrow(/sending.*local/);
+      await expect(
+        webDbInvoke("message_replace", {
+          oldId: oldA.id,
+          expectedMsgId: "WEB_TX_A",
+          expectedSenderFpr: FPR_A,
+          allowedStatuses: ["failed"],
+          replacement: { ...validB, msgId: "   " },
+          expectedEpoch: "ep-1",
+          expectedSessionToken: tok1,
+        }),
+      ).rejects.toThrow(/msgId/);
+      await expect(
+        webDbInvoke("message_replace", {
+          oldId: oldA.id,
+          expectedMsgId: "WEB_TX_A",
+          expectedSenderFpr: FPR_A,
+          allowedStatuses: ["failed"],
+          replacement: { ...validB, msgId: "WEB_TX_A" },
+          expectedEpoch: "ep-1",
+          expectedSessionToken: tok1,
+        }),
+      ).rejects.toThrow(/复用/);
+      await expect(
+        webDbInvoke("message_replace", {
+          oldId: oldA.id,
+          expectedMsgId: "WEB_TX_A",
+          expectedSenderFpr: FPR_A,
+          allowedStatuses: ["failed"],
+          replacement: { ...validB, channel: "relay", endpointId: "ep-1" },
+          expectedEpoch: "ep-1",
+          expectedSessionToken: tok1,
+        }),
+      ).rejects.toThrow(/endpointId/);
+
+      const wrongSender = await webDbInvoke<{ replaced: boolean; reason: string | null }>("message_replace", {
+        oldId: oldA.id,
+        expectedMsgId: "WEB_TX_A",
+        expectedSenderFpr: FPR_A,
+        allowedStatuses: ["failed"],
+        replacement: { ...validB, senderFpr: FPR_C },
+        expectedEpoch: "ep-1",
+        expectedSessionToken: tok1,
+      });
+      expect(wrongSender).toMatchObject({ replaced: false, reason: "replacement_sender_mismatch" });
+
+      const wrongEp = await webDbInvoke<{ replaced: boolean; reason: string | null }>("message_replace", {
+        oldId: oldA.id,
+        expectedMsgId: "WEB_TX_A",
+        expectedSenderFpr: FPR_A,
+        allowedStatuses: ["failed"],
+        replacement: { ...validB, endpointId: "ep-2" },
+        expectedEpoch: "ep-1",
+        expectedSessionToken: tok1,
+      });
+      expect(wrongEp).toMatchObject({ replaced: false, reason: "endpoint_mismatch" });
+
+      // 2. delete 之后、add 之前吊销写令牌 -> 事务原子回滚，A 完好留存且 B 不存在
+      revokeOnDelete = true;
+      await expect(
+        webDbInvoke("message_replace", {
+          oldId: oldA.id,
+          expectedMsgId: "WEB_TX_A",
+          expectedSenderFpr: FPR_A,
+          allowedStatuses: ["failed"],
+          replacement: validB,
+          expectedEpoch: "ep-1",
+          expectedSessionToken: tok1,
+        }),
+      ).rejects.toThrow();
+      const rowsAfterRevoke = [...mock.getMap("messages").values()] as Array<{ id: number; msgId: string }>;
+      expect(rowsAfterRevoke).toHaveLength(1);
+      expect(rowsAfterRevoke[0]).toMatchObject({ id: oldA.id, msgId: "WEB_TX_A" });
+    } finally {
+      endActiveWriteSession(tok1);
+    }
+
+    const tok2 = beginActiveWriteSession();
+    activeTok = tok2;
+    try {
+      const existing = [...mock.getMap("messages").values()][0] as { id: number; msgId: string };
+      const validB = makeMsg({
+        contactId: 1,
+        direction: "out",
+        body: "new-B",
+        msgId: "WEB_TX_B2",
+        status: "sending",
+        senderFpr: FPR_A,
+        channel: "room",
+        endpointId: "ep-1",
+      });
+
+      // 3. delete 之后 add 抛错 -> 事务原子回滚，A 完好留存且 B 不存在
+      throwOnAdd = true;
+      await expect(
+        webDbInvoke("message_replace", {
+          oldId: existing.id,
+          expectedMsgId: "WEB_TX_A",
+          expectedSenderFpr: FPR_A,
+          allowedStatuses: ["failed"],
+          replacement: validB,
+          expectedEpoch: "ep-1",
+          expectedSessionToken: tok2,
+        }),
+      ).rejects.toThrow(/QuotaExceeded/);
+      const rowsAfterAddErr = [...mock.getMap("messages").values()] as Array<{ id: number; msgId: string }>;
+      expect(rowsAfterAddErr).toHaveLength(1);
+      expect(rowsAfterAddErr[0]).toMatchObject({ id: existing.id, msgId: "WEB_TX_A" });
+
+      // 4. delete + add 均完成后 tx 提交阶段中止 -> 事务原子回滚，A 完好留存且 B 不存在
+      failNextRwComplete = true;
+      await expect(
+        webDbInvoke("message_replace", {
+          oldId: existing.id,
+          expectedMsgId: "WEB_TX_A",
+          expectedSenderFpr: FPR_A,
+          allowedStatuses: ["failed"],
+          replacement: validB,
+          expectedEpoch: "ep-1",
+          expectedSessionToken: tok2,
+        }),
+      ).rejects.toThrow();
+      const rowsAfterCommitErr = [...mock.getMap("messages").values()] as Array<{ id: number; msgId: string }>;
+      expect(rowsAfterCommitErr).toHaveLength(1);
+      expect(rowsAfterCommitErr[0]).toMatchObject({ id: existing.id, msgId: "WEB_TX_A" });
+
+      // 5. 正常提交后 A 消失、仅存 B
+      const ok = await webDbInvoke<{ replaced: boolean; message: { msgId: string; endpointId: string | null } | null }>(
+        "message_replace",
+        {
+          oldId: existing.id,
+          expectedMsgId: "WEB_TX_A",
+          expectedSenderFpr: FPR_A,
+          allowedStatuses: ["failed"],
+          replacement: validB,
+          expectedEpoch: "ep-1",
+          expectedSessionToken: tok2,
+        },
+      );
+      expect(ok.replaced).toBe(true);
+      expect(ok.message).toMatchObject({ msgId: "WEB_TX_B2", endpointId: "ep-1" });
+      const finalRows = [...mock.getMap("messages").values()] as Array<{ msgId: string }>;
+      expect(finalRows.map((r) => r.msgId)).toEqual(["WEB_TX_B2"]);
+    } finally {
+      endActiveWriteSession(tok2);
+      activeTok = null;
+    }
+  });
+
+  it("Round-6 (R5-2 / R5-5 / R5-7 / Section 3): 缺令牌拒绝、channel/status 配对、第三行重号、单调状态返回与条件删旧", async () => {
+    const mock = installIndexedMockIDB({
+      initialVersion: 5,
+      seed: (stores) => {
+        seedV5(stores, { indexes: ALL_MSG_INDEXES, migrated: true, clean: "1" });
+        const contacts = stores.get("contacts") ?? { keyPath: "id", autoIncrement: true, seq: 1, data: new Map(), indexes: new Map() };
+        contacts.data.set(1, { id: 1, name: "Bob", publicKey: "PK_B", fingerprint: FPR_B, verified: true, createdAt: 1 });
+        contacts.seq = 1;
+        stores.set("contacts", contacts);
+      },
+    });
+    const tok = beginActiveWriteSession();
+    try {
+      const rowA = await webDbInvoke<{ id: number; msgId: string }>("message_add", {
+        message: makeMsg({
+          contactId: 1,
+          direction: "out",
+          body: "old-A",
+          msgId: "R6_A",
+          status: "failed",
+          senderFpr: FPR_A,
+          channel: "room",
+          endpointId: "ep-1",
+        }),
+        expectedEpoch: "ep-1",
+        expectedSessionToken: tok,
+      });
+      await webDbInvoke("message_add", {
+        message: makeMsg({
+          contactId: 1,
+          direction: "out",
+          body: "third-row",
+          msgId: "R6_THIRD",
+          status: "sent",
+          senderFpr: FPR_A,
+          channel: "room",
+          endpointId: "ep-1",
+        }),
+        expectedEpoch: "ep-1",
+        expectedSessionToken: tok,
+      });
+      const baseB = makeMsg({
+        contactId: 1,
+        direction: "out",
+        body: "new-B",
+        msgId: "R6_B",
+        status: "sending",
+        senderFpr: FPR_A,
+        channel: "room",
+        endpointId: "ep-1",
+      });
+
+      // 1. 缺失写会话令牌时破坏性替换与条件删除均拒绝
+      await expect(
+        webDbInvoke("message_replace", {
+          oldId: rowA.id,
+          expectedMsgId: "R6_A",
+          expectedSenderFpr: FPR_A,
+          allowedStatuses: ["failed"],
+          replacement: baseB,
+          expectedEpoch: "ep-1",
+        }),
+      ).rejects.toThrow(/写会话令牌/);
+      await expect(
+        webDbInvoke("message_delete_conditional", {
+          id: rowA.id,
+          expectedMsgId: "R6_A",
+          expectedSenderFpr: FPR_A,
+          allowedStatuses: ["failed"],
+          expectedContactId: 1,
+          expectedGroupId: null,
+          expectedChannel: "room",
+          expectedEndpointId: "ep-1",
+          expectedEpoch: "ep-1",
+        }),
+      ).rejects.toThrow(/写会话令牌/);
+
+      // 2. 四端一致 reason：非法 channel / 非法 (channel, status) 配对 / 第三行重复 msgId
+      expect(
+        await webDbInvoke("message_replace", {
+          oldId: rowA.id,
+          expectedMsgId: "R6_A",
+          expectedSenderFpr: FPR_A,
+          allowedStatuses: ["failed"],
+          replacement: { ...baseB, channel: "invalid-ch", endpointId: null },
+          expectedEpoch: "ep-1",
+          expectedSessionToken: tok,
+        }),
+      ).toMatchObject({ replaced: false, reason: "invalid_channel" });
+      expect(
+        await webDbInvoke("message_replace", {
+          oldId: rowA.id,
+          expectedMsgId: "R6_A",
+          expectedSenderFpr: FPR_A,
+          allowedStatuses: ["failed"],
+          replacement: { ...baseB, channel: "offline", status: "sending", endpointId: null },
+          expectedEpoch: "ep-1",
+          expectedSessionToken: tok,
+        }),
+      ).toMatchObject({ replaced: false, reason: "invalid_channel_status_pair" });
+      expect(
+        await webDbInvoke("message_replace", {
+          oldId: rowA.id,
+          expectedMsgId: "R6_A",
+          expectedSenderFpr: FPR_A,
+          allowedStatuses: ["failed"],
+          replacement: { ...baseB, channel: "relay", status: "local", endpointId: null },
+          expectedEpoch: "ep-1",
+          expectedSessionToken: tok,
+        }),
+      ).toMatchObject({ replaced: false, reason: "invalid_channel_status_pair" });
+      expect(
+        await webDbInvoke("message_replace", {
+          oldId: rowA.id,
+          expectedMsgId: "R6_A",
+          expectedSenderFpr: FPR_A,
+          allowedStatuses: ["failed"],
+          replacement: { ...baseB, msgId: "R6_THIRD" },
+          expectedEpoch: "ep-1",
+          expectedSessionToken: tok,
+        }),
+      ).toMatchObject({ replaced: false, reason: "duplicate_msg_id" });
+
+      // 3. R5-5: message_set_status 单调拒绝 sent->failed、queued->sending，不存在返回 not_found
+      const rowS = await webDbInvoke<{ id: number }>("message_add", {
+        message: makeMsg({
+          contactId: 1,
+          direction: "out",
+          body: "mono-s",
+          msgId: "R6_MONO",
+          status: "sending",
+          senderFpr: FPR_A,
+          channel: "relay",
+        }),
+        expectedEpoch: "ep-1",
+        expectedSessionToken: tok,
+      });
+      expect(
+        await webDbInvoke("message_set_status", { id: rowS.id, status: "queued", expectedEpoch: "ep-1", expectedSessionToken: tok }),
+      ).toMatchObject({ updated: true, currentStatus: "queued", reason: null });
+      expect(
+        await webDbInvoke("message_set_status", { id: rowS.id, status: "sending", expectedEpoch: "ep-1", expectedSessionToken: tok }),
+      ).toMatchObject({ updated: false, currentStatus: "queued", reason: "monotonic_rejected" });
+      expect(
+        await webDbInvoke("message_set_status", { id: rowS.id, status: "sent", expectedEpoch: "ep-1", expectedSessionToken: tok }),
+      ).toMatchObject({ updated: true, currentStatus: "sent", reason: null });
+      expect(
+        await webDbInvoke("message_set_status", { id: rowS.id, status: "failed", expectedEpoch: "ep-1", expectedSessionToken: tok }),
+      ).toMatchObject({ updated: false, currentStatus: "sent", reason: "monotonic_rejected" });
+      expect(
+        await webDbInvoke("message_set_status", { id: 999999, status: "failed", expectedEpoch: "ep-1", expectedSessionToken: tok }),
+      ).toMatchObject({ updated: false, currentStatus: null, reason: "not_found" });
+
+      // 4. R5-2: message_delete_conditional 拒绝端点/状态/msgId 不匹配，全匹配原子删除
+      expect(
+        await webDbInvoke("message_delete_conditional", {
+          id: rowA.id,
+          expectedMsgId: "R6_A",
+          expectedSenderFpr: FPR_A,
+          allowedStatuses: ["failed"],
+          expectedContactId: 1,
+          expectedGroupId: null,
+          expectedChannel: "room",
+          expectedEndpointId: "ep-2",
+          expectedEpoch: "ep-1",
+          expectedSessionToken: tok,
+        }),
+      ).toMatchObject({ deleted: false, reason: "endpoint_mismatch" });
+      expect(mock.getMap("messages").has(rowA.id)).toBe(true);
+      expect(
+        await webDbInvoke("message_delete_conditional", {
+          id: rowA.id,
+          expectedMsgId: "R6_A",
+          expectedSenderFpr: FPR_A,
+          allowedStatuses: ["failed"],
+          expectedContactId: 1,
+          expectedGroupId: null,
+          expectedChannel: "room",
+          expectedEndpointId: "ep-1",
+          expectedEpoch: "ep-1",
+          expectedSessionToken: tok,
+        }),
+      ).toMatchObject({ deleted: true, reason: null });
+      expect(mock.getMap("messages").has(rowA.id)).toBe(false);
+    } finally {
+      endActiveWriteSession(tok);
+    }
+  });
+
+  it("R6-7 & R6-10: unconditional write-session fence when NO active session exists + identical reason matrix & [REPLACE_ROLLED_BACK] across WebDB, Demo Mock, and MockTauriDb", async () => {
+    const { mockInvoke, setMockFailNextReplaceRollback } = await import("../lib/mock");
+    const { createMockTauriDb } = await import("./mockTauriDb");
+    const { tauri } = await import("../lib/db");
+    const mockIdb = installIndexedMockIDB();
+    const tauriMock = createMockTauriDb();
+    const FPR = "a".repeat(40);
+
+    // 1. R6-10: 无任何活跃写会话时，db.ts / WebDB / Demo Mock / MockTauriDb 破坏性入口一律无条件拒绝！
+    await expect(
+      webDbInvoke("message_replace", {
+        oldId: 1,
+        expectedMsgId: "m1",
+        expectedSenderFpr: FPR,
+        allowedStatuses: ["failed"],
+        replacement: {
+          contactId: 1,
+          groupId: null,
+          direction: "out",
+          body: "b",
+          msgId: "m2",
+          blocks: [],
+          signatureOk: true,
+          status: "sending",
+          senderFpr: FPR,
+          channel: "relay",
+          endpointId: null,
+          createdAt: 1,
+        },
+      }),
+    ).rejects.toThrow(/缺少活跃写会话令牌/);
+    await expect(
+      mockInvoke("message_replace", {
+        oldId: 1,
+        expectedMsgId: "m1",
+        expectedSenderFpr: FPR,
+        allowedStatuses: ["failed"],
+        replacement: {
+          contactId: 1,
+          groupId: null,
+          direction: "out",
+          body: "b",
+          msgId: "m2",
+          blocks: [],
+          signatureOk: true,
+          status: "sending",
+          senderFpr: FPR,
+          channel: "relay",
+          endpointId: null,
+          createdAt: 1,
+        },
+      }),
+    ).rejects.toThrow(/缺少活跃写会话令牌/);
+    await expect(
+      tauriMock.invoke("message_replace", {
+        oldId: 1,
+        expectedMsgId: "m1",
+        expectedSenderFpr: FPR,
+        allowedStatuses: ["failed"],
+        replacement: {
+          contactId: 1,
+          groupId: null,
+          direction: "out",
+          body: "b",
+          msgId: "m2",
+          blocks: [],
+          signatureOk: true,
+          status: "sending",
+          senderFpr: FPR,
+          channel: "relay",
+          endpointId: null,
+          createdAt: 1,
+        },
+      }),
+    ).rejects.toThrow(/缺少活跃写会话令牌/);
+    await expect(
+      mockInvoke("message_delete_conditional", {
+        id: 1,
+        expectedMsgId: "m1",
+        expectedSenderFpr: FPR,
+        allowedStatuses: ["failed"],
+        expectedContactId: 1,
+        expectedGroupId: null,
+        expectedChannel: "relay",
+        expectedEndpointId: null,
+      }),
+    ).rejects.toThrow(/缺少活跃写会话令牌/);
+    await expect(
+      tauriMock.invoke("message_delete_conditional", {
+        id: 1,
+        expectedMsgId: "m1",
+        expectedSenderFpr: FPR,
+        allowedStatuses: ["failed"],
+        expectedContactId: 1,
+        expectedGroupId: null,
+        expectedChannel: "relay",
+        expectedEndpointId: null,
+      }),
+    ).rejects.toThrow(/缺少活跃写会话令牌/);
+    expect(() =>
+      tauri.messageReplace({
+        oldId: 1,
+        expectedMsgId: "m1",
+        expectedSenderFpr: FPR,
+        allowedStatuses: ["failed"],
+        replacement: {
+          contactId: 1,
+          groupId: null,
+          direction: "out",
+          body: "b",
+          msgId: "m2",
+          blocks: [],
+          signatureOk: true,
+          status: "sending",
+          senderFpr: FPR,
+          channel: "relay",
+          endpointId: null,
+          createdAt: 1,
+        },
+      }),
+    ).toThrow(/缺少活跃写会话令牌/);
+
+    // 2. R6-10 & R6-7: 开启合法写会话 -> 三端返回完全一致的 reason（invalid_channel / invalid_channel_status_pair）与 [REPLACE_ROLLED_BACK] 回滚保护
+    const tok = beginActiveWriteSession();
+    try {
+      const cWeb = await webDbInvoke<{ id: number }>("contact_add", {
+        contact: { id: 0, name: "Peer", publicKey: "PK", fingerprint: "b".repeat(40), verified: true, createdAt: 1 },
+      });
+      const wOld = await webDbInvoke<Message>("message_add", {
+        message: {
+          id: 0,
+          contactId: cWeb.id,
+          groupId: null,
+          direction: "out",
+          body: "A",
+          msgId: "old-sym-1",
+          blocks: [],
+          signatureOk: true,
+          status: "failed",
+          senderFpr: FPR,
+          channel: "relay",
+          endpointId: null,
+          createdAt: 10,
+        },
+      });
+      const cMock = await mockInvoke<{ id: number }>("contact_add", {
+        contact: { id: 0, name: "PeerMock", publicKey: "PK", fingerprint: "b".repeat(40), verified: true, createdAt: 1 },
+      });
+      const mOld = await mockInvoke<Message>("message_add", {
+        message: {
+          id: 0,
+          contactId: cMock.id,
+          groupId: null,
+          direction: "out",
+          body: "A",
+          msgId: "old-sym-1",
+          blocks: [],
+          signatureOk: true,
+          status: "failed",
+          senderFpr: FPR,
+          channel: "relay",
+          endpointId: null,
+          createdAt: 10,
+        },
+      });
+      const cTauri = (await tauriMock.invoke("contact_add", {
+        contact: { id: 0, name: "PeerTauri", publicKey: "PK", fingerprint: "b".repeat(40), verified: true, createdAt: 1 },
+      })) as { id: number };
+      const tOld = (await tauriMock.invoke("message_add", {
+        message: {
+          id: 0,
+          contactId: cTauri.id,
+          groupId: null,
+          direction: "out",
+          body: "A",
+          msgId: "old-sym-1",
+          blocks: [],
+          signatureOk: true,
+          status: "failed",
+          senderFpr: FPR,
+          channel: "relay",
+          endpointId: null,
+          createdAt: 10,
+        },
+      })) as Message;
+
+      const vectors: Array<{ label: string; channel: string | null; status: "sending" | "local"; expectedReason: string }> = [
+        { label: "invalid_channel", channel: "bogus", status: "sending", expectedReason: "invalid_channel" },
+        { label: "offline+sending", channel: "offline", status: "sending", expectedReason: "invalid_channel_status_pair" },
+        { label: "relay+local", channel: "relay", status: "local", expectedReason: "invalid_channel_status_pair" },
+      ];
+      for (const v of vectors) {
+        const makePayload = (oldRow: Message, contactId: number) => ({
+          oldId: oldRow.id,
+          expectedMsgId: oldRow.msgId,
+          expectedSenderFpr: FPR,
+          allowedStatuses: ["failed"],
+          expectedSessionToken: tok,
+          replacement: {
+            contactId,
+            groupId: null,
+            direction: "out",
+            body: "B",
+            msgId: `new-${v.label}`,
+            blocks: [],
+            signatureOk: true,
+            status: v.status,
+            senderFpr: FPR,
+            channel: v.channel,
+            endpointId: null,
+            createdAt: 11,
+          },
+        });
+        const rWeb = await webDbInvoke<{ replaced: boolean; reason: string }>("message_replace", makePayload(wOld, cWeb.id));
+        const rMock = await mockInvoke<{ replaced: boolean; reason: string }>("message_replace", makePayload(mOld, cMock.id));
+        const rTauri = (await tauriMock.invoke("message_replace", makePayload(tOld, cTauri.id))) as { replaced: boolean; reason: string };
+        expect(rWeb.replaced).toBe(false);
+        expect(rMock.replaced).toBe(false);
+        expect(rTauri.replaced).toBe(false);
+        expect(rWeb.reason).toBe(v.expectedReason);
+        expect(rMock.reason).toBe(v.expectedReason);
+        expect(rTauri.reason).toBe(v.expectedReason);
+      }
+
+      // 3. R6-7: Demo Mock 与 MockTauriDb 真实事务回滚统一抛出 [REPLACE_ROLLED_BACK] 且原行 A 完好留存、新行 B 不存在
+      setMockFailNextReplaceRollback("模拟 Mock 删后插入回滚");
+      await expect(
+        mockInvoke("message_replace", {
+          oldId: mOld.id,
+          expectedMsgId: mOld.msgId,
+          expectedSenderFpr: FPR,
+          allowedStatuses: ["failed"],
+          expectedSessionToken: tok,
+          replacement: {
+            contactId: cMock.id,
+            groupId: null,
+            direction: "out",
+            body: "B",
+            msgId: "mock-rb-B",
+            blocks: [],
+            signatureOk: true,
+            status: "sending",
+            senderFpr: FPR,
+            channel: "relay",
+            endpointId: null,
+            createdAt: 12,
+          },
+        }),
+      ).rejects.toThrow(/^\[REPLACE_ROLLED_BACK\]/);
+      const mockMsgsAfter = await mockInvoke<Message[]>("messages_list", { contactId: cMock.id });
+      expect(mockMsgsAfter.some((x) => x.id === mOld.id)).toBe(true);
+      expect(mockMsgsAfter.some((x) => x.msgId === "mock-rb-B")).toBe(false);
+
+      tauriMock.db.failNextReplaceRollback = "模拟 MockTauriDb 删后插入回滚";
+      await expect(
+        tauriMock.invoke("message_replace", {
+          oldId: tOld.id,
+          expectedMsgId: tOld.msgId,
+          expectedSenderFpr: FPR,
+          allowedStatuses: ["failed"],
+          expectedSessionToken: tok,
+          replacement: {
+            contactId: cTauri.id,
+            groupId: null,
+            direction: "out",
+            body: "B",
+            msgId: "tauri-rb-B",
+            blocks: [],
+            signatureOk: true,
+            status: "sending",
+            senderFpr: FPR,
+            channel: "relay",
+            endpointId: null,
+            createdAt: 12,
+          },
+        }),
+      ).rejects.toThrow(/^\[REPLACE_ROLLED_BACK\]/);
+      expect(tauriMock.db.messages.some((x) => x.id === tOld.id)).toBe(true);
+      expect(tauriMock.db.messages.some((x) => x.msgId === "tauri-rb-B")).toBe(false);
+      // WebDB 同步验证原行仍在
+      expect(mockIdb.getMap("messages").has(wOld.id)).toBe(true);
+    } finally {
+      endActiveWriteSession(tok);
+    }
+  });
+
+  it("R6-10: message_add & message_add_if_absent enforce symmetric explicit contract across WebDB, Demo Mock, and MockTauriDb (preserving inbound local+relay/room)", async () => {
+    installMockIndexedDB();
+    resetWebDbConnection();
+    const { mockInvoke } = await import("../lib/mock");
+    const { createMockTauriDb } = await import("./mockTauriDb");
+    const tauriMock = createMockTauriDb();
+
+    const FPR = "c".repeat(40);
+    const tok = beginActiveWriteSession();
+    try {
+      const cWeb = await webDbInvoke<{ id: number }>("contact_add", {
+        contact: { name: "Bob", publicKey: "PK", fingerprint: FPR, verified: false, createdAt: 1 },
+        expectedSessionToken: tok,
+      });
+      const cMock = await mockInvoke<{ id: number }>("contact_add", {
+        contact: { name: "Bob", publicKey: "PK", fingerprint: FPR, verified: false, createdAt: 1 },
+      });
+      const cTauri = (await tauriMock.invoke("contact_add", {
+        contact: { name: "Bob", publicKey: "PK", fingerprint: FPR, verified: false, createdAt: 1 },
+        expectedSessionToken: tok,
+      })) as { id: number };
+
+      const invokeAll = async (
+        cmd: "message_add" | "message_add_if_absent",
+        patch: Record<string, unknown>,
+      ) => {
+        const makeMsg = (cid: number) => ({
+          contactId: cid,
+          groupId: null,
+          direction: "out",
+          body: "hello",
+          msgId: `add-c-${Math.random().toString(36).slice(2)}`,
+          blocks: [],
+          signatureOk: true,
+          status: "sent",
+          senderFpr: FPR,
+          channel: "relay",
+          endpointId: null,
+          createdAt: 100,
+          ...patch,
+        });
+        return [
+          webDbInvoke(cmd, { message: makeMsg(cWeb.id), expectedSessionToken: tok }),
+          mockInvoke(cmd, { message: makeMsg(cMock.id) }),
+          tauriMock.invoke(cmd, { message: makeMsg(cTauri.id), expectedSessionToken: tok }),
+        ] as const;
+      };
+
+      const invalidCases: Array<{ label: string; patch: Record<string, unknown>; errRe: RegExp }> = [
+        { label: "invalid direction", patch: { direction: "sideways" }, errRe: /无效的消息方向/ },
+        { label: "invalid channel", patch: { channel: "bogus" }, errRe: /无效的消息通道/ },
+        { label: "invalid status", patch: { status: "bogus" }, errRe: /无效的消息状态/ },
+        { label: "non-string endpointId (number)", patch: { channel: "room", endpointId: 123 }, errRe: /无效的 endpointId 类型/ },
+        { label: "non-string endpointId (object)", patch: { channel: "room", endpointId: { id: "ep-1" } }, errRe: /无效的 endpointId 类型/ },
+        { label: "non-string endpointId (boolean)", patch: { channel: "relay", endpointId: true }, errRe: /无效的 endpointId 类型/ },
+        { label: "relay + endpointId", patch: { channel: "relay", endpointId: "ep-bad" }, errRe: /非 room 通道禁止写入非空 endpointId/ },
+        { label: "offline + endpointId", patch: { channel: "offline", endpointId: "ep-bad" }, errRe: /非 room 通道禁止写入非空 endpointId/ },
+        { label: "null + endpointId", patch: { channel: null, endpointId: "ep-bad" }, errRe: /非 room 通道禁止写入非空 endpointId/ },
+        // All 4 forbidden outbound (channel, status) pairs
+        { label: "out offline + sending", patch: { direction: "out", channel: "offline", status: "sending" }, errRe: /非法的出站通道与状态配对/ },
+        { label: "out offline + queued", patch: { direction: "out", channel: "offline", status: "queued" }, errRe: /非法的出站通道与状态配对/ },
+        { label: "out null + sending", patch: { direction: "out", channel: null, status: "sending" }, errRe: /非法的出站通道与状态配对/ },
+        { label: "out null + queued", patch: { direction: "out", channel: null, status: "queued" }, errRe: /非法的出站通道与状态配对/ },
+        // All 4 forbidden inbound statuses
+        { label: "in sending", patch: { direction: "in", channel: "relay", status: "sending" }, errRe: /入站消息不允许状态/ },
+        { label: "in queued", patch: { direction: "in", channel: "relay", status: "queued" }, errRe: /入站消息不允许状态/ },
+        { label: "in failed", patch: { direction: "in", channel: "room", endpointId: "ep-1", status: "failed" }, errRe: /入站消息不允许状态/ },
+        { label: "in partial", patch: { direction: "in", channel: "room", endpointId: "ep-1", status: "partial" }, errRe: /入站消息不允许状态/ },
+      ];
+
+      for (const c of invalidCases) {
+        for (const cmd of ["message_add", "message_add_if_absent"] as const) {
+          const [pWeb, pMock, pTauri] = await invokeAll(cmd, c.patch);
+          await expect(pWeb, `webDb ${cmd} ${c.label}`).rejects.toThrow(c.errRe);
+          await expect(pMock, `mock ${cmd} ${c.label}`).rejects.toThrow(c.errRe);
+          await expect(pTauri, `mockTauri ${cmd} ${c.label}`).rejects.toThrow(c.errRe);
+        }
+      }
+
+      // Non-string endpointId MUST also be rejected on message_replace & message_delete_conditional across all 3 TS backends
+      const makeSeed = (cid: number) => ({
+        contactId: cid,
+        groupId: null,
+        direction: "out",
+        body: "seed-ep-type",
+        msgId: `seed-ep-${Math.random().toString(36).slice(2)}`,
+        blocks: [],
+        signatureOk: true,
+        status: "failed",
+        senderFpr: FPR,
+        channel: "room",
+        endpointId: "ep-room-1",
+        createdAt: 100,
+      });
+      const seedWeb = await webDbInvoke<Message>("message_add", { message: makeSeed(cWeb.id), expectedSessionToken: tok });
+      const seedMock = await mockInvoke<Message>("message_add", { message: makeSeed(cMock.id) });
+      const seedTauri = (await tauriMock.invoke("message_add", { message: makeSeed(cTauri.id), expectedSessionToken: tok })) as Message;
+      for (const badEp of [42, { id: "ep" }] as unknown[]) {
+        await expect(
+          webDbInvoke("message_replace", {
+            oldId: seedWeb.id,
+            expectedMsgId: seedWeb.msgId,
+            expectedSenderFpr: FPR,
+            allowedStatuses: ["failed"],
+            replacement: { ...makeSeed(cWeb.id), msgId: `new-w-${Math.random()}`, status: "sending", endpointId: badEp },
+            expectedSessionToken: tok,
+          }),
+        ).rejects.toThrow(/无效的 endpointId 类型/);
+        await expect(
+          mockInvoke("message_replace", {
+            oldId: seedMock.id,
+            expectedMsgId: seedMock.msgId,
+            expectedSenderFpr: FPR,
+            allowedStatuses: ["failed"],
+            replacement: { ...makeSeed(cMock.id), msgId: `new-m-${Math.random()}`, status: "sending", endpointId: badEp },
+            expectedSessionToken: tok,
+          }),
+        ).rejects.toThrow(/无效的 endpointId 类型/);
+        await expect(
+          tauriMock.invoke("message_replace", {
+            oldId: seedTauri.id,
+            expectedMsgId: seedTauri.msgId,
+            expectedSenderFpr: FPR,
+            allowedStatuses: ["failed"],
+            replacement: { ...makeSeed(cTauri.id), msgId: `new-t-${Math.random()}`, status: "sending", endpointId: badEp },
+            expectedSessionToken: tok,
+          }),
+        ).rejects.toThrow(/无效的 endpointId 类型/);
+        await expect(
+          webDbInvoke("message_delete_conditional", {
+            id: seedWeb.id,
+            expectedContactId: cWeb.id,
+            expectedGroupId: null,
+            expectedMsgId: seedWeb.msgId,
+            expectedSenderFpr: FPR,
+            allowedStatuses: ["failed"],
+            expectedChannel: "room",
+            expectedEndpointId: badEp,
+            expectedSessionToken: tok,
+          }),
+        ).rejects.toThrow(/无效的 expectedEndpointId 类型/);
+        await expect(
+          mockInvoke("message_delete_conditional", {
+            id: seedMock.id,
+            expectedContactId: cMock.id,
+            expectedGroupId: null,
+            expectedMsgId: seedMock.msgId,
+            expectedSenderFpr: FPR,
+            allowedStatuses: ["failed"],
+            expectedChannel: "room",
+            expectedEndpointId: badEp,
+            expectedSessionToken: tok,
+          }),
+        ).rejects.toThrow(/无效的 expectedEndpointId 类型/);
+        await expect(
+          tauriMock.invoke("message_delete_conditional", {
+            id: seedTauri.id,
+            expectedContactId: cTauri.id,
+            expectedGroupId: null,
+            expectedMsgId: seedTauri.msgId,
+            expectedSenderFpr: FPR,
+            allowedStatuses: ["failed"],
+            expectedChannel: "room",
+            expectedEndpointId: badEp,
+            expectedSessionToken: tok,
+          }),
+        ).rejects.toThrow(/无效的 expectedEndpointId 类型/);
+      }
+
+      // Positive cases: ALL 4 legitimate inbound local combos (relay, room+ep, offline, null) MUST succeed on BOTH message_add AND message_add_if_absent!
+      const validInbound: Array<{ channel: string | null; endpointId: string | null }> = [
+        { channel: "relay", endpointId: null },
+        { channel: "room", endpointId: "ep-room-1" },
+        { channel: "offline", endpointId: null },
+        { channel: null, endpointId: null },
+      ];
+      for (const v of validInbound) {
+        const [pWeb, pMock, pTauri] = await invokeAll("message_add", {
+          direction: "in",
+          status: "local",
+          channel: v.channel,
+          endpointId: v.endpointId,
+        });
+        const [rWeb, rMock, rTauri] = (await Promise.all([pWeb, pMock, pTauri])) as [Message, Message, Message];
+        expect(rWeb.channel).toBe(v.channel);
+        expect(rWeb.endpointId).toBe(v.endpointId);
+        expect(rMock.channel).toBe(v.channel);
+        expect(rMock.endpointId).toBe(v.endpointId);
+        expect(rTauri.channel).toBe(v.channel);
+        expect(rTauri.endpointId).toBe(v.endpointId);
+
+        const [pWebI, pMockI, pTauriI] = await invokeAll("message_add_if_absent", {
+          direction: "in",
+          status: "local",
+          channel: v.channel,
+          endpointId: v.endpointId,
+        });
+        const [rWebI, rMockI, rTauriI] = (await Promise.all([pWebI, pMockI, pTauriI])) as [
+          { inserted: boolean; message: Message },
+          { inserted: boolean; message: Message },
+          { inserted: boolean; message: Message },
+        ];
+        expect(rWebI.inserted).toBe(true);
+        expect(rWebI.message.channel).toBe(v.channel);
+        expect(rWebI.message.endpointId).toBe(v.endpointId);
+        expect(rMockI.inserted).toBe(true);
+        expect(rMockI.message.channel).toBe(v.channel);
+        expect(rMockI.message.endpointId).toBe(v.endpointId);
+        expect(rTauriI.inserted).toBe(true);
+        expect(rTauriI.message.channel).toBe(v.channel);
+        expect(rTauriI.message.endpointId).toBe(v.endpointId);
+      }
+    } finally {
+      endActiveWriteSession(tok);
+    }
   });
 });

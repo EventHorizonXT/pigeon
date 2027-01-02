@@ -161,7 +161,7 @@ it("advances only matching contact queued/sent messages on verified read receipt
   expect((store.messages["unknown"] ?? []).length).toBe(beforeUnknownCount);
 
   // Now verify outgoing read receipt mutual opt-in:
-  // Bob sends a real verified message "hi alice"
+  // Bob sends a real verified relay message "hi alice" (offline paste channel="offline" must NOT leak network read receipts)
   const hiMsgId = "HI_ALICE_1";
   const hiEncoded = pgp.encodePgpContext({
     text: "hi alice",
@@ -174,9 +174,20 @@ it("advances only matching contact queued/sent messages on verified read receipt
   const hiCt = await pgp.encryptAndSignWithKey(hiEncoded, alicePub, bobPriv, pass);
   const hiBlocks = splitMessage(hiCt, { chunkSize: 1200, msgId: hiMsgId }).map((blk) => blk.text);
 
-  await act(async () => {
-    await store.receivePaste(hiBlocks.join("\n\n"), bob.id);
+  act(() => {
+    ws.emit({
+      type: "message",
+      queue_id: 101,
+      from: bobFpr.toLowerCase(),
+      group_id: null,
+      msg_id: hiMsgId,
+      blocks: hiBlocks,
+      created_at: Date.now(),
+    });
   });
+  await waitFor(() =>
+    expect((store.messages[String(bob.id)] ?? []).some((m) => m.msgId === hiMsgId)).toBe(true),
+  );
 
   // Disable readReceipts -> opening Bob's DM sends ZERO send frames
   ws.sent.length = 0;

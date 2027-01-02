@@ -142,6 +142,10 @@ fn migrate(conn: &Connection) -> Result<(), String> {
         conn.execute_batch("ALTER TABLE messages ADD COLUMN channel TEXT;")
             .map_err(|e| e.to_string())?;
     }
+    if !cols.iter().any(|c| c == "endpoint_id") {
+        conn.execute_batch("ALTER TABLE messages ADD COLUMN endpoint_id TEXT;")
+            .map_err(|e| e.to_string())?;
+    }
     // 消息分页游标索引（按会话 + 自增 id 升序及未归属部分索引，避免每页全表扫描）
     conn.execute_batch(
         r#"
@@ -745,6 +749,9 @@ pub struct Message {
     /// 持久化传输通道来源："relay" | "room" | "offline" | None（历史遗留）
     #[serde(default)]
     pub channel: Option<String>,
+    /// 持久化独立房间端点 ID（用于多端点私聊锁屏/重启后精确路由）
+    #[serde(default)]
+    pub endpoint_id: Option<String>,
     pub created_at: i64,
 }
 
@@ -766,6 +773,33 @@ pub struct MessagePageResult {
 pub struct MessageInsertResult {
     pub message: Message,
     pub inserted: bool,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct MessageReplaceResult {
+    pub replaced: bool,
+    pub message: Option<Message>,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct MessageStatusUpdateResult {
+    pub updated: bool,
+    #[serde(default)]
+    pub current_status: Option<String>,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct MessageDeleteResult {
+    pub deleted: bool,
+    #[serde(default)]
+    pub reason: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -906,12 +940,13 @@ fn row_message(row: &Row) -> rusqlite::Result<Message> {
         status: row.get(8)?,
         sender_fpr: row.get(9)?,
         channel: row.get(10)?,
-        created_at: row.get(11)?,
+        endpoint_id: row.get(11)?,
+        created_at: row.get(12)?,
     })
 }
 
 const MSG_COLS: &str =
-    "id, contact_id, group_id, direction, body, msg_id, blocks, signature_ok, status, sender_fpr, channel, created_at";
+    "id, contact_id, group_id, direction, body, msg_id, blocks, signature_ok, status, sender_fpr, channel, endpoint_id, created_at";
 
 const CONTACT_ID_REMAP_KEY: &str = "pigeon_contact_id_remap_v1";
 
@@ -2041,6 +2076,80 @@ pub fn message_add_if_absent_guarded(
 
 /// P1-10, P1-07 & Round-21 Important: 持久化层原子去重写入（按会话 contact_id/group_id + direction + 非空 msg_id + 群聊入站 sender_fpr 去重），
 /// 当 require_owner_exists=true 时在同一 BEGIN IMMEDIATE 事务内强校验所属联系人/群组仍存在，杜绝删会话并发窗口插入孤儿消息。
+fn normalize_opt_nonempty(v: Option<&str>) -> Option<String> {
+    v.and_then(|s| {
+        let t = s.trim();
+        if t.is_empty() {
+            None
+        } else {
+            Some(t.to_string())
+        }
+    })
+}
+
+/// R4-5: SQLite RAII 事务守卫——确保任意路径（含 DELETE 后 INSERT 失败或 COMMIT 自身返回错误）
+/// 只要连接仍处于未结束事务中，Drop 必定回滚，绝不污染复用连接。
+struct SqliteTxGuard<'a> {
+    conn: &'a Connection,
+}
+
+impl<'a> SqliteTxGuard<'a> {
+    fn begin_immediate(conn: &'a Connection) -> Result<Self, String> {
+        conn.execute_batch("BEGIN IMMEDIATE;")
+            .map_err(|e| e.to_string())?;
+        Ok(Self { conn })
+    }
+
+    fn commit(self) -> Result<(), String> {
+        let res = self.conn.execute_batch("COMMIT;").map_err(|e| e.to_string());
+        if res.is_ok() {
+            std::mem::forget(self);
+        }
+        res
+    }
+
+    fn commit_with_rollback_status(self) -> Result<(), (String, bool)> {
+        let conn = self.conn;
+        let res = conn.execute_batch("COMMIT;").map_err(|e| e.to_string());
+        if res.is_ok() {
+            std::mem::forget(self);
+            return Ok(());
+        }
+        let err = res.unwrap_err();
+        if !conn.is_autocommit() {
+            let _ = conn.execute_batch("ROLLBACK;");
+        }
+        let rolled_back = conn.is_autocommit();
+        std::mem::forget(self);
+        Err((err, rolled_back))
+    }
+
+    fn rollback(self) {
+        if !self.conn.is_autocommit() {
+            let _ = self.conn.execute_batch("ROLLBACK;");
+        }
+        std::mem::forget(self);
+    }
+
+    fn rollback_checked(self) -> bool {
+        let conn = self.conn;
+        if !conn.is_autocommit() {
+            let _ = conn.execute_batch("ROLLBACK;");
+        }
+        let rolled_back = conn.is_autocommit();
+        std::mem::forget(self);
+        rolled_back
+    }
+}
+
+impl Drop for SqliteTxGuard<'_> {
+    fn drop(&mut self) {
+        if !self.conn.is_autocommit() {
+            let _ = self.conn.execute_batch("ROLLBACK;");
+        }
+    }
+}
+
 pub fn message_add_if_absent_guarded_with_opts(
     conn: &Connection,
     m: &Message,
@@ -2049,7 +2158,13 @@ pub fn message_add_if_absent_guarded_with_opts(
 ) -> Result<MessageInsertResult, String> {
     let blocks_json = serde_json::to_string(&m.blocks).map_err(|e| e.to_string())?;
     let trimmed_msg_id = m.msg_id.trim();
-    conn.execute_batch("BEGIN IMMEDIATE;").map_err(|e| e.to_string())?;
+    let (norm_channel, norm_endpoint_id) = validate_message_add_contract(
+        &m.direction,
+        m.channel.as_deref(),
+        &m.status,
+        m.endpoint_id.as_deref(),
+    )?;
+    let tx = SqliteTxGuard::begin_immediate(conn)?;
     let res = (|| -> Result<MessageInsertResult, String> {
         let _ = check_expected_epoch(conn, expected_epoch)?;
         if require_owner_exists {
@@ -2117,8 +2232,8 @@ pub fn message_add_if_absent_guarded_with_opts(
             }
         }
         conn.execute(
-            "INSERT INTO messages (contact_id, group_id, direction, body, msg_id, blocks, signature_ok, status, sender_fpr, channel, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            "INSERT INTO messages (contact_id, group_id, direction, body, msg_id, blocks, signature_ok, status, sender_fpr, channel, endpoint_id, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
             params![
                 m.contact_id,
                 m.group_id,
@@ -2129,7 +2244,8 @@ pub fn message_add_if_absent_guarded_with_opts(
                 m.signature_ok as i64,
                 m.status,
                 m.sender_fpr,
-                m.channel,
+                norm_channel,
+                norm_endpoint_id,
                 m.created_at
             ],
         )
@@ -2139,6 +2255,8 @@ pub fn message_add_if_absent_guarded_with_opts(
             message: Message {
                 id,
                 msg_id: trimmed_msg_id.to_string(),
+                channel: norm_channel,
+                endpoint_id: norm_endpoint_id,
                 ..m.clone()
             },
             inserted: true,
@@ -2146,11 +2264,11 @@ pub fn message_add_if_absent_guarded_with_opts(
     })();
     match res {
         Ok(out) => {
-            conn.execute_batch("COMMIT;").map_err(|e| e.to_string())?;
+            tx.commit()?;
             Ok(out)
         }
         Err(e) => {
-            let _ = conn.execute_batch("ROLLBACK;");
+            tx.rollback();
             Err(e)
         }
     }
@@ -2158,8 +2276,102 @@ pub fn message_add_if_absent_guarded_with_opts(
 
 /// 更新消息投递状态（网络发送确认）
 #[cfg(test)]
-pub fn message_set_status(conn: &Connection, id: i64, status: &str) -> Result<(), String> {
+pub fn message_set_status(conn: &Connection, id: i64, status: &str) -> Result<MessageStatusUpdateResult, String> {
     message_set_status_guarded(conn, id, status, None)
+}
+
+/// R6-10: 集中式消息状态、通道与替换配对契约校验（与 TS messageDbContract.ts 100% 对称）
+fn is_valid_message_status(status: &str) -> bool {
+    matches!(
+        status,
+        "local" | "sending" | "sent" | "queued" | "read" | "partial" | "failed"
+    )
+}
+
+fn validate_channel_enum(raw: Option<&str>) -> Result<Option<String>, &'static str> {
+    let norm = normalize_opt_nonempty(raw);
+    if let Some(ref ch) = norm {
+        if !matches!(ch.as_str(), "relay" | "room" | "offline") {
+            return Err("invalid_channel");
+        }
+    }
+    Ok(norm)
+}
+
+fn validate_allowed_old_statuses(allowed_statuses: &[String]) -> Result<(), &'static str> {
+    if allowed_statuses.is_empty()
+        || allowed_statuses
+            .iter()
+            .any(|s| !matches!(s.as_str(), "failed" | "local" | "partial"))
+    {
+        return Err("invalid_allowed_statuses");
+    }
+    Ok(())
+}
+
+fn validate_replacement_channel_status_pair(
+    channel: Option<&str>,
+    status: &str,
+) -> Result<(), &'static str> {
+    let ok = match status {
+        "sending" => matches!(channel, Some("relay") | Some("room")),
+        "local" => matches!(channel, None | Some("offline")),
+        _ => false,
+    };
+    if ok {
+        Ok(())
+    } else {
+        Err("invalid_channel_status_pair")
+    }
+}
+
+/// R6-10: 与前端 messageDbContract.validateMessageAddContract 对称的显式 message_add 契约校验；
+/// 保留合法入站 local+relay/room/offline/null，拒绝非法枚举、非 room 带 endpointId、非法入站状态与非法出站 (channel, status) 配对。
+fn validate_message_add_contract(
+    direction: &str,
+    raw_channel: Option<&str>,
+    status: &str,
+    raw_endpoint_id: Option<&str>,
+) -> Result<(Option<String>, Option<String>), String> {
+    if direction != "in" && direction != "out" {
+        return Err(format!("无效的消息方向: {direction}"));
+    }
+    let norm_channel = validate_channel_enum(raw_channel)
+        .map_err(|_| format!("无效的消息通道: {}", raw_channel.unwrap_or("")))?;
+    if !is_valid_message_status(status) {
+        return Err(format!("无效的消息状态: {status}"));
+    }
+    let norm_endpoint_id = normalize_opt_nonempty(raw_endpoint_id);
+    if norm_channel.as_deref() != Some("room") && norm_endpoint_id.is_some() {
+        return Err(format!(
+            "非 room 通道禁止写入非空 endpointId: channel={}",
+            norm_channel.as_deref().unwrap_or("null")
+        ));
+    }
+    if direction == "out" {
+        if matches!(norm_channel.as_deref(), None | Some("offline"))
+            && matches!(status, "sending" | "queued")
+        {
+            return Err(format!(
+                "非法的出站通道与状态配对: channel={}, status={status}",
+                norm_channel.as_deref().unwrap_or("null")
+            ));
+        }
+    } else if !matches!(status, "local" | "sent" | "read") {
+        return Err(format!("入站消息不允许状态: {status}"));
+    }
+    Ok((norm_channel, norm_endpoint_id))
+}
+
+fn is_outgoing_status_downgrade(current_status: &str, next_status: &str) -> bool {
+    (current_status == "read" && next_status != "read")
+        || (current_status == "sent"
+            && matches!(
+                next_status,
+                "sending" | "queued" | "partial" | "failed" | "local"
+            ))
+        || (current_status == "queued"
+            && matches!(next_status, "sending" | "partial" | "failed" | "local"))
 }
 
 pub fn message_set_status_guarded(
@@ -2167,34 +2379,68 @@ pub fn message_set_status_guarded(
     id: i64,
     status: &str,
     expected_epoch: Option<&str>,
-) -> Result<(), String> {
-    conn.execute_batch("BEGIN IMMEDIATE;")
-        .map_err(|e| e.to_string())?;
-    let res = (|| -> Result<(), String> {
+) -> Result<MessageStatusUpdateResult, String> {
+    if !is_valid_message_status(status) {
+        return Err(format!("无效的消息状态: {status}"));
+    }
+    let tx = SqliteTxGuard::begin_immediate(conn)?;
+    let res = (|| -> Result<MessageStatusUpdateResult, String> {
         let _ = check_expected_epoch(conn, expected_epoch)?;
-        // 单调状态守卫：存储事务内禁止出站已读消息回退至任意非 read 状态（含 local），亦禁止已送达(sent)回退至 sending/queued/partial/local
-        conn.execute(
-            "UPDATE messages
-                SET status = ?1
-              WHERE id = ?2
-                AND NOT (
-                  direction = 'out' AND (
-                    (status = 'read' AND ?1 != 'read')
-                    OR (status = 'sent' AND ?1 IN ('sending', 'queued', 'partial', 'local'))
-                  )
-                )",
-            params![status, id],
-        )
-        .map_err(|e| e.to_string())?;
-        Ok(())
+        let current: Option<(String, String)> = conn
+            .query_row(
+                "SELECT direction, status FROM messages WHERE id = ?1",
+                params![id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        let Some((direction, current_status)) = current else {
+            return Ok(MessageStatusUpdateResult {
+                updated: false,
+                current_status: None,
+                reason: Some("not_found".into()),
+            });
+        };
+        if direction == "out" && is_outgoing_status_downgrade(&current_status, status) {
+            return Ok(MessageStatusUpdateResult {
+                updated: false,
+                current_status: Some(current_status),
+                reason: Some("monotonic_rejected".into()),
+            });
+        }
+        if current_status == status {
+            return Ok(MessageStatusUpdateResult {
+                updated: true,
+                current_status: Some(current_status),
+                reason: None,
+            });
+        }
+        let changed = conn
+            .execute(
+                "UPDATE messages SET status = ?1 WHERE id = ?2",
+                params![status, id],
+            )
+            .map_err(|e| e.to_string())?;
+        if changed != 1 {
+            return Ok(MessageStatusUpdateResult {
+                updated: false,
+                current_status: None,
+                reason: Some("not_found".into()),
+            });
+        }
+        Ok(MessageStatusUpdateResult {
+            updated: true,
+            current_status: Some(status.to_string()),
+            reason: None,
+        })
     })();
     match res {
-        Ok(()) => {
-            conn.execute_batch("COMMIT;").map_err(|e| e.to_string())?;
-            Ok(())
+        Ok(out) => {
+            tx.commit()?;
+            Ok(out)
         }
         Err(e) => {
-            let _ = conn.execute_batch("ROLLBACK;");
+            tx.rollback();
             Err(e)
         }
     }
@@ -2226,13 +2472,325 @@ pub fn message_update_body(
     }
 }
 
+/// Round-4/5 (R3-1 & R4-5): 单事务原子替换未送达出站消息
+/// - 在同一 BEGIN IMMEDIATE 事务（RAII SqliteTxGuard，COMMIT 失败亦自动 ROLLBACK）内强校验旧行 A 与新行 B 完整契约；
+/// - 强制旧行与新行均含非空且一致（大小写不敏感）的 sender_fpr；
+/// - 仅允许 B.status ∈ {'sending', 'local'}，B.msg_id 非空且不得复用 old.msg_id 或同会话已有 msg_id；
+/// - 归一化空白 endpoint_id 为 None，保留已知旧通道/端点，非 room 禁止携带 endpoint_id；
+/// - 无条件强制校验所属联系人/群组存在（禁止绕过）。
+#[allow(clippy::too_many_arguments)]
+pub fn message_replace_guarded(
+    conn: &Connection,
+    old_id: i64,
+    expected_msg_id: &str,
+    expected_sender_fpr: Option<&str>,
+    allowed_statuses: &[String],
+    replacement: &Message,
+    expected_epoch: Option<&str>,
+    _require_owner_exists: bool,
+) -> Result<MessageReplaceResult, String> {
+    if allowed_statuses.is_empty()
+        || allowed_statuses
+            .iter()
+            .any(|s| s != "failed" && s != "local" && s != "partial")
+    {
+        return Err("无效的替换允许状态".into());
+    }
+    if replacement.direction != "out" {
+        return Err("仅允许替换本机出站消息".into());
+    }
+    if replacement.status != "sending" && replacement.status != "local" {
+        return Err("替换目标状态仅允许 sending 或 local".into());
+    }
+    let trimmed_expected_msg_id = expected_msg_id.trim();
+    if trimmed_expected_msg_id.is_empty() {
+        return Err("缺少原消息 msgId 校验条件".into());
+    }
+    let norm_expected_sender = expected_sender_fpr
+        .unwrap_or("")
+        .trim()
+        .to_lowercase();
+    if norm_expected_sender.is_empty() {
+        return Err("缺少原消息发件人校验条件".into());
+    }
+    let trimmed_new_msg_id = replacement.msg_id.trim();
+    if trimmed_new_msg_id.is_empty() {
+        return Err("替换消息缺少有效的 msgId".into());
+    }
+    if trimmed_new_msg_id == trimmed_expected_msg_id {
+        return Err("替换消息不得复用原 msgId".into());
+    }
+    let norm_new_sender = replacement
+        .sender_fpr
+        .as_deref()
+        .unwrap_or("")
+        .trim()
+        .to_lowercase();
+    if norm_new_sender.is_empty() {
+        return Err("替换消息缺少发件人指纹".into());
+    }
+    let norm_new_channel = match validate_channel_enum(replacement.channel.as_deref()) {
+        Ok(ch) => ch,
+        Err(reason) => {
+            return Ok(MessageReplaceResult {
+                replaced: false,
+                message: None,
+                reason: Some(reason.into()),
+            });
+        }
+    };
+    let norm_new_endpoint_id = normalize_opt_nonempty(replacement.endpoint_id.as_deref());
+    if norm_new_channel.as_deref() != Some("room") && norm_new_endpoint_id.is_some() {
+        return Err("非独立房间消息不得携带 endpointId".into());
+    }
+    if let Err(reason) =
+        validate_replacement_channel_status_pair(norm_new_channel.as_deref(), replacement.status.as_str())
+    {
+        return Ok(MessageReplaceResult {
+            replaced: false,
+            message: None,
+            reason: Some(reason.into()),
+        });
+    }
+    let blocks_json = serde_json::to_string(&replacement.blocks).map_err(|e| e.to_string())?;
+
+    let tx = SqliteTxGuard::begin_immediate(conn)?;
+    let res = (|| -> Result<MessageReplaceResult, String> {
+        let _ = check_expected_epoch(conn, expected_epoch)?;
+        let existing: Option<Message> = conn
+            .query_row(
+                &format!("SELECT {MSG_COLS} FROM messages WHERE id = ?1"),
+                params![old_id],
+                row_message,
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        let Some(existing) = existing else {
+            return Ok(MessageReplaceResult {
+                replaced: false,
+                message: None,
+                reason: Some("not_found".into()),
+            });
+        };
+        if existing.direction != "out"
+            || existing.contact_id != replacement.contact_id
+            || existing.group_id != replacement.group_id
+        {
+            return Ok(MessageReplaceResult {
+                replaced: false,
+                message: None,
+                reason: Some("conv_mismatch".into()),
+            });
+        }
+        if existing.msg_id.trim() != trimmed_expected_msg_id {
+            return Ok(MessageReplaceResult {
+                replaced: false,
+                message: None,
+                reason: Some("msg_id_mismatch".into()),
+            });
+        }
+        if existing.msg_id.trim() == trimmed_new_msg_id {
+            return Ok(MessageReplaceResult {
+                replaced: false,
+                message: None,
+                reason: Some("same_msg_id".into()),
+            });
+        }
+        let existing_sender = existing
+            .sender_fpr
+            .as_deref()
+            .unwrap_or("")
+            .trim()
+            .to_lowercase();
+        if existing_sender.is_empty() {
+            return Ok(MessageReplaceResult {
+                replaced: false,
+                message: None,
+                reason: Some("old_sender_missing".into()),
+            });
+        }
+        if existing_sender != norm_expected_sender {
+            return Ok(MessageReplaceResult {
+                replaced: false,
+                message: None,
+                reason: Some("sender_mismatch".into()),
+            });
+        }
+        if norm_new_sender != existing_sender {
+            return Ok(MessageReplaceResult {
+                replaced: false,
+                message: None,
+                reason: Some("replacement_sender_mismatch".into()),
+            });
+        }
+        if !allowed_statuses.iter().any(|s| s == &existing.status) {
+            return Ok(MessageReplaceResult {
+                replaced: false,
+                message: None,
+                reason: Some("status_mismatch".into()),
+            });
+        }
+        let existing_channel = normalize_opt_nonempty(existing.channel.as_deref());
+        let existing_endpoint_id = normalize_opt_nonempty(existing.endpoint_id.as_deref());
+        if existing_channel.is_some() && norm_new_channel != existing_channel {
+            return Ok(MessageReplaceResult {
+                replaced: false,
+                message: None,
+                reason: Some("channel_mismatch".into()),
+            });
+        }
+        if existing_endpoint_id.is_some() {
+            if norm_new_channel.as_deref() != Some("room") {
+                return Ok(MessageReplaceResult {
+                    replaced: false,
+                    message: None,
+                    reason: Some("channel_mismatch".into()),
+                });
+            }
+            if norm_new_endpoint_id != existing_endpoint_id {
+                return Ok(MessageReplaceResult {
+                    replaced: false,
+                    message: None,
+                    reason: Some("endpoint_mismatch".into()),
+                });
+            }
+        }
+        if replacement.contact_id.is_none() && replacement.group_id.is_none() {
+            return Ok(MessageReplaceResult {
+                replaced: false,
+                message: None,
+                reason: Some("owner_missing".into()),
+            });
+        }
+        if let Some(cid) = replacement.contact_id {
+            let exists: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM contacts WHERE id = ?1",
+                    params![cid],
+                    |r| r.get(0),
+                )
+                .map_err(|e| e.to_string())?;
+            if exists == 0 {
+                return Ok(MessageReplaceResult {
+                    replaced: false,
+                    message: None,
+                    reason: Some("owner_missing".into()),
+                });
+            }
+        }
+        if let Some(ref gid) = replacement.group_id {
+            let exists: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM groups WHERE id = ?1",
+                    params![gid],
+                    |r| r.get(0),
+                )
+                .map_err(|e| e.to_string())?;
+            if exists == 0 {
+                return Ok(MessageReplaceResult {
+                    replaced: false,
+                    message: None,
+                    reason: Some("owner_missing".into()),
+                });
+            }
+        }
+        let dup: Option<i64> = conn
+            .query_row(
+                "SELECT id FROM messages
+                 WHERE id != ?1
+                   AND COALESCE(contact_id, -1) = COALESCE(?2, -1)
+                   AND COALESCE(group_id, '') = COALESCE(?3, '')
+                   AND direction = 'out'
+                   AND TRIM(msg_id) = ?4
+                 LIMIT 1",
+                params![
+                    old_id,
+                    replacement.contact_id,
+                    replacement.group_id,
+                    trimmed_new_msg_id
+                ],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        if dup.is_some() {
+            return Ok(MessageReplaceResult {
+                replaced: false,
+                message: None,
+                reason: Some("duplicate_msg_id".into()),
+            });
+        }
+        let deleted = conn
+            .execute("DELETE FROM messages WHERE id = ?1", params![old_id])
+            .map_err(|e| e.to_string())?;
+        if deleted != 1 {
+            return Ok(MessageReplaceResult {
+                replaced: false,
+                message: None,
+                reason: Some("not_found".into()),
+            });
+        }
+        conn.execute(
+            "INSERT INTO messages (contact_id, group_id, direction, body, msg_id, blocks, signature_ok, status, sender_fpr, channel, endpoint_id, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            params![
+                replacement.contact_id,
+                replacement.group_id,
+                replacement.direction,
+                replacement.body,
+                trimmed_new_msg_id,
+                blocks_json,
+                replacement.signature_ok as i64,
+                replacement.status,
+                replacement.sender_fpr,
+                norm_new_channel,
+                norm_new_endpoint_id,
+                replacement.created_at
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+        let new_id = conn.last_insert_rowid();
+        Ok(MessageReplaceResult {
+            replaced: true,
+            message: Some(Message {
+                id: new_id,
+                msg_id: trimmed_new_msg_id.to_string(),
+                channel: norm_new_channel,
+                endpoint_id: norm_new_endpoint_id,
+                ..replacement.clone()
+            }),
+            reason: None,
+        })
+    })();
+    match res {
+        Ok(out) if out.replaced => match tx.commit_with_rollback_status() {
+            Ok(()) => Ok(out),
+            Err((e, true)) => Err(format!("[REPLACE_ROLLED_BACK] {e}")),
+            Err((e, false)) => Err(format!("[REPLACE_OUTCOME_UNKNOWN] {e}")),
+        },
+        Ok(out) => {
+            tx.rollback();
+            Ok(out)
+        }
+        Err(e) => {
+            let rolled_back = tx.rollback_checked();
+            if e.contains("WORKSPACE_EPOCH_MISMATCH") {
+                Err(e)
+            } else if rolled_back {
+                Err(format!("[REPLACE_ROLLED_BACK] {e}"))
+            } else {
+                Err(format!("[REPLACE_OUTCOME_UNKNOWN] {e}"))
+            }
+        }
+    }
+}
+
 pub fn message_delete_guarded(
     conn: &Connection,
     id: i64,
     expected_epoch: Option<&str>,
 ) -> Result<(), String> {
-    conn.execute_batch("BEGIN IMMEDIATE;")
-        .map_err(|e| e.to_string())?;
+    let tx = SqliteTxGuard::begin_immediate(conn)?;
     let res = (|| -> Result<(), String> {
         let _ = check_expected_epoch(conn, expected_epoch)?;
         conn.execute("DELETE FROM messages WHERE id = ?1", params![id])
@@ -2241,11 +2799,146 @@ pub fn message_delete_guarded(
     })();
     match res {
         Ok(()) => {
-            conn.execute_batch("COMMIT;").map_err(|e| e.to_string())?;
+            tx.commit()?;
             Ok(())
         }
         Err(e) => {
-            let _ = conn.execute_batch("ROLLBACK;");
+            tx.rollback();
+            Err(e)
+        }
+    }
+}
+
+/// R5-2: 附件重试成功后的条件原子删除——核验旧行 id、msgId、方向、会话、senderFpr、允许状态、通道与端点均一致后再删
+#[allow(clippy::too_many_arguments)]
+pub fn message_delete_conditional_guarded(
+    conn: &Connection,
+    id: i64,
+    expected_msg_id: &str,
+    expected_sender_fpr: &str,
+    allowed_statuses: &[String],
+    expected_contact_id: Option<i64>,
+    expected_group_id: Option<&str>,
+    expected_channel: Option<&str>,
+    expected_endpoint_id: Option<&str>,
+    expected_epoch: Option<&str>,
+) -> Result<MessageDeleteResult, String> {
+    let trimmed_expected_msg_id = expected_msg_id.trim();
+    if trimmed_expected_msg_id.is_empty() {
+        return Err("缺少原消息 msgId 校验条件".into());
+    }
+    let norm_expected_sender = expected_sender_fpr.trim().to_lowercase();
+    if norm_expected_sender.is_empty() {
+        return Err("缺少原消息发件人校验条件".into());
+    }
+    if validate_allowed_old_statuses(allowed_statuses).is_err() {
+        return Err("无效的条件删除允许状态".into());
+    }
+    let norm_expected_channel = match validate_channel_enum(expected_channel) {
+        Ok(ch) => ch,
+        Err(reason) => {
+            return Ok(MessageDeleteResult {
+                deleted: false,
+                reason: Some(reason.into()),
+            });
+        }
+    };
+    let norm_expected_endpoint = normalize_opt_nonempty(expected_endpoint_id);
+    let tx = SqliteTxGuard::begin_immediate(conn)?;
+    let res = (|| -> Result<MessageDeleteResult, String> {
+        let _ = check_expected_epoch(conn, expected_epoch)?;
+        let existing: Option<Message> = conn
+            .query_row(
+                &format!("SELECT {MSG_COLS} FROM messages WHERE id = ?1"),
+                params![id],
+                row_message,
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        let Some(existing) = existing else {
+            return Ok(MessageDeleteResult {
+                deleted: false,
+                reason: Some("not_found".into()),
+            });
+        };
+        if existing.direction != "out"
+            || existing.contact_id != expected_contact_id
+            || existing.group_id.as_deref() != expected_group_id
+        {
+            return Ok(MessageDeleteResult {
+                deleted: false,
+                reason: Some("conv_mismatch".into()),
+            });
+        }
+        if existing.msg_id.trim() != trimmed_expected_msg_id {
+            return Ok(MessageDeleteResult {
+                deleted: false,
+                reason: Some("msg_id_mismatch".into()),
+            });
+        }
+        let existing_sender = existing
+            .sender_fpr
+            .as_deref()
+            .unwrap_or("")
+            .trim()
+            .to_lowercase();
+        if existing_sender.is_empty() {
+            return Ok(MessageDeleteResult {
+                deleted: false,
+                reason: Some("old_sender_missing".into()),
+            });
+        }
+        if existing_sender != norm_expected_sender {
+            return Ok(MessageDeleteResult {
+                deleted: false,
+                reason: Some("sender_mismatch".into()),
+            });
+        }
+        if !allowed_statuses.iter().any(|s| s == &existing.status) {
+            return Ok(MessageDeleteResult {
+                deleted: false,
+                reason: Some("status_mismatch".into()),
+            });
+        }
+        let existing_channel = normalize_opt_nonempty(existing.channel.as_deref());
+        let existing_endpoint = normalize_opt_nonempty(existing.endpoint_id.as_deref());
+        if existing_channel != norm_expected_channel {
+            return Ok(MessageDeleteResult {
+                deleted: false,
+                reason: Some("channel_mismatch".into()),
+            });
+        }
+        if existing_endpoint != norm_expected_endpoint {
+            return Ok(MessageDeleteResult {
+                deleted: false,
+                reason: Some("endpoint_mismatch".into()),
+            });
+        }
+        let deleted = conn
+            .execute("DELETE FROM messages WHERE id = ?1", params![id])
+            .map_err(|e| e.to_string())?;
+        if deleted != 1 {
+            return Ok(MessageDeleteResult {
+                deleted: false,
+                reason: Some("not_found".into()),
+            });
+        }
+        Ok(MessageDeleteResult {
+            deleted: true,
+            reason: None,
+        })
+    })();
+    match res {
+        Ok(out) if out.deleted => {
+            tx.commit()?;
+            Ok(out)
+        }
+        Ok(out) => {
+            tx.rollback();
+            Ok(out)
+        }
+        Err(e) => {
+            tx.rollback();
             Err(e)
         }
     }
@@ -3953,6 +4646,7 @@ mod tests {
                 status: "local".into(),
                 sender_fpr: None,
                 channel: None,
+                endpoint_id: None,
                 created_at: 2,
             },
         )
@@ -4002,6 +4696,7 @@ mod tests {
                 status: "sent".into(),
                 sender_fpr: Some("bb".into()),
                 channel: Some("relay".into()),
+                endpoint_id: None,
                 created_at: 3,
             },
         )
@@ -4055,6 +4750,7 @@ mod tests {
                 status: "local".into(),
                 sender_fpr: None,
                 channel: None,
+                endpoint_id: None,
                 created_at: 5,
             },
         )
@@ -4499,6 +5195,7 @@ mod tests {
                 status: "sent".into(),
                 sender_fpr: Some("self".into()),
                 channel: Some("room".into()),
+                endpoint_id: None,
                 created_at: 40,
             },
             None,
@@ -4520,6 +5217,7 @@ mod tests {
                 status: "sent".into(),
                 sender_fpr: Some("self".into()),
                 channel: Some("relay".into()),
+                endpoint_id: None,
                 created_at: 41,
             },
             None,
@@ -4543,6 +5241,7 @@ mod tests {
                 status: "local".into(),
                 sender_fpr: Some("alice".into()),
                 channel: Some("relay".into()),
+                endpoint_id: None,
                 created_at: 50,
             },
             None,
@@ -4562,6 +5261,7 @@ mod tests {
                 status: "local".into(),
                 sender_fpr: Some("bob".into()),
                 channel: Some("relay".into()),
+                endpoint_id: None,
                 created_at: 51,
             },
             None,
@@ -4581,6 +5281,7 @@ mod tests {
                 status: "local".into(),
                 sender_fpr: Some("ALICE".into()),
                 channel: Some("relay".into()),
+                endpoint_id: None,
                 created_at: 52,
             },
             None,
@@ -4622,6 +5323,7 @@ mod tests {
                 status: "local".into(),
                 sender_fpr: Some(bob_fpr.clone()),
                 channel: Some("relay".into()),
+                endpoint_id: None,
                 created_at: 60,
             },
             Some("epoch-stale-0"),
@@ -4980,6 +5682,7 @@ mod tests {
                     status: "local".into(),
                     sender_fpr: Some(sender.into()),
                     channel: Some("relay".into()),
+                    endpoint_id: None,
                     created_at: ts,
                 },
                 Some(&created.workspace_epoch),
@@ -5046,6 +5749,7 @@ mod tests {
                 status: "local".into(),
                 sender_fpr: Some("b".repeat(40)),
                 channel: Some("relay".into()),
+                endpoint_id: None,
                 created_at: 4000,
             },
         )
@@ -5064,6 +5768,7 @@ mod tests {
                 status: "local".into(),
                 sender_fpr: Some("b".repeat(40)),
                 channel: Some("relay".into()),
+                endpoint_id: None,
                 created_at: 6000,
             },
         )
@@ -5214,6 +5919,7 @@ mod tests {
                 status: "local".into(),
                 sender_fpr: Some("bbbb".into()),
                 channel: Some("relay".into()),
+                endpoint_id: None,
                 created_at: 2_000,
             },
         )
@@ -5232,6 +5938,7 @@ mod tests {
                 status: "local".into(),
                 sender_fpr: Some("bbbb".into()),
                 channel: Some("relay".into()),
+                endpoint_id: None,
                 created_at: 1_000,
             },
         )
@@ -5250,6 +5957,7 @@ mod tests {
                 status: "local".into(),
                 sender_fpr: Some("bbbb".into()),
                 channel: Some("relay".into()),
+                endpoint_id: None,
                 created_at: 1_000,
             },
         )
@@ -5273,6 +5981,7 @@ mod tests {
                 status: "local".into(),
                 sender_fpr: Some("bbbb".into()),
                 channel: Some("relay".into()),
+                endpoint_id: None,
                 created_at: 5_000,
             },
         )
@@ -5291,6 +6000,7 @@ mod tests {
                 status: "local".into(),
                 sender_fpr: Some("bbbb".into()),
                 channel: Some("relay".into()),
+                endpoint_id: None,
                 created_at: 3_000,
             },
         )
@@ -5309,6 +6019,7 @@ mod tests {
                 status: "local".into(),
                 sender_fpr: Some("bbbb".into()),
                 channel: Some("relay".into()),
+                endpoint_id: None,
                 created_at: 3_000,
             },
         )
@@ -5355,6 +6066,7 @@ mod tests {
                 status: "sending".into(),
                 sender_fpr: Some("aaaa".into()),
                 channel: Some("relay".into()),
+                endpoint_id: None,
                 created_at: 100,
             },
         )
@@ -5432,6 +6144,7 @@ mod tests {
                 status: "local".into(),
                 sender_fpr: Some("aa".into()),
                 channel: Some("relay".into()),
+                endpoint_id: None,
                 created_at: 100,
             },
             Some("wrong-ep"),
@@ -5455,6 +6168,7 @@ mod tests {
                 status: "local".into(),
                 sender_fpr: Some("aa".into()),
                 channel: Some("relay".into()),
+                endpoint_id: None,
                 created_at: 100,
             },
             Some("ep-owner-1"),
@@ -5475,6 +6189,7 @@ mod tests {
                 status: "local".into(),
                 sender_fpr: Some("aa".into()),
                 channel: Some("relay".into()),
+                endpoint_id: None,
                 created_at: 100,
             },
             Some("ep-owner-1"),
@@ -5509,6 +6224,7 @@ mod tests {
                 status: "local".into(),
                 sender_fpr: Some("cc".repeat(20)),
                 channel: Some("relay".into()),
+                endpoint_id: None,
                 created_at: 101,
             },
             Some("ep-owner-1"),
@@ -5566,6 +6282,7 @@ mod tests {
                 status: "local".into(),
                 sender_fpr: Some(peer.clone()),
                 channel: Some("room".into()),
+                endpoint_id: None,
                 created_at: 1001,
             },
             Some("ep-grp-1"),
@@ -5799,6 +6516,7 @@ mod tests {
             status: "local".into(),
             sender_fpr: Some("aa".repeat(20)),
             channel: Some("relay".into()),
+            endpoint_id: None,
             created_at: ts,
         };
 
@@ -5923,6 +6641,7 @@ mod tests {
                     status TEXT NOT NULL DEFAULT 'local',
                     sender_fpr TEXT,
                     channel TEXT,
+                    endpoint_id TEXT,
                     created_at INTEGER NOT NULL
                 );
                 INSERT INTO settings (key, value) VALUES ('workspace_epoch_v1', 'ep-legacy');
@@ -5939,6 +6658,957 @@ mod tests {
         assert!(!l2.has_more);
         assert_eq!(messages_list_by_group_page(&legacy, "lg", None, None, Some(5), Some("ep-legacy")).unwrap().items.len(), 1);
         assert_eq!(messages_list_page(&legacy, None, None, None, Some(5), Some("ep-legacy")).unwrap().items.len(), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn message_replace_atomic_and_endpoint_id_persistence() {
+        let dir = std::env::temp_dir().join(format!("pigeon_replace_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("vault.db");
+
+        // 模拟不含 endpoint_id 列的旧库，open() 必须增量迁移出 endpoint_id
+        {
+            let raw = Connection::open(&path).unwrap();
+            raw.execute_batch(
+                r#"
+                CREATE TABLE identity (id INTEGER PRIMARY KEY CHECK (id = 1), name TEXT NOT NULL, email TEXT NOT NULL DEFAULT '', public_key TEXT NOT NULL, private_key TEXT NOT NULL, fingerprint TEXT NOT NULL, curve TEXT NOT NULL DEFAULT 'curve25519', has_passphrase INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL);
+                CREATE TABLE contacts (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, public_key TEXT, fingerprint TEXT, verified INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL);
+                CREATE TABLE messages (id INTEGER PRIMARY KEY AUTOINCREMENT, contact_id INTEGER, group_id TEXT, direction TEXT NOT NULL, body TEXT NOT NULL, msg_id TEXT NOT NULL DEFAULT '', blocks TEXT NOT NULL DEFAULT '[]', signature_ok INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'local', sender_fpr TEXT, channel TEXT, created_at INTEGER NOT NULL);
+                CREATE TABLE partial_messages (msg_id TEXT PRIMARY KEY, total INTEGER NOT NULL, received TEXT NOT NULL, context_contact_id INTEGER, created_at INTEGER NOT NULL);
+                CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                "#,
+            )
+            .unwrap();
+        }
+
+        let conn = open(&path).unwrap();
+        settings_set(&conn, "workspace_epoch_v1", "ep-rep-1").unwrap();
+        let contact = contact_add(
+            &conn,
+            &Contact {
+                id: 0,
+                name: "Bob".into(),
+                public_key: Some("pk".into()),
+                fingerprint: Some("bb".repeat(20)),
+                verified: true,
+                created_at: 100,
+            },
+        )
+        .unwrap();
+        let my_fpr = "aa".repeat(20);
+        let old = message_add_guarded(
+            &conn,
+            &Message {
+                id: 0,
+                contact_id: Some(contact.id),
+                group_id: None,
+                direction: "out".into(),
+                body: "draft-A".into(),
+                msg_id: "MSG_A".into(),
+                blocks: vec!["BLK_A".into()],
+                signature_ok: true,
+                status: "failed".into(),
+                sender_fpr: Some(my_fpr.clone()),
+                channel: Some("room".into()),
+                endpoint_id: Some("ep-room-1".into()),
+                created_at: 1000,
+            },
+            Some("ep-rep-1"),
+        )
+        .unwrap();
+        assert_eq!(old.endpoint_id.as_deref(), Some("ep-room-1"));
+
+        let new_msg = Message {
+            id: 0,
+            contact_id: Some(contact.id),
+            group_id: None,
+            direction: "out".into(),
+            body: "draft-B".into(),
+            msg_id: "MSG_B".into(),
+            blocks: vec!["BLK_B".into()],
+            signature_ok: true,
+            status: "sending".into(),
+            sender_fpr: Some(my_fpr.clone()),
+            channel: Some("room".into()),
+            endpoint_id: Some("ep-room-1".into()),
+            created_at: 1001,
+        };
+
+        // 错误 epoch 必须拒绝且保留原行
+        assert!(message_replace_guarded(
+            &conn,
+            old.id,
+            "MSG_A",
+            Some(&my_fpr),
+            &["failed".into(), "local".into()],
+            &new_msg,
+            Some("wrong-epoch"),
+            true,
+        )
+        .unwrap_err()
+        .contains("WORKSPACE_EPOCH_MISMATCH"));
+        assert_eq!(messages_list(&conn, Some(contact.id)).unwrap().len(), 1);
+
+        // msgId / sender / status 不匹配均原子中止且不写新行也不删旧行
+        let bad_msg_id = message_replace_guarded(
+            &conn,
+            old.id,
+            "OTHER_MSG",
+            Some(&my_fpr),
+            &["failed".into(), "local".into()],
+            &new_msg,
+            Some("ep-rep-1"),
+            true,
+        )
+        .unwrap();
+        assert!(!bad_msg_id.replaced);
+        assert_eq!(bad_msg_id.reason.as_deref(), Some("msg_id_mismatch"));
+
+        let bad_sender = message_replace_guarded(
+            &conn,
+            old.id,
+            "MSG_A",
+            Some(&"cc".repeat(20)),
+            &["failed".into(), "local".into()],
+            &new_msg,
+            Some("ep-rep-1"),
+            true,
+        )
+        .unwrap();
+        assert!(!bad_sender.replaced);
+        assert_eq!(bad_sender.reason.as_deref(), Some("sender_mismatch"));
+
+        // 仅允许 failed/local/partial，禁止将 sent 放进 allowed_statuses
+        assert!(message_replace_guarded(
+            &conn,
+            old.id,
+            "MSG_A",
+            Some(&my_fpr),
+            &["sent".into()],
+            &new_msg,
+            Some("ep-rep-1"),
+            true,
+        )
+        .is_err());
+
+        // 正常原子替换：旧行消失，仅保留带 endpoint_id 的新行 B
+        let ok = message_replace_guarded(
+            &conn,
+            old.id,
+            "MSG_A",
+            Some(&my_fpr.to_uppercase()),
+            &["failed".into(), "local".into()],
+            &new_msg,
+            Some("ep-rep-1"),
+            true,
+        )
+        .unwrap();
+        assert!(ok.replaced);
+        let saved = ok.message.unwrap();
+        assert_ne!(saved.id, old.id);
+        assert_eq!(saved.msg_id, "MSG_B");
+        assert_eq!(saved.endpoint_id.as_deref(), Some("ep-room-1"));
+
+        let rows = messages_list(&conn, Some(contact.id)).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].msg_id, "MSG_B");
+        assert_eq!(rows[0].endpoint_id.as_deref(), Some("ep-room-1"));
+
+        // 已被替换的旧 id 再次替换返回 not_found；sending 状态行拒绝替换
+        let stale = message_replace_guarded(
+            &conn,
+            old.id,
+            "MSG_A",
+            Some(&my_fpr),
+            &["failed".into(), "local".into()],
+            &new_msg,
+            Some("ep-rep-1"),
+            true,
+        )
+        .unwrap();
+        assert!(!stale.replaced);
+        assert_eq!(stale.reason.as_deref(), Some("not_found"));
+
+        let sending_reject = message_replace_guarded(
+            &conn,
+            saved.id,
+            "MSG_B",
+            Some(&my_fpr),
+            &["failed".into(), "local".into()],
+            &Message {
+                msg_id: "MSG_C".into(),
+                ..new_msg
+            },
+            Some("ep-rep-1"),
+            true,
+        )
+        .unwrap();
+        assert!(!sending_reject.replaced);
+        assert_eq!(sending_reject.reason.as_deref(), Some("status_mismatch"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn message_replace_r4_5_migration_b_contract_and_tx_rollback_recovery() {
+        let dir = std::env::temp_dir().join(format!(
+            "pigeon-msg-replace-r4-5-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("legacy.db");
+
+        // 1. 构造升级前旧库（messages 表不含 endpoint_id 列）并写入真实旧行（含合法行与 NULL sender_fpr 行）
+        {
+            let raw_conn = Connection::open(&db_path).unwrap();
+            raw_conn
+                .execute_batch(
+                    "CREATE TABLE contacts (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        name TEXT NOT NULL,
+                        public_key TEXT,
+                        fingerprint TEXT,
+                        verified INTEGER NOT NULL DEFAULT 0,
+                        created_at INTEGER NOT NULL
+                    );
+                    CREATE TABLE messages (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        contact_id INTEGER,
+                        group_id TEXT,
+                        direction TEXT NOT NULL,
+                        body TEXT NOT NULL,
+                        msg_id TEXT NOT NULL DEFAULT '',
+                        blocks TEXT NOT NULL DEFAULT '[]',
+                        signature_ok INTEGER NOT NULL DEFAULT 0,
+                        status TEXT NOT NULL DEFAULT 'local',
+                        sender_fpr TEXT,
+                        channel TEXT,
+                        created_at INTEGER NOT NULL
+                    );
+                    CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);",
+                )
+                .unwrap();
+            let my_fpr = "aa".repeat(20);
+            raw_conn
+                .execute(
+                    "INSERT INTO contacts (id, name, public_key, fingerprint, verified, created_at)
+                     VALUES (1, 'Bob', 'pk', ?1, 1, 100)",
+                    params!["bb".repeat(20)],
+                )
+                .unwrap();
+            raw_conn
+                .execute(
+                    "INSERT INTO messages (contact_id, group_id, direction, body, msg_id, blocks, signature_ok, status, sender_fpr, channel, created_at)
+                     VALUES (1, NULL, 'out', 'legacy-ok', 'LEG_OK', '[\"B1\"]', 1, 'failed', ?1, 'room', 1000)",
+                    params![my_fpr],
+                )
+                .unwrap();
+            raw_conn
+                .execute(
+                    "INSERT INTO messages (contact_id, group_id, direction, body, msg_id, blocks, signature_ok, status, sender_fpr, channel, created_at)
+                     VALUES (1, NULL, 'out', 'legacy-null-sender', 'LEG_NULL_S', '[\"B2\"]', 1, 'failed', NULL, 'room', 1001)",
+                    [],
+                )
+                .unwrap();
+        }
+
+        // 2. 使用 open() 迁移旧库并读回验证 endpoint_id 列及历史行完整性
+        let conn = open(&db_path).unwrap();
+        settings_set(&conn, WORKSPACE_EPOCH_KEY, "ep-r4-5").unwrap();
+        let my_fpr = "aa".repeat(20);
+        let migrated_rows = messages_list(&conn, Some(1)).unwrap();
+        assert_eq!(migrated_rows.len(), 2);
+        assert_eq!(migrated_rows[0].msg_id, "LEG_OK");
+        assert_eq!(migrated_rows[0].endpoint_id, None);
+        assert_eq!(migrated_rows[1].msg_id, "LEG_NULL_S");
+        assert_eq!(migrated_rows[1].sender_fpr, None);
+
+        let base_replacement = Message {
+            id: 0,
+            contact_id: Some(1),
+            group_id: None,
+            direction: "out".into(),
+            body: "replacement-B".into(),
+            msg_id: "NEW_B".into(),
+            blocks: vec!["BLK_B".into()],
+            signature_ok: true,
+            status: "sending".into(),
+            sender_fpr: Some(my_fpr.clone()),
+            channel: Some("room".into()),
+            endpoint_id: Some("ep-room-1".into()),
+            created_at: 2000,
+        };
+
+        // 3. 旧行 sender_fpr 为 NULL 时 fail-closed 拒绝（old_sender_missing）
+        let null_old_sender = message_replace_guarded(
+            &conn,
+            migrated_rows[1].id,
+            "LEG_NULL_S",
+            Some(&my_fpr),
+            &["failed".into()],
+            &base_replacement,
+            Some("ep-r4-5"),
+            false,
+        )
+        .unwrap();
+        assert!(!null_old_sender.replaced);
+        assert_eq!(null_old_sender.reason.as_deref(), Some("old_sender_missing"));
+
+        // 4. 新行 B 完整契约校验：异身份、非法状态 sent、空 msg_id、复用 old.msg_id、非 room 带 endpoint_id
+        let bad_b_sender = message_replace_guarded(
+            &conn,
+            migrated_rows[0].id,
+            "LEG_OK",
+            Some(&my_fpr),
+            &["failed".into()],
+            &Message {
+                sender_fpr: Some("cc".repeat(20)),
+                ..base_replacement.clone()
+            },
+            Some("ep-r4-5"),
+            false,
+        )
+        .unwrap();
+        assert!(!bad_b_sender.replaced);
+        assert_eq!(
+            bad_b_sender.reason.as_deref(),
+            Some("replacement_sender_mismatch")
+        );
+
+        assert!(message_replace_guarded(
+            &conn,
+            migrated_rows[0].id,
+            "LEG_OK",
+            Some(&my_fpr),
+            &["failed".into()],
+            &Message {
+                status: "sent".into(),
+                ..base_replacement.clone()
+            },
+            Some("ep-r4-5"),
+            false,
+        )
+        .is_err());
+
+        assert!(message_replace_guarded(
+            &conn,
+            migrated_rows[0].id,
+            "LEG_OK",
+            Some(&my_fpr),
+            &["failed".into()],
+            &Message {
+                msg_id: "   ".into(),
+                ..base_replacement.clone()
+            },
+            Some("ep-r4-5"),
+            false,
+        )
+        .is_err());
+
+        assert!(message_replace_guarded(
+            &conn,
+            migrated_rows[0].id,
+            "LEG_OK",
+            Some(&my_fpr),
+            &["failed".into()],
+            &Message {
+                msg_id: "LEG_OK".into(),
+                ..base_replacement.clone()
+            },
+            Some("ep-r4-5"),
+            false,
+        )
+        .is_err());
+
+        assert!(message_replace_guarded(
+            &conn,
+            migrated_rows[0].id,
+            "LEG_OK",
+            Some(&my_fpr),
+            &["failed".into()],
+            &Message {
+                channel: Some("relay".into()),
+                endpoint_id: Some("ep-room-1".into()),
+                ..base_replacement.clone()
+            },
+            Some("ep-r4-5"),
+            false,
+        )
+        .is_err());
+
+        // 改动已知通道 / 已知 endpoint_id 均被拒
+        let bad_ch = message_replace_guarded(
+            &conn,
+            migrated_rows[0].id,
+            "LEG_OK",
+            Some(&my_fpr),
+            &["failed".into()],
+            &Message {
+                channel: Some("relay".into()),
+                endpoint_id: None,
+                ..base_replacement.clone()
+            },
+            Some("ep-r4-5"),
+            false,
+        )
+        .unwrap();
+        assert!(!bad_ch.replaced);
+        assert_eq!(bad_ch.reason.as_deref(), Some("channel_mismatch"));
+
+        // 写入一条带已知 endpoint_id 的失败消息，验证改动 endpoint_id 被拒
+        let pinned_ep_row = message_add_guarded(
+            &conn,
+            &Message {
+                id: 0,
+                contact_id: Some(1),
+                group_id: None,
+                direction: "out".into(),
+                body: "pinned-ep".into(),
+                msg_id: "PIN_EP".into(),
+                blocks: vec!["BP".into()],
+                signature_ok: true,
+                status: "failed".into(),
+                sender_fpr: Some(my_fpr.clone()),
+                channel: Some("room".into()),
+                endpoint_id: Some("ep-room-1".into()),
+                created_at: 1500,
+            },
+            Some("ep-r4-5"),
+        )
+        .unwrap();
+        let bad_ep = message_replace_guarded(
+            &conn,
+            pinned_ep_row.id,
+            "PIN_EP",
+            Some(&my_fpr),
+            &["failed".into()],
+            &Message {
+                msg_id: "PIN_EP_B".into(),
+                endpoint_id: Some("ep-room-2".into()),
+                ..base_replacement.clone()
+            },
+            Some("ep-r4-5"),
+            false,
+        )
+        .unwrap();
+        assert!(!bad_ep.replaced);
+        assert_eq!(bad_ep.reason.as_deref(), Some("endpoint_mismatch"));
+
+        // 即使调用方传 require_owner_exists=false，删除联系人后仍强制 owner_missing
+        let orphan_msg = message_add_guarded(
+            &conn,
+            &Message {
+                id: 0,
+                contact_id: Some(999),
+                group_id: None,
+                direction: "out".into(),
+                body: "orphan".into(),
+                msg_id: "ORPHAN_1".into(),
+                blocks: vec!["BO".into()],
+                signature_ok: true,
+                status: "failed".into(),
+                sender_fpr: Some(my_fpr.clone()),
+                channel: Some("relay".into()),
+                endpoint_id: None,
+                created_at: 1600,
+            },
+            Some("ep-r4-5"),
+        )
+        .unwrap();
+        let no_owner = message_replace_guarded(
+            &conn,
+            orphan_msg.id,
+            "ORPHAN_1",
+            Some(&my_fpr),
+            &["failed".into()],
+            &Message {
+                contact_id: Some(999),
+                msg_id: "ORPHAN_2".into(),
+                channel: Some("relay".into()),
+                endpoint_id: None,
+                ..base_replacement.clone()
+            },
+            Some("ep-r4-5"),
+            false,
+        )
+        .unwrap();
+        assert!(!no_owner.replaced);
+        assert_eq!(no_owner.reason.as_deref(), Some("owner_missing"));
+
+        // 5. 模拟 DELETE 之后 INSERT 失败（触发器 ABORT）：必须整体回滚，旧行完好，且同连接恢复 autocommit 可继续读写
+        conn.execute_batch(
+            "CREATE TRIGGER fail_insert_b BEFORE INSERT ON messages
+             WHEN NEW.msg_id = 'TRIGGER_FAIL_B'
+             BEGIN
+               SELECT RAISE(ABORT, 'simulated insert failure');
+             END;",
+        )
+        .unwrap();
+        let ins_err = message_replace_guarded(
+            &conn,
+            pinned_ep_row.id,
+            "PIN_EP",
+            Some(&my_fpr),
+            &["failed".into()],
+            &Message {
+                msg_id: "TRIGGER_FAIL_B".into(),
+                ..base_replacement.clone()
+            },
+            Some("ep-r4-5"),
+            true,
+        );
+        assert!(ins_err.is_err());
+        assert!(conn.is_autocommit(), "INSERT 失败后连接必须自动回到 autocommit");
+        let after_ins_fail = messages_list(&conn, Some(1)).unwrap();
+        assert!(after_ins_fail.iter().any(|m| m.id == pinned_ep_row.id && m.msg_id == "PIN_EP"));
+        assert!(!after_ins_fail.iter().any(|m| m.msg_id == "TRIGGER_FAIL_B"));
+        conn.execute_batch("DROP TRIGGER fail_insert_b;").unwrap();
+
+        // 6. 端到端通过真实 message_replace_guarded 触发延迟外键 COMMIT 异常：
+        //    DELETE + INSERT 均成功，AFTER INSERT 触发器写入违例 deferred_child，COMMIT 时失败 ->
+        //    返回 [REPLACE_ROLLED_BACK]，连接自动恢复 autocommit，原行完好留存、新行回滚，且同连接后续替换正常！
+        conn.execute_batch(
+            "PRAGMA foreign_keys = ON;
+             CREATE TABLE deferred_parent (id INTEGER PRIMARY KEY);
+             CREATE TABLE deferred_child (
+               pid INTEGER REFERENCES deferred_parent(id) DEFERRABLE INITIALLY DEFERRED
+             );
+             CREATE TRIGGER deferred_fk_on_commit AFTER INSERT ON messages
+             WHEN NEW.msg_id = 'DEFERRED_COMMIT_B'
+             BEGIN
+               INSERT INTO deferred_child (pid) VALUES (404);
+             END;",
+        )
+        .unwrap();
+        let e2e_commit_err = message_replace_guarded(
+            &conn,
+            pinned_ep_row.id,
+            "PIN_EP",
+            Some(&my_fpr),
+            &["failed".into()],
+            &Message {
+                msg_id: "DEFERRED_COMMIT_B".into(),
+                ..base_replacement.clone()
+            },
+            Some("ep-r4-5"),
+            true,
+        )
+        .unwrap_err();
+        assert!(
+            e2e_commit_err.starts_with("[REPLACE_ROLLED_BACK]"),
+            "COMMIT 回滚必须带确定性 [REPLACE_ROLLED_BACK] 前缀，实际为: {e2e_commit_err}"
+        );
+        assert!(conn.is_autocommit(), "COMMIT 报错后 SqliteTxGuard 必须自动回滚连接至 autocommit");
+        let after_commit_fail = messages_list(&conn, Some(1)).unwrap();
+        assert!(after_commit_fail.iter().any(|m| m.id == pinned_ep_row.id && m.msg_id == "PIN_EP"));
+        assert!(!after_commit_fail.iter().any(|m| m.msg_id == "DEFERRED_COMMIT_B"));
+        conn.execute_batch("DROP TRIGGER deferred_fk_on_commit;").unwrap();
+
+        // 7. Section 3 & R5-2 & R5-5: 非法 channel/(channel,status) 配对、第三行重号、单调状态返回与条件删旧
+        let bad_ch = message_replace_guarded(
+            &conn,
+            pinned_ep_row.id,
+            "PIN_EP",
+            Some(&my_fpr),
+            &["failed".into()],
+            &Message {
+                msg_id: "BAD_CH_B".into(),
+                channel: Some("bogus".into()),
+                endpoint_id: None,
+                ..base_replacement.clone()
+            },
+            Some("ep-r4-5"),
+            true,
+        )
+        .unwrap();
+        assert!(!bad_ch.replaced);
+        assert_eq!(bad_ch.reason.as_deref(), Some("invalid_channel"));
+
+        let bad_pair = message_replace_guarded(
+            &conn,
+            pinned_ep_row.id,
+            "PIN_EP",
+            Some(&my_fpr),
+            &["failed".into()],
+            &Message {
+                msg_id: "BAD_PAIR_B".into(),
+                channel: Some("offline".into()),
+                endpoint_id: None,
+                status: "sending".into(),
+                ..base_replacement.clone()
+            },
+            Some("ep-r4-5"),
+            true,
+        )
+        .unwrap();
+        assert!(!bad_pair.replaced);
+        assert_eq!(bad_pair.reason.as_deref(), Some("invalid_channel_status_pair"));
+
+        let third_row = message_add(
+            &conn,
+            &Message {
+                id: 0,
+                contact_id: Some(1),
+                group_id: None,
+                direction: "out".into(),
+                body: "third".into(),
+                msg_id: "THIRD_OCCUPIED".into(),
+                blocks: vec![],
+                signature_ok: true,
+                status: "sent".into(),
+                sender_fpr: Some(my_fpr.clone()),
+                channel: Some("room".into()),
+                endpoint_id: Some("ep-room-1".into()),
+                created_at: 3000,
+            },
+        )
+        .unwrap();
+        let dup_third = message_replace_guarded(
+            &conn,
+            pinned_ep_row.id,
+            "PIN_EP",
+            Some(&my_fpr),
+            &["failed".into()],
+            &Message {
+                msg_id: "THIRD_OCCUPIED".into(),
+                ..base_replacement.clone()
+            },
+            Some("ep-r4-5"),
+            true,
+        )
+        .unwrap();
+        assert!(!dup_third.replaced);
+        assert_eq!(dup_third.reason.as_deref(), Some("duplicate_msg_id"));
+
+        // R5-5 & R6-10: message_set_status_guarded 覆盖完整非法状态/全单调倒退拒绝/合法前向推进与 not_found
+        let st_invalid_err = message_set_status_guarded(&conn, third_row.id, "bogus_status", Some("ep-r4-5")).unwrap_err();
+        assert!(st_invalid_err.contains("无效的消息状态"));
+
+        for bad_target in ["failed", "sending", "queued"] {
+            let st_down = message_set_status_guarded(&conn, third_row.id, bad_target, Some("ep-r4-5")).unwrap();
+            assert!(!st_down.updated, "sent -> {bad_target} 必须被单调拒绝");
+            assert_eq!(st_down.current_status.as_deref(), Some("sent"));
+            assert_eq!(st_down.reason.as_deref(), Some("monotonic_rejected"));
+        }
+        // 合法推进 sent -> read，再验证 read -> sent/queued/sending/failed 全部拒绝
+        let st_read = message_set_status_guarded(&conn, third_row.id, "read", Some("ep-r4-5")).unwrap();
+        assert!(st_read.updated);
+        assert_eq!(st_read.current_status.as_deref(), Some("read"));
+        for bad_after_read in ["sent", "queued", "sending", "failed"] {
+            let st_rdown = message_set_status_guarded(&conn, third_row.id, bad_after_read, Some("ep-r4-5")).unwrap();
+            assert!(!st_rdown.updated, "read -> {bad_after_read} 必须被单调拒绝");
+            assert_eq!(st_rdown.current_status.as_deref(), Some("read"));
+            assert_eq!(st_rdown.reason.as_deref(), Some("monotonic_rejected"));
+        }
+        // 验证 failed -> sending -> queued 合法推进与 queued -> sending 倒退拒绝
+        let progression_row = message_add(
+            &conn,
+            &Message {
+                id: 0,
+                contact_id: Some(1),
+                group_id: None,
+                direction: "out".into(),
+                body: "progress".into(),
+                msg_id: "PROG_ROW_1".into(),
+                blocks: vec![],
+                signature_ok: true,
+                status: "failed".into(),
+                sender_fpr: Some(my_fpr.clone()),
+                channel: Some("relay".into()),
+                endpoint_id: None,
+                created_at: 3050,
+            },
+        )
+        .unwrap();
+        assert!(message_set_status_guarded(&conn, progression_row.id, "sending", Some("ep-r4-5")).unwrap().updated);
+        assert!(message_set_status_guarded(&conn, progression_row.id, "queued", Some("ep-r4-5")).unwrap().updated);
+        let q_down = message_set_status_guarded(&conn, progression_row.id, "sending", Some("ep-r4-5")).unwrap();
+        assert!(!q_down.updated);
+        assert_eq!(q_down.current_status.as_deref(), Some("queued"));
+        assert_eq!(q_down.reason.as_deref(), Some("monotonic_rejected"));
+        assert!(message_set_status_guarded(&conn, progression_row.id, "sent", Some("ep-r4-5")).unwrap().updated);
+
+        let st_miss = message_set_status_guarded(&conn, 999_999, "failed", Some("ep-r4-5")).unwrap();
+        assert!(!st_miss.updated);
+        assert_eq!(st_miss.reason.as_deref(), Some("not_found"));
+
+        // R5-2 & R6-10: message_delete_conditional_guarded 覆盖非法状态/非法通道/端点不匹配/全匹配删除
+        let cond_bad_st_err = message_delete_conditional_guarded(
+            &conn,
+            pinned_ep_row.id,
+            "PIN_EP",
+            &my_fpr,
+            &["bogus".into()],
+            Some(1),
+            None,
+            Some("room"),
+            Some("ep-room-1"),
+            Some("ep-r4-5"),
+        )
+        .unwrap_err();
+        assert!(cond_bad_st_err.contains("无效的条件删除允许状态"));
+
+        let cond_bad_ch = message_delete_conditional_guarded(
+            &conn,
+            pinned_ep_row.id,
+            "PIN_EP",
+            &my_fpr,
+            &["failed".into()],
+            Some(1),
+            None,
+            Some("bogus_ch"),
+            None,
+            Some("ep-r4-5"),
+        )
+        .unwrap();
+        assert!(!cond_bad_ch.deleted);
+        assert_eq!(cond_bad_ch.reason.as_deref(), Some("invalid_channel"));
+
+        let cond_bad = message_delete_conditional_guarded(
+            &conn,
+            pinned_ep_row.id,
+            "PIN_EP",
+            &my_fpr,
+            &["failed".into()],
+            Some(1),
+            None,
+            Some("room"),
+            Some("ep-other"),
+            Some("ep-r4-5"),
+        )
+        .unwrap();
+        assert!(!cond_bad.deleted);
+        assert_eq!(cond_bad.reason.as_deref(), Some("endpoint_mismatch"));
+
+        // 同连接继续执行正常替换，且连续第二次替换同一旧 id 必返 not_found
+        let ok1 = message_replace_guarded(
+            &conn,
+            pinned_ep_row.id,
+            "PIN_EP",
+            Some(&my_fpr),
+            &["failed".into()],
+            &Message {
+                msg_id: "PIN_EP_FINAL".into(),
+                ..base_replacement.clone()
+            },
+            Some("ep-r4-5"),
+            true,
+        )
+        .unwrap();
+        assert!(ok1.replaced);
+        let ok2 = message_replace_guarded(
+            &conn,
+            pinned_ep_row.id,
+            "PIN_EP",
+            Some(&my_fpr),
+            &["failed".into()],
+            &Message {
+                msg_id: "PIN_EP_SECOND".into(),
+                ..base_replacement
+            },
+            Some("ep-r4-5"),
+            true,
+        )
+        .unwrap();
+        assert!(!ok2.replaced);
+        assert_eq!(ok2.reason.as_deref(), Some("not_found"));
+
+        // 条件删除可安全删除符合条件的失败行
+        let cond_target = message_add(
+            &conn,
+            &Message {
+                id: 0,
+                contact_id: Some(1),
+                group_id: None,
+                direction: "out".into(),
+                body: "del-me".into(),
+                msg_id: "DEL_COND_1".into(),
+                blocks: vec![],
+                signature_ok: true,
+                status: "partial".into(),
+                sender_fpr: Some(my_fpr.clone()),
+                channel: Some("room".into()),
+                endpoint_id: Some("ep-room-1".into()),
+                created_at: 3500,
+            },
+        )
+        .unwrap();
+        let cond_ok = message_delete_conditional_guarded(
+            &conn,
+            cond_target.id,
+            "DEL_COND_1",
+            &my_fpr,
+            &["failed".into(), "partial".into()],
+            Some(1),
+            None,
+            Some("room"),
+            Some("ep-room-1"),
+            Some("ep-r4-5"),
+        )
+        .unwrap();
+        assert!(cond_ok.deleted);
+        assert!(messages_list(&conn, Some(1))
+            .unwrap()
+            .iter()
+            .all(|m| m.id != cond_target.id));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn message_add_explicit_contract_rejects_invalid_and_preserves_inbound_local() {
+        let dir = std::env::temp_dir().join(format!(
+            "pigeon-msg-add-contract-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let conn = open(&dir).unwrap();
+        let bob = contact_add(
+            &conn,
+            &Contact {
+                id: 0,
+                name: "Bob".into(),
+                public_key: Some("PK".into()),
+                fingerprint: Some("b".repeat(40)),
+                verified: false,
+                created_at: 1000,
+            },
+        )
+        .unwrap();
+        let base_msg = Message {
+            id: 0,
+            contact_id: Some(bob.id),
+            group_id: None,
+            direction: "out".into(),
+            body: "hello".into(),
+            msg_id: "CONTRACT_1".into(),
+            blocks: vec![],
+            signature_ok: true,
+            status: "sent".into(),
+            sender_fpr: Some("a".repeat(40)),
+            channel: Some("relay".into()),
+            endpoint_id: None,
+            created_at: 2000,
+        };
+
+        // Negative cases: invalid direction, invalid channel, invalid status, non-room with endpoint_id,
+        // outbound offline/null + sending/queued, inbound sending/failed
+        assert!(message_add(
+            &conn,
+            &Message {
+                direction: "sideways".into(),
+                ..base_msg.clone()
+            }
+        )
+        .unwrap_err()
+        .contains("无效的消息方向"));
+
+        assert!(message_add(
+            &conn,
+            &Message {
+                channel: Some("bogus".into()),
+                ..base_msg.clone()
+            }
+        )
+        .unwrap_err()
+        .contains("无效的消息通道"));
+
+        assert!(message_add(
+            &conn,
+            &Message {
+                status: "bogus".into(),
+                ..base_msg.clone()
+            }
+        )
+        .unwrap_err()
+        .contains("无效的消息状态"));
+
+        for bad_ch in [Some("relay".into()), Some("offline".into()), None] {
+            assert!(
+                message_add(
+                    &conn,
+                    &Message {
+                        channel: bad_ch,
+                        endpoint_id: Some("ep-forbidden".into()),
+                        ..base_msg.clone()
+                    }
+                )
+                .unwrap_err()
+                .contains("非 room 通道禁止写入非空 endpointId")
+            );
+        }
+
+        for (bad_ch, bad_st) in [
+            (Some("offline".into()), "sending"),
+            (Some("offline".into()), "queued"),
+            (None, "sending"),
+            (None, "queued"),
+        ] {
+            assert!(
+                message_add(
+                    &conn,
+                    &Message {
+                        direction: "out".into(),
+                        channel: bad_ch,
+                        status: bad_st.into(),
+                        ..base_msg.clone()
+                    }
+                )
+                .unwrap_err()
+                .contains("非法的出站通道与状态配对")
+            );
+        }
+
+        for bad_in_st in ["sending", "queued", "failed", "partial"] {
+            assert!(
+                message_add(
+                    &conn,
+                    &Message {
+                        direction: "in".into(),
+                        channel: Some("relay".into()),
+                        status: bad_in_st.into(),
+                        ..base_msg.clone()
+                    }
+                )
+                .unwrap_err()
+                .contains("入站消息不允许状态")
+            );
+        }
+
+        // Positive cases: legitimate inbound local+relay, local+room+ep, local+offline, local+null
+        for (idx, (ch, ep)) in [
+            (Some("relay".into()), None),
+            (Some("room".into()), Some("ep-room-ok".into())),
+            (Some("offline".into()), None),
+            (None, None),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let inserted = message_add(
+                &conn,
+                &Message {
+                    direction: "in".into(),
+                    channel: ch.clone(),
+                    endpoint_id: ep.clone(),
+                    status: "local".into(),
+                    msg_id: format!("IN_LOCAL_OK_{idx}"),
+                    ..base_msg.clone()
+                },
+            )
+            .unwrap();
+            assert_eq!(inserted.channel, ch);
+            assert_eq!(inserted.endpoint_id, ep);
+            assert_eq!(inserted.status, "local");
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

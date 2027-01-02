@@ -81,7 +81,7 @@ export interface DeferredAttachmentStatusEntry {
   startEpoch: number;
   wsEpoch: string;
   writeToken: number | null;
-  desiredStatus: "queued" | "sent" | "failed";
+  desiredStatus: "queued" | "sent" | "failed" | "partial";
   requiresTrackerPersisted?: boolean;
 }
 
@@ -1714,7 +1714,7 @@ export function createPendingAttachmentDeliveriesController(
       deferredQueued.delete(storageId);
       return true;
     }
-    if (desiredStatus === "failed") {
+    if (desiredStatus === "failed" || desiredStatus === "partial") {
       if (curBefore.status !== "sending") {
         deferredQueued.delete(storageId);
         return true;

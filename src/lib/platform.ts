@@ -154,8 +154,8 @@ export async function openStreamingExport(
       },
       async finish(expectedBytes?: number) {
         if (closed) return destPath;
-        closed = true;
         await tauri.exportStreamFinish(handleId, expectedBytes);
+        closed = true;
         return destPath;
       },
       async abort() {
@@ -200,8 +200,8 @@ export async function openStreamingExport(
         },
         async finish() {
           if (closed) return handle.name || defaultName;
-          closed = true;
           await writable.close();
+          closed = true;
           return handle.name || defaultName;
         },
         async abort() {
@@ -256,24 +256,40 @@ export async function openStreamingExport(
     async finish(expectedBytes?: number) {
       if (closed) return defaultName;
       if (expectedBytes !== undefined && bufferedBytes !== expectedBytes) {
+        const actualBytes = bufferedBytes;
         closed = true;
+        bufferedBytes = 0;
         parts.length = 0;
-        throw new Error(`导出字节校验失败：预期 ${expectedBytes} 字节，实际 ${bufferedBytes} 字节`);
+        throw new Error(`导出字节校验失败：预期 ${expectedBytes} 字节，实际 ${actualBytes} 字节`);
       }
-      closed = true;
       const blob = new Blob(parts, { type: mime || "application/octet-stream" });
-      parts.length = 0;
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement("a");
-      a.href = url;
-      a.download = defaultName;
-      a.rel = "noopener";
-      document.body.appendChild(a);
-      a.click();
-      document.body.removeChild(a);
-      setTimeout(() => {
-        if (typeof URL.revokeObjectURL === "function") {
+      let url: string | null = null;
+      let anchor: HTMLAnchorElement | null = null;
+      try {
+        url = URL.createObjectURL(blob);
+        anchor = document.createElement("a");
+        anchor.href = url;
+        anchor.download = defaultName;
+        anchor.rel = "noopener";
+        document.body.appendChild(anchor);
+        anchor.click();
+        closed = true;
+        bufferedBytes = 0;
+        parts.length = 0;
+      } catch (e) {
+        if (url && typeof URL.revokeObjectURL === "function") {
           URL.revokeObjectURL(url);
+        }
+        throw e;
+      } finally {
+        if (anchor && anchor.parentNode) {
+          anchor.parentNode.removeChild(anchor);
+        }
+      }
+      const revokeUrl = url;
+      setTimeout(() => {
+        if (revokeUrl && typeof URL.revokeObjectURL === "function") {
+          URL.revokeObjectURL(revokeUrl);
         }
       }, 5000);
       return defaultName;

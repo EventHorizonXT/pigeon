@@ -281,10 +281,10 @@ describe("Pigeon Round-4 专项对抗回归：5 项 NEW3 + 全部剩余阻断/�
     const oldMsg = msgList.find((m) => parseAttachmentMessage(m.body)?.storageId === oldSid)!;
     expect(oldMsg).toBeTruthy();
 
-    // 拦截 message_delete 失败，验证 attachment_delete 绝不被调用到 oldSid
+    // 拦截 message_delete / message_delete_conditional 失败，验证 attachment_delete 绝不被调用到 oldSid
     const deletedAttachments: string[] = [];
     invokeInterceptor = async (cmd, args, next) => {
-      if (cmd === "message_delete" && args?.id === oldMsg.id) {
+      if ((cmd === "message_delete" || cmd === "message_delete_conditional") && args?.id === oldMsg.id) {
         throw new Error("模拟旧消息删除 I/O 失败");
       }
       if (cmd === "attachment_delete") {

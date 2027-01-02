@@ -1,5 +1,6 @@
 // 纯内存本机消息查找与跨会话跳转槽（零落盘、零明文索引、锁屏/切身份清空）
 import { ATTACHMENT_MESSAGE_PREFIX, parseAttachmentMessage } from "../lib/fileTransfer";
+import { isUndecryptedMessage } from "../lib/messageActions";
 import type { View } from "../lib/store";
 import type { Contact, Group, Message } from "../lib/types";
 
@@ -264,6 +265,7 @@ export function searchMessagesInMemory(params: {
       const outside = last && (m.createdAt < last.createdAt ||
         (m.createdAt === last.createdAt && m.id <= last.messageId));
       if (truncated && outside) continue;
+      if (m.actions?.recalled || isUndecryptedMessage(m) || m.body.trimStart().startsWith("PIGEON_ACTION_")) continue;
 
       const isRawAttachment = m.body.startsWith(ATTACHMENT_MESSAGE_PREFIX);
       const att = isRawAttachment ? parseAttachmentMessage(m.body) : null;

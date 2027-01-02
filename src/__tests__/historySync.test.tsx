@@ -63,6 +63,7 @@ import {
 } from "../lib/historySync";
 import type { WebSocketLike } from "../lib/relay";
 import HistorySyncModal from "../components/HistorySyncModal";
+import { PostImportChecklistCard } from "../components/MigrationChecklistCard";
 import SettingsView from "../components/SettingsView";
 
 class FakeSocket implements WebSocketLike {
@@ -692,6 +693,7 @@ describe("Multi-device History Sync Phase B (Domain Isolation + E2E + UI)", () =
         signatureOk: true,
         status: "queued",
         senderFpr: myFpr,
+        channel: "relay",
         createdAt: 2200,
       },
     });
@@ -1480,4 +1482,454 @@ describe("Multi-device History Sync Phase B (Domain Isolation + E2E + UI)", () =
     });
     await waitFor(() => expect(screen.queryByText("家中台式")).toBeNull());
   });
+
+  it("Round-9 R8-4: 接收旧协议批次中含遗留 out+queued+channel=null（群聊与私聊）时按条跳过、不猜 relay 不伪装 sent、导入前后合法记录并 ACK 且重试幂等；导出端亦过滤并计入 omittedMessages", async () => {
+    const bob = await makePeerWithBundle("BobR84", "bob-r84@example.com");
+    const { getStore } = await renderStore(<HistorySyncModal />);
+    await act(async () => {
+      await getStore().createIdentity({
+        name: "AliceR84",
+        email: "alice-r84@example.com",
+        passphrase: "strong-password-1",
+        curve: "curve25519",
+      });
+    });
+    const myFpr = normalizeFpr(getStore().identity!.fingerprint);
+    const bobContact = await act(async () => getStore().addContactFromKey(bob.bundleJson, "BobR84"));
+    const { ws, bundle, myDevId } = await connectAndAuthRelay(getStore, 2, false);
+    const oldDevId = "legacy_old_dev_r84";
+    const groupId = "g_legacy_r84_group";
+
+    // Part 1: 接收旧机发来的旧协议批次，包含 [合法前导 A (DM+Group), 遗留 out+queued+channel=null X (DM+Group), 合法后续 B (DM+Group)]
+    const runOldProtocolImport = async (batchQueueIdBase: number) => {
+      ws.drain();
+      const started = await act(async () => getStore().requestHistorySync(oldDevId, "旧设备"));
+      expect(started).toBe(true);
+      const reqFrame = ws.sent.find((f) => f.type === "sync_send");
+      expect(reqFrame).toBeTruthy();
+      const sid = getStore().outgoingHistorySync!.sessionId;
+      ws.drain();
+
+      // 1) accept (totalBatches = 1)
+      const acceptSealed = await sealHistoryBlocks({
+        myFpr,
+        myBundle: bundle,
+        payload: {
+          v: 1,
+          kind: "pigeon-history-accept",
+          sessionId: sid,
+          fromDeviceId: oldDevId,
+          toDeviceId: myDevId,
+          totalBatches: 1,
+          totalContacts: 1,
+          totalGroups: 1,
+          totalMessages: 6,
+        },
+      });
+      act(() => {
+        ws.emit({
+          type: "sync_message",
+          queue_id: batchQueueIdBase,
+          from_device_id: oldDevId,
+          msg_id: acceptSealed.msgId,
+          blocks: acceptSealed.blocks,
+        });
+      });
+      await waitFor(() => expect(getStore().outgoingHistorySync?.phase).toBe("receiving"));
+
+      // 2) batch 0: 绕过新版 message_add，直接构造旧协议载荷（含两条无 channel 的 out+queued 记录！）
+      const batchSealed = await sealHistoryBlocks({
+        myFpr,
+        myBundle: bundle,
+        payload: {
+          v: 1,
+          kind: "pigeon-history-batch",
+          sessionId: sid,
+          fromDeviceId: oldDevId,
+          toDeviceId: myDevId,
+          batchIdx: 0,
+          totalBatches: 1,
+          contacts: [
+            {
+              name: "BobR84",
+              fingerprint: bob.fpr,
+              publicKey: bob.bundleJson,
+              verified: true,
+              createdAt: 1000,
+            },
+          ],
+          groups: [
+            {
+              id: groupId,
+              name: "旧群组R84",
+              creator: myFpr,
+              members: [myFpr, bob.fpr],
+              createdAt: 1000,
+            },
+          ],
+          messages: [
+            {
+              targetType: "dm",
+              peerFpr: bob.fpr,
+              direction: "out",
+              msgId: "R84-DM-A",
+              body: "DM 前导合法记录 A",
+              signatureOk: true,
+              status: "sent",
+              senderFpr: myFpr,
+              channel: "relay",
+              createdAt: 2001,
+            },
+            {
+              targetType: "dm",
+              peerFpr: bob.fpr,
+              direction: "out",
+              msgId: "R84-DM-LEGACY-X",
+              body: "DM 遗留空通道 queued X",
+              signatureOk: true,
+              status: "queued",
+              senderFpr: myFpr,
+              // 旧机无 channel 字段！
+              createdAt: 2002,
+            },
+            {
+              targetType: "dm",
+              peerFpr: bob.fpr,
+              direction: "in",
+              msgId: "R84-DM-B",
+              body: "DM 后续合法记录 B",
+              signatureOk: true,
+              status: "local",
+              senderFpr: bob.fpr,
+              createdAt: 2003,
+            },
+            {
+              targetType: "group",
+              groupId,
+              direction: "out",
+              msgId: "R84-GRP-A",
+              body: "群聊前导合法记录 A",
+              signatureOk: true,
+              status: "sent",
+              senderFpr: myFpr,
+              channel: "relay",
+              createdAt: 2004,
+            },
+            {
+              targetType: "group",
+              groupId,
+              direction: "out",
+              msgId: "R84-GRP-LEGACY-X",
+              body: "群聊遗留空通道 queued X",
+              signatureOk: true,
+              status: "queued",
+              senderFpr: myFpr,
+              // 旧机无 channel 字段！
+              createdAt: 2005,
+            },
+            {
+              targetType: "group",
+              groupId,
+              direction: "out",
+              msgId: "R84-GRP-B",
+              body: "群聊后续合法记录 B",
+              signatureOk: true,
+              status: "queued",
+              senderFpr: myFpr,
+              channel: "relay",
+              createdAt: 2006,
+            },
+          ],
+        },
+      });
+      act(() => {
+        ws.emit({
+          type: "sync_message",
+          queue_id: batchQueueIdBase + 1,
+          from_device_id: oldDevId,
+          msg_id: batchSealed.msgId,
+          blocks: batchSealed.blocks,
+        });
+      });
+
+      // Round-10 Section 4: 等待第 1 批确认落库并 ACK 后，同会话内用新传输 msgId 重发完全相同的 batchIdx=0（在 done 之前）验证同会话重复批幂等！
+      await waitFor(() => {
+        expect(getAckedQueueIds(ws)).toContain(batchQueueIdBase + 1);
+      });
+      const dupBatchSealed = await sealHistoryBlocks({
+        myFpr,
+        myBundle: bundle,
+        payload: {
+          v: 1,
+          kind: "pigeon-history-batch",
+          sessionId: sid,
+          fromDeviceId: oldDevId,
+          toDeviceId: myDevId,
+          batchIdx: 0,
+          totalBatches: 1,
+          contacts: [
+            {
+              name: "BobR84",
+              fingerprint: bob.fpr,
+              publicKey: bob.bundleJson,
+              verified: true,
+              createdAt: 1000,
+            },
+          ],
+          groups: [
+            {
+              id: groupId,
+              name: "旧群组R84",
+              creator: myFpr,
+              members: [myFpr, bob.fpr],
+              createdAt: 1000,
+            },
+          ],
+          messages: [
+            {
+              targetType: "dm",
+              peerFpr: bob.fpr,
+              direction: "out",
+              msgId: "R84-DM-A",
+              body: "DM 前导合法记录 A",
+              signatureOk: true,
+              status: "sent",
+              senderFpr: myFpr,
+              channel: "relay",
+              createdAt: 2001,
+            },
+          ],
+        },
+      });
+      act(() => {
+        ws.emit({
+          type: "sync_message",
+          queue_id: batchQueueIdBase + 10,
+          from_device_id: oldDevId,
+          msg_id: dupBatchSealed.msgId,
+          blocks: dupBatchSealed.blocks,
+        });
+      });
+      await waitFor(() => {
+        expect(getAckedQueueIds(ws)).toContain(batchQueueIdBase + 10);
+      });
+
+      // 3) done
+      const doneSealed = await sealHistoryBlocks({
+        myFpr,
+        myBundle: bundle,
+        payload: {
+          v: 1,
+          kind: "pigeon-history-done",
+          sessionId: sid,
+          fromDeviceId: oldDevId,
+          toDeviceId: myDevId,
+          totalBatches: 1,
+          totalContacts: 1,
+          totalGroups: 1,
+          totalMessages: 6,
+        },
+      });
+      act(() => {
+        ws.emit({
+          type: "sync_message",
+          queue_id: batchQueueIdBase + 2,
+          from_device_id: oldDevId,
+          msg_id: doneSealed.msgId,
+          blocks: doneSealed.blocks,
+        });
+      });
+
+      await waitFor(() => expect(getStore().outgoingHistorySync?.phase).toBe("done"), { timeout: 5000 });
+      // 必须发出 batch-ack、done-ack 与对应 queueId ACK，并逐条解包验证 kind、batchIdx 与 totalBatches！
+      await waitFor(() => {
+        const ackedIds = getAckedQueueIds(ws);
+        expect(ackedIds).toContain(batchQueueIdBase + 1);
+        expect(ackedIds).toContain(batchQueueIdBase + 10);
+        expect(ackedIds).toContain(batchQueueIdBase + 2);
+      });
+      const outSyncFrames = ws.sent.filter((f) => f.type === "sync_send" && f.target_device_id === oldDevId);
+      const decodedOutPayloads: HistorySyncPayload[] = [];
+      for (const frame of outSyncFrames) {
+        decodedOutPayloads.push(await openSentHistoryFrame(frame, myFpr, bundle));
+      }
+      const batchAcks = decodedOutPayloads.filter(
+        (p): p is Extract<HistorySyncPayload, { kind: "pigeon-history-batch-ack" }> =>
+          p.kind === "pigeon-history-batch-ack" && p.sessionId === sid,
+      );
+      const doneAcks = decodedOutPayloads.filter(
+        (p): p is Extract<HistorySyncPayload, { kind: "pigeon-history-done-ack" }> =>
+          p.kind === "pigeon-history-done-ack" && p.sessionId === sid,
+      );
+      expect(batchAcks.length).toBeGreaterThanOrEqual(2);
+      expect(batchAcks.every((a) => a.batchIdx === 0)).toBe(true);
+      expect(doneAcks).toHaveLength(1);
+      expect(doneAcks[0].totalBatches).toBe(1);
+    };
+
+    await runOldProtocolImport(9100);
+    const firstDone = getStore().outgoingHistorySync!;
+    expect(firstDone.importedMessages).toBe(4);
+    expect(firstDone.skippedMessages).toBe(2);
+    expect(firstDone.skippedIncompatibleMessages).toBe(2);
+    expect(firstDone.failedMessages).toBe(0);
+
+    // 验证 A 与 B（私聊与群聊）均真实落库，而两条遗留 X 均未被猜成 relay 或伪装成 sent 写入！
+    const dmMsgs = mockDb.db.messages.filter((m) => m.contactId === bobContact.id);
+    const grpMsgs = mockDb.db.messages.filter((m) => m.groupId === groupId);
+    expect(dmMsgs.map((m) => m.msgId)).toEqual(["R84-DM-A", "R84-DM-B"]);
+    expect(grpMsgs.map((m) => m.msgId)).toEqual(["R84-GRP-A", "R84-GRP-B"]);
+    expect(mockDb.db.messages.some((m) => m.msgId === "R84-DM-LEGACY-X" || m.msgId === "R84-GRP-LEGACY-X")).toBe(false);
+    // 弹窗展示准确跳过说明与统计数字
+    await waitFor(() => expect(screen.getByTestId("history-sync-skipped-incompatible")).toBeTruthy());
+    expect(screen.getByTestId("history-sync-skipped-incompatible").textContent).toContain("已安全跳过 2 条旧版来源不明的未确认消息");
+    expect(screen.getByTestId("history-sync-stat-records").textContent).toBe("4");
+    // 跳过计数 = 1 位已存在联系人 Bob + 2 条旧版来源不明未确认消息 = 3
+    expect(screen.getByTestId("history-sync-stat-skipped").textContent).toBe("3");
+
+    // 重复导入同一旧协议批次完全幂等（0 新增、6 跳过含 2 不兼容、仍发 ACK 且不重复写行）
+    act(() => getStore().dismissHistorySyncModal("requester"));
+    await runOldProtocolImport(9200);
+    const retryDone = getStore().outgoingHistorySync!;
+    expect(retryDone.importedMessages).toBe(0);
+    expect(retryDone.skippedMessages).toBe(6);
+    expect(retryDone.skippedIncompatibleMessages).toBe(2);
+    expect(retryDone.failedMessages).toBe(0);
+    expect(mockDb.db.messages.filter((m) => m.contactId === bobContact.id)).toHaveLength(2);
+    expect(mockDb.db.messages.filter((m) => m.groupId === groupId)).toHaveLength(2);
+
+    // Part 2: 导出端验证——直接向旧库塞入遗留 out+queued+channel=null 行（绕过新版 message_add）-> 导出跳过该行并计入 omittedMessages！
+    act(() => getStore().dismissHistorySyncModal("requester"));
+    mockDb.db.messages.push(
+      {
+        id: mockDb.db.nextMsgId++,
+        contactId: bobContact.id,
+        groupId: null,
+        direction: "out",
+        body: "旧库遗留私聊空通道 queued",
+        msgId: "EXPORT-LEGACY-DM-Q",
+        blocks: [],
+        signatureOk: true,
+        status: "queued",
+        senderFpr: myFpr,
+        channel: null,
+        endpointId: null,
+        createdAt: 3001,
+      },
+      {
+        id: mockDb.db.nextMsgId++,
+        contactId: null,
+        groupId,
+        direction: "out",
+        body: "旧库遗留群聊空通道 queued",
+        msgId: "EXPORT-LEGACY-GRP-Q",
+        blocks: [],
+        signatureOk: true,
+        status: "queued",
+        senderFpr: myFpr,
+        channel: null,
+        endpointId: null,
+        createdAt: 3002,
+      },
+    );
+    const expSid = generateHistorySessionId();
+    const reqDev = "new_device_r84_recv";
+    const expNow = Date.now();
+    const expReqSealed = await sealHistoryBlocks({
+      myFpr,
+      myBundle: bundle,
+      payload: {
+        v: 1,
+        kind: "pigeon-history-req",
+        sessionId: expSid,
+        fromDeviceId: reqDev,
+        requesterName: "新机",
+        toDeviceId: myDevId,
+        createdAt: expNow,
+        expiresAt: expNow + HISTORY_SESSION_TTL_MS,
+      },
+    });
+    ws.drain();
+    act(() => {
+      ws.emit({
+        type: "sync_message",
+        queue_id: 9300,
+        from_device_id: reqDev,
+        msg_id: expReqSealed.msgId,
+        blocks: expReqSealed.blocks,
+      });
+    });
+    await waitFor(() => expect(getStore().incomingHistorySync?.phase).toBe("awaiting_approval"));
+    // 点击弹窗「允许同步」并拦截发出的批次与 accept
+    fireEvent.click(screen.getByRole("button", { name: /允许同步/ }));
+    // 自动检查发出的 accept 与 batch 载荷
+    await waitFor(() => {
+      const sends = ws.sent.filter((f) => f.type === "sync_send" && f.target_device_id === reqDev);
+      expect(sends.length).toBeGreaterThanOrEqual(2);
+    });
+    const sentPayloads: HistorySyncPayload[] = [];
+    for (const f of ws.sent.filter((x) => x.type === "sync_send" && x.target_device_id === reqDev)) {
+      const p = await openSentHistoryFrame(f, myFpr, bundle);
+      sentPayloads.push(p);
+    }
+    const acceptOut = sentPayloads.find((p) => p.kind === "pigeon-history-accept");
+    expect(acceptOut && acceptOut.kind === "pigeon-history-accept" ? acceptOut.omittedMessages : 0).toBe(2);
+    expect(acceptOut && acceptOut.kind === "pigeon-history-accept" ? acceptOut.totalMessages : 0).toBe(4);
+    const batchOut = sentPayloads.find((p) => p.kind === "pigeon-history-batch");
+    expect(batchOut && batchOut.kind === "pigeon-history-batch").toBe(true);
+    if (batchOut && batchOut.kind === "pigeon-history-batch") {
+      const exportedIds = (batchOut.messages ?? []).map((m) => m.msgId);
+      expect(exportedIds).toContain("R84-DM-A");
+      expect(exportedIds).toContain("R84-GRP-B");
+      expect(exportedIds).not.toContain("EXPORT-LEGACY-DM-Q");
+      expect(exportedIds).not.toContain("EXPORT-LEGACY-GRP-Q");
+    }
+    // 取消收尾避免等待未应答的 batch-ack 超时
+    await act(async () => {
+      await getStore().cancelHistorySync("responder");
+    });
+
+    // Round-10 Section 3 & 4: 渲染换机核对卡验证双向计数（发送端 omittedMessages 与接收端 skippedIncompatibleMessages 分列展示）
+    const cardRender = render(
+      <PostImportChecklistCard
+        handoff={{ kind: "full_backup", importedAt: Date.now() }}
+        onDismissHandoff={() => {}}
+        relayStatus="online"
+        relayDeviceSyncEnabled
+        currentDeviceId={myDevId}
+        relayDevices={[
+          { deviceId: myDevId, deviceName: "当前新机", online: true, createdAt: Date.now(), lastSeenAt: Date.now(), isCurrent: true },
+          { deviceId: oldDevId, deviceName: "旧电脑", online: true, createdAt: Date.now(), lastSeenAt: Date.now(), isCurrent: false },
+        ]}
+        outgoingHistorySync={{
+          sessionId: "sid-r10-card",
+          targetDeviceId: oldDevId,
+          targetDeviceName: "旧电脑",
+          pairCode: "123456",
+          expiresAt: Date.now() + 60_000,
+          phase: "done",
+          totalBatches: 1,
+          receivedBatches: 1,
+          totalContacts: 1,
+          totalGroups: 1,
+          totalMessages: 7,
+          importedContacts: 1,
+          importedGroups: 1,
+          importedMessages: 4,
+          skippedContacts: 0,
+          skippedGroups: 0,
+          skippedMessages: 3,
+          skippedIncompatibleMessages: 3,
+          omittedMessages: 2,
+          syncedMessageIds: [],
+        }}
+        messagesByConv={{}}
+        fileTransfers={{}}
+        enabled
+      />,
+    );
+    expect(cardRender.container.textContent).toContain("来源未包含 2 条记录");
+    expect(cardRender.container.textContent).toContain("接收端安全跳过 3 条旧版来源不明的未确认记录");
+    cardRender.unmount();
+  }, 30000);
 });

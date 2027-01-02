@@ -131,19 +131,36 @@ fn ipc_wire_contract() {
         "Group":request::<db::Group>(json!({"id":"g","name":"group","creator":fpr,"members":[fpr],"membershipUnverified":false,"createdAt":1})),
         "Message":request::<db::Message>(json!({
             "id":1,"contactId":1,"groupId":null,"direction":"in","body":"text","msgId":"m","blocks":["a"],
-            "signatureOk":true,"status":"local","senderFpr":fpr,"channel":"relay","createdAt":1
+            "signatureOk":true,"status":"local","senderFpr":fpr,"channel":"room","endpointId":"ep-1","createdAt":1
         })),
         "MessageInsertResult":request::<db::MessageInsertResult>(json!({
             "message":{
                 "id":1,"contactId":1,"groupId":null,"direction":"in","body":"text","msgId":"m","blocks":["a"],
-                "signatureOk":true,"status":"local","senderFpr":fpr,"channel":"relay","createdAt":1
+                "signatureOk":true,"status":"local","senderFpr":fpr,"channel":"room","endpointId":"ep-1","createdAt":1
             },
             "inserted":true
+        })),
+        "MessageReplaceResult":request::<db::MessageReplaceResult>(json!({
+            "replaced":true,
+            "message":{
+                "id":1,"contactId":1,"groupId":null,"direction":"out","body":"text","msgId":"m","blocks":["a"],
+                "signatureOk":true,"status":"sending","senderFpr":fpr,"channel":"room","endpointId":"ep-1","createdAt":1
+            },
+            "reason":null
+        })),
+        "MessageStatusUpdateResult":request::<db::MessageStatusUpdateResult>(json!({
+            "updated":true,
+            "currentStatus":"sent",
+            "reason":null
+        })),
+        "MessageDeleteResult":request::<db::MessageDeleteResult>(json!({
+            "deleted":true,
+            "reason":null
         })),
         "MessagePageResult":request::<db::MessagePageResult>(json!({
             "items":[{
                 "id":1,"contactId":1,"groupId":null,"direction":"in","body":"text","msgId":"m","blocks":["a"],
-                "signatureOk":true,"status":"local","senderFpr":fpr,"channel":"relay","createdAt":1
+                "signatureOk":true,"status":"local","senderFpr":fpr,"channel":"room","endpointId":"ep-1","createdAt":1
             }],
             "nextAfterId":null,
             "hasMore":false,

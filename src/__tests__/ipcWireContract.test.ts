@@ -6,6 +6,7 @@ import rust from "../../src-tauri/src/lib.rs?raw";
 import fixture from "../../src-tauri/fixtures/ipc_wire_contract.json";
 import { createMockTauriDb } from "./mockTauriDb";
 import { tauri } from "../lib/db";
+import { beginActiveWriteSession, endActiveWriteSession } from "../lib/sessionFence";
 import * as pgp from "../lib/pgp";
 import * as pq from "../lib/pqSession";
 import * as protection from "../lib/wipeProtection";
@@ -240,15 +241,65 @@ it.each(["Rust serde", "mockTauriDb"])("%s → real native unlock, rotation, sea
   const row = await tauri.messageAdd(t.Message as Message);
   await tauri.messageAddIfAbsent({ ...(t.Message as Message), msgId: "m2" });
   const curEpoch = (await tauri.identityGateStatus()).workspaceEpoch;
-  await tauri.messagesList(contact.id);
-  await tauri.messagesListPage(contact.id, { limit: 10, expectedEpoch: curEpoch });
-  await tauri.messagesListPage(null, { limit: 10, expectedEpoch: curEpoch });
-  await tauri.messagesListByGroup("g");
-  await tauri.messagesListByGroupPage("g", { limit: 10, expectedEpoch: curEpoch });
-  await tauri.messageSetStatus(row.id, "sent", curEpoch);
-  await tauri.messageUpdateBody(row.id, "updated");
-  await tauri.messageExists(row.msgId, fingerprint, "g");
-  await tauri.messageDelete(row.id, curEpoch);
+  const replaceable = await tauri.messageAdd({
+    ...(t.Message as Message),
+    direction: "out",
+    msgId: "m-replace-old",
+    status: "failed",
+    channel: "room",
+    endpointId: "ep-1",
+  });
+  const contractWriteTok = beginActiveWriteSession();
+  try {
+    await tauri.messageReplace({
+      oldId: replaceable.id,
+      expectedMsgId: replaceable.msgId,
+      expectedSenderFpr: replaceable.senderFpr,
+      allowedStatuses: ["failed", "local"],
+      replacement: {
+        ...(t.Message as Message),
+        direction: "out",
+        msgId: "m-replace-new",
+        status: "sending",
+        channel: "room",
+        endpointId: "ep-1",
+      },
+      expectedEpoch: curEpoch,
+      expectedSessionToken: contractWriteTok,
+      requireOwnerExists: true,
+    });
+    await tauri.messagesList(contact.id);
+    await tauri.messagesListPage(contact.id, { limit: 10, expectedEpoch: curEpoch });
+    await tauri.messagesListPage(null, { limit: 10, expectedEpoch: curEpoch });
+    await tauri.messagesListByGroup("g");
+    await tauri.messagesListByGroupPage("g", { limit: 10, expectedEpoch: curEpoch });
+    await tauri.messageSetStatus(row.id, "sent", curEpoch);
+    await tauri.messageUpdateBody(row.id, "updated");
+    await tauri.messageExists(row.msgId, fingerprint, "g");
+    await tauri.messageDelete(row.id, curEpoch);
+    const condDelRow = await tauri.messageAdd({
+      ...(t.Message as Message),
+      direction: "out",
+      msgId: "m-cond-del-1",
+      status: "failed",
+      channel: "room",
+      endpointId: "ep-1",
+    });
+    await tauri.messageDeleteConditional({
+      id: condDelRow.id,
+      expectedMsgId: condDelRow.msgId,
+      expectedSenderFpr: condDelRow.senderFpr!,
+      allowedStatuses: ["failed", "partial"],
+      expectedContactId: condDelRow.contactId,
+      expectedGroupId: condDelRow.groupId,
+      expectedChannel: condDelRow.channel ?? null,
+      expectedEndpointId: condDelRow.endpointId ?? null,
+      expectedEpoch: curEpoch,
+      expectedSessionToken: contractWriteTok,
+    });
+  } finally {
+    endActiveWriteSession(contractWriteTok);
+  }
   const contactForGuardedDelete = await tauri.contactAdd({ ...t.Contact, fingerprint: "b".repeat(40) });
   await tauri.contactDeleteGuarded(contactForGuardedDelete.id, {
     maxMessageCreatedAt: 100,

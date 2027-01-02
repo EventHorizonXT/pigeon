@@ -192,16 +192,21 @@
         "a"
       ],
       "body": "text",
-      "channel": "relay",
+      "channel": "room",
       "contactId": 1,
       "createdAt": 1,
       "direction": "in",
+      "endpointId": "ep-1",
       "groupId": null,
       "id": 1,
       "msgId": "m",
       "senderFpr": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
       "signatureOk": true,
       "status": "local"
+    },
+    "MessageDeleteResult": {
+      "deleted": true,
+      "reason": null
     },
     "MessageInsertResult": {
       "inserted": true,
@@ -210,10 +215,11 @@
           "a"
         ],
         "body": "text",
-        "channel": "relay",
+        "channel": "room",
         "contactId": 1,
         "createdAt": 1,
         "direction": "in",
+        "endpointId": "ep-1",
         "groupId": null,
         "id": 1,
         "msgId": "m",
@@ -230,10 +236,11 @@
             "a"
           ],
           "body": "text",
-          "channel": "relay",
+          "channel": "room",
           "contactId": 1,
           "createdAt": 1,
           "direction": "in",
+          "endpointId": "ep-1",
           "groupId": null,
           "id": 1,
           "msgId": "m",
@@ -245,6 +252,32 @@
       "maxId": 1,
       "nextAfterId": null,
       "workspaceEpoch": "epoch"
+    },
+    "MessageReplaceResult": {
+      "message": {
+        "blocks": [
+          "a"
+        ],
+        "body": "text",
+        "channel": "room",
+        "contactId": 1,
+        "createdAt": 1,
+        "direction": "out",
+        "endpointId": "ep-1",
+        "groupId": null,
+        "id": 1,
+        "msgId": "m",
+        "senderFpr": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "signatureOk": true,
+        "status": "sending"
+      },
+      "reason": null,
+      "replaced": true
+    },
+    "MessageStatusUpdateResult": {
+      "currentStatus": "sent",
+      "reason": null,
+      "updated": true
     },
     "NativeLockResult": {
       "floor": 2,

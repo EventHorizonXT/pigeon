@@ -1,4 +1,12 @@
 import React, { useEffect, useRef, useState } from "react";
+import {
+  actionTarget,
+  isOriginalEligibleForRemoteEdit,
+  isOriginalEligibleForReplaceEdit,
+  isUndecryptedMessage,
+  REACTIONS,
+  type Reaction,
+} from "../lib/messageActions";
 import { formatTime, type FileTransferState, type Message, type RelayDeviceInfo } from "../lib/types";
 import { useStore } from "../lib/store";
 import type { OutgoingAttachmentFetchState, RequestAttachmentFetchParams } from "../lib/historySync";
@@ -511,18 +519,25 @@ export default function MessageBubble({
   sender,
   groupPosition = "single",
   isDirectChat = false,
+  onCompose, onReaction, onRemove, onJump,
 }: {
+  onCompose?: (type: "reply" | "edit" | "replace") => void;
+  onReaction?: (emoji: Reaction) => Promise<void>;
+  onRemove?: (type: "recall" | "hide") => void;
+  onJump?: (id: number) => void;
   message: Message;
   sender?: string | null;
   groupPosition?: MessageGroupPosition;
   isDirectChat?: boolean;
 }) {
   const {
-    retryMessage,
+    retryMessage, retryAction,
+    busyMessageIds,
     retryIncomingFileDownload,
     toast,
     fileTransfers,
     cancelFileTransfer,
+    reexportOfflineAttachment,
     saveAttachmentFile,
     loadAttachmentPreviewUrl,
     identity,
@@ -535,19 +550,89 @@ export default function MessageBubble({
     refreshRelayDevices,
   } = useStore();
   const [retrying, setRetrying] = useState(false);
+  const [reexporting, setReexporting] = useState(false);
+  const [retryingActionIds, setRetryingActionIds] = useState<Set<number>>(() => new Set());
+  const retryingActionIdsRef = useRef<Set<number>>(new Set());
+  const [choosing, setChoosing] = useState(false);
+  const [reacting, setReacting] = useState(false);
   const [copiedBody, setCopiedBody] = useState(false);
   const [menuPos, setMenuPos] = useState<{ x: number; y: number; anchorEl: HTMLElement | null; fromToggle?: boolean } | null>(null);
   const moreMenuBtnRef = useRef<HTMLButtonElement>(null);
+  const reactionBtnRef = useRef<HTMLButtonElement>(null);
+  const reactionTriggerRef = useRef<HTMLElement | null>(null);
   const [attCopyMissing, setAttCopyMissing] = useState(false);
+  const [attCopyProbeFailed, setAttCopyProbeFailed] = useState(false);
+  const mountedRef = useRef(true);
   const longPressTimer = useRef<number>();
   const copyResetTimer = useRef<number>();
 
-  useEffect(() => () => {
-    window.clearTimeout(longPressTimer.current);
-    window.clearTimeout(copyResetTimer.current);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      window.clearTimeout(longPressTimer.current);
+      window.clearTimeout(copyResetTimer.current);
+    };
   }, []);
 
   const outgoing = message.direction === "out";
+  const rowBusy = retrying || Boolean(busyMessageIds?.has(message.id));
+  const recalled = !!message.actions?.recalled;
+  const edited = !!message.actions?.edited;
+  const undecrypted = isUndecryptedMessage(message);
+  const canAct = !undecrypted && !!actionTarget(message) && !recalled && !!onCompose;
+  const hasExistingReactions = !undecrypted && !recalled && Boolean(message.actions?.reactions?.length);
+  const canInteractReactions = canAct && Boolean(onReaction);
+  const own = outgoing && message.senderFpr?.toLowerCase() === identity?.fingerprint.toLowerCase();
+  const canRemoteEdit = !undecrypted && own && canAct && isOriginalEligibleForRemoteEdit(message);
+  const canReplaceEdit = !undecrypted && own && !recalled && !!onCompose && isOriginalEligibleForReplaceEdit(message);
+  const canRecall =
+    !undecrypted &&
+    own &&
+    canAct &&
+    (message.status === "sent" || message.status === "queued" || message.status === "read");
+  const quote = undecrypted ? undefined : message.actions?.reply;
+
+  useEffect(() => {
+    if (!canInteractReactions && choosing) setChoosing(false);
+  }, [canInteractReactions, choosing]);
+
+  function focusReactionTrigger() {
+    const preferred = reactionTriggerRef.current;
+    const isVisible =
+      preferred &&
+      preferred.isConnected &&
+      (typeof window === "undefined" || window.getComputedStyle(preferred).display !== "none");
+    (isVisible ? preferred : moreMenuBtnRef.current)?.focus();
+  }
+
+  async function doRetryAction(actionId: number) {
+    if (retryingActionIdsRef.current.has(actionId)) return;
+    retryingActionIdsRef.current.add(actionId);
+    setRetryingActionIds(new Set(retryingActionIdsRef.current));
+    try {
+      await retryAction(message, actionId);
+    } catch (e) {
+      const errText = e instanceof Error ? e.message : String(e);
+      toast(errText ? errText.replace(/^Error:\s*/, "") : "操作重试失败，请检查当前连接后重试", "error");
+    } finally {
+      retryingActionIdsRef.current.delete(actionId);
+      setRetryingActionIds(new Set(retryingActionIdsRef.current));
+    }
+  }
+
+  async function react(emoji: Reaction) {
+    if (reacting || !onReaction || !canInteractReactions) return;
+    setReacting(true);
+    try {
+      await onReaction(emoji);
+      setChoosing(false);
+    } catch (e) {
+      toast(String(e).replace(/^Error:\s*/, ""), "error");
+    } finally {
+      setReacting(false);
+    }
+  }
   const displaySender = (sender?.trim() || (outgoing ? identity?.name?.trim() || "我" : "对方"));
   const att = parseAttachmentMessage(message.body);
   const transfer = att && fileTransfers ? findMatchingTransfer(fileTransfers, att) : undefined;
@@ -559,21 +644,31 @@ export default function MessageBubble({
       transfer?.status !== "cancelled" &&
       transfer?.status !== "sending" &&
       transfer?.status !== "ready" &&
-      (message.status === "failed" || message.status === "partial"),
+      (message.status === "failed" ||
+        message.status === "partial" ||
+        (message.status === "local" && att.exportCompleted === false)),
   );
   useEffect(() => {
     if (!shouldCheckMissingCopy || !attStorageId) {
       setAttCopyMissing(false);
+      setAttCopyProbeFailed(false);
       return;
     }
     let alive = true;
     tauri
       .attachmentInfo(attStorageId)
       .then((info) => {
-        if (alive) setAttCopyMissing(!info.exists || info.verified === false);
+        if (alive) {
+          setAttCopyProbeFailed(false);
+          setAttCopyMissing(!info.exists || info.verified === false);
+        }
       })
       .catch(() => {
-        // 读取失败时不误判缺失，保留兜底重试提示
+        // 读取失败时不误判缺失，也不断言副本一定完好，保留兜底重试/重导提示
+        if (alive) {
+          setAttCopyMissing(false);
+          setAttCopyProbeFailed(true);
+        }
       });
     return () => {
       alive = false;
@@ -585,28 +680,71 @@ export default function MessageBubble({
   const status = att && message.status === "local"
     ? transfer?.status === "sending"
       ? { label: "正在生成密文文件…", title: "正在流式加密并导出离线 .pigeon-file 文件", icon: "refresh" }
-      : att.deliveryKind === "blob-download"
-        ? {
-            label: "已触发浏览器下载",
-            title: "浏览器回退模式已触发 .pigeon-file 下载，请确认浏览器保存完成后发给对方",
-            icon: "lock",
-          }
-        : att.deliveryKind === "native" || att.deliveryKind === "fsa"
+      : att.exportCompleted === false
+        ? attCopyProbeFailed
           ? {
-              label: "已导出密文文件",
-              title: "离线 .pigeon-file 密文文件已确认写入磁盘，发送给对方即可离线解密",
+              label: "本机副本核验暂失败，导出状态待确认",
+              title: "读取本机附件状态暂时失败，外部导出/下载亦未确认完成；可尝试点击“重新导出”核验并生成离线密文文件",
+              icon: "alert",
+              tone: "text-clay",
+            }
+          : attCopyMissing
+            ? {
+                label: "本机副本缺失，导出状态待确认",
+                title: "未找到已校验的本机附件副本，且外部导出/下载尚未确认完成，请重新选择原文件发送",
+                icon: "alert",
+                tone: "text-clay",
+              }
+            : {
+                label: "本机副本已就绪，导出状态待确认",
+                title: "本机已校验附件副本完好保留，但外部导出/下载尚未确认完成，可点击“重新导出”再次生成离线密文文件",
+                icon: "alert",
+                tone: "text-clay",
+              }
+        : att.deliveryKind === "blob-download"
+          ? {
+              label: "已触发浏览器下载",
+              title: "浏览器回退模式已触发 .pigeon-file 下载，请确认浏览器保存完成后发给对方",
               icon: "lock",
             }
-          : {
-              label: "已导出 / 已触发保存",
-              title: "已生成离线 .pigeon-file 密文文件并导出（浏览器回退模式下已触发下载，请确认保存完成后发给对方）",
-              icon: "lock",
-            }
+          : att.deliveryKind === "native" || att.deliveryKind === "fsa"
+            ? {
+                label: "已导出密文文件",
+                title: "离线 .pigeon-file 密文文件已确认写入磁盘，发送给对方即可离线解密",
+                icon: "lock",
+              }
+            : {
+                label: "旧记录（导出状态无法确认）",
+                title: "旧版本离线附件记录未包含落盘确认标记，无法确认此前是否已完成外部导出",
+                icon: "lock",
+              }
     : (delivery[effectiveStatusKey] ?? delivery.local);
   const isCancelledOutgoingAtt = Boolean(outgoing && att && (att.cancelled || transfer?.status === "cancelled"));
+  const canReexportOffline = Boolean(
+    !undecrypted &&
+      outgoing &&
+      att &&
+      !recalled &&
+      !att.cancelled &&
+      !att.syncedFromOtherDevice &&
+      !attCopyMissing &&
+      message.status === "local" &&
+      message.channel === "offline" &&
+      att.exportCompleted === false &&
+      transfer?.status !== "sending",
+  );
+  // R6-4: 失败/部分送达的回复消息若其引用目标原文已被撤回或不可用，界面同步禁用直接重试，避免误导用户重发失效引用
+  const isInvalidReplyTarget = Boolean(
+    message.actions?.reply &&
+      (message.actions.reply.preview === "已撤回" || !message.actions.reply.id),
+  );
   const canRetry =
+    !undecrypted &&
     outgoing &&
+    !recalled &&
+    !edited &&
     !isCancelledOutgoingAtt &&
+    !isInvalidReplyTarget &&
     !(Boolean(att) && attCopyMissing) &&
     (message.status === "failed" || message.status === "partial") &&
     (Boolean(att) || message.blocks.length > 0);
@@ -619,6 +757,7 @@ export default function MessageBubble({
 
   const inlineMeta = (
     <span className="bubble-inline-meta">
+      {message.actions?.edited && <span>已编辑</span>}
       <time dateTime={new Date(message.createdAt).toISOString()}>{formatTime(message.createdAt)}</time>
       {outgoing ? (
         <span className={status.tone} title={status.title} aria-label={status.label}>
@@ -648,6 +787,19 @@ export default function MessageBubble({
     }
   }
 
+  async function doReexportOffline() {
+    if (reexporting || !reexportOfflineAttachment) return;
+    setReexporting(true);
+    try {
+      await reexportOfflineAttachment(message);
+    } catch {
+      // R9-6: reexportOfflineAttachment 内部已在严格校验原会话与原档案后推送失败提示；
+      // 此处绝不无守卫写入共享 toast，防止锁屏或切换档案后泄露旧档案文件名或报错！
+    } finally {
+      if (mountedRef.current) setReexporting(false);
+    }
+  }
+
   async function copyPlainBody() {
     const text = att ? (att.caption || att.name) : message.body;
     try {
@@ -672,7 +824,28 @@ export default function MessageBubble({
   }
 
   const menuItems: ContextMenuItem[] = [
-    ...(!att || att.caption
+    ...(canAct ? [
+      { id: "reply", label: "回复", onSelect: () => onCompose!("reply") },
+      {
+        id: "reaction",
+        label: "表情反应",
+        onSelect: () => {
+          reactionTriggerRef.current = moreMenuBtnRef.current;
+          setChoosing(true);
+        },
+      },
+    ] : []),
+    ...(canRemoteEdit ? [{ id: "edit", label: "编辑", icon: "edit", onSelect: () => onCompose!("edit") }] : []),
+    ...(canReplaceEdit
+      ? [{
+          id: "replace",
+          label: message.status === "failed" ? "修改并重发" : "修改并重新生成",
+          icon: "edit",
+          disabled: rowBusy,
+          onSelect: () => onCompose!("replace"),
+        }]
+      : []),
+    ...(!recalled && !undecrypted && (!att || att.caption)
       ? [{
           id: "copy-body",
           label: "复制正文",
@@ -680,7 +853,8 @@ export default function MessageBubble({
           onSelect: () => void copyPlainBody(),
         }]
       : []),
-    ...(outgoing && message.blocks.length > 0
+    // I-1 & R3-3: 已编辑、已撤回或未解密气泡绝不从默认菜单导出密文块
+    ...(outgoing && !recalled && !edited && !undecrypted && message.blocks.length > 0
       ? [{
           id: "copy-blocks",
           label: "复制密文块",
@@ -706,17 +880,34 @@ export default function MessageBubble({
           id: "retry",
           label: "重试发送",
           icon: "refresh",
+          disabled: rowBusy,
           separatorBefore: true,
           onSelect: () => void doRetry(),
         }]
       : []),
   ];
 
+  if (onRemove) {
+    if (canRecall) menuItems.push({ id: "recall", label: "撤回", destructive: true, disabled: rowBusy, onSelect: () => onRemove("recall") });
+    menuItems.push({ id: "hide", label: "仅本机删除", destructive: true, disabled: rowBusy, onSelect: () => onRemove("hide") });
+  }
+
   function onContextMenu(event: React.MouseEvent) {
     // 若用户已划选文本，保留浏览器原生复制右键菜单
     if (window.getSelection?.()?.toString().trim()) return;
     event.preventDefault();
     setMenuPos({ x: event.clientX, y: event.clientY, anchorEl: moreMenuBtnRef.current });
+  }
+
+  function onArticleKeyDown(event: React.KeyboardEvent<HTMLElement>) {
+    // I-9: 支持键盘 Shift+F10 与 ContextMenu 键在任意视口宽度直接呼出消息操作菜单
+    if (event.key === "ContextMenu" || (event.shiftKey && event.key === "F10")) {
+      event.preventDefault();
+      event.stopPropagation();
+      const trigger = moreMenuBtnRef.current;
+      const rect = (trigger ?? event.currentTarget).getBoundingClientRect();
+      setMenuPos({ x: rect.left, y: rect.bottom + 4, anchorEl: trigger });
+    }
   }
 
   function onTouchStart(event: React.TouchEvent) {
@@ -740,6 +931,7 @@ export default function MessageBubble({
       data-grouped={groupPosition}
       data-group-chat={showAvatarColumn ? "true" : undefined}
       onContextMenu={onContextMenu}
+      onKeyDown={onArticleKeyDown}
       onTouchStart={onTouchStart}
       onTouchMove={cancelLongPress}
       onTouchEnd={cancelLongPress}
@@ -753,6 +945,12 @@ export default function MessageBubble({
         )}
         <div className="message-body">
           {showSenderName && <div className="message-sender">{displaySender}</div>}
+          {quote && (
+            <button type="button" className="message-quote" disabled={quote.id == null}
+              onClick={() => quote.id != null && onJump?.(quote.id)} title="跳转到原消息">
+              ↪ {quote.preview}
+            </button>
+          )}
           <div className="message-bubble-wrap">
             {att ? (
               <AttachmentCard
@@ -778,12 +976,29 @@ export default function MessageBubble({
               />
             ) : (
               <div className="letter letter-text" dir="auto">
-                <span className="letter-body">{message.body}</span>
+                <span className={undecrypted ? "letter-body text-muted" : "letter-body"}>
+                  {undecrypted ? "加密消息（暂无法解密）" : message.body}
+                </span>
                 {inlineMeta}
               </div>
             )}
             <div className="message-hover-actions">
-              {!att && (
+              {canAct && <>
+                <button type="button" className="message-micro-btn" title="回复" aria-label="回复" onClick={() => onCompose!("reply")}>↩</button>
+                <button
+                  ref={reactionBtnRef}
+                  type="button"
+                  className="message-micro-btn"
+                  title="表情反应"
+                  aria-label="表情反应"
+                  aria-expanded={choosing}
+                  onClick={() => {
+                    reactionTriggerRef.current = reactionBtnRef.current;
+                    setChoosing(v => !v);
+                  }}
+                >☺</button>
+              </>}
+              {!att && !recalled && !undecrypted && (
                 <button
                   type="button"
                   className="message-micro-btn"
@@ -797,7 +1012,7 @@ export default function MessageBubble({
               <button
                 ref={moreMenuBtnRef}
                 type="button"
-                className="message-micro-btn"
+                className="message-micro-btn message-more-btn"
                 aria-label="更多消息操作"
                 title="更多操作"
                 onClick={(event) => {
@@ -813,19 +1028,118 @@ export default function MessageBubble({
               </button>
             </div>
           </div>
+          {(hasExistingReactions || (canInteractReactions && choosing)) && (
+            <div
+              className="reaction-strip"
+              role="group"
+              aria-label="表情反应"
+              onKeyDown={(e) => {
+                if (e.key === "Escape" && choosing) {
+                  e.stopPropagation();
+                  setChoosing(false);
+                  focusReactionTrigger();
+                }
+              }}
+            >
+              {REACTIONS.map((emoji, i) => {
+                const state = message.actions?.reactions?.find((r) => r.emoji === emoji);
+                const showPicker = choosing && canInteractReactions;
+                return showPicker || state ? (
+                  <button
+                    key={emoji}
+                    type="button"
+                    autoFocus={showPicker && i === 0}
+                    aria-pressed={state?.mine ?? false}
+                    disabled={reacting || !canInteractReactions}
+                    onClick={() => void react(emoji)}
+                  >
+                    {emoji}{state ? " " + state.count : ""}
+                  </button>
+                ) : null;
+              })}
+              {choosing && canInteractReactions && (
+                <button
+                  type="button"
+                  aria-label="收起表情"
+                  onClick={() => {
+                    setChoosing(false);
+                    focusReactionTrigger();
+                  }}
+                >
+                  ×
+                </button>
+              )}
+            </div>
+          )}
+          {message.actions?.pendingActions?.map((action) => {
+            const actionLabel =
+              action.actionType === "recall" ? "撤回" : action.actionType === "edit" ? "编辑" : "表情反应";
+            if (action.status === "failed" || action.status === "partial") {
+              const busyAction = retryingActionIds.has(action.id);
+              const isPartial = action.status === "partial";
+              return (
+                <button
+                  type="button"
+                  key={action.id}
+                  className={isPartial ? "quiet-action text-clay" : "quiet-action text-danger"}
+                  disabled={busyAction}
+                  onClick={() => void doRetryAction(action.id)}
+                >
+                  {busyAction
+                    ? `正在重试${actionLabel}…`
+                    : isPartial
+                      ? `${actionLabel}部分成员未送达，重试`
+                      : `${actionLabel}未送达，重试`}
+                </button>
+              );
+            }
+            if (action.status === "sending") {
+              return (
+                <div key={action.id} className="max-w-full text-xs text-muted" role="status">
+                  正在发送{actionLabel}…
+                </div>
+              );
+            }
+            return (
+              <div key={action.id} className="max-w-full text-xs text-muted">
+                {action.blocks.length > 0 ? (
+                  <>
+                    待发送的{actionLabel}
+                    {action.actionType === "edit" && action.text ? `（改为：${action.text.slice(0, 32)}）` : ""}
+                    ：请把本次操作的密文块发给对方
+                    <CiphertextPanel blocks={action.blocks} quickCopy />
+                  </>
+                ) : (
+                  <span>原设备尚未发送该{actionLabel}操作，需在原设备发送后生效</span>
+                )}
+              </div>
+            );
+          })}
           {canRetry && (
             <div className="message-footer-actions">
               <button
                 type="button"
                 className="quiet-action px-1.5 py-0 text-xs text-clay"
-                disabled={retrying}
+                disabled={rowBusy}
                 onClick={doRetry}
               >
-                {retrying ? "重试中…" : "重试"}
+                {rowBusy ? "重试中…" : "重试"}
               </button>
             </div>
           )}
-          {!att && outgoing && message.blocks.length > 0 && (
+          {canReexportOffline && (
+            <div className="message-footer-actions">
+              <button
+                type="button"
+                className="quiet-action px-1.5 py-0 text-xs text-clay"
+                disabled={reexporting}
+                onClick={() => void doReexportOffline()}
+              >
+                {reexporting ? "重新导出中…" : "重新导出"}
+              </button>
+            </div>
+          )}
+          {!att && outgoing && !recalled && !edited && !undecrypted && message.blocks.length > 0 && (
             <CiphertextPanel blocks={message.blocks} quickCopy={message.status === "local" || canRetry} />
           )}
         </div>

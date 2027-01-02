@@ -1529,6 +1529,7 @@
     display: inline-flex;
     align-items: center;
     justify-content: center;
+    flex: none;
     width: 28px;
     height: 28px;
     border-radius: 7px;
@@ -2124,7 +2125,17 @@
   .attachment-card { flex-wrap: wrap; }
   .message { margin-bottom: 10px; }
   .message[data-grouped="first"], .message[data-grouped="middle"] { margin-bottom: 3px; }
-  .message-hover-actions { display: none; }
+  /* I-9: 窄屏下隐藏仅悬停快捷按钮，但保留可见可聚焦的「更多消息操作」入口，保障外接键盘操作与 Escape 回焦 */
+  .message-hover-actions {
+    opacity: 1;
+    pointer-events: auto;
+  }
+  .message-hover-actions > :not(.message-more-btn) {
+    display: none;
+  }
+  .message-more-btn {
+    flex: none;
+  }
   .composer { padding: 8px 10px 7px; border-radius: 20px; margin-bottom: max(8px, var(--safe-bottom)); }
   .composer textarea { min-height: 36px; font-size: 1rem; line-height: 1.45; margin-bottom: 4px; }
 
@@ -2388,9 +2399,23 @@ html[data-keyboard-open="true"] .chat:has(.chat-search-panel) .toasts[data-toast
     .profile-switcher-item,
     .profile-switcher-add,
     .profile-switcher-manage,
-    .identity-switch-trigger
-  ):enabled:active {
+    .identity-switch-trigger,
+    .message-micro-btn,
+    .verified-shield-btn,
+    .tabs button,
+    .switcher button,
+    .context-menu-item,
+    .lightbox-btn,
+    .relay-action,
+    .conn-path-card
+  ):enabled:active,
+  .message-micro-btn:active,
+  .verified-shield-btn:active,
+  .conn-path-card:active {
     transform: none !important;
+  }
+  .floating-scroll-pill:active {
+    transform: translateX(-50%) !important;
   }
 }
 
@@ -2399,4 +2424,46 @@ html[data-keyboard-open="true"] .chat:has(.chat-search-panel) .toasts[data-toast
   .drop-overlay, .lightbox-backdrop { backdrop-filter: none !important; -webkit-backdrop-filter: none !important; }
   .drop-overlay { background: var(--paper); }
   .lightbox-backdrop { background: rgb(14 14 13); }
+}
+
+/* 普通用户白话提示与消息动作，语义颜色沿用主题 token。 */
+.pass-strength {
+  color: var(--color-muted);
+  font-size: 0.75rem;
+  line-height: 1.4;
+}
+.pass-strength > div > span { color: var(--color-body); font-weight: 600; }
+.pass-strength > div > div { display: flex; min-width: 72px; }
+.pass-strength i { height: 5px; flex: 1; border-radius: 99px; background: var(--color-line); }
+.pass-strength i[data-filled="true"] { background: var(--color-clay); }
+.pass-strength[data-level="3"] i[data-filled="true"] { background: var(--color-safe); }
+.pass-strength p { margin: 3px 0 0; }
+.mode-summary { padding: 10px 12px; margin-top: 8px; border-radius: 10px; background: var(--color-linen); color: var(--color-body); }
+.mode-summary strong { color: var(--color-ink); }
+.mode-summary p { margin: 3px 0 0; font-size: .8125rem; line-height: 1.5; }
+.tech-details { border-radius: 10px; }
+.tech-details > summary { cursor: pointer; color: var(--color-muted); font-size: .8125rem; padding: 6px 0; }
+.compose-action {
+  display: flex; align-items: center; gap: 8px; min-height: 44px; padding: 7px 10px;
+  border-left: 3px solid var(--color-clay); color: var(--color-body); background: var(--color-linen);
+}
+.message-quote {
+  display: block; max-width: min(100%, 440px); margin: 0 0 4px; padding: 5px 9px;
+  border: 0; border-left: 3px solid var(--color-clay); border-radius: 4px;
+  background: var(--color-linen); color: var(--color-body); text-align: left; font-size: .75rem;
+}
+.reaction-strip { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 5px; }
+.reaction-strip button { min-width: 44px; min-height: 36px; padding: 5px 8px; border-radius: 99px; background: var(--color-linen); color: var(--color-ink); }
+.reaction-strip button[aria-pressed="true"] { background: var(--color-sage); color: var(--color-safe); }
+@media (pointer: coarse) {
+  .message-micro-btn { width: 44px; height: 44px; min-width: 44px; min-height: 44px; flex: none; }
+  .reaction-strip button { min-width: 44px; min-height: 44px; }
+  .message-quote { min-width: 44px; min-height: 44px; }
+  .tech-details > summary { min-width: 44px; min-height: 44px; padding-block: 11px; box-sizing: border-box; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .pass-strength *, .reaction-strip *, .message-quote { transition: none !important; }
+  .message-micro-btn:active,
+  .reaction-strip button:active,
+  .message-quote:active { transform: none !important; }
 }

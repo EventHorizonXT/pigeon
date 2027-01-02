@@ -26,6 +26,8 @@ export interface Contact {
 }
 
 export interface Message {
+  /** 仅供显示的派生结果。原始密文行与附件引用保持不变。 */
+  actions?: import("./messageActions").ActionDisplay;
   id: number;
   contactId: number | null;
   /** 群消息时的群 ID */
@@ -41,6 +43,8 @@ export interface Message {
   senderFpr: string | null;
   /** 持久化传输通道来源："relay" | "room" | "offline" | null（旧版未标记） */
   channel?: MessageChannel | null;
+  /** 持久化独立房间端点 ID（用于多端点私聊锁屏/重启后精确路由，非独立房间或旧版为 null） */
+  endpointId?: string | null;
   createdAt: number;
 }
 
@@ -48,6 +52,34 @@ export interface MessageInsertResult {
   message: Message;
   inserted: boolean;
 }
+
+export interface MessageReplaceResult {
+  replaced: boolean;
+  message: Message | null;
+  reason?: string | null;
+}
+
+export interface MessageStatusUpdateResult {
+  updated: boolean;
+  currentStatus: Message["status"] | null;
+  reason?: string | null;
+}
+
+export interface MessageDeleteResult {
+  deleted: boolean;
+  reason?: string | null;
+}
+
+export type ReplaceDeliveryIntent = "offline_only" | "online_only";
+
+export type ReplaceUndeliveredOutcome =
+  | { outcome: "rejected"; reason: string }
+  | { outcome: "unknown"; reason: string }
+  | { outcome: "committed_interrupted"; reason: string }
+  | { outcome: "replaced_sent"; newId: number }
+  | { outcome: "replaced_failed"; newId: number; reason: string }
+  | { outcome: "replaced_status_pending"; newId: number; reason: string }
+  | { outcome: "replaced_offline"; newId: number };
 
 export interface ContactDeleteResult {
   deleted: boolean;

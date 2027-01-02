@@ -412,13 +412,13 @@ describe("跨会话搜索跳转未读水位回归（AppInner + ChatView）", () 
       <FirstEntryPaths onReceivedInvite={vi.fn()} onDeployRelay={vi.fn()} onOfflineExchange={vi.fn()} />,
     );
     expect(screen.getByTestId("landing-first-entry-paths").textContent).not.toMatch(/分钟|免费/);
-    expect(screen.getByTestId("landing-entry-deploy-relay").textContent).toContain("在 Cloudflare Workers 上部署私人中继");
+    expect(screen.getByTestId("landing-entry-deploy-relay").textContent).toContain("我来建私人中继建立长期联系人网络，支持私聊、多群、离线暂存与换机同步");
     unmount();
 
     render(
       <FirstEntryPaths compact onReceivedInvite={vi.fn()} onDeployRelay={vi.fn()} onOfflineExchange={vi.fn()} />,
     );
     expect(screen.getByTestId("sidebar-first-entry-paths").textContent).not.toMatch(/分钟|免费/);
-    expect(screen.getByTestId("sidebar-entry-deploy-relay").textContent).toContain("在 Cloudflare Workers 上部署私人中继");
+    expect(screen.getByTestId("sidebar-entry-deploy-relay").textContent).toContain("我来建私人中继建立长期联系人网络，支持私聊、多群、离线暂存与换机同步");
   });
 });

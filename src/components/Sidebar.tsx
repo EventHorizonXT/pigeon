@@ -2,9 +2,11 @@ import React, { useEffect, useRef, useState } from "react";
 import { useStore, type View } from "../lib/store";
 import { Avatar, ConfirmDialog, ContextMenu, Icon, PigeonIcon, roomStatusLabel, type ContextMenuItem } from "./common";
 import { deriveRelayDisplayState, FirstEntryPaths } from "./ConnectionGuide";
+import { emptyPreferences, sortConversations } from "../lib/conversationPreferences";
 import { shortTime, type RoomEndpoint } from "../lib/types";
 import { latestChronologicalMessage } from "../lib/messageOrdering";
 import { isImageMime, parseAttachmentMessage } from "../lib/fileTransfer";
+import { isUndecryptedMessage } from "../lib/messageActions";
 import { buildRoomInvite } from "../lib/roomInvite";
 import { copyText } from "../lib/platform";
 import { BACK_PRIORITY, useBackHandler } from "../lib/backNavigation";
@@ -24,9 +26,11 @@ function loadSidebarWidth(): number {
   return DEFAULT_SIDEBAR_WIDTH;
 }
 
-function formatPreviewBody(body: string): string {
-  const att = parseAttachmentMessage(body);
-  if (!att) return body;
+function formatPreviewMessage(msg: Pick<import("../lib/types").Message, "id" | "body" | "actions">): string {
+  if (msg.actions?.recalled) return "已撤回";
+  if (isUndecryptedMessage(msg)) return "加密消息（暂无法解密）";
+  const att = parseAttachmentMessage(msg.body);
+  if (!att) return msg.body;
   const tag = isImageMime(att.mime, att.name) ? "[图片]" : "[文件]";
   return att.caption ? `${tag} ${att.name} · ${att.caption}` : `${tag} ${att.name}`;
 }
@@ -76,6 +80,11 @@ export default function Sidebar({
     updates, unlocked, demoMode, identity, contacts, groups, messages, view, setView, lock, partials, relayStatus, relayError = null, relayServerName,
     roomEndpoints, roomRuntimes, endpointForContact, endpointsForContact, endpointForGroup, onlineFprs, reconnectRoomEndpoint, toast,
     deleteContact, leaveGroup, removeRoomEndpoint,
+    conversationPreferences: prefs = emptyPreferences(), setConversationPreference,
+    hiddenPrefsCorrupted = false,
+    sortPrefsCorrupted = false,
+    retryLoadConversationPreferences,
+    resetCorruptedPreferences,
     profiles = [], activeProfileId = "default", switchProfile, createProfile,
   } = useStore();
   const relayDisplayState = deriveRelayDisplayState(relayStatus, relayError);
@@ -84,6 +93,8 @@ export default function Sidebar({
   const [resizing, setResizing] = useState(false);
   const [ctxMenu, setCtxMenu] = useState<{ x: number; y: number; conv: Conversation; anchorEl: HTMLElement | null } | null>(null);
   const [confirmRemoveConv, setConfirmRemoveConv] = useState<Conversation | null>(null);
+  const [confirmResetPrefsScope, setConfirmResetPrefsScope] = useState<"hidden" | "sort" | null>(null);
+  const [recoveringPrefs, setRecoveringPrefs] = useState(false);
   const [deleteGroupHistory, setDeleteGroupHistory] = useState(false);
   const [profileMenuOpen, setProfileMenuOpen] = useState(false);
   const [profileBusy, setProfileBusy] = useState(false);
@@ -219,7 +230,11 @@ export default function Sidebar({
       target: { type: "group", groupId: group.id },
       active: view?.type === "group" && view.groupId === group.id,
       createdAt: last?.createdAt ?? group.createdAt,
-      preview: last ? (sender ? sender + "：" : "") + formatPreviewBody(last.body) : `${group.members.length} 位成员`,
+      preview: hiddenPrefsCorrupted
+        ? "已暂隐（等待恢复本机隐藏列表）"
+        : last
+          ? (sender ? sender + "：" : "") + formatPreviewMessage(last)
+          : `${group.members.length} 位成员`,
       endpoint: endpointForGroup(group.id),
       relay: !group.id.startsWith("sr_"),
       unread: unreadCounts[convKey] ?? 0,
@@ -243,11 +258,13 @@ export default function Sidebar({
       target: { type: "chat", contactId: contact.id, endpointId: endpoint?.id },
       active: view?.type === "chat" && view.contactId === contact.id,
       createdAt: last?.createdAt ?? contact.createdAt,
-      preview: last
-        ? (last.direction === "out" ? "你：" : "") + formatPreviewBody(last.body)
-        : allDmEndpoints.length > 1
-          ? `已绑定 ${allDmEndpoints.length} 条私聊线路`
-          : "还没有消息",
+      preview: hiddenPrefsCorrupted
+        ? "已暂隐（等待恢复本机隐藏列表）"
+        : last
+          ? (last.direction === "out" ? "你：" : "") + formatPreviewMessage(last)
+          : allDmEndpoints.length > 1
+            ? `已绑定 ${allDmEndpoints.length} 条私聊线路`
+            : "还没有消息",
       verified: contact.verified,
       online: !!contact.fingerprint && presence.includes(contact.fingerprint),
       endpoint,
@@ -255,9 +272,24 @@ export default function Sidebar({
       unread: unreadCounts[convKey] ?? 0,
     });
   }
-  const visible = conversations
+  const visible = sortConversations(conversations
     .filter(({ title, endpoint }) => [title, endpoint?.name, endpoint?.url].some((value) => value?.toLowerCase().includes(search)))
-    .sort((a, b) => b.createdAt - a.createdAt);
+    , prefs);
+  const archivedCount = visible.filter(c => prefs.archived.has(c.convKey)).length;
+  const [archivesOpen, setArchivesOpen] = useState(false);
+  const showArchives = archivesOpen || !!search;
+
+  const SIDEBAR_NAV_SELECTOR = "button.conversation, button.sidebar-archive-toggle:not(:disabled)";
+
+  function archiveToggle() {
+    return (
+      <button type="button" className="quiet-action w-full sidebar-archive-toggle" aria-expanded={showArchives}
+        disabled={!!search} onClick={() => setArchivesOpen(open => !open)}>
+        <Icon name="chevronDown" size={14} className={showArchives ? "" : "-rotate-90"} />
+        已归档会话（{archivedCount}）
+      </button>
+    );
+  }
 
   function startResize(event: React.PointerEvent<HTMLDivElement>) {
     event.preventDefault();
@@ -291,7 +323,8 @@ export default function Sidebar({
       return;
     }
     if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
-    const buttons = Array.from(listRef.current?.querySelectorAll<HTMLButtonElement>("button.conversation") ?? []);
+    // M-5: 让归档开关按钮参与上下方向键导航，避免全部归档并折叠时键盘无落点
+    const buttons = Array.from(listRef.current?.querySelectorAll<HTMLButtonElement>(SIDEBAR_NAV_SELECTOR) ?? []);
     if (!buttons.length) return;
     const idx = buttons.indexOf(document.activeElement as HTMLButtonElement);
     if (idx === -1) return;
@@ -323,6 +356,42 @@ export default function Sidebar({
           });
         },
       });
+    }
+    if (setConversationPreference) {
+      for (const field of ["pinned", "archived"] as const) {
+        const enabled = prefs[field].has(conv.convKey);
+        items.push({
+          id: field,
+          label: field === "pinned" ? (enabled ? "取消置顶" : "置顶会话") : (enabled ? "取消归档" : "归档会话"),
+          onSelect: () => {
+            const unarchivedKeys = visible
+              .filter((c) => !prefs.archived.has(c.convKey))
+              .map((c) => c.convKey);
+            const oldIndex = unarchivedKeys.indexOf(conv.convKey);
+            void setConversationPreference(field, conv.convKey, !enabled)
+              .then(() => {
+                // M-5: 归档并折叠后原会话按钮消失，显式将焦点交至相邻会话或归档开关
+                if (field === "archived" && !enabled && !showArchives) {
+                  requestAnimationFrame(() => {
+                    const navBtns = Array.from(
+                      listRef.current?.querySelectorAll<HTMLButtonElement>(SIDEBAR_NAV_SELECTOR) ?? [],
+                    );
+                    if (navBtns.length === 0) {
+                      searchRef.current?.focus();
+                      return;
+                    }
+                    const targetIdx = oldIndex >= 0 ? Math.min(oldIndex, navBtns.length - 1) : 0;
+                    navBtns[targetIdx]?.focus();
+                  });
+                }
+              })
+              .catch((err) => {
+                const msg = err instanceof Error ? err.message : "";
+                toast(msg ? msg.replace(/^Error:\s*/, "") : "会话偏好保存失败，请重试", "error");
+              });
+          },
+        });
+      }
     }
     if (conv.unread > 0 && onMarkRead) {
       items.push({
@@ -537,7 +606,7 @@ export default function Sidebar({
         {/* 桌面端位于边栏顶部，移动端通过 CSS order 移至底部拇指区 */}
         <div className="sidebar-actions-bar">
           <div className="sidebar-actions">
-            <button type="button" onClick={onJoin}><Icon name="link" size={17} />加入房间</button>
+            <button type="button" onClick={onJoin}><Icon name="link" size={17} />接受邀请</button>
             <button type="button" onClick={onCreateRoom} title="在私人中继无限建群，或部署进阶独立单房间 (⌘N)" aria-haspopup="dialog">
               <Icon name="edit" size={17} />新建房间
             </button>
@@ -558,7 +627,7 @@ export default function Sidebar({
               if (e.nativeEvent.isComposing || e.keyCode === 229) return;
               if (e.key === "Escape") setQuery("");
               if (e.key === "ArrowDown") {
-                const firstBtn = listRef.current?.querySelector<HTMLButtonElement>("button.conversation");
+                const firstBtn = listRef.current?.querySelector<HTMLButtonElement>(SIDEBAR_NAV_SELECTOR);
                 if (firstBtn) {
                   e.preventDefault();
                   firstBtn.focus();
@@ -578,6 +647,53 @@ export default function Sidebar({
         </div>
 
         <h2 className="px-4 pb-1 pt-3 text-xs font-semibold tracking-wide text-muted">会话</h2>
+        {(hiddenPrefsCorrupted || sortPrefsCorrupted) && (
+          <div
+            className="mx-3 mb-2 rounded-xl border border-danger/30 bg-blush/50 p-2.5 text-xs leading-5 text-ink space-y-1.5"
+            role="alert"
+            data-testid="sidebar-prefs-corrupted-banner"
+          >
+            <p className="font-medium text-danger">
+              {hiddenPrefsCorrupted
+                ? "本机隐藏列表读取失败：已暂隐消息与预览以防已隐藏内容重现，原密文已保留。"
+                : "会话排序偏好读取失败：已暂停自动保存以保护原数据（不影响已隐藏消息）。"}
+            </p>
+            <div className="flex flex-wrap gap-1.5">
+              {typeof retryLoadConversationPreferences === "function" && (
+                <button
+                  type="button"
+                  className="quiet-action text-xs text-ink"
+                  disabled={recoveringPrefs}
+                  onClick={async () => {
+                    setRecoveringPrefs(true);
+                    try {
+                      const res = await retryLoadConversationPreferences();
+                      if (hiddenPrefsCorrupted ? res.hiddenOk : res.sortOk) {
+                        toast("已恢复本地偏好数据", "success");
+                      } else {
+                        toast("重试读取仍失败，原加密数据已保留", "error");
+                      }
+                    } finally {
+                      setRecoveringPrefs(false);
+                    }
+                  }}
+                >
+                  {recoveringPrefs ? "重试中…" : "重试读取"}
+                </button>
+              )}
+              {typeof resetCorruptedPreferences === "function" && (
+                <button
+                  type="button"
+                  className="quiet-action text-xs text-danger"
+                  disabled={recoveringPrefs}
+                  onClick={() => setConfirmResetPrefsScope(hiddenPrefsCorrupted ? "hidden" : "sort")}
+                >
+                  {hiddenPrefsCorrupted ? "重置隐藏列表" : "重置排序偏好"}
+                </button>
+              )}
+            </div>
+          </div>
+        )}
         <nav className="conversation-list" ref={listRef} onKeyDown={handleListKeyDown}>
           {visible.length === 0 && !showUnknown && (
             <div className="sidebar-empty" role="status">
@@ -595,7 +711,8 @@ export default function Sidebar({
               )}
             </div>
           )}
-          {visible.map((conv) => {
+          {visible.map((conv, index) => {
+            const isArchived = prefs.archived.has(conv.convKey);
             const { convKey, target, title, active, endpoint, preview, createdAt, verified, online, relay, unread } = conv;
             const runtime = endpoint && roomRuntimes[endpoint.id];
             const transport = runtime?.transport ?? endpoint?.transport;
@@ -611,12 +728,21 @@ export default function Sidebar({
             // 视觉降噪：常规在线的默认私人中继会话使用极轻状态文案，仅独立节点/离线/异常/待审批使用彩色徽章
             const isCalmRelay = !endpoint && relay && status === "online" && pendingCount === 0;
             return (
+              <React.Fragment key={convKey}>
+              {index === visible.length - archivedCount && archiveToggle()}
+              {isArchived && !showArchives ? null :
               <button
                 type="button"
-                key={convKey}
                 className="conversation"
                 aria-current={active ? "page" : undefined}
                 onClick={() => setView(target)}
+                onKeyDown={event => {
+                  if (event.key === "ContextMenu" || (event.shiftKey && event.key === "F10")) {
+                    event.preventDefault();
+                    const rect = event.currentTarget.getBoundingClientRect();
+                    setCtxMenu({ x: rect.left, y: rect.bottom, conv, anchorEl: event.currentTarget });
+                  }
+                }}
                 onContextMenu={(event) => {
                   event.preventDefault();
                   setCtxMenu({ x: event.clientX, y: event.clientY, conv, anchorEl: event.currentTarget });
@@ -641,6 +767,7 @@ export default function Sidebar({
                 <span className="min-w-0 flex-1">
                   <span className="flex items-center gap-1.5">
                     <span className={`truncate text-[0.9375rem] ${unread > 0 ? "font-semibold text-ink" : "font-medium text-ink"}`}>{title}</span>
+                    {prefs.pinned.has(convKey) && <span className="text-xs text-clay shrink-0">置顶</span>}
                     {verified && <span className="text-safe" role="img" aria-label="已验证身份" title="已验证身份"><Icon name="verified" size={14} /></span>}
                     <time className="ml-auto shrink-0 text-xs text-muted">{shortTime(createdAt)}</time>
                   </span>
@@ -665,7 +792,8 @@ export default function Sidebar({
                     </span>
                   )}
                 </span>
-              </button>
+              </button>}
+              </React.Fragment>
             );
           })}
           {showUnknown && (
@@ -744,6 +872,22 @@ export default function Sidebar({
           items={buildContextMenuItems(ctxMenu.conv)}
           label="会话操作"
           onClose={() => setCtxMenu(null)}
+        />
+      )}
+      {confirmResetPrefsScope && typeof resetCorruptedPreferences === "function" && (
+        <ConfirmDialog
+          title={confirmResetPrefsScope === "hidden" ? "确认重置本机隐藏列表？" : "确认重置会话排序偏好？"}
+          description={
+            confirmResetPrefsScope === "hidden"
+              ? "重置后将清空损坏的本机隐藏记录，此前仅在本机隐藏的消息会重新可见。若希望保留隐藏状态，请取消并稍后重试读取。"
+              : "重置后将清空损坏的置顶与归档设置，但不会影响本机已隐藏的消息。"
+          }
+          action="确认重置"
+          onClose={() => setConfirmResetPrefsScope(null)}
+          onConfirm={async () => {
+            await resetCorruptedPreferences(confirmResetPrefsScope);
+            toast(confirmResetPrefsScope === "hidden" ? "已重置本机隐藏列表" : "已重置会话排序偏好", "info");
+          }}
         />
       )}
       {confirmRemoveConv && (

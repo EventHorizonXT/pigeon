@@ -1,6 +1,17 @@
 // 内存版 Tauri Invoke 替身（与 src-tauri/src/db.rs、lib.rs 及 src/lib/webDb.ts 全部命令语义保持严格一致）
 import * as openpgp from "openpgp";
-import { assertActiveWriteSession } from "../lib/sessionFence";
+import { assertActiveWriteSession, assertRequiredWriteSession } from "../lib/sessionFence";
+import {
+  isOutgoingStatusDowngrade,
+  isValidMessageStatus,
+  normalizeMessageChannelStrict,
+  normalizeMessageEndpointId,
+  normalizeMessageEndpointIdStrict,
+  REPLACE_ROLLED_BACK_PREFIX,
+  validateAllowedOldStatuses,
+  validateMessageAddContract,
+  validateReplacementChannelStatusPair,
+} from "../lib/messageDbContract";
 import {
   buildBundle,
   createKeyring,
@@ -81,6 +92,8 @@ export interface MockTauriDb {
   nextContactId: number;
   nextMsgId: number;
   failNextIdentityGate?: Error | null;
+  /** R6-7: 模拟事务删后插入回滚，用于端到端验证 [REPLACE_ROLLED_BACK] 映射与原行完好保留 */
+  failNextReplaceRollback?: string | null;
   /** Rust 驻留 PGP 会话存储的可观测非敏感诊断快照（与 PgpSessionStore 同构） */
   pgpSessionStatus: () => {
     unlocked: boolean;
@@ -1153,13 +1166,13 @@ export function createMockTauriDb(): {
         const cid = args.contactId as number | null | undefined;
         return db.messages
           .filter((m) => (cid == null ? m.contactId == null && m.groupId == null : m.contactId === cid))
-          .map((m) => ({ ...m, channel: m.channel ?? null }))
+          .map((m) => ({ ...m, channel: m.channel ?? null, endpointId: m.endpointId ?? null }))
           .sort((a, b) => a.createdAt - b.createdAt || a.id - b.id);
       }
       case "messages_list_by_group":
         return db.messages
           .filter((m) => m.groupId === args.groupId)
-          .map((m) => ({ ...m, channel: m.channel ?? null }))
+          .map((m) => ({ ...m, channel: m.channel ?? null, endpointId: m.endpointId ?? null }))
           .sort((a, b) => a.createdAt - b.createdAt || a.id - b.id);
       case "messages_list_page":
       case "messages_list_by_group_page": {
@@ -1220,6 +1233,7 @@ export function createMockTauriDb(): {
         const items = (hasMore ? matched.slice(0, pageLimit) : matched).map((m) => ({
           ...m,
           channel: m.channel ?? null,
+          endpointId: m.endpointId ?? null,
         }));
         const nextAfterId = hasMore && items.length > 0 ? items[items.length - 1].id : null;
         return { items, nextAfterId, hasMore, maxId: effectiveMaxId, workspaceEpoch: db.workspaceEpoch };
@@ -1241,7 +1255,17 @@ export function createMockTauriDb(): {
           }
         }
         const trimmedMsgId = typeof raw.msgId === "string" ? raw.msgId.trim() : "";
-        const normChannel = raw.channel ?? null;
+        const addContract = validateMessageAddContract({
+          direction: raw.direction,
+          channel: raw.channel,
+          status: raw.status,
+          endpointId: raw.endpointId,
+        });
+        if (!addContract.ok) {
+          throw new Error(addContract.message);
+        }
+        const normChannel = addContract.channel;
+        const normEndpointId = addContract.endpointId;
         if (trimmedMsgId) {
           const existing = db.messages.find((x) => {
             if ((x.msgId ?? "").trim() !== trimmedMsgId) return false;
@@ -1254,14 +1278,171 @@ export function createMockTauriDb(): {
             return true;
           });
           if (existing) {
-            const outMsg = { ...existing, channel: existing.channel ?? null };
+            const outMsg = { ...existing, channel: existing.channel ?? null, endpointId: existing.endpointId ?? null };
             return cmd === "message_add_if_absent" ? { message: outMsg, inserted: false } : outMsg;
           }
         }
-        const m: Message = { ...raw, msgId: trimmedMsgId, channel: normChannel, id: db.nextMsgId++ };
+        const m: Message = {
+          ...raw,
+          msgId: trimmedMsgId,
+          channel: normChannel,
+          endpointId: normEndpointId,
+          id: db.nextMsgId++,
+        };
         db.messages.push(m);
         const outMsg = { ...m };
         return cmd === "message_add_if_absent" ? { message: outMsg, inserted: true } : outMsg;
+      }
+      case "message_replace": {
+        const hasNativeBinding =
+          pgpActiveRendererId !== null || args.rendererId !== undefined || args.lockGen !== undefined;
+        if (hasNativeBinding) {
+          if (typeof args.rendererId !== "string" || !args.rendererId.trim() || typeof args.lockGen !== "number") {
+            throw new Error("缺少完整的原生会话守卫参数（rendererId/lockGen），已拒绝破坏性替换");
+          }
+          ensureRendererAndGen(args.rendererId, args.lockGen);
+        }
+        // R6-10: 非原生绑定或显式传令牌时无条件要求有效写会话令牌（不再因无活跃会话跳过校验）
+        if (!hasNativeBinding || args.expectedSessionToken !== undefined) {
+          assertRequiredWriteSession(typeof args.expectedSessionToken === "number" ? args.expectedSessionToken : undefined);
+        }
+        ensureEpochMatches(args.expectedEpoch, false);
+        const oldId = Number(args.oldId);
+        const expectedMsgId = typeof args.expectedMsgId === "string" ? args.expectedMsgId.trim() : "";
+        const expectedSenderFpr =
+          typeof args.expectedSenderFpr === "string" ? args.expectedSenderFpr.trim().toLowerCase() : "";
+        const allowedCheck = validateAllowedOldStatuses(args.allowedStatuses);
+        if (!allowedCheck.ok) {
+          throw new Error("无效的替换允许状态");
+        }
+        const allowedStatuses = allowedCheck.statuses;
+        const raw = args.replacement as Message;
+        if (raw.direction !== "out") {
+          throw new Error("仅允许替换本机出站消息");
+        }
+        if (raw.status !== "sending" && raw.status !== "local") {
+          throw new Error("替换目标状态仅允许 sending 或 local");
+        }
+        if (!expectedMsgId) {
+          throw new Error("缺少原消息 msgId 校验条件");
+        }
+        if (!expectedSenderFpr) {
+          throw new Error("缺少原消息发件人校验条件");
+        }
+        const trimmedMsgId = typeof raw.msgId === "string" ? raw.msgId.trim() : "";
+        if (!trimmedMsgId) {
+          throw new Error("替换消息缺少有效的 msgId");
+        }
+        if (trimmedMsgId === expectedMsgId) {
+          throw new Error("替换消息不得复用原 msgId");
+        }
+        const normNewSender = typeof raw.senderFpr === "string" ? raw.senderFpr.trim().toLowerCase() : "";
+        if (!normNewSender) {
+          throw new Error("替换消息缺少发件人指纹");
+        }
+        const chCheck = normalizeMessageChannelStrict(raw.channel);
+        if (!chCheck.ok) {
+          return { replaced: false, message: null, reason: chCheck.reason };
+        }
+        const normNewChannel = chCheck.channel;
+        const newEpCheck = normalizeMessageEndpointIdStrict(raw.endpointId);
+        if (!newEpCheck.ok) {
+          throw new Error(`无效的 endpointId 类型: ${typeof raw.endpointId}`);
+        }
+        const normNewEndpointId = newEpCheck.endpointId;
+        if (normNewChannel !== "room" && normNewEndpointId !== null) {
+          throw new Error("非独立房间消息不得携带 endpointId");
+        }
+        const pairCheck = validateReplacementChannelStatusPair(normNewChannel, raw.status);
+        if (!pairCheck.ok) {
+          return { replaced: false, message: null, reason: pairCheck.reason };
+        }
+        const idx = db.messages.findIndex((x) => x.id === oldId);
+        if (idx < 0) return { replaced: false, message: null, reason: "not_found" };
+        const existing = db.messages[idx];
+        if (
+          existing.direction !== "out" ||
+          (existing.contactId ?? null) !== (raw.contactId ?? null) ||
+          (existing.groupId ?? null) !== (raw.groupId ?? null)
+        ) {
+          return { replaced: false, message: null, reason: "conv_mismatch" };
+        }
+        if ((existing.msgId ?? "").trim() !== expectedMsgId) {
+          return { replaced: false, message: null, reason: "msg_id_mismatch" };
+        }
+        if ((existing.msgId ?? "").trim() === trimmedMsgId) {
+          return { replaced: false, message: null, reason: "same_msg_id" };
+        }
+        const existingSender = (existing.senderFpr ?? "").trim().toLowerCase();
+        if (!existingSender) {
+          return { replaced: false, message: null, reason: "old_sender_missing" };
+        }
+        if (existingSender !== expectedSenderFpr) {
+          return { replaced: false, message: null, reason: "sender_mismatch" };
+        }
+        if (normNewSender !== existingSender) {
+          return { replaced: false, message: null, reason: "replacement_sender_mismatch" };
+        }
+        if (!allowedStatuses.includes(existing.status)) {
+          return { replaced: false, message: null, reason: "status_mismatch" };
+        }
+        const existingChannel =
+          typeof existing.channel === "string" && existing.channel.trim() ? existing.channel.trim() : null;
+        const existingEndpointId = normalizeMessageEndpointId(existing.endpointId);
+        if (existingChannel !== null && normNewChannel !== existingChannel) {
+          return { replaced: false, message: null, reason: "channel_mismatch" };
+        }
+        if (existingEndpointId !== null) {
+          if (normNewChannel !== "room") {
+            return { replaced: false, message: null, reason: "channel_mismatch" };
+          }
+          if (normNewEndpointId !== existingEndpointId) {
+            return { replaced: false, message: null, reason: "endpoint_mismatch" };
+          }
+        }
+        if (raw.contactId == null && raw.groupId == null) {
+          return { replaced: false, message: null, reason: "owner_missing" };
+        }
+        if (raw.contactId != null && !db.contacts.some((c) => c.id === raw.contactId)) {
+          return { replaced: false, message: null, reason: "owner_missing" };
+        }
+        if (raw.groupId != null && !db.groups.some((g) => g.id === raw.groupId)) {
+          return { replaced: false, message: null, reason: "owner_missing" };
+        }
+        const dup = db.messages.find(
+          (x) =>
+            x.id !== oldId &&
+            (x.msgId ?? "").trim() === trimmedMsgId &&
+            (x.contactId ?? null) === (raw.contactId ?? null) &&
+            (x.groupId ?? null) === (raw.groupId ?? null) &&
+            x.direction === raw.direction,
+        );
+        if (dup) return { replaced: false, message: null, reason: "duplicate_msg_id" };
+        // R6-7: 事务快照与确定性回滚映射（[REPLACE_ROLLED_BACK]）
+        const snapshot = db.messages.slice();
+        const savedNextId = db.nextMsgId;
+        try {
+          db.messages.splice(idx, 1);
+          if (db.failNextReplaceRollback) {
+            const reason = db.failNextReplaceRollback;
+            db.failNextReplaceRollback = null;
+            throw new Error(reason);
+          }
+          const saved: Message = {
+            ...raw,
+            msgId: trimmedMsgId,
+            channel: normNewChannel,
+            endpointId: normNewEndpointId,
+            id: db.nextMsgId++,
+          };
+          db.messages.push(saved);
+          return { replaced: true, message: { ...saved }, reason: null };
+        } catch (err) {
+          db.messages = snapshot;
+          db.nextMsgId = savedNextId;
+          const msg = err instanceof Error ? err.message : String(err);
+          throw new Error(`${REPLACE_ROLLED_BACK_PREFIX} ${msg}`);
+        }
       }
       case "message_delete":
         if (typeof args.rendererId === "string" && typeof args.lockGen === "number") {
@@ -1271,26 +1452,88 @@ export function createMockTauriDb(): {
         ensureEpochMatches(args.expectedEpoch, false);
         db.messages = db.messages.filter((m) => m.id !== args.id);
         return null;
+      case "message_delete_conditional": {
+        const hasNativeBinding =
+          pgpActiveRendererId !== null || args.rendererId !== undefined || args.lockGen !== undefined;
+        if (hasNativeBinding) {
+          if (typeof args.rendererId !== "string" || !args.rendererId.trim() || typeof args.lockGen !== "number") {
+            throw new Error("缺少完整的原生会话守卫参数（rendererId/lockGen），已拒绝条件删除");
+          }
+          ensureRendererAndGen(args.rendererId, args.lockGen);
+        }
+        if (!hasNativeBinding || args.expectedSessionToken !== undefined) {
+          assertRequiredWriteSession(typeof args.expectedSessionToken === "number" ? args.expectedSessionToken : undefined);
+        }
+        ensureEpochMatches(args.expectedEpoch, false);
+        const id = Number(args.id);
+        const expectedMsgId = typeof args.expectedMsgId === "string" ? args.expectedMsgId.trim() : "";
+        const expectedSenderFpr =
+          typeof args.expectedSenderFpr === "string" ? args.expectedSenderFpr.trim().toLowerCase() : "";
+        const allowedDelCheck = validateAllowedOldStatuses(args.allowedStatuses);
+        if (!expectedMsgId) throw new Error("缺少原消息 msgId 校验条件");
+        if (!expectedSenderFpr) throw new Error("缺少原消息发件人校验条件");
+        if (!allowedDelCheck.ok) {
+          throw new Error("无效的条件删除允许状态");
+        }
+        const allowedStatuses = allowedDelCheck.statuses;
+        const expectedContactId =
+          args.expectedContactId === null || args.expectedContactId === undefined ? null : Number(args.expectedContactId);
+        const expectedGroupId =
+          typeof args.expectedGroupId === "string" && args.expectedGroupId.trim() ? args.expectedGroupId : null;
+        const expectedChCheck = normalizeMessageChannelStrict(args.expectedChannel);
+        if (!expectedChCheck.ok) {
+          return { deleted: false, reason: expectedChCheck.reason };
+        }
+        const expectedChannel = expectedChCheck.channel;
+        const expectedEpCheck = normalizeMessageEndpointIdStrict(args.expectedEndpointId);
+        if (!expectedEpCheck.ok) {
+          throw new Error(`无效的 expectedEndpointId 类型: ${typeof args.expectedEndpointId}`);
+        }
+        const expectedEndpointId = expectedEpCheck.endpointId;
+        const idx = db.messages.findIndex((m) => m.id === id);
+        if (idx < 0) return { deleted: false, reason: "not_found" };
+        const existing = db.messages[idx];
+        if (
+          existing.direction !== "out" ||
+          (existing.contactId ?? null) !== expectedContactId ||
+          (existing.groupId ?? null) !== expectedGroupId
+        ) {
+          return { deleted: false, reason: "conv_mismatch" };
+        }
+        if ((existing.msgId ?? "").trim() !== expectedMsgId) {
+          return { deleted: false, reason: "msg_id_mismatch" };
+        }
+        const existingSender = (existing.senderFpr ?? "").trim().toLowerCase();
+        if (!existingSender) return { deleted: false, reason: "old_sender_missing" };
+        if (existingSender !== expectedSenderFpr) return { deleted: false, reason: "sender_mismatch" };
+        if (!allowedStatuses.includes(existing.status)) return { deleted: false, reason: "status_mismatch" };
+        const existingChannel =
+          typeof existing.channel === "string" && existing.channel.trim() ? existing.channel.trim() : null;
+        const existingEndpointId = normalizeMessageEndpointId(existing.endpointId);
+        if (existingChannel !== expectedChannel) return { deleted: false, reason: "channel_mismatch" };
+        if (existingEndpointId !== expectedEndpointId) return { deleted: false, reason: "endpoint_mismatch" };
+        db.messages.splice(idx, 1);
+        return { deleted: true, reason: null };
+      }
       case "message_set_status": {
         if (typeof args.rendererId === "string" && typeof args.lockGen === "number") {
           ensureRendererAndGen(args.rendererId, args.lockGen);
         }
         assertActiveWriteSession(typeof args.expectedSessionToken === "number" ? args.expectedSessionToken : undefined);
         ensureEpochMatches(args.expectedEpoch, false);
-        const m = db.messages.find((x) => x.id === args.id);
-        const nextStatus = args.status as Message["status"];
-        if (m) {
-          const isDowngrade =
-            m.direction === "out" &&
-            ((m.status === "read" && nextStatus !== "read") ||
-              (m.status === "sent" &&
-                (nextStatus === "sending" ||
-                  nextStatus === "queued" ||
-                  nextStatus === "partial" ||
-                  nextStatus === "local")));
-          if (!isDowngrade) m.status = nextStatus;
+        if (!isValidMessageStatus(args.status)) {
+          throw new Error(`无效的消息状态: ${String(args.status)}`);
         }
-        return null;
+        const m = db.messages.find((x) => x.id === args.id);
+        const nextStatus = args.status;
+        if (!m) {
+          return { updated: false, currentStatus: null, reason: "not_found" };
+        }
+        if (m.direction === "out" && isOutgoingStatusDowngrade(m.status, nextStatus)) {
+          return { updated: false, currentStatus: m.status, reason: "monotonic_rejected" };
+        }
+        m.status = nextStatus;
+        return { updated: true, currentStatus: nextStatus, reason: null };
       }
       case "message_update_body": {
         ensureEpochMatches(args.expectedEpoch, false);

@@ -1,3 +1,4 @@
+import { ModeSummary } from "./ConnectionGuide";
 import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { openExternalUrl } from "../lib/platform";
 import { useStore } from "../lib/store";
@@ -363,6 +364,8 @@ export default function CreateRoomModal({ onClose, onJoin, onOpenServerSettings,
           <Icon name="cloud" size={17} />独立单房间（进阶高隔离）
         </button>
       </div>
+
+      <ModeSummary mode={tab === "relay" ? "relay" : "room"} />
 
       <div role="tabpanel" id={`${id}-relay`} aria-labelledby={`${id}-relay-tab`} hidden={tab !== "relay"}>
         <form

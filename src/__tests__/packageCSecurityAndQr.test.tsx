@@ -273,7 +273,7 @@ describe("Package C1, C3 & C4 — Auto prekey rotation (single vs multi-device),
     );
     expect(screen.getByLabelText("自动轮换封装预钥周期")).toBeTruthy();
     expect(screen.getByLabelText("过期旧预钥宽限期")).toBeTruthy();
-    expect(screen.getByLabelText("PigeonSeal v2 分档随机填充（512 B / 2 KiB / 8 KiB）")).toBeTruthy();
+    expect(screen.getByLabelText("隐藏短消息的真实长度")).toBeTruthy();
 
     // Switch to security tab -> check UnifiedPush protocol option exists
     fireEvent.click(screen.getByRole("tab", { name: "锁定与数据保护" }));

@@ -22,8 +22,21 @@ export function isActiveWriteSession(token?: number | null): boolean {
   return typeof token === "number" && activeWriteSessions.has(token);
 }
 
+export function hasAnyActiveWriteSession(): boolean {
+  return activeWriteSessions.size > 0;
+}
+
 export function assertActiveWriteSession(expectedToken?: number): void {
   if (typeof expectedToken !== "number") return;
+  if (!activeWriteSessions.has(expectedToken)) {
+    throw new Error("会话已锁定或已切换，过时写入已中止");
+  }
+}
+
+export function assertRequiredWriteSession(expectedToken?: number): void {
+  if (typeof expectedToken !== "number") {
+    throw new Error("缺少活跃写会话令牌，破坏性写入已拒绝");
+  }
   if (!activeWriteSessions.has(expectedToken)) {
     throw new Error("会话已锁定或已切换，过时写入已中止");
   }

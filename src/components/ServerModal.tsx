@@ -3,7 +3,8 @@ import React, { useEffect, useId, useMemo, useRef, useState } from "react";
 import { formatFileSize } from "../lib/fileTransfer";
 import { openExternalUrl } from "../lib/platform";
 import { encodeQrMatrix, qrMatrixToSvgPath } from "../lib/qrcode";
-import { useStore } from "../lib/store";
+import { InvitationStep } from "./InvitationStep";
+import { useStore, type InviteResult } from "../lib/store";
 import { normalizeRelayUrl, type RelayHealthInfo } from "../lib/relay";
 import {
   buildCloudflareRelayCommands,
@@ -32,6 +33,7 @@ function canonicalRelayScope(raw: string): string {
 
 export default function ServerModal({
   onClose,
+  onStartChat,
   suspended = false,
   initialTab = "connect",
   returnTo,
@@ -39,6 +41,7 @@ export default function ServerModal({
   onOpenFingerprintLookup,
 }: {
   onClose: () => void;
+  onStartChat?: (contactId: number) => void;
   suspended?: boolean;
   initialTab?: "connect" | "deploy";
   returnTo?: "新建房间" | "添加联系人";
@@ -66,8 +69,20 @@ export default function ServerModal({
     probeRelay,
     connectRelay,
     disconnectRelay,
+    cancelInviteVerification,
+    verifyRelayInviter,
     toast,
   } = useStore();
+  const [invitation, setInvitation] = useState<InviteResult | null>();
+  const inviteTaskSeqRef = useRef(0);
+  const inviteTaskIdRef = useRef<string | null>(null);
+  const lastInviteAttemptRef = useRef<{
+    url: string;
+    secret: string;
+    inviterFpr: string;
+    bundleHash?: string;
+    hidden?: boolean;
+  } | null>(null);
   const id = useId();
   const connectFormId = `${id}-connect-form`;
   const connectTabRef = useRef<HTMLButtonElement>(null);
@@ -83,6 +98,9 @@ export default function ServerModal({
   const prevRelayUrlRef = useRef(relayUrl);
   const [inviteName, setInviteName] = useState("");
   const [invitePeerInfo, setInvitePeerInfo] = useState<{ fpr: string; bundleHash?: string } | null>(null);
+  const [corruptedIdentityMsg, setCorruptedIdentityMsg] = useState("");
+  const [confirmConnectWithoutIdentity, setConfirmConnectWithoutIdentity] = useState(false);
+  const [advancedOpen, setAdvancedOpen] = useState(true);
   const [showQrInvite, setShowQrInvite] = useState(false);
   const [includeMyIdentityInQr, setIncludeMyIdentityInQr] = useState(true);
   const [showSecret, setShowSecret] = useState(false);
@@ -192,9 +210,85 @@ export default function ServerModal({
     event.preventDefault();
   }
 
+  const cancelActiveInvite = () => {
+    const tid = inviteTaskIdRef.current;
+    inviteTaskIdRef.current = null;
+    if (tid) cancelInviteVerification?.(tid);
+  };
+
+  useEffect(() => {
+    return () => {
+      const tid = inviteTaskIdRef.current;
+      inviteTaskIdRef.current = null;
+      if (tid) cancelInviteVerification?.(tid);
+    };
+  }, [cancelInviteVerification]);
+
+  const handleClose = () => {
+    cancelActiveInvite();
+    onClose();
+  };
+
+  const handleBackFromInvitation = () => {
+    cancelActiveInvite();
+    setInvitation(undefined);
+    setLocalError("");
+  };
+
+  const launchInviteVerification = (attempt: {
+    url: string;
+    secret: string;
+    inviterFpr: string;
+    bundleHash?: string;
+    hidden?: boolean;
+  }) => {
+    cancelActiveInvite();
+    const taskId = `srv_inv_${++inviteTaskSeqRef.current}_${Date.now()}`;
+    inviteTaskIdRef.current = taskId;
+    lastInviteAttemptRef.current = attempt;
+    setInvitation(null);
+    const onInviteResult = (res: InviteResult) => {
+      if (inviteTaskIdRef.current !== taskId || res.taskId !== taskId) return;
+      setInvitation(res);
+    };
+    const alreadySameOnline =
+      relayStatus === "online" &&
+      relayUrl &&
+      normalizeRelayUrl(relayUrl, { allowInsecure: true }) === attempt.url;
+    if (alreadySameOnline && verifyRelayInviter) {
+      const started = verifyRelayInviter({
+        url: attempt.url,
+        inviterFpr: attempt.inviterFpr,
+        ...(attempt.bundleHash ? { expectedBundleHash: attempt.bundleHash } : {}),
+        taskId,
+        onInviteResult,
+      });
+      if (started) return;
+    }
+    connectRelay(attempt.url, attempt.secret, {
+      ...(typeof attempt.hidden === "boolean" ? { hidden: attempt.hidden } : {}),
+      inviterFpr: attempt.inviterFpr,
+      ...(attempt.bundleHash ? { expectedBundleHash: attempt.bundleHash } : {}),
+      taskId,
+      onInviteResult,
+    });
+  };
+
+  const handleRetryInvitation = () => {
+    const attempt = lastInviteAttemptRef.current;
+    if (!attempt) {
+      handleBackFromInvitation();
+      return;
+    }
+    launchInviteVerification(attempt);
+  };
+
   function changeUrl(value: string) {
+    cancelActiveInvite();
     setPreview(null);
     setLocalError("");
+    setCorruptedIdentityMsg("");
+    setConfirmConnectWithoutIdentity(false);
     if (/^pigeon:\/\/relay\?/i.test(value.trim())) {
       try {
         const invite = parseRelayInvite(value);
@@ -210,6 +304,8 @@ export default function ServerModal({
         setSecretScopeUrl(inviteScope);
         setInviteName(invite.name);
         setInvitePeerInfo(invite.inviterFpr ? { fpr: invite.inviterFpr, bundleHash: invite.bundleHash } : null);
+        setCorruptedIdentityMsg(invite.corruptedIdentity ?? "");
+        setAdvancedOpen(!invite.secret && !invite.inviterFpr);
         return;
       } catch (e) {
         setLocalError(String(e).replace(/^Error:\s*/, ""));
@@ -217,6 +313,7 @@ export default function ServerModal({
     } else {
       setInviteName("");
       setInvitePeerInfo(null);
+      setAdvancedOpen(true);
     }
     const nextScope = canonicalRelayScope(value);
     if (nextScope !== secretScopeUrl) {
@@ -310,15 +407,29 @@ export default function ServerModal({
       setSecretScopeUrl(nextScope);
       // P1-04: 仅当用户主动修改过本中继的隐藏复选框时才传递显式 { hidden } 覆盖服务端偏好；
       // 未交互时省略 opts（store.tsx 会对本地已保存 hidden:true 的地址继续自动发 discoverable:false 保零暴露，否则省略 discoverable）。
+      const effCorrupted = parsed?.corruptedIdentity || corruptedIdentityMsg;
+      if (parsed?.corruptedIdentity && !corruptedIdentityMsg) {
+        setCorruptedIdentityMsg(parsed.corruptedIdentity);
+      }
+      if (effCorrupted && !confirmConnectWithoutIdentity) {
+        throw new Error(`${effCorrupted}。请让好友重新分享完整链接，或勾选下方确认仅连接中继。`);
+      }
       const effectiveInviterFpr = parsed?.inviterFpr ?? invitePeerInfo?.fpr;
       const effectiveBundleHash = parsed?.bundleHash ?? invitePeerInfo?.bundleHash;
-      const connectOpts: { hidden?: boolean; inviterFpr?: string; expectedBundleHash?: string } = {
-        ...(userTouchedThisScope ? { hidden: effectiveHidden } : {}),
-        ...(effectiveInviterFpr ? { inviterFpr: effectiveInviterFpr } : {}),
-        ...(effectiveBundleHash ? { expectedBundleHash: effectiveBundleHash } : {}),
-      };
-      if (Object.keys(connectOpts).length > 0) {
-        connectRelay(normalized, effectiveSecret, connectOpts);
+      const myNormFpr = identity?.fingerprint?.replace(/\s+/g, "").toLowerCase();
+      if (effectiveInviterFpr && myNormFpr && effectiveInviterFpr.toLowerCase() === myNormFpr) {
+        throw new Error("这是你自己的邀请链接，请使用好友发来的链接。");
+      }
+      if (effectiveInviterFpr) {
+        launchInviteVerification({
+          url: normalized,
+          secret: effectiveSecret,
+          inviterFpr: effectiveInviterFpr,
+          bundleHash: effectiveBundleHash,
+          ...(userTouchedThisScope ? { hidden: effectiveHidden } : {}),
+        });
+      } else if (userTouchedThisScope) {
+        connectRelay(normalized, effectiveSecret, { hidden: effectiveHidden });
       } else {
         connectRelay(normalized, effectiveSecret);
       }
@@ -443,7 +554,12 @@ export default function ServerModal({
             type="submit"
             form={connectFormId}
             className={primaryBtnCls + " justify-center"}
-            disabled={busy !== null || relayVisibilityBusy || !url.trim()}
+            disabled={
+              busy !== null ||
+              relayVisibilityBusy ||
+              !url.trim() ||
+              Boolean(corruptedIdentityMsg && !confirmConnectWithoutIdentity)
+            }
           >
             <Icon name="link" size={15} />
             连接私人中继
@@ -476,8 +592,28 @@ export default function ServerModal({
     extraFprs.trim() !== "";
   const isDirty = connectDirty || deployDirty;
 
+  if (invitation !== undefined) {
+    return (
+      <InvitationStep
+        result={invitation}
+        suspended={suspended}
+        onClose={handleClose}
+        onStartChat={
+          onStartChat
+            ? (contactId) => {
+                cancelActiveInvite();
+                onStartChat(contactId);
+              }
+            : undefined
+        }
+        onBack={handleBackFromInvitation}
+        onRetry={handleRetryInvitation}
+      />
+    );
+  }
+
   return (
-    <Modal title="私人中继（推荐）" onClose={onClose} dirty={isDirty} suspended={suspended} footer={modalFooter} width={580}>
+    <Modal title="私人中继（推荐）" onClose={handleClose} dirty={isDirty} suspended={suspended} footer={modalFooter} width={580}>
       <div className="tabs mb-4" role="tablist" aria-label="私人中继操作" onKeyDown={handleTabKey}>
         <button
           ref={connectTabRef}
@@ -759,6 +895,32 @@ export default function ServerModal({
             </p>
           )}
 
+          {corruptedIdentityMsg && (
+            <div className="rounded-xl border border-danger/30 bg-blush/50 p-3 text-xs text-ink space-y-2" role="alert">
+              <p className="font-medium text-danger">{corruptedIdentityMsg}</p>
+              <p className="text-body">
+                为防止跳过邀请人身份核验，请让好友重新分享完整链接；若确认只需连接该中继地址，请先勾选下方确认。
+              </p>
+              <label className="confirm-checkbox-row flex items-center gap-2 text-xs text-ink">
+                <input
+                  type="checkbox"
+                  checked={confirmConnectWithoutIdentity}
+                  onChange={(e) => {
+                    setConfirmConnectWithoutIdentity(e.target.checked);
+                    setLocalError("");
+                  }}
+                />
+                我已知晓邀请人信息损坏，仅连接该中继地址（不核验邀请人）
+              </label>
+            </div>
+          )}
+
+          <details
+            className="tech-details"
+            open={advancedOpen}
+            onToggle={(e) => setAdvancedOpen((e.currentTarget as HTMLDetailsElement).open)}
+          >
+            <summary>高级连接选项</summary>
           <Field label="中继注册口令 RELAY_SECRET（可选）" hint="Workers 中继填入部署时设置的口令；开放或自建 Rust 中继可留空">
             <div className="flex items-center gap-2">
               <input
@@ -786,10 +948,11 @@ export default function ServerModal({
             </div>
           </Field>
 
+          </details>
           <div className="rounded-xl bg-linen/70 px-3.5 py-3 ring-1 ring-line">
             <Switch
-              label="在此中继中隐藏我（不被同中继成员目录发现）"
-              description="开启后不会出现在同中继成员目录中；对方仍可通过你主动分享的完整指纹添加你。"
+              label="不在同中继成员列表中显示我"
+              description="已拿到你完整指纹的好友仍可通过指纹添加你。"
               checked={effectiveHiddenChecked}
               disabled={relayVisibilityBusy || connecting || (!online && !url.trim())}
               onChange={(next) => void toggleHidden(next)}

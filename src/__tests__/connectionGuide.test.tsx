@@ -123,15 +123,15 @@ describe("连接引导：首次进入三入口与单模态衔接", () => {
     const landingPaths = within(screen.getByTestId("landing-first-entry-paths"));
     const sidebarPaths = within(screen.getByTestId("sidebar-first-entry-paths"));
     for (const scope of [landingPaths, sidebarPaths]) {
-      expect(scope.getByRole("button", { name: /收到邀请/ })).toBeTruthy();
-      expect(scope.getByRole("button", { name: /我来建中继/ })).toBeTruthy();
-      expect(scope.getByRole("button", { name: /离线交换/ })).toBeTruthy();
+      expect(scope.getByRole("button", { name: /我有朋友发来的邀请/ })).toBeTruthy();
+      expect(scope.getByRole("button", { name: /我来建私人中继/ })).toBeTruthy();
+      expect(scope.getByRole("button", { name: /先离线发密文/ })).toBeTruthy();
     }
 
     // 1) 收到邀请 -> 打开加入加密房间
     fireEvent.click(screen.getByTestId("sidebar-entry-invite"));
     expect(openDialogCount()).toBe(1);
-    expect(screen.getByRole("dialog", { name: "加入加密房间" })).toBeTruthy();
+    expect(screen.getByRole("dialog", { name: "接受邀请" })).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "关闭" }));
     expect(openDialogCount()).toBe(0);
 
@@ -174,7 +174,7 @@ describe("连接引导：首次进入三入口与单模态衔接", () => {
     const mainPane = within(screen.getByRole("main"));
     expect(screen.queryByTestId("landing-first-entry-paths")).toBeNull();
     expect(screen.queryByTestId("sidebar-first-entry-paths")).toBeNull();
-    expect(mainPane.getByRole("button", { name: "加入加密房间" })).toBeTruthy();
+    expect(mainPane.getByRole("button", { name: "接受邀请" })).toBeTruthy();
     expect(mainPane.getByRole("button", { name: "添加联系人" })).toBeTruthy();
   });
 

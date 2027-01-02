@@ -14,6 +14,7 @@ export interface OutgoingHistorySyncWithStats extends OutgoingHistorySyncState {
   failedContacts?: number;
   failedGroups?: number;
   failedMessages?: number;
+  skippedIncompatibleMessages?: number;
 }
 
 export type MigrationImportKind = "full_backup" | "pgp_private_key";
@@ -528,6 +529,8 @@ export interface HistorySyncSummaryStats {
   pureSkippedContacts: number;
   pureSkippedGroups: number;
   pureSkippedMessages: number;
+  /** R8-4: 因不符合严格写入契约（如旧机遗留 out+queued+channel=null）按条安全跳过的消息数 */
+  skippedIncompatibleMessages: number;
   /** 本次同步附件原件统计 */
   attachments: AttachmentInventoryStats;
   /** 汇总后的失败数（记录失败 + 附件原件检查/传输/校验失败） */
@@ -567,6 +570,7 @@ export function buildHistorySyncSummary(
   const pureSkippedContacts = Math.max(0, rawSkippedContacts - failedContacts);
   const pureSkippedGroups = Math.max(0, rawSkippedGroups - failedGroups);
   const pureSkippedMessages = Math.max(0, rawSkippedMessages - failedMessages);
+  const skippedIncompatibleMessages = Math.max(0, state.skippedIncompatibleMessages ?? 0);
 
   const recordFailed = failedContacts + failedGroups + failedMessages;
   const recordPureSkipped = pureSkippedContacts + pureSkippedGroups + pureSkippedMessages;
@@ -603,6 +607,7 @@ export function buildHistorySyncSummary(
     pureSkippedContacts,
     pureSkippedGroups,
     pureSkippedMessages,
+    skippedIncompatibleMessages,
     attachments,
     totalFailed: recordFailed + attachments.failed,
     totalPureSkipped: recordPureSkipped + attachments.skipped,

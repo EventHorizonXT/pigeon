@@ -270,6 +270,8 @@ export interface ParsedRelayInvite {
   inviterFpr?: string;
   /** 可选：邀请人 BundleV2 规范 SHA-256 摘要（64 位小写十六进制，用于带外核验防中继掉包） */
   bundleHash?: string;
+  /** M-2: 链接显式携带了损坏或不完整的身份字段（如无效短 f 或孤立 bh），调用方须明确提示或要求确认仅连中继 */
+  corruptedIdentity?: string;
 }
 
 /** 生成可复制或生成二维码分享的私人中继邀请链接（pigeon://relay?...） */
@@ -285,13 +287,16 @@ export function buildRelayInvite(opts: {
   params.set("url", base);
   if (opts.secret && opts.secret.trim()) params.set("secret", opts.secret.trim());
   if (opts.name && opts.name.trim()) params.set("name", opts.name.trim());
+  let wroteValidFpr = false;
   if (opts.inviterFpr) {
     const cleanFpr = opts.inviterFpr.replace(/\s+/g, "").toLowerCase();
     if (/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(cleanFpr)) {
       params.set("f", cleanFpr);
+      wroteValidFpr = true;
     }
   }
-  if (opts.bundleHash) {
+  // M-2: 生成端绝不单独写入无对应有效指纹的孤立 bh
+  if (wroteValidFpr && opts.bundleHash) {
     const cleanBh = opts.bundleHash.trim().toLowerCase();
     if (/^[0-9a-f]{64}$/.test(cleanBh)) {
       params.set("bh", cleanBh);
@@ -310,16 +315,31 @@ export function parseRelayInvite(raw: string): ParsedRelayInvite {
     const params = new URLSearchParams(qIdx >= 0 ? text.slice(qIdx + 1) : "");
     const rawUrl = params.get("url");
     if (!rawUrl) throw new Error("中继邀请链接缺少地址（url）");
-    const rawFpr = (params.get("f") ?? "").replace(/\s+/g, "").toLowerCase();
+    const explicit = params.get("inviter")?.replace(/\s+/g, "").toLowerCase();
+    if (params.getAll("f").length > 1 || params.getAll("inviter").length > 1 || params.getAll("bh").length > 1 ||
+        (explicit && params.has("f") && explicit !== params.get("f")!.toLowerCase())) {
+      throw new Error("邀请人信息冲突，请好友重新分享链接");
+    }
+    const rawFpr = (params.get("f") ?? explicit ?? "").replace(/\s+/g, "").toLowerCase();
     const rawBh = (params.get("bh") ?? "").trim().toLowerCase();
     const inviterFpr = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(rawFpr) ? rawFpr : undefined;
-    const bundleHash = /^[0-9a-f]{64}$/.test(rawBh) ? rawBh : undefined;
+    const bundleHash = inviterFpr && /^[0-9a-f]{64}$/.test(rawBh) ? rawBh : undefined;
+    if ((inviterFpr && params.has("bh") && !bundleHash) || (explicit && !inviterFpr))
+      throw new Error("邀请人指纹或摘要无效，请好友重新分享链接");
+    let corruptedIdentity: string | undefined;
+    if (!inviterFpr && (params.has("f") || params.has("bh"))) {
+      corruptedIdentity =
+        params.has("bh") && !params.has("f")
+          ? "邀请链接仅携带防篡改摘要但缺少邀请人指纹，无法核验邀请人身份"
+          : "邀请链接中的邀请人指纹或防篡改摘要格式无效，无法核验邀请人身份";
+    }
     return {
       url: normalizeRoomHttpUrl(rawUrl),
       secret: (params.get("secret") ?? "").trim(),
       name: (params.get("name") ?? "").trim(),
       ...(inviterFpr ? { inviterFpr } : {}),
       ...(bundleHash ? { bundleHash } : {}),
+      ...(corruptedIdentity ? { corruptedIdentity } : {}),
     };
   }
 

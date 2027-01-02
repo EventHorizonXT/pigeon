@@ -255,6 +255,8 @@ export interface OutgoingHistorySyncState {
   failedGroups?: number;
   /** skippedMessages 中真正失败的子集（目标联系人/群组缺失或消息目标类型无效），不含重复消息或被隔离排除的 room 消息 */
   failedMessages?: number;
+  /** R8-4: skippedMessages 中因不符合严格写入契约（如旧机遗留 out+queued+channel=null）而按条安全跳过的记录数 */
+  skippedIncompatibleMessages?: number;
   /** 本次同步实际新写入本地的消息主键列表；仅在 phase 推进为 "done" 时一次性写入，不在接收过程中逐条拷贝 */
   syncedMessageIds?: number[];
   totalContacts: number;

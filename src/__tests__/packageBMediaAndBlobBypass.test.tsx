@@ -406,10 +406,14 @@ describe("Package B1 & B3 — StoreProvider E2E blob bypass, fallback & ServerMo
     expect(lastOutMsg).toBeTruthy();
     if (lastOutMsg) {
       mock.db.messages.find((m) => m.id === lastOutMsg.id)!.status = "failed";
+      await act(async () => {
+        await store.refresh();
+      });
+      const failedLastOut = (store.messages[String(bob.id)] ?? []).find((m) => m.id === lastOutMsg.id)!;
       failBlobUpload = true;
       ws.sent.length = 0;
       await act(async () => {
-        await store.retryMessage(lastOutMsg);
+        await store.retryMessage(failedLastOut);
       });
       const retryFrames = ws.sent.filter((f) => f.type === "send");
       expect(retryFrames).toHaveLength(4);
@@ -6950,21 +6954,24 @@ describe("Package B1 & B3 — StoreProvider E2E blob bypass, fallback & ServerMo
       return origSetSet20(k, v, ep, tok);
     });
     const msgDelSpy20 = vi.spyOn(tauri, "messageDelete");
+    const msgCondDelSpy20 = vi.spyOn(tauri, "messageDeleteConditional");
     await act(async () => {
       await store.retryMessage(failedMsg20);
     });
     failWalSetSpy.mockRestore();
     expect(msgDelSpy20).not.toHaveBeenCalledWith(failedMsg20.id, expect.anything(), expect.anything());
+    expect(msgCondDelSpy20).not.toHaveBeenCalled();
     msgDelSpy20.mockRestore();
+    msgCondDelSpy20.mockRestore();
     expect(mock.db.messages.some((m) => m.id === failedMsg20.id)).toBe(true);
     expect((await tauri.attachmentInfo(oldSid20)).exists).toBe(true);
 
-    // Part 2 of 9n-ii: WAL persists, messageDelete runs, then lock immediately before post-delete cleanup -> unlock cleans oldSid20!
-    const origMsgDel20b = tauri.messageDelete;
+    // Part 2 of 9n-ii: WAL persists, messageDeleteConditional runs, then lock immediately before post-delete cleanup -> unlock cleans oldSid20!
+    const origMsgDel20b = tauri.messageDeleteConditional;
     let lockedAfterMsgDel = false;
-    const lockAfterMsgDelSpy = vi.spyOn(tauri, "messageDelete").mockImplementationOnce(async (id, ep, tok) => {
-      const r = await origMsgDel20b(id, ep, tok);
-      if (id === failedMsg20.id) {
+    const lockAfterMsgDelSpy = vi.spyOn(tauri, "messageDeleteConditional").mockImplementationOnce(async (p) => {
+      const r = await origMsgDel20b(p);
+      if (p.id === failedMsg20.id) {
         lockedAfterMsgDel = true;
         act(() => store.lock());
       }
@@ -7671,11 +7678,11 @@ describe("Package B1 & B3 — StoreProvider E2E blob bypass, fallback & ServerMo
     });
     const refMsg1 = (store.messages[String(con21.id)] ?? []).find((m) => m.id === failedR21.id)!;
     const refMsg2 = (store.messages[String(con21.id)] ?? []).find((m) => m.id === sharedCopyRow.id)!;
-    const origMsgDel21 = tauri.messageDelete;
+    const origMsgDel21 = tauri.messageDeleteConditional;
     let deletedBothCount = 0;
-    const lockOnSecondDelSpy = vi.spyOn(tauri, "messageDelete").mockImplementation(async (id, ep, tok) => {
-      const r = await origMsgDel21(id, ep, tok);
-      if (id === refMsg1.id || id === refMsg2.id) {
+    const lockOnSecondDelSpy = vi.spyOn(tauri, "messageDeleteConditional").mockImplementation(async (p) => {
+      const r = await origMsgDel21(p);
+      if (p.id === refMsg1.id || p.id === refMsg2.id) {
         deletedBothCount += 1;
         if (deletedBothCount === 2) {
           act(() => store.lock());

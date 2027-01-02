@@ -946,6 +946,30 @@ fn check_page_native_session_guard(
     check_optional_native_session_guard(pgp_sessions, pq_sessions, renderer_id, lock_gen)
 }
 
+/// R4-5: 破坏性原生写入（如 message_replace）强制要求完整且匹配的 renderer_id + lock_gen 原生会话绑定，严禁缺参放过。
+fn check_required_native_session_guard(
+    pgp_sessions: &PgpSessions,
+    pq_sessions: &PqSessions,
+    renderer_id: Option<&str>,
+    lock_gen: Option<u64>,
+) -> Result<(), String> {
+    let (Some(rid), Some(lg)) = (renderer_id, lock_gen) else {
+        return Err("缺少完整的原生会话守卫参数（rendererId/lockGen），已拒绝破坏性替换".into());
+    };
+    if rid.trim().is_empty() {
+        return Err("无效的原生会话 rendererId，已拒绝破坏性替换".into());
+    }
+    pgp_sessions
+        .0
+        .verify_renderer_and_gen(rid, lg)
+        .map_err(|e| e.to_string())?;
+    pq_sessions
+        .0
+        .verify_renderer_and_gen(rid, lg)
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 #[tauri::command]
 fn contacts_list(vault: tauri::State<ActiveVault>) -> Result<Vec<db::Contact>, String> {
     with_conn(&vault, db::contacts_list)
@@ -1150,7 +1174,7 @@ fn message_set_status(
     expected_epoch: Option<String>,
     renderer_id: Option<String>,
     lock_gen: Option<u64>,
-) -> Result<(), String> {
+) -> Result<db::MessageStatusUpdateResult, String> {
     with_conn(&vault, |c| {
         check_optional_native_session_guard(
             &pgp_sessions,
@@ -1172,6 +1196,43 @@ fn message_update_body(
     with_conn(&vault, |c| db::message_update_body(c, id, &body, expected_epoch.as_deref()))
 }
 
+#[allow(clippy::too_many_arguments)]
+#[tauri::command]
+fn message_replace(
+    vault: tauri::State<ActiveVault>,
+    pgp_sessions: tauri::State<PgpSessions>,
+    pq_sessions: tauri::State<PqSessions>,
+    old_id: i64,
+    expected_msg_id: String,
+    expected_sender_fpr: Option<String>,
+    allowed_statuses: Vec<String>,
+    replacement: db::Message,
+    expected_epoch: Option<String>,
+    renderer_id: Option<String>,
+    lock_gen: Option<u64>,
+    require_owner_exists: Option<bool>,
+) -> Result<db::MessageReplaceResult, String> {
+    let _ = require_owner_exists;
+    with_conn(&vault, |c| {
+        check_required_native_session_guard(
+            &pgp_sessions,
+            &pq_sessions,
+            renderer_id.as_deref(),
+            lock_gen,
+        )?;
+        db::message_replace_guarded(
+            c,
+            old_id,
+            &expected_msg_id,
+            expected_sender_fpr.as_deref(),
+            &allowed_statuses,
+            &replacement,
+            expected_epoch.as_deref(),
+            true,
+        )
+    })
+}
+
 #[tauri::command]
 fn message_delete(
     vault: tauri::State<ActiveVault>,
@@ -1190,6 +1251,46 @@ fn message_delete(
             lock_gen,
         )?;
         db::message_delete_guarded(c, id, expected_epoch.as_deref())
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+#[tauri::command]
+fn message_delete_conditional(
+    vault: tauri::State<ActiveVault>,
+    pgp_sessions: tauri::State<PgpSessions>,
+    pq_sessions: tauri::State<PqSessions>,
+    id: i64,
+    expected_msg_id: String,
+    expected_sender_fpr: String,
+    allowed_statuses: Vec<String>,
+    expected_contact_id: Option<i64>,
+    expected_group_id: Option<String>,
+    expected_channel: Option<String>,
+    expected_endpoint_id: Option<String>,
+    expected_epoch: Option<String>,
+    renderer_id: Option<String>,
+    lock_gen: Option<u64>,
+) -> Result<db::MessageDeleteResult, String> {
+    with_conn(&vault, |c| {
+        check_required_native_session_guard(
+            &pgp_sessions,
+            &pq_sessions,
+            renderer_id.as_deref(),
+            lock_gen,
+        )?;
+        db::message_delete_conditional_guarded(
+            c,
+            id,
+            &expected_msg_id,
+            &expected_sender_fpr,
+            &allowed_statuses,
+            expected_contact_id,
+            expected_group_id.as_deref(),
+            expected_channel.as_deref(),
+            expected_endpoint_id.as_deref(),
+            expected_epoch.as_deref(),
+        )
     })
 }
 
@@ -4098,9 +4199,11 @@ macro_rules! pigeon_invoke_handler {
             messages_list_by_group_page,
             message_add,
             message_add_if_absent,
+            message_replace,
             message_set_status,
             message_update_body,
             message_delete,
+            message_delete_conditional,
             message_exists_by_msg_id,
             groups_list,
             group_upsert,
@@ -4292,6 +4395,33 @@ mod tests {
         assert!(check_page_native_session_guard(&pgp, &pq, Some(&r1), Some(g1)).is_err());
         assert!(check_page_native_session_guard(&pgp, &pq, Some(&r2), Some(g1)).is_err());
         assert!(check_page_native_session_guard(&pgp, &pq, Some(&r2), Some(g2)).is_ok());
+    }
+
+    #[test]
+    fn check_required_native_session_guard_rejects_missing_partial_or_stale_bindings() {
+        let pgp = PgpSessions::new();
+        let pq = PqSessions::new();
+        let init1 = pgp.0.init_session().unwrap();
+        let r1 = init1.renderer_id;
+        let g1 = init1.floor;
+        let _ = pq.0.sync_init_session(&r1, g1).unwrap();
+
+        // 破坏性写入绝不允许缺参放过
+        assert!(check_required_native_session_guard(&pgp, &pq, None, None).is_err());
+        assert!(check_required_native_session_guard(&pgp, &pq, Some(&r1), None).is_err());
+        assert!(check_required_native_session_guard(&pgp, &pq, None, Some(g1)).is_err());
+        assert!(check_required_native_session_guard(&pgp, &pq, Some("   "), Some(g1)).is_err());
+        assert!(check_required_native_session_guard(&pgp, &pq, Some("other"), Some(g1)).is_err());
+        assert!(check_required_native_session_guard(&pgp, &pq, Some(&r1), Some(g1)).is_ok());
+
+        // 切会话 / 锁屏推进后旧绑定立即失效
+        let init2 = pgp.0.init_session().unwrap();
+        let r2 = init2.renderer_id;
+        let g2 = init2.floor;
+        let _ = pq.0.sync_init_session(&r2, g2).unwrap();
+        assert!(check_required_native_session_guard(&pgp, &pq, Some(&r1), Some(g1)).is_err());
+        assert!(check_required_native_session_guard(&pgp, &pq, Some(&r2), Some(g1)).is_err());
+        assert!(check_required_native_session_guard(&pgp, &pq, Some(&r2), Some(g2)).is_ok());
     }
 
     #[test]
@@ -5653,6 +5783,7 @@ mod tests {
                     status: "local".into(),
                     sender_fpr: Some("aa".repeat(20)),
                     channel: None,
+                    endpoint_id: None,
                     created_at: 101,
                 },
             )?;

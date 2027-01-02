@@ -23,7 +23,17 @@ import type {
 } from "./types";
 import { pqIdentityAnchor } from "./bundle";
 import { inspectKeyMaterial } from "./km";
-import { assertActiveWriteSession } from "./sessionFence";
+import { assertActiveWriteSession, assertRequiredWriteSession } from "./sessionFence";
+import {
+  isOutgoingStatusDowngrade,
+  isValidMessageStatus,
+  normalizeMessageChannelStrict,
+  normalizeMessageEndpointIdStrict,
+  REPLACE_ROLLED_BACK_PREFIX,
+  validateAllowedOldStatuses,
+  validateMessageAddContract,
+  validateReplacementChannelStatusPair,
+} from "./messageDbContract";
 import { FAILED_UNLOCK_COUNT_KEY, FAILED_WIPE_LIMIT_KEY, parseFailedWipeLimit } from "./wipeProtection";
 
 const DB_NAME = "pigeon-secure-db-v1";
@@ -824,6 +834,7 @@ async function ensureWebV5DeduplicationMigration(db: IDBDatabase): Promise<void>
           Boolean(dup.signatureOk) === Boolean(survivor.signatureOk) &&
           dup.status === survivor.status &&
           (dup.channel ?? null) === (survivor.channel ?? null) &&
+          (dup.endpointId ?? null) === (survivor.endpointId ?? null) &&
           dup.createdAt === survivor.createdAt &&
           (dup.senderFpr ?? "").toLowerCase() === survivorSender &&
           dupOrigCid === survivorOrigCid;
@@ -1712,6 +1723,7 @@ async function executeMessagePageQuery(
     const items = (hasMore ? fetched.slice(0, pageLimit) : fetched).map((m) => ({
       ...m,
       channel: m.channel ?? null,
+      endpointId: m.endpointId ?? null,
     }));
     const nextAfterId = hasMore && items.length > 0 ? items[items.length - 1].id : null;
     return { items, nextAfterId, hasMore, maxId: effectiveMaxId, workspaceEpoch: curEpoch };
@@ -2429,6 +2441,7 @@ export async function webDbInvoke<T>(cmd: string, args: Record<string, unknown> 
       });
       const filtered = rows
         .filter((m) => (contactId === null ? m.contactId == null && m.groupId == null : m.contactId === contactId))
+        .map((m) => ({ ...m, channel: m.channel ?? null, endpointId: m.endpointId ?? null }))
         .sort((a, b) => a.createdAt - b.createdAt || a.id - b.id);
       return filtered as unknown as T;
     }
@@ -2449,6 +2462,7 @@ export async function webDbInvoke<T>(cmd: string, args: Record<string, unknown> 
       );
       const filtered = rows
         .filter((m) => m.groupId === groupId)
+        .map((m) => ({ ...m, channel: m.channel ?? null, endpointId: m.endpointId ?? null }))
         .sort((a, b) => a.createdAt - b.createdAt || a.id - b.id);
       return filtered as unknown as T;
     }
@@ -2462,7 +2476,21 @@ export async function webDbInvoke<T>(cmd: string, args: Record<string, unknown> 
       delete raw.id;
       const trimmedMsgId = typeof raw.msgId === "string" ? raw.msgId.trim() : "";
       raw.msgId = trimmedMsgId;
-      if (raw.channel === undefined) raw.channel = null;
+      const addContract = validateMessageAddContract({
+        direction: raw.direction,
+        channel: raw.channel,
+        status: raw.status,
+        endpointId: raw.endpointId,
+      });
+      if (!addContract.ok) {
+        throw new Error(addContract.message);
+      }
+      const normChannel = addContract.channel;
+      const normEndpointId = addContract.endpointId;
+      raw.direction = addContract.direction;
+      raw.status = addContract.status;
+      raw.channel = normChannel;
+      raw.endpointId = normEndpointId;
       const candidate = raw as Omit<Message, "id">;
       const expectedEpoch = typeof args.expectedEpoch === "string" ? args.expectedEpoch : undefined;
       const expectedSessionToken =
@@ -2499,45 +2527,224 @@ export async function webDbInvoke<T>(cmd: string, args: Record<string, unknown> 
             expectedSessionToken,
           );
           if (existing) {
-            return { message: { ...existing, channel: existing.channel ?? null }, inserted: false };
+            return {
+              message: {
+                ...existing,
+                channel: existing.channel ?? null,
+                endpointId: existing.endpointId ?? null,
+              },
+              inserted: false,
+            };
           }
         }
         assertSessionOrAbort(tx, expectedSessionToken);
         const key = await reqPromise<IDBValidKey>(store.add(raw));
         // add 请求成功时事务仍可回滚，锁屏期间已撤销的令牌不得提交。
         assertSessionOrAbort(tx, expectedSessionToken);
-        const saved = { ...candidate, id: Number(key), channel: candidate.channel ?? null } as Message;
+        const saved = {
+          ...candidate,
+          id: Number(key),
+          channel: normChannel,
+          endpointId: normEndpointId,
+        } as Message;
         return { message: saved, inserted: true };
       });
       return (cmd === "message_add_if_absent" ? outcome : outcome.message) as unknown as T;
     }
+    case "message_replace": {
+      const oldId = Number(args.oldId);
+      const expectedMsgId = typeof args.expectedMsgId === "string" ? args.expectedMsgId.trim() : "";
+      const expectedSenderFpr =
+        typeof args.expectedSenderFpr === "string" ? args.expectedSenderFpr.trim().toLowerCase() : "";
+      const allowedCheck = validateAllowedOldStatuses(args.allowedStatuses);
+      if (!allowedCheck.ok) {
+        throw new Error("无效的替换允许状态");
+      }
+      const allowedStatuses = allowedCheck.statuses;
+      const raw = { ...(args.replacement as Record<string, unknown>) };
+      delete raw.id;
+      const trimmedMsgId = typeof raw.msgId === "string" ? raw.msgId.trim() : "";
+      raw.msgId = trimmedMsgId;
+      const chCheck = normalizeMessageChannelStrict(raw.channel);
+      if (!chCheck.ok) {
+        return { replaced: false, message: null, reason: chCheck.reason } as unknown as T;
+      }
+      const normNewChannel = chCheck.channel;
+      const newEpCheck = normalizeMessageEndpointIdStrict(raw.endpointId);
+      if (!newEpCheck.ok) {
+        throw new Error(`无效的 endpointId 类型: ${typeof raw.endpointId}`);
+      }
+      const normNewEndpointId = newEpCheck.endpointId;
+      raw.channel = normNewChannel;
+      raw.endpointId = normNewEndpointId;
+      const candidate = raw as Omit<Message, "id">;
+      if (candidate.direction !== "out") {
+        throw new Error("仅允许替换本机出站消息");
+      }
+      if (candidate.status !== "sending" && candidate.status !== "local") {
+        throw new Error("替换目标状态仅允许 sending 或 local");
+      }
+      if (!expectedMsgId) {
+        throw new Error("缺少原消息 msgId 校验条件");
+      }
+      if (!expectedSenderFpr) {
+        throw new Error("缺少原消息发件人校验条件");
+      }
+      if (!trimmedMsgId) {
+        throw new Error("替换消息缺少有效的 msgId");
+      }
+      if (trimmedMsgId === expectedMsgId) {
+        throw new Error("替换消息不得复用原 msgId");
+      }
+      const normNewSender = typeof candidate.senderFpr === "string" ? candidate.senderFpr.trim().toLowerCase() : "";
+      if (!normNewSender) {
+        throw new Error("替换消息缺少发件人指纹");
+      }
+      if (normNewChannel !== "room" && normNewEndpointId !== null) {
+        throw new Error("非独立房间消息不得携带 endpointId");
+      }
+      const pairCheck = validateReplacementChannelStatusPair(normNewChannel, candidate.status);
+      if (!pairCheck.ok) {
+        return { replaced: false, message: null, reason: pairCheck.reason } as unknown as T;
+      }
+      const expectedEpoch = typeof args.expectedEpoch === "string" ? args.expectedEpoch : undefined;
+      const expectedSessionToken =
+        typeof args.expectedSessionToken === "number" ? args.expectedSessionToken : undefined;
+      // Section 3: 破坏性替换强制要求活跃写会话令牌（对齐原生 check_required_native_session_guard）
+      assertRequiredWriteSession(expectedSessionToken);
+      // R4-5: 无条件强制校验所属联系人/群组存在
+      const txStores = [STORE_META, STORE_CONTACTS, STORE_GROUPS, STORE_MESSAGES];
+      try {
+        const result = await runTx(txStores, "readwrite", async (tx) => {
+          await assertExpectedEpoch(tx.objectStore(STORE_META), expectedEpoch);
+          assertSessionOrAbort(tx, expectedSessionToken);
+          const store = tx.objectStore(STORE_MESSAGES);
+          const existing = await reqPromise<Message | undefined>(store.get(oldId));
+          assertSessionOrAbort(tx, expectedSessionToken);
+          if (!existing) {
+            return { replaced: false, message: null, reason: "not_found" };
+          }
+          if (
+            existing.direction !== "out" ||
+            (existing.contactId ?? null) !== (candidate.contactId ?? null) ||
+            (existing.groupId ?? null) !== (candidate.groupId ?? null)
+          ) {
+            return { replaced: false, message: null, reason: "conv_mismatch" };
+          }
+          if ((existing.msgId ?? "").trim() !== expectedMsgId) {
+            return { replaced: false, message: null, reason: "msg_id_mismatch" };
+          }
+          if ((existing.msgId ?? "").trim() === trimmedMsgId) {
+            return { replaced: false, message: null, reason: "same_msg_id" };
+          }
+          const existingSender = (existing.senderFpr ?? "").trim().toLowerCase();
+          if (!existingSender) {
+            return { replaced: false, message: null, reason: "old_sender_missing" };
+          }
+          if (existingSender !== expectedSenderFpr) {
+            return { replaced: false, message: null, reason: "sender_mismatch" };
+          }
+          if (normNewSender !== existingSender) {
+            return { replaced: false, message: null, reason: "replacement_sender_mismatch" };
+          }
+          if (!allowedStatuses.includes(existing.status)) {
+            return { replaced: false, message: null, reason: "status_mismatch" };
+          }
+          const existingChannel =
+            typeof existing.channel === "string" && existing.channel.trim() ? existing.channel.trim() : null;
+          const existingEndpointId =
+            typeof existing.endpointId === "string" && existing.endpointId.trim() ? existing.endpointId.trim() : null;
+          if (existingChannel !== null && normNewChannel !== existingChannel) {
+            return { replaced: false, message: null, reason: "channel_mismatch" };
+          }
+          if (existingEndpointId !== null) {
+            if (normNewChannel !== "room") {
+              return { replaced: false, message: null, reason: "channel_mismatch" };
+            }
+            if (normNewEndpointId !== existingEndpointId) {
+              return { replaced: false, message: null, reason: "endpoint_mismatch" };
+            }
+          }
+          if (
+            (candidate.contactId === null || candidate.contactId === undefined) &&
+            (candidate.groupId === null || candidate.groupId === undefined)
+          ) {
+            return { replaced: false, message: null, reason: "owner_missing" };
+          }
+          if (candidate.contactId !== null && candidate.contactId !== undefined) {
+            const cRow = await reqPromise<Contact | undefined>(tx.objectStore(STORE_CONTACTS).get(candidate.contactId));
+            assertSessionOrAbort(tx, expectedSessionToken);
+            if (!cRow) return { replaced: false, message: null, reason: "owner_missing" };
+          }
+          if (candidate.groupId !== null && candidate.groupId !== undefined) {
+            const gRow = await reqPromise<Group | undefined>(tx.objectStore(STORE_GROUPS).get(candidate.groupId));
+            assertSessionOrAbort(tx, expectedSessionToken);
+            if (!gRow) return { replaced: false, message: null, reason: "owner_missing" };
+          }
+          const dup = await findExistingMessageForDedup(
+            tx,
+            tx.objectStore(STORE_META),
+            store,
+            candidate,
+            trimmedMsgId,
+            expectedSessionToken,
+          );
+          if (dup && dup.id !== oldId) {
+            return { replaced: false, message: null, reason: "duplicate_msg_id" };
+          }
+          assertSessionOrAbort(tx, expectedSessionToken);
+          await reqPromise(store.delete(oldId));
+          assertSessionOrAbort(tx, expectedSessionToken);
+          const key = await reqPromise<IDBValidKey>(store.add(raw));
+          assertSessionOrAbort(tx, expectedSessionToken);
+          const saved = {
+            ...candidate,
+            id: Number(key),
+            channel: normNewChannel,
+            endpointId: normNewEndpointId,
+          } as Message;
+          return { replaced: true, message: saved, reason: null };
+        });
+        return result as unknown as T;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (msg.includes("WORKSPACE_EPOCH_MISMATCH") || msg.includes("会话已锁定") || msg.includes("写会话令牌")) {
+          throw err;
+        }
+        throw new Error(`${REPLACE_ROLLED_BACK_PREFIX} ${msg}`);
+      }
+    }
     case "message_set_status": {
       const id = Number(args.id);
-      const status = args.status as Message["status"];
+      if (!isValidMessageStatus(args.status)) {
+        throw new Error(`无效的消息状态: ${String(args.status)}`);
+      }
+      const status = args.status;
       const expectedEpoch = typeof args.expectedEpoch === "string" ? args.expectedEpoch : undefined;
       const expectedSessionToken =
         typeof args.expectedSessionToken === "number" ? args.expectedSessionToken : undefined;
       assertActiveWriteSession(expectedSessionToken);
-      await runTx([STORE_META, STORE_MESSAGES], "readwrite", async (tx) => {
+      const statusRes = await runTx([STORE_META, STORE_MESSAGES], "readwrite", async (tx) => {
         await assertExpectedEpoch(tx.objectStore(STORE_META), expectedEpoch);
         assertSessionOrAbort(tx, expectedSessionToken);
         const store = tx.objectStore(STORE_MESSAGES);
         const existing = await reqPromise<Message | undefined>(store.get(id));
         assertSessionOrAbort(tx, expectedSessionToken);
-        if (existing) {
-          // 单调状态守卫：事务内禁止出站 read 回退至任意非 read（含 local），亦禁止 sent 回退至 sending/queued/partial/local
-          const isDowngrade =
-            existing.direction === "out" &&
-            ((existing.status === "read" && status !== "read") ||
-              (existing.status === "sent" &&
-                (status === "sending" || status === "queued" || status === "partial" || status === "local")));
-          if (!isDowngrade) {
-            await reqPromise(store.put({ ...existing, status }));
-            assertSessionOrAbort(tx, expectedSessionToken);
-          }
+        if (!existing) {
+          return { updated: false, currentStatus: null, reason: "not_found" };
         }
+        // R5-5 & R6-10: 事务内严格单调状态守卫（共用集中式 isOutgoingStatusDowngrade）
+        if (existing.direction === "out" && isOutgoingStatusDowngrade(existing.status, status)) {
+          return { updated: false, currentStatus: existing.status, reason: "monotonic_rejected" };
+        }
+        if (existing.status === status) {
+          return { updated: true, currentStatus: existing.status, reason: null };
+        }
+        await reqPromise(store.put({ ...existing, status }));
+        assertSessionOrAbort(tx, expectedSessionToken);
+        return { updated: true, currentStatus: status, reason: null };
       });
-      return null as unknown as T;
+      return statusRes as unknown as T;
     }
     case "message_update_body": {
       const id = Number(args.id);
@@ -2565,6 +2772,70 @@ export async function webDbInvoke<T>(cmd: string, args: Record<string, unknown> 
         await reqPromise(tx.objectStore(STORE_MESSAGES).delete(id));
       });
       return null as unknown as T;
+    }
+    case "message_delete_conditional": {
+      const id = Number(args.id);
+      const expectedMsgId = typeof args.expectedMsgId === "string" ? args.expectedMsgId.trim() : "";
+      const expectedSenderFpr =
+        typeof args.expectedSenderFpr === "string" ? args.expectedSenderFpr.trim().toLowerCase() : "";
+      const allowedDelCheck = validateAllowedOldStatuses(args.allowedStatuses);
+      if (!expectedMsgId) throw new Error("缺少原消息 msgId 校验条件");
+      if (!expectedSenderFpr) throw new Error("缺少原消息发件人校验条件");
+      if (!allowedDelCheck.ok) {
+        throw new Error("无效的条件删除允许状态");
+      }
+      const allowedStatuses = allowedDelCheck.statuses;
+      const expectedContactId =
+        args.expectedContactId === null || args.expectedContactId === undefined ? null : Number(args.expectedContactId);
+      const expectedGroupId =
+        typeof args.expectedGroupId === "string" && args.expectedGroupId.trim() ? args.expectedGroupId : null;
+      const expectedChCheck = normalizeMessageChannelStrict(args.expectedChannel);
+      if (!expectedChCheck.ok) {
+        return { deleted: false, reason: expectedChCheck.reason } as unknown as T;
+      }
+      const expectedChannel = expectedChCheck.channel;
+      const expectedEpCheck = normalizeMessageEndpointIdStrict(args.expectedEndpointId);
+      if (!expectedEpCheck.ok) {
+        throw new Error(`无效的 expectedEndpointId 类型: ${typeof args.expectedEndpointId}`);
+      }
+      const expectedEndpointId = expectedEpCheck.endpointId;
+      const expectedEpoch = typeof args.expectedEpoch === "string" ? args.expectedEpoch : undefined;
+      const expectedSessionToken =
+        typeof args.expectedSessionToken === "number" ? args.expectedSessionToken : undefined;
+      assertRequiredWriteSession(expectedSessionToken);
+      const delRes = await runTx([STORE_META, STORE_MESSAGES], "readwrite", async (tx) => {
+        await assertExpectedEpoch(tx.objectStore(STORE_META), expectedEpoch);
+        assertSessionOrAbort(tx, expectedSessionToken);
+        const store = tx.objectStore(STORE_MESSAGES);
+        const existing = await reqPromise<Message | undefined>(store.get(id));
+        assertSessionOrAbort(tx, expectedSessionToken);
+        if (!existing) return { deleted: false, reason: "not_found" };
+        if (
+          existing.direction !== "out" ||
+          (existing.contactId ?? null) !== expectedContactId ||
+          (existing.groupId ?? null) !== expectedGroupId
+        ) {
+          return { deleted: false, reason: "conv_mismatch" };
+        }
+        if ((existing.msgId ?? "").trim() !== expectedMsgId) {
+          return { deleted: false, reason: "msg_id_mismatch" };
+        }
+        const existingSender = (existing.senderFpr ?? "").trim().toLowerCase();
+        if (!existingSender) return { deleted: false, reason: "old_sender_missing" };
+        if (existingSender !== expectedSenderFpr) return { deleted: false, reason: "sender_mismatch" };
+        if (!allowedStatuses.includes(existing.status)) return { deleted: false, reason: "status_mismatch" };
+        const existingChannel =
+          typeof existing.channel === "string" && existing.channel.trim() ? existing.channel.trim() : null;
+        const existingEndpointId =
+          typeof existing.endpointId === "string" && existing.endpointId.trim() ? existing.endpointId.trim() : null;
+        if (existingChannel !== expectedChannel) return { deleted: false, reason: "channel_mismatch" };
+        if (existingEndpointId !== expectedEndpointId) return { deleted: false, reason: "endpoint_mismatch" };
+        assertSessionOrAbort(tx, expectedSessionToken);
+        await reqPromise(store.delete(id));
+        assertSessionOrAbort(tx, expectedSessionToken);
+        return { deleted: true, reason: null };
+      });
+      return delRes as unknown as T;
     }
     case "message_exists_by_msg_id": {
       const msgId = String(args.msgId ?? "");

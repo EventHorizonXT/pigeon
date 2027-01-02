@@ -52,7 +52,7 @@ describe("新建房间", () => {
     expect(sidebar.getByRole("button", { name: "新建房间" }).title).toContain("私人中继");
     expect(sidebar.queryByRole("button", { name: "新建群组" })).toBeNull();
     expect(sidebar.queryByRole("button", { name: "部署节点" })).toBeNull();
-    expect(sidebar.getByRole("button", { name: "加入房间" })).toBeTruthy();
+    expect(sidebar.getByRole("button", { name: "接受邀请" })).toBeTruthy();
     expect(sidebar.getByRole("button", { name: "添加联系人" })).toBeTruthy();
     expect(sidebar.getByRole("button", { name: /私人中继/ })).toBeTruthy();
   });

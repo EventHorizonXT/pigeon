@@ -4,7 +4,8 @@ import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useSta
 import { useStore, type ReceiveReport } from "../lib/store";
 import { formatDate, type Contact, type Group, type Message } from "../lib/types";
 import { compareMessagesChronologically, type UnreadAnchor } from "../lib/messageOrdering";
-import { Avatar, BackButton, ChatToastDock, ContextMenu, DiscardPartialDialog, Icon, PigeonIcon, Spinner, preferredScrollBehavior, roomStatusLabel, transportLabel } from "./common";
+import { actionTarget, encodeMessageAction, isActionEnvelope, isUndecryptedMessage, messagePreview, type Reaction } from "../lib/messageActions";
+import { Avatar, BackButton, ConfirmDialog, ChatToastDock, ContextMenu, DiscardPartialDialog, Icon, PigeonIcon, Spinner, preferredScrollBehavior, roomStatusLabel, transportLabel } from "./common";
 import { InviteButton } from "./RoomWaitingView";
 import { parseContactBundle } from "../lib/km";
 import { ATTACHMENT_MESSAGE_PREFIX, formatFileSize, parseAttachmentMessage } from "../lib/fileTransfer";
@@ -195,6 +196,11 @@ export default function ChatView({
     groups = [],
     sendMessage,
     sendGroupMessage,
+    hideLocalMessage,
+    replaceUndeliveredMessage,
+    hiddenPrefsCorrupted = false,
+    retryLoadConversationPreferences,
+    resetCorruptedPreferences,
     sendFile,
     fileTransfers,
     cancelFileTransfer,
@@ -323,6 +329,7 @@ export default function ChatView({
   const scrollRef = useRef<HTMLDivElement>(null);
   const streamRef = useRef<HTMLDivElement>(null);
   const firstUnreadElRef = useRef<HTMLDivElement>(null);
+  const pageHeadingRef = useRef<HTMLElement>(null);
   const searchBtnRef = useRef<HTMLButtonElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const offlineInputRef = useRef<HTMLInputElement>(null);
@@ -529,7 +536,46 @@ export default function ChatView({
     : group && endpoint ? transportLabel(runtime?.transport ?? endpoint.transport) + " · " + roomStatusLabel[runtime?.status ?? "disconnected"]
     : group && !archived ? "私人中继 · " + roomStatusLabel[relayStatus]
     : "离线密文模式";
-  const sendAction = onNetwork || group ? "发送" : "生成密文";
+  const [compose, setCompose] = useState<{ type: "edit" | "reply" | "replace"; id: number } | null>(null);
+  const [editText, setEditText] = useState("");
+  const [removal, setRemoval] = useState<{ type: "recall" | "hide"; id: number } | null>(null);
+  const [confirmResetHidden, setConfirmResetHidden] = useState(false);
+  const [recoveringHidden, setRecoveringHidden] = useState(false);
+  const textarea = useRef<HTMLTextAreaElement>(null);
+  const source = compose && list.find(m => m.id === compose.id && !m.actions?.recalled);
+  const removing = removal && list.find(m => m.id === removal.id);
+  const composingText = compose?.type === "edit" || compose?.type === "replace" ? editText : input;
+  const sendAction =
+    compose?.type === "replace"
+      ? source?.channel === "offline" || source?.status === "local" || (!onNetwork && !group)
+        ? "重新生成密文"
+        : "修改并重发"
+      : compose?.type === "edit"
+        ? onNetwork || group
+          ? "保存编辑"
+          : "重新生成密文"
+        : onNetwork || group
+          ? "发送"
+          : "生成密文";
+  function cancelCompose() {
+    setCompose(null);
+    setEditText("");
+  }
+  useEffect(() => {
+    if (compose && !source) cancelCompose();
+  }, [compose, source]);
+  useEffect(() => {
+    if (!compose) return;
+    textarea.current?.focus();
+    const esc = (e: KeyboardEvent) => {
+      if (e.key !== "Escape" || e.isComposing || e.defaultPrevented ||
+          document.querySelector("dialog[open], .context-menu, .lightbox-backdrop")) return;
+      e.preventDefault();
+      cancelCompose();
+    };
+    window.addEventListener("keydown", esc);
+    return () => window.removeEventListener("keydown", esc);
+  }, [compose]);
   const visiblePartials = partials.filter((p) => p.contextContactId === (contact?.id ?? null));
 
   const scrollToLatest = useCallback(() => {
@@ -1119,14 +1165,174 @@ export default function ChatView({
     return contact?.name ?? "对方";
   }
 
+  async function sendText(
+    text: string,
+    opts?: { requiredChannel?: Message["channel"]; requiredEndpointId?: string | null },
+  ) {
+    if (!canEncrypt) throw new Error("请先连接可用的聊天线路");
+    if (contact) {
+      const sendOpts =
+        opts?.requiredChannel || opts?.requiredEndpointId !== undefined
+          ? {
+              ...(opts.requiredChannel ? { requiredChannel: opts.requiredChannel } : {}),
+              ...(opts.requiredEndpointId !== undefined ? { requiredEndpointId: opts.requiredEndpointId } : {}),
+            }
+          : undefined;
+      await sendMessage(contact, text, endpoint?.id, sendOpts);
+    } else if (group) {
+      await sendGroupMessage(group, text);
+    }
+  }
+
+  function assertControlChannelReachable(
+    targetMsg: Message,
+    mode: "control" | "replace" | "reply" = "control",
+  ): { requiredChannel?: Message["channel"]; requiredEndpointId?: string | null } {
+    if (isUndecryptedMessage(targetMsg)) {
+      throw new Error("该消息尚未成功解密，禁止执行该操作");
+    }
+    if (!contact) {
+      if (mode === "replace" && (targetMsg.channel === "offline" || (targetMsg.status === "local" && targetMsg.channel == null))) {
+        return { requiredChannel: "offline", requiredEndpointId: null };
+      }
+      // R6-1: 群聊同样严格禁止对 channel=null、offline 或缺 endpointId 的旧群行发起在线控制/回复/替换
+      if (!targetMsg.channel) {
+        throw new Error("历史群消息未记录所属通道，已禁止在线操作；请另发新消息");
+      }
+      if (targetMsg.channel === "offline") {
+        throw new Error("离线生成的群消息不支持在线控制、引用或直接重发，请另发新消息");
+      }
+      if (targetMsg.channel === "room") {
+        const origEpId = typeof targetMsg.endpointId === "string" && targetMsg.endpointId.trim() ? targetMsg.endpointId.trim() : null;
+        if (!origEpId) {
+          throw new Error("历史群独立房间消息未记录原端点归属，已禁止在线操作；请另发新消息");
+        }
+        if (!endpoint || endpoint.id !== origEpId) {
+          throw new Error("原群消息所属独立房间端点与当前群通道不一致，已禁止跨线路操作");
+        }
+        if (roomRuntimes[endpoint.id]?.status !== "online") {
+          throw new Error("原群消息所属独立房间未连接，请先重连群房间后再操作");
+        }
+        return { requiredChannel: "room", requiredEndpointId: endpoint.id };
+      }
+      if (targetMsg.channel === "relay") {
+        if (endpoint) {
+          throw new Error("原群消息来自私人中继，禁止经独立房间操作");
+        }
+        if (!relayActive) {
+          throw new Error("原群消息来自私人中继，当前中继未连接，请先重连后再操作");
+        }
+        return { requiredChannel: "relay", requiredEndpointId: null };
+      }
+      return {};
+    }
+    // R4-1: 本地待发/离线消息在 replace 模式下固定走本机离线重新生成，绝不联网
+    if (mode === "replace" && (targetMsg.channel === "offline" || (targetMsg.status === "local" && targetMsg.channel == null))) {
+      return { requiredChannel: "offline", requiredEndpointId: null };
+    }
+    if (targetMsg.channel === "room") {
+      const origEpId = typeof targetMsg.endpointId === "string" && targetMsg.endpointId.trim() ? targetMsg.endpointId.trim() : null;
+      // R5-1: 绝不按“当前仅剩 1 个房间端点”猜测历史归属（移除 E1 后绝不把遗留行转往 E2）
+      if (!origEpId) {
+        throw new Error("历史独立房间消息未记录原端点归属，已拒绝猜测路由；请另发新消息");
+      }
+      const boundEp = dmEndpoints.find((ep) => ep.id === origEpId);
+      if (!boundEp) {
+        throw new Error("原消息所属独立房间已不存在，禁止改道其他房间或私人中继");
+      }
+      if (roomRuntimes[boundEp.id]?.status !== "online") {
+        throw new Error(
+          mode === "reply"
+            ? "原消息来自独立房间，当前独立房间未连接，请先切回或重连对应独立房间，或取消引用改发普通消息"
+            : "该消息来自独立房间，当前独立房间未连接，禁止改经私人中继操作",
+        );
+      }
+      return { requiredChannel: "room", requiredEndpointId: boundEp.id };
+    }
+    if (targetMsg.channel === "relay") {
+      if (!relayActive) {
+        throw new Error(
+          mode === "reply"
+            ? "原消息来自私人中继，当前私人中继未连接，请先重连私人中继或取消引用改发普通消息"
+            : roomOnline
+              ? "该消息来自私人中继，当前私人中继未连接，禁止改经独立房间操作"
+              : "该消息来自私人中继，当前私人中继未连接，请先重连私人中继后再操作",
+        );
+      }
+      return { requiredChannel: "relay", requiredEndpointId: null };
+    }
+    if (targetMsg.channel === "offline") {
+      return { requiredChannel: "offline", requiredEndpointId: null };
+    }
+    // R5-1: channel=null 历史行一律禁止在线派生操作（含控制/引用/在线替换），避免跨线路猜测
+    throw new Error("历史消息未记录所属通道（独立房间或私人中继），为避免跨线路混发已禁止在线操作；请另发新消息");
+  }
+
+  async function react(message: Message, emoji: Reaction) {
+    if (isUndecryptedMessage(message)) return;
+    const target = actionTarget(message);
+    if (!target || message.actions?.recalled) return;
+    const reqRoute = assertControlChannelReachable(message);
+    const mine = message.actions?.reactions?.some(r => r.emoji === emoji && r.mine);
+    await sendText(
+      encodeMessageAction({ ...target, type: "reaction", emoji, active: !mine }),
+      reqRoute.requiredChannel || reqRoute.requiredEndpointId !== undefined ? reqRoute : undefined,
+    );
+  }
+
   async function doSend() {
-    const text = input.trim();
+    const text = composingText.trim();
     if (!text || sending || !canEncrypt) return;
     setSending(true);
     try {
-      if (contact) await sendMessage(contact, text, endpoint?.id);
-      else if (group) await sendGroupMessage(group, text);
-      setInput((draft) => draft === input ? "" : draft);
+      if (isActionEnvelope(text) || text.startsWith(ATTACHMENT_MESSAGE_PREFIX)) throw new Error("请勿直接发送内部消息格式");
+      if (compose?.type === "replace") {
+        if (!source || isUndecryptedMessage(source)) throw new Error("原消息已不可用");
+        if (!replaceUndeliveredMessage) throw new Error("当前环境不支持修改替换消息");
+        const isOfflineReplace =
+          source.channel === "offline" || source.status === "local" || (!onNetwork && !group);
+        assertControlChannelReachable(source, "replace");
+        const outcome = await replaceUndeliveredMessage(source, text, endpoint?.id, {
+          deliveryIntent: isOfflineReplace ? "offline_only" : "online_only",
+        });
+        if (!outcome || outcome.outcome === "rejected") {
+          toast(outcome?.reason || "原消息状态已变化，替换未执行", "error");
+          return;
+        }
+        // R6-7: 同解锁会话内替换提交响应丢失且 DB 探测也失败（unknown）-> 完整保留输入框草稿，绝不清空用户唯一长草稿！
+        if (outcome.outcome === "unknown") {
+          toast(
+            outcome.reason || "替换状态暂无法确认，已保留草稿，请刷新后再决定是否重发或清除",
+            "error",
+          );
+          return;
+        }
+        cancelCompose();
+        if (outcome.outcome === "committed_interrupted") {
+          toast(outcome.reason || "替换提交期间会话中断，请重新解锁后确认最新消息状态", "error");
+        } else if (outcome.outcome === "replaced_status_pending") {
+          toast(outcome.reason || "已替换为新版本但发送失败，状态同步重试中，请稍后再试", "error");
+        } else if (outcome.outcome === "replaced_failed") {
+          toast(outcome.reason || "已替换为新版本但发送失败，可在新消息上重试", "error");
+        } else if (outcome.outcome === "replaced_offline") {
+          toast("已替换本机旧版本并重新生成密文，请复制发给对方", "success");
+        }
+        return;
+      }
+      const target = source && actionTarget(source);
+      if (compose && !target) throw new Error("原消息已不可用");
+      const reqRoute =
+        compose?.type === "edit" && source
+          ? assertControlChannelReachable(source, "control")
+          : compose?.type === "reply" && source
+            ? assertControlChannelReachable(source, "reply")
+            : {};
+      await sendText(
+        compose && target ? encodeMessageAction({ ...target, type: compose.type, text }) : text,
+        reqRoute.requiredChannel || reqRoute.requiredEndpointId !== undefined ? reqRoute : undefined,
+      );
+      if (compose?.type !== "edit") setInput((draft) => draft === input ? "" : draft);
+      if (compose) cancelCompose();
     } catch (e) {
       toast(String(e).replace(/^Error:\s*/, ""), "error");
     } finally {
@@ -1154,6 +1360,7 @@ export default function ChatView({
 
   async function sendSelectedFiles(files: File[]) {
     if (!files.length || sending) return;
+    if (compose) return toast("请先完成或取消回复、编辑，再发送附件", "info");
     // I-3: 在首次 await（含混合选中的 .pigeon-file 导入）之前即捕获批次号与身份/会话快照，切换会话、锁屏或卸载后永久失效
     const batchId = ++sendBatchSeqRef.current;
     const expectedSenderFpr = liveSessionRef.current.identityFpr;
@@ -1349,7 +1556,7 @@ export default function ChatView({
             </div>
           </div>
         )}
-        <header className="page-heading">
+        <header ref={pageHeadingRef} className="page-heading">
           {sidebarCollapsed && onExpandSidebar && (
             <button
               type="button"
@@ -1522,7 +1729,50 @@ export default function ChatView({
             onScroll={handleMessageScroll}
           >
             <div className="message-stream" ref={streamRef}>
-              {list.length === 0 && !visiblePartials.length && pendingOutgoingTransfers.length === 0 && (
+              {hiddenPrefsCorrupted && (
+                <div
+                  className="mx-auto my-6 max-w-md rounded-xl border border-danger/30 bg-blush/50 p-4 text-left text-xs leading-5 text-ink space-y-2.5"
+                  role="alert"
+                  data-testid="hidden-prefs-corrupted-chat-banner"
+                >
+                  <div className="font-semibold text-danger">本机隐藏消息记录读取失败</div>
+                  <p className="text-body">
+                    为防止已在本机隐藏的敏感消息重新暴露，已暂时遮蔽本会话与搜索内容，原始加密数据已完整保留且未被覆盖。
+                  </p>
+                  <div className="flex flex-wrap gap-2">
+                    {typeof retryLoadConversationPreferences === "function" && (
+                      <button
+                        type="button"
+                        className="button primary text-xs"
+                        disabled={recoveringHidden}
+                        onClick={async () => {
+                          setRecoveringHidden(true);
+                          try {
+                            const res = await retryLoadConversationPreferences();
+                            if (res.hiddenOk) toast("已成功恢复本机隐藏列表", "success");
+                            else toast("重试读取隐藏列表仍失败，原加密数据已保留", "error");
+                          } finally {
+                            setRecoveringHidden(false);
+                          }
+                        }}
+                      >
+                        {recoveringHidden ? "正在重试…" : "重试读取"}
+                      </button>
+                    )}
+                    {typeof resetCorruptedPreferences === "function" && (
+                      <button
+                        type="button"
+                        className="button secondary text-xs text-danger"
+                        disabled={recoveringHidden}
+                        onClick={() => setConfirmResetHidden(true)}
+                      >
+                        重置隐藏列表
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
+              {!hiddenPrefsCorrupted && list.length === 0 && !visiblePartials.length && pendingOutgoingTransfers.length === 0 && (
                 <div className="empty-chat">
                   <PigeonIcon />
                   <h2>{group ? "还没有群消息" : "还没有消息"}</h2>
@@ -1560,6 +1810,35 @@ export default function ChatView({
                         sender={senderName(message)}
                         groupPosition={positions[idx]}
                         isDirectChat={!group}
+                        onCompose={canEncrypt && !sending ? (type) => {
+                          if (isUndecryptedMessage(message)) {
+                            toast("该消息尚未成功解密，禁止执行该操作", "error");
+                            return;
+                          }
+                          if (type === "edit" || type === "replace") {
+                            try {
+                              assertControlChannelReachable(message, type === "replace" ? "replace" : "control");
+                            } catch (err) {
+                              toast(err instanceof Error ? err.message : String(err), "error");
+                              return;
+                            }
+                          }
+                          setEditText(type === "edit" || type === "replace" ? message.body : "");
+                          setCompose({ type, id: message.id });
+                        } : undefined}
+                        onJump={jumpToMessageInCurrent}
+                        onReaction={emoji => react(message, emoji)}
+                        onRemove={type => {
+                          if (type === "recall") {
+                            try {
+                              assertControlChannelReachable(message);
+                            } catch (err) {
+                              toast(err instanceof Error ? err.message : String(err), "error");
+                              return;
+                            }
+                          }
+                          setRemoval({ type, id: message.id });
+                        }}
                       />
                     );
                     return (
@@ -1703,14 +1982,107 @@ export default function ChatView({
           ) : null}
         </div>
         <PartialBanner contactId={contact?.id ?? null} groupId={group?.id ?? null} />
+        {removing && removal && (
+          <ConfirmDialog
+            title={removal.type === "recall" ? "撤回这条消息？" : "仅在本机删除？"}
+            action={removal.type === "recall" ? "撤回" : "仅本机删除"}
+            description={removal.type === "recall"
+              ? "支持撤回且收到操作的设备会隐藏原文。旧版客户端、已保存的副本与导出的文件仍可能保留内容。"
+              : "仅从这台设备的会话和搜索中隐藏。其他设备与加密存储中的原件会保留。"}
+            onClose={() => setRemoval(null)}
+            onConfirm={async () => {
+              if (removal.type === "hide") {
+                const idx = list.findIndex((m) => m.id === removing.id);
+                const adjacentId =
+                  idx >= 0 ? (list[idx + 1]?.id ?? list[idx - 1]?.id ?? null) : null;
+                await hideLocalMessage(removing);
+                // I-9: 隐藏消息后焦点显式移至相邻消息的可见操作入口、输入框，或输入框不可用时兜底落至会话头稳定按钮
+                requestAnimationFrame(() => {
+                  if (adjacentId !== null) {
+                    const adjBtn = streamRef.current?.querySelector<HTMLButtonElement>(
+                      `[data-msg-id="${adjacentId}"] .message-more-btn`,
+                    );
+                    if (adjBtn && !adjBtn.disabled) {
+                      adjBtn.focus({ preventScroll: true });
+                      return;
+                    }
+                  }
+                  if (textarea.current && !textarea.current.disabled) {
+                    textarea.current.focus({ preventScroll: true });
+                    return;
+                  }
+                  const headerFallback =
+                    (searchBtnRef.current && !searchBtnRef.current.disabled ? searchBtnRef.current : null) ??
+                    pageHeadingRef.current?.querySelector<HTMLButtonElement>("button:not(:disabled)") ??
+                    null;
+                  headerFallback?.focus({ preventScroll: true });
+                });
+                return;
+              }
+              const target = actionTarget(removing);
+              if (!target || removing.direction !== "out" || target.targetSender !== identityFpr || removing.actions?.recalled)
+                throw new Error("原消息已不可用");
+              const reqRoute = assertControlChannelReachable(removing);
+              await sendText(
+                encodeMessageAction({ ...target, type: "recall" }),
+                reqRoute.requiredChannel || reqRoute.requiredEndpointId !== undefined ? reqRoute : undefined,
+              );
+            }}
+          />
+        )}
+        {confirmResetHidden && typeof resetCorruptedPreferences === "function" && (
+          <ConfirmDialog
+            title="确认重置本机隐藏列表？"
+            action="确认重置"
+            description="重置后将清空损坏的本机隐藏记录，此前仅在本机隐藏的消息会重新在会话与搜索中显示。若希望保留隐藏状态，请取消并稍后重试读取。"
+            onClose={() => setConfirmResetHidden(false)}
+            onConfirm={async () => {
+              await resetCorruptedPreferences("hidden");
+              toast("已重置本机隐藏列表", "info");
+            }}
+          />
+        )}
         <div className="composer">
+          {compose && source && (
+            <div className="compose-action" role="status">
+              <div className="min-w-0 flex-1">
+                <div className="flex min-w-0 items-center gap-2">
+                  <strong className="shrink-0">
+                    {compose.type === "reply"
+                      ? "正在回复"
+                      : compose.type === "replace"
+                        ? source.channel === "offline" || source.status === "local" || (!onNetwork && !group)
+                          ? "正在修改并重新生成"
+                          : "正在修改并重发"
+                        : "正在编辑"}
+                  </strong>
+                  <span className="min-w-0 flex-1 truncate">{messagePreview(source)}</span>
+                </div>
+                {compose.type === "replace" && (
+                  <p className="mt-0.5 text-xs text-muted" data-testid="replace-honest-notice">
+                    仅替换本机未确认版本，若对方已收到旧密文则无法撤回旧副本
+                    {source.actions?.reply ? ` · 将保留原回复引用：${source.actions.reply.preview}` : ""}
+                  </p>
+                )}
+              </div>
+              <button type="button" className="icon-button" aria-label="取消回复或编辑" onClick={cancelCompose}>
+                <Icon name="x" size={16} />
+              </button>
+            </div>
+          )}
           <textarea
+            ref={textarea}
             aria-label="消息"
             rows={2}
             placeholder={placeholder}
-            value={input}
+            value={composingText}
+            readOnly={!!compose && sending}
             disabled={!canEncrypt}
-            onChange={(e) => setInput(e.target.value)}
+            onChange={(e) =>
+              compose?.type === "edit" || compose?.type === "replace"
+                ? setEditText(e.target.value)
+                : setInput(e.target.value)
+            }
             onFocus={() => {
               if (!followLatest.current) return;
               if (typeof requestAnimationFrame === "function") {
@@ -1736,7 +2108,7 @@ export default function ChatView({
                 type="button"
                 className="quiet-action"
                 onClick={() => fileInputRef.current?.click()}
-                disabled={!canEncrypt || sending}
+                disabled={!canEncrypt || sending || !!compose}
                 title="选择文件或图片端到端加密发送（流式分片传输）"
               >
                 <Icon name="paperclip" size={16} />发送文件
@@ -1837,7 +2209,7 @@ export default function ChatView({
               )}
             </div>
             {canEncrypt && <span className="composer-hint ml-auto mr-2 text-xs text-muted">Enter {sendAction} · Shift + Enter 换行</span>}
-            <button type="button" className="button primary ml-auto sm:ml-0" onClick={doSend} disabled={!canEncrypt || sending || !input.trim()}>
+            <button type="button" className="button primary ml-auto sm:ml-0" onClick={doSend} disabled={!canEncrypt || sending || !composingText.trim()}>
               {sending ? <Spinner /> : <Icon name={onNetwork || group ? "send" : "lock"} size={16} />}
               {sending ? "加密中…" : sendAction}
             </button>
