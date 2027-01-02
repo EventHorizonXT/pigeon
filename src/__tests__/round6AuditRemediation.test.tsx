@@ -1907,7 +1907,10 @@ describe("Round-6 Concurrency & Persistence Regressions (R5-1..R5-9 & Section 5)
     const ws3 = await connectRelayOnline(getStore);
     ws3.sent = [];
     act(() => getStore().setView({ type: "chat", contactId: bob.id }));
-    await waitFor(() => expect(ws3.sent.filter((f) => f.type === "send").length).toBeGreaterThanOrEqual(1), { timeout: 3000 });
+    await waitFor(
+      () => expect(ws3.sent.filter((f) => f.type === "send").length).toBeGreaterThanOrEqual(2),
+      { timeout: 5000 },
+    );
     const idsUnderCorrupt = await decodeIds(ws3.sent.filter((f) => f.type === "send"));
     expect(idsUnderCorrupt).toContain("r59-unsent-after-corrupt");
     // Even after sending, corrupted ciphertext is STILL preserved untouched!
